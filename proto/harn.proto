@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package harn.v1;
+
+// One server. Clients attach to the server. There is no session id.
+
+message ServerInfo {
+  string server_id = 1;
+  string version = 2;
+  uint64 last_event_seq = 3;
+}
+
+message CommandAck {
+  string command_id = 1;
+  bool accepted = 2;
+  uint64 event_seq = 3;
+  string error = 4;
+}
+
+message ClientHello {
+  string client_name = 1;
+  string client_version = 2;
+}
+
+message Ping {
+  string nonce = 1;
+}
+
+message SendEvent {
+  string name = 1;
+  // Caller metadata. At most 16 pairs. Keys and values are short tokens.
+  map<string, string> meta = 2;
+}
+
+message UiCommand {
+  string command_id = 1;
+  // Caller name copied onto the event. The CLI sends `cli` unless overridden.
+  string source = 5;
+  oneof command {
+    ClientHello hello = 2;
+    Ping ping = 3;
+    SendEvent send = 4;
+  }
+}
+
+message ServerReady {
+  string server_id = 1;
+  string version = 2;
+}
+
+message HelloEvent {
+  string client_name = 1;
+  string client_version = 2;
+  string command_id = 3;
+}
+
+message Pong {
+  string nonce = 1;
+  string command_id = 2;
+}
+
+message ErrorEvent {
+  string message = 1;
+}
+
+message UserEvent {
+  string name = 1;
+  string command_id = 2;
+  // Copy of SendEvent.meta.
+  map<string, string> meta = 3;
+}
+
+message AgentEvent {
+  oneof event {
+    ServerReady ready = 1;
+    HelloEvent hello = 2;
+    Pong pong = 3;
+    ErrorEvent error = 4;
+    UserEvent user = 5;
+  }
+}
+
+message AgentEventEnvelope {
+  uint64 event_seq = 1;
+  AgentEvent event = 2;
+  // Who produced this event. `server` means the server wrote it.
+  string source = 3;
+}

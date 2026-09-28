@@ -1,0 +1,468 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use harn_protocol::v1::{self, AgentEventEnvelope, CommandAck, ServerInfo};
+use harn_protocol::{
+    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, decode_message,
+    hello_command, ping_command, send_command,
+};
+use prost::Message;
+
+const CLIENT_NAME: &str = "harn";
+
+/// Origin the CLI writes when the caller does not pass `--source`.
+pub const DEFAULT_SOURCE: &str = "cli";
+
+/// Failure while talking to a Harn server.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// The base URL is not an HTTP URL.
+    #[error("invalid url")]
+    Url,
+    /// The HTTP client could not be built.
+    #[error("client setup failed")]
+    Setup,
+    /// The TCP connection failed.
+    #[error("connection failed")]
+    Connection,
+    /// The server did not answer in time.
+    #[error("request timed out")]
+    Timeout,
+    /// The server returned an error status.
+    #[error("server returned {status}{detail}")]
+    Status {
+        /// HTTP status code.
+        status: u16,
+        /// Optional short server message, including the leading colon.
+        detail: String,
+    },
+    /// A protobuf body could not be decoded.
+    #[error("invalid protobuf")]
+    Decode,
+    /// A frame was larger than the protocol limit or was truncated.
+    #[error("invalid frame")]
+    Frame,
+    /// Stdout could not accept a line.
+    #[error("write failed")]
+    Write,
+    /// A `--meta` value is not one `key=value` pair.
+    #[error("invalid meta")]
+    Meta,
+}
+
+impl From<ProtocolError> for ClientError {
+    fn from(err: ProtocolError) -> Self {
+        match err {
+            ProtocolError::FrameTooLarge | ProtocolError::InvalidFrame => Self::Frame,
+            ProtocolError::Decode(_) => Self::Decode,
+        }
+    }
+}
+
+/// Read server info and return one display line.
+pub async fn fetch_info(base_url: &str) -> Result<String, ClientError> {
+    tracing::debug!(path = "/v1/info", "client request");
+    fetch_info_inner(base_url)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/info", err))
+}
+
+async fn fetch_info_inner(base_url: &str) -> Result<String, ClientError> {
+    let url = endpoint(base_url, "/v1/info")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let info = decode_message::<ServerInfo>(&bytes)?;
+    Ok(format_info(&info))
+}
+
+/// Send hello and return one display line.
+pub async fn post_hello(base_url: &str, source: &str) -> Result<String, ClientError> {
+    let command = hello_command(
+        new_command_id().as_str(),
+        CLIENT_NAME,
+        env!("CARGO_PKG_VERSION"),
+        source,
+    );
+    post_command(base_url, &command).await
+}
+
+/// Send ping and return one display line.
+pub async fn post_ping(base_url: &str, source: &str) -> Result<String, ClientError> {
+    let command = ping_command(new_command_id().as_str(), "1", source);
+    post_command(base_url, &command).await
+}
+
+/// Send one named event and return the ack line.
+///
+/// `source` is stored on the event. Use [`DEFAULT_SOURCE`] for the CLI.
+pub async fn post_send(
+    base_url: &str,
+    name: &str,
+    source: &str,
+    meta: &[(&str, &str)],
+) -> Result<String, ClientError> {
+    let command = send_command(new_command_id().as_str(), name, source, meta);
+    post_command(base_url, &command).await
+}
+
+/// Parse repeated `key=value` metadata.
+///
+/// A missing `=` or a repeated key is [`ClientError::Meta`]. The server still
+/// checks length and characters.
+pub fn parse_meta(pairs: &[String]) -> Result<Vec<(String, String)>, ClientError> {
+    let mut seen = HashSet::with_capacity(pairs.len());
+    let mut meta = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(ClientError::Meta);
+        };
+        if key.is_empty() || !seen.insert(key.to_string()) {
+            return Err(ClientError::Meta);
+        }
+        meta.push((key.to_string(), value.to_string()));
+    }
+    Ok(meta)
+}
+
+/// Read one event with a sequence greater than `after`.
+///
+/// Returns `None` when Ctrl-C arrives before an event.
+pub async fn consume_event(base_url: &str, after: u64) -> Result<Option<String>, ClientError> {
+    tracing::debug!(path = "/v1/events", after, "client request");
+    read_events(base_url, after, ReadStop::One)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/events", err))
+}
+
+/// Print events after `after`, then follow the live stream until Ctrl-C.
+pub async fn follow_events(base_url: &str, after: u64) -> Result<(), ClientError> {
+    tracing::debug!(path = "/v1/events", after, "client request");
+    read_events(base_url, after, ReadStop::Follow)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/events", err))?;
+    Ok(())
+}
+
+enum ReadStop {
+    One,
+    Follow,
+}
+
+async fn read_events(
+    base_url: &str,
+    after: u64,
+    stop: ReadStop,
+) -> Result<Option<String>, ClientError> {
+    let url = endpoint(base_url, &format!("/v1/events?after={after}"))?;
+    let response = stream_client()?
+        .get(url)
+        .header("accept", EVENT_STREAM_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        let (_status, bytes) = read_limited(response, 4096).await?;
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let mut stream = response.bytes_stream();
+    let mut decoder = FrameDecoder::new();
+    let mut ctrl_c = std::pin::pin!(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    loop {
+        let next = tokio::select! {
+            _ = &mut ctrl_c => return Ok(None),
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = next else {
+            return Ok(None);
+        };
+        let chunk = chunk.map_err(request_error)?;
+        for payload in decoder.push(&chunk)? {
+            let line = format_payload(&payload)?;
+            match stop {
+                ReadStop::One => return Ok(Some(line)),
+                ReadStop::Follow => write_line(&line)?,
+            }
+        }
+    }
+}
+
+async fn post_command(
+    base_url: &str,
+    command: &harn_protocol::v1::UiCommand,
+) -> Result<String, ClientError> {
+    tracing::debug!(path = "/v1/command", "client request");
+    post_command_inner(base_url, command)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/command", err))
+}
+
+async fn post_command_inner(
+    base_url: &str,
+    command: &harn_protocol::v1::UiCommand,
+) -> Result<String, ClientError> {
+    let url = endpoint(base_url, "/v1/command")?;
+    let response = short_client()?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(command.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let ack = decode_message::<CommandAck>(&bytes)?;
+    Ok(format_ack(&ack))
+}
+
+fn short_client() -> Result<reqwest::Client, ClientError> {
+    base_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| ClientError::Setup)
+}
+
+fn stream_client() -> Result<reqwest::Client, ClientError> {
+    base_builder().build().map_err(|_| ClientError::Setup)
+}
+
+fn base_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+}
+
+async fn read_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>), ClientError> {
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(ClientError::Frame);
+    }
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(request_error)?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(ClientError::Frame);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((status, buf))
+}
+
+fn endpoint(base_url: &str, path: &str) -> Result<String, ClientError> {
+    let base = base_url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(ClientError::Url);
+    }
+    if base.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ClientError::Url);
+    }
+    Ok(format!("{base}{path}"))
+}
+
+fn request_error(err: reqwest::Error) -> ClientError {
+    if err.is_timeout() {
+        ClientError::Timeout
+    } else {
+        ClientError::Connection
+    }
+}
+
+fn status_error(status: u16, body: &[u8]) -> ClientError {
+    let text = String::from_utf8_lossy(body);
+    let detail = safe_detail(text.trim());
+    ClientError::Status { status, detail }
+}
+
+fn safe_detail(body: &str) -> String {
+    if body.is_empty() || body.len() > 120 || body.chars().any(|c| c.is_control() || !c.is_ascii())
+    {
+        return String::new();
+    }
+    format!(": {body}")
+}
+
+fn log_client_failure(path: &'static str, err: &ClientError) {
+    tracing::warn!(error = %err, path, "client request failed");
+}
+
+fn new_command_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("cli-{}-{n}", std::process::id())
+}
+
+fn format_payload(payload: &[u8]) -> Result<String, ClientError> {
+    let envelope = decode_message::<AgentEventEnvelope>(payload)?;
+    Ok(format_envelope(&envelope))
+}
+
+fn format_info(info: &ServerInfo) -> String {
+    format!(
+        "server_id={} version={} last_event_seq={}",
+        one_line(&info.server_id),
+        one_line(&info.version),
+        info.last_event_seq
+    )
+}
+
+fn format_ack(ack: &CommandAck) -> String {
+    let mut line = format!(
+        "command_id={} accepted={} event_seq={}",
+        one_line(&ack.command_id),
+        ack.accepted,
+        ack.event_seq
+    );
+    if !ack.error.is_empty() {
+        line.push_str(" error=");
+        line.push_str(&one_line(&ack.error));
+    }
+    line
+}
+
+fn format_envelope(envelope: &AgentEventEnvelope) -> String {
+    let body = match envelope
+        .event
+        .as_ref()
+        .and_then(|event| event.event.as_ref())
+    {
+        Some(v1::agent_event::Event::Ready(ready)) => format!(
+            "ready server_id={} version={}",
+            one_line(&ready.server_id),
+            one_line(&ready.version)
+        ),
+        Some(v1::agent_event::Event::Hello(hello)) => format!(
+            "hello client={} version={} command_id={}",
+            one_line(&hello.client_name),
+            one_line(&hello.client_version),
+            one_line(&hello.command_id)
+        ),
+        Some(v1::agent_event::Event::Pong(pong)) => format!(
+            "pong nonce={} command_id={}",
+            one_line(&pong.nonce),
+            one_line(&pong.command_id)
+        ),
+        Some(v1::agent_event::Event::Error(error)) => {
+            format!("error message={}", one_line(&error.message))
+        }
+        Some(v1::agent_event::Event::User(event)) => {
+            let mut line = format!(
+                "event name={} command_id={}",
+                one_line(&event.name),
+                one_line(&event.command_id)
+            );
+            line.push_str(&format_meta(&event.meta));
+            line
+        }
+        None => "error message=empty event".to_string(),
+    };
+    format!(
+        "seq={} source={} {body}",
+        envelope.event_seq,
+        one_line(&envelope.source)
+    )
+}
+
+fn format_meta(meta: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&String> = meta.keys().collect();
+    keys.sort();
+    let mut line = String::new();
+    for key in keys {
+        let Some(value) = meta.get(key) else {
+            continue;
+        };
+        line.push_str(" meta.");
+        line.push_str(&one_line(key));
+        line.push('=');
+        line.push_str(&one_line(value));
+    }
+    line
+}
+
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn write_line(line: &str) -> Result<(), ClientError> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}").map_err(|_| ClientError::Write)?;
+    out.flush().map_err(|_| ClientError::Write)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_ack, format_envelope, format_info, one_line, parse_meta};
+    use harn_protocol::v1::{CommandAck, ServerInfo};
+    use harn_protocol::{envelope, error_event};
+
+    #[test]
+    fn display_lines_have_no_newline() {
+        let info = format_info(&ServerInfo {
+            server_id: "srv".to_string(),
+            version: "0.1.0".to_string(),
+            last_event_seq: 1,
+        });
+        assert_eq!(info, "server_id=srv version=0.1.0 last_event_seq=1");
+
+        let ack = format_ack(&CommandAck {
+            command_id: "c1".to_string(),
+            accepted: false,
+            event_seq: 1,
+            error: "unknown command".to_string(),
+        });
+        assert_eq!(
+            ack,
+            "command_id=c1 accepted=false event_seq=1 error=unknown command"
+        );
+
+        let event = format_envelope(&envelope(4, "server", error_event("bad\nline")));
+        assert_eq!(event, "seq=4 source=server error message=bad line");
+        assert!(!event.contains('\n'));
+        assert_eq!(one_line("a\r\nb"), "a  b");
+    }
+
+    #[test]
+    fn parse_meta_keeps_pairs_and_rejects_a_bad_item() {
+        let pairs = vec!["topic=build".to_string(), "empty=".to_string()];
+        let meta = match parse_meta(&pairs) {
+            Ok(meta) => meta,
+            Err(err) => panic!("meta: {err}"),
+        };
+        assert_eq!(
+            meta,
+            vec![
+                ("topic".to_string(), "build".to_string()),
+                ("empty".to_string(), String::new())
+            ]
+        );
+        let broken = vec!["topic".to_string()];
+        assert!(parse_meta(&broken).is_err());
+        let duplicate = vec!["topic=a".to_string(), "topic=b".to_string()];
+        assert!(parse_meta(&duplicate).is_err());
+    }
+}

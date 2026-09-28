@@ -1,0 +1,322 @@
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use harn_protocol::v1::{CommandAck, ServerInfo, UiCommand};
+use harn_protocol::{FrameDecoder, hello_command};
+use http_body_util::BodyExt;
+use prost::Message;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use crate::client::{consume_event, fetch_info, post_hello, post_ping, post_send};
+use crate::routes::router;
+use crate::serve::ServeError;
+use crate::state::boot_state;
+
+fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(err) => panic!("{what}: {err}"),
+    }
+}
+
+fn app() -> axum::Router {
+    let state = match boot_state() {
+        Ok(state) => state,
+        Err(err) => panic!("boot: {err}"),
+    };
+    router(state)
+}
+
+async fn call(app: &axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = match app.clone().oneshot(request).await {
+        Ok(response) => response,
+        Err(err) => match err {},
+    };
+    let status = response.status();
+    let collected = match BodyExt::collect(response.into_body()).await {
+        Ok(collected) => collected,
+        Err(err) => panic!("body: {err}"),
+    };
+    (status, collected.to_bytes().to_vec())
+}
+
+fn get(path: &str) -> Request<Body> {
+    match Request::builder().uri(path).body(Body::empty()) {
+        Ok(request) => request,
+        Err(err) => panic!("request: {err}"),
+    }
+}
+
+fn post(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
+    match Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", content_type)
+        .body(Body::from(body))
+    {
+        Ok(request) => request,
+        Err(err) => panic!("request: {err}"),
+    }
+}
+
+fn events(path: &str) -> Request<Body> {
+    match Request::builder()
+        .uri(path)
+        .header("accept", harn_protocol::EVENT_STREAM_CONTENT_TYPE)
+        .body(Body::empty())
+    {
+        Ok(request) => request,
+        Err(err) => panic!("request: {err}"),
+    }
+}
+
+struct TestServer {
+    base: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<Result<(), ServeError>>,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) => panic!("bind: {err}"),
+        };
+        let addr: SocketAddr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(err) => panic!("local addr: {err}"),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let app = app();
+        let join = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .map_err(|source| ServeError::Serve { source })
+        });
+        let server = Self {
+            base: format!("http://{addr}"),
+            stop: Some(stop_tx),
+            join,
+        };
+        server.wait_ready().await;
+        server
+    }
+
+    async fn wait_ready(&self) {
+        for _ in 0..50 {
+            if fetch_info(&self.base).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("server did not accept connections");
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.join.abort();
+    }
+}
+
+#[tokio::test]
+async fn client_reads_info_hello_and_ping() {
+    let server = TestServer::start().await;
+    let info = must(fetch_info(&server.base).await, "info");
+    assert!(info.contains("version=0.1.0"), "{info}");
+    assert!(info.contains("last_event_seq=1"), "{info}");
+
+    let hello = must(post_hello(&server.base, "cli").await, "hello");
+    assert!(hello.contains("accepted=true"), "{hello}");
+    assert!(hello.contains("event_seq=2"), "{hello}");
+
+    let ping = must(post_ping(&server.base, "cli").await, "ping");
+    assert!(ping.contains("accepted=true"), "{ping}");
+    assert!(ping.contains("event_seq=3"), "{ping}");
+
+    let info = must(fetch_info(&server.base).await, "info after");
+    assert!(info.contains("last_event_seq=3"), "{info}");
+}
+
+#[tokio::test]
+async fn client_sends_and_consumes_one_event() {
+    let server = TestServer::start().await;
+    let ack = must(
+        post_send(&server.base, "note", "desk", &[("topic", "build")]).await,
+        "send",
+    );
+    assert!(ack.contains("accepted=true"), "{ack}");
+    assert!(ack.contains("event_seq=2"), "{ack}");
+
+    let line = match consume_event(&server.base, 1).await {
+        Ok(Some(line)) => line,
+        Ok(None) => panic!("consume returned no event"),
+        Err(err) => panic!("consume: {err}"),
+    };
+    assert!(
+        line.starts_with("seq=2 source=desk event name=note "),
+        "{line}"
+    );
+    assert!(line.contains("command_id="), "{line}");
+    assert!(line.contains("meta.topic=build"), "{line}");
+}
+
+#[tokio::test]
+async fn http_health_bad_body_idempotent_ack_and_replay() {
+    let app = app();
+
+    let (status, body) = call(&app, get("/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, br#"{"ok":true}"#);
+
+    let (status, info_body) = call(&app, get("/v1/info")).await;
+    assert_eq!(status, StatusCode::OK);
+    let info = must(ServerInfo::decode(info_body.as_slice()), "info");
+    assert_eq!(info.last_event_seq, 1);
+
+    let (status, _) = call(&app, post("/v1/command", "text/plain", vec![1, 2, 3])).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (status, text) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            vec![0xff, 0xff, 0xff],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(text, b"invalid protobuf");
+
+    let unknown = UiCommand {
+        command_id: "u1".to_string(),
+        source: String::new(),
+        command: None,
+    };
+    let (status, ack_body) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            unknown.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ack = must(CommandAck::decode(ack_body.as_slice()), "ack");
+    assert!(!ack.accepted);
+    assert_eq!(ack.error, "unknown command");
+    assert_eq!(ack.event_seq, 1);
+
+    let hello = hello_command("same", "harn", "0.1.0", "cli");
+    let (status, first_body) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            hello.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first = must(CommandAck::decode(first_body.as_slice()), "first");
+    let (status, second_body) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            hello.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second = must(CommandAck::decode(second_body.as_slice()), "second");
+    assert_eq!(first, second);
+    assert!(first.accepted);
+    assert_eq!(first.event_seq, 2);
+
+    let (status, info_body) = call(&app, get("/v1/info")).await;
+    assert_eq!(status, StatusCode::OK);
+    let info = must(ServerInfo::decode(info_body.as_slice()), "info after");
+    assert_eq!(info.last_event_seq, 2);
+
+    let response = match app.clone().oneshot(events("/v1/events?after=1")).await {
+        Ok(response) => response,
+        Err(err) => match err {},
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let payload = read_payload(&mut body).await;
+    let envelope = must(
+        harn_protocol::v1::AgentEventEnvelope::decode(payload.as_slice()),
+        "replay",
+    );
+    assert_eq!(envelope.event_seq, 2);
+    assert_eq!(envelope.source, "cli");
+
+    let _ = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            harn_protocol::ping_command("live", "1", "cli").encode_to_vec(),
+        ),
+    )
+    .await;
+    let payload = read_payload(&mut body).await;
+    let envelope = must(
+        harn_protocol::v1::AgentEventEnvelope::decode(payload.as_slice()),
+        "live",
+    );
+    assert_eq!(envelope.event_seq, 3);
+    assert_eq!(envelope.source, "cli");
+}
+
+#[tokio::test]
+async fn events_require_accept_and_oversize_body_is_rejected() {
+    let app = app();
+    let (status, _) = call(&app, get("/v1/events")).await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+
+    let huge = vec![0u8; harn_protocol::MAX_FRAME_LEN + 1];
+    let (status, _) = call(
+        &app,
+        post("/v1/command", harn_protocol::PROTOBUF_CONTENT_TYPE, huge),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+async fn read_payload(body: &mut Body) -> Vec<u8> {
+    let mut decoder = FrameDecoder::new();
+    loop {
+        let next = match BodyExt::frame(&mut *body).await {
+            Some(next) => next,
+            None => panic!("event stream ended"),
+        };
+        let frame = match next {
+            Ok(frame) => frame,
+            Err(err) => panic!("frame: {err}"),
+        };
+        let data = match frame.into_data() {
+            Ok(data) => data,
+            Err(_) => panic!("expected a data frame"),
+        };
+        let payloads = match decoder.push(&data) {
+            Ok(payloads) => payloads,
+            Err(err) => panic!("decoder: {err}"),
+        };
+        if let Some(payload) = payloads.into_iter().next() {
+            return payload;
+        }
+    }
+}

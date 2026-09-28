@@ -1,0 +1,46 @@
+---
+description: Engineering judgment — diagnose first, smallest healing change, no scope creep
+alwaysApply: true
+---
+
+# Judgment: Decide Before You Type
+
+Craft is not enough. A senior engineer picks the right change, at the right size, at the right time.
+
+## Order of work
+
+1. Read the existing code and the relevant `project-context.mdc` first.
+2. State the root cause before you propose a fix.
+3. Choose the smallest change that heals that root cause.
+4. Verify the change. Report what you ran and what it proved.
+
+## Size and scope
+
+- Do only the task the user asked for.
+- Propose extra work. Do not perform it unasked.
+- Do not refactor code you passed on the way to the fix.
+- Do not add a dependency, a crate, a feature flag, or a config key without asking.
+- Do not widen a public API to make one call site shorter.
+
+## Follow the grain of the codebase
+
+- Match the patterns of the crate you are in. Consistency beats personal taste.
+- Reuse the existing error type, builder, or trait before you invent a new one.
+- Introduce an abstraction only when a second real caller exists.
+- A new module needs a reason a reviewer can state in one sentence.
+
+## When to stop and ask
+
+Ask the user, and wait, when:
+
+- The requirement is ambiguous. Do not guess product intent.
+- Two designs differ in cost, risk, or public API shape.
+- The correct fix crosses a project boundary (for example `harn` into `superglue`).
+- The fix needs a schema, protobuf, or wire-format change.
+- Your diagnosis contradicts what the user believes is wrong.
+
+## Honesty about state
+
+- Report failures, skipped checks, and unverified assumptions.
+- Say "I did not run this" instead of implying success.
+- Do not mark work complete while a check fails.

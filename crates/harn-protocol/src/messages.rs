@@ -1,0 +1,127 @@
+//! Content types and small constructors for the wire messages.
+
+use std::collections::HashMap;
+
+use crate::v1::{self, AgentEvent, AgentEventEnvelope, UiCommand};
+
+/// HTTP body type for one protobuf message.
+pub const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+
+/// HTTP body type for the length-prefixed event stream.
+pub const EVENT_STREAM_CONTENT_TYPE: &str = "application/x-harn-events";
+
+/// Build a ready event.
+pub fn server_ready(server_id: &str, version: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Ready(v1::ServerReady {
+            server_id: server_id.to_string(),
+            version: version.to_string(),
+        })),
+    }
+}
+
+/// Build a hello event.
+pub fn hello_event(client_name: &str, client_version: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Hello(v1::HelloEvent {
+            client_name: client_name.to_string(),
+            client_version: client_version.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
+/// Build a pong event.
+pub fn pong_event(nonce: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Pong(v1::Pong {
+            nonce: nonce.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
+/// Build an error event.
+pub fn error_event(message: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
+            message: message.to_string(),
+        })),
+    }
+}
+
+/// Wrap an event in an envelope.
+///
+/// `source` names who produced the event. The server uses `server` for
+/// events it writes itself.
+pub fn envelope(event_seq: u64, source: &str, event: AgentEvent) -> AgentEventEnvelope {
+    AgentEventEnvelope {
+        event_seq,
+        source: source.to_string(),
+        event: Some(event),
+    }
+}
+
+/// Build a hello command.
+pub fn hello_command(
+    command_id: &str,
+    client_name: &str,
+    client_version: &str,
+    source: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Hello(v1::ClientHello {
+            client_name: client_name.to_string(),
+            client_version: client_version.to_string(),
+        })),
+    }
+}
+
+/// Build a ping command.
+pub fn ping_command(command_id: &str, nonce: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Ping(v1::Ping {
+            nonce: nonce.to_string(),
+        })),
+    }
+}
+
+/// Build a command that appends one named event.
+///
+/// `meta` is copied onto the stored event. Duplicate keys keep one value.
+pub fn send_command(
+    command_id: &str,
+    name: &str,
+    source: &str,
+    meta: &[(&str, &str)],
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Send(v1::SendEvent {
+            name: name.to_string(),
+            meta: meta_map(meta),
+        })),
+    }
+}
+
+/// Build the event recorded for [`send_command`].
+pub fn user_event(name: &str, command_id: &str, meta: &HashMap<String, String>) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::User(v1::UserEvent {
+            name: name.to_string(),
+            command_id: command_id.to_string(),
+            meta: meta.clone(),
+        })),
+    }
+}
+
+fn meta_map(meta: &[(&str, &str)]) -> HashMap<String, String> {
+    meta.iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}

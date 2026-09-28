@@ -1,0 +1,281 @@
+use std::convert::Infallible;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::stream::{self, Stream};
+use harn_protocol::v1::{self, ServerInfo, UiCommand};
+use harn_protocol::{
+    EVENT_STREAM_CONTENT_TYPE, MAX_FRAME_LEN, PROTOBUF_CONTENT_TYPE, decode_message, encode_frame,
+    envelope, error_event,
+};
+use prost::Message;
+use tokio::sync::broadcast;
+
+use crate::log::{
+    CommandOutcome, ENCODE_FAILED, EVENT_GAP, EVENT_LAGGED, LiveEvent, SOURCE_SERVER, Subscription,
+};
+use crate::state::AppState;
+
+const ACCEPT_REQUIRED: &str = "accept header is required";
+const CONTENT_TYPE_REQUIRED: &str = "content type is required";
+const INVALID_AFTER: &str = "invalid after";
+const INVALID_PROTOBUF: &str = "invalid protobuf";
+
+/// Build the HTTP router for one booted [`AppState`].
+pub(crate) fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/info", get(info))
+        .route("/v1/events", get(events))
+        .route("/v1/command", post(command))
+        .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
+        .with_state(state)
+}
+
+async fn health() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"ok":true}"#,
+    )
+        .into_response()
+}
+
+async fn info(State(state): State<AppState>) -> Response {
+    let last_event_seq = state.log.lock().await.last_seq();
+    let body = ServerInfo {
+        server_id: state.server_id.clone(),
+        version: state.version.to_string(),
+        last_event_seq,
+    };
+    protobuf(body.encode_to_vec())
+}
+
+async fn events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !header_matches(&headers, header::ACCEPT, EVENT_STREAM_CONTENT_TYPE) {
+        tracing::warn!("event stream rejected: accept header is required");
+        return text(StatusCode::NOT_ACCEPTABLE, ACCEPT_REQUIRED);
+    }
+    let Ok(after) = parse_after(query.as_deref()) else {
+        tracing::warn!("event stream rejected: invalid after");
+        return text(StatusCode::BAD_REQUEST, INVALID_AFTER);
+    };
+    let subscription = state.log.lock().await.subscribe(after);
+    tracing::debug!(
+        after,
+        replay = subscription.replay.len(),
+        gap = subscription.gap,
+        "event subscribe"
+    );
+    let gap = if subscription.gap {
+        match error_frame(EVENT_GAP) {
+            Ok(frame) => Some(frame),
+            Err(()) => return text(StatusCode::INTERNAL_SERVER_ERROR, ENCODE_FAILED),
+        }
+    } else {
+        None
+    };
+    let body = Body::from_stream(event_stream(subscription, gap, after));
+    ([(header::CONTENT_TYPE, EVENT_STREAM_CONTENT_TYPE)], body).into_response()
+}
+
+async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        tracing::warn!("command rejected: content type is required");
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let command = match decode_message::<UiCommand>(&body) {
+        Ok(command) => command,
+        Err(_) => {
+            tracing::warn!("command rejected: invalid protobuf");
+            return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF);
+        }
+    };
+    let kind = command_kind(&command);
+    let outcome = state.log.lock().await.apply(command);
+    match outcome {
+        CommandOutcome::Ack(ack) => {
+            tracing::debug!(command_id = %ack.command_id, "command");
+            if ack.accepted {
+                tracing::info!(kind, accepted = true, event_seq = ack.event_seq, "command");
+            } else {
+                tracing::info!(kind, accepted = false, event_seq = ack.event_seq, "command");
+            }
+            protobuf(ack.encode_to_vec())
+        }
+        CommandOutcome::BadRequest(reason) => {
+            tracing::warn!(reason, "command rejected");
+            text(StatusCode::BAD_REQUEST, reason)
+        }
+    }
+}
+
+fn command_kind(command: &UiCommand) -> &'static str {
+    match &command.command {
+        Some(v1::ui_command::Command::Hello(_)) => "hello",
+        Some(v1::ui_command::Command::Ping(_)) => "ping",
+        Some(v1::ui_command::Command::Send(_)) => "send",
+        None => "unknown",
+    }
+}
+
+fn event_stream(
+    subscription: Subscription,
+    gap: Option<Bytes>,
+    after: u64,
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
+    let state = StreamState {
+        gap,
+        replay: std::collections::VecDeque::from(subscription.replay),
+        rx: subscription.live,
+        last_seq: after,
+        stop: false,
+    };
+    stream::unfold(state, next_frame)
+}
+
+struct StreamState {
+    gap: Option<Bytes>,
+    replay: std::collections::VecDeque<LiveEvent>,
+    rx: broadcast::Receiver<LiveEvent>,
+    last_seq: u64,
+    stop: bool,
+}
+
+async fn next_frame(mut state: StreamState) -> Option<(Result<Bytes, Infallible>, StreamState)> {
+    if state.stop {
+        return None;
+    }
+    if let Some(frame) = state.gap.take() {
+        log_frame(&frame);
+        return Some((Ok(frame), state));
+    }
+    if let Some(event) = state.replay.pop_front() {
+        state.last_seq = event.seq;
+        log_frame(&event.frame);
+        return Some((Ok(event.frame), state));
+    }
+    loop {
+        match state.rx.recv().await {
+            Ok(event) => {
+                if event.seq <= state.last_seq {
+                    continue;
+                }
+                state.last_seq = event.seq;
+                log_frame(&event.frame);
+                return Some((Ok(event.frame), state));
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                state.stop = true;
+                let frame = match error_frame(EVENT_LAGGED) {
+                    Ok(frame) => frame,
+                    Err(()) => return None,
+                };
+                log_frame(&frame);
+                return Some((Ok(frame), state));
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+fn log_frame(frame: &Bytes) {
+    tracing::debug!(bytes = frame.len(), "event frame");
+}
+
+fn error_frame(message: &str) -> Result<Bytes, ()> {
+    // Sequence 0 is not stored in the log. It marks a gap or a lagged stream.
+    let frame = encode_frame(&envelope(0, SOURCE_SERVER, error_event(message))).map_err(|_| ())?;
+    Ok(Bytes::from(frame))
+}
+
+fn protobuf(bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)], bytes).into_response()
+}
+
+fn text(status: StatusCode, message: &'static str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        message,
+    )
+        .into_response()
+}
+
+fn header_matches(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    let Some(value) = headers.get(name) else {
+        return false;
+    };
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let mime = match part.split(';').next() {
+            Some(mime) => mime.trim(),
+            None => "",
+        };
+        mime.eq_ignore_ascii_case(expected)
+    })
+}
+
+/// Read `after` from the raw query string.
+///
+/// Missing `after` means 0. A value that is not a `u64`, or a query longer
+/// than 64 bytes, is rejected.
+pub(crate) fn parse_after(query: Option<&str>) -> Result<u64, ()> {
+    let Some(query) = query else {
+        return Ok(0);
+    };
+    if query.len() > 64 {
+        return Err(());
+    }
+    let mut after = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(());
+        };
+        if key != "after" {
+            continue;
+        }
+        if after.is_some() {
+            return Err(());
+        }
+        let Ok(parsed) = value.parse::<u64>() else {
+            return Err(());
+        };
+        after = Some(parsed);
+    }
+    match after {
+        Some(value) => Ok(value),
+        None => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_after;
+
+    #[test]
+    fn missing_after_is_zero() {
+        assert_eq!(parse_after(None), Ok(0));
+        assert_eq!(parse_after(Some("")), Ok(0));
+        assert_eq!(parse_after(Some("after=4")), Ok(4));
+    }
+
+    #[test]
+    fn bad_after_is_rejected() {
+        assert_eq!(parse_after(Some("after=nope")), Err(()));
+        assert_eq!(parse_after(Some("after=-1")), Err(()));
+        assert_eq!(parse_after(Some(&"a".repeat(65))), Err(()));
+    }
+}

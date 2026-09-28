@@ -1,0 +1,19 @@
+[package]
+name = "harn-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Harn protobuf codec and event frames"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+prost-build = "0.14"
