@@ -1,0 +1,469 @@
+//! One in-flight model turn.
+//!
+//! Lock `inner` before `log`. Do not hold either lock across the model call.
+
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use futures_util::FutureExt;
+use harn_protocol::v1::{self, UiCommand};
+use harn_protocol::{assistant_event, delta_event, error_event, user_prompt_event};
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+mod gate;
+mod model;
+mod plugin;
+
+use crate::server::log::{
+    CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
+    valid_token,
+};
+use plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook};
+
+pub(crate) use gate::registry_from;
+pub(crate) use model::SuperGlueCompleter;
+pub(crate) use plugin::{MAX_PLUGINS, TurnPlugin, catalog, valid_plugin_id};
+pub use plugin::{PluginReport, PluginStatus, plugin_report};
+
+const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+const HISTORY_CAP: usize = 16;
+const DELTA_CHARS: usize = 32;
+const SYSTEM_PROMPT: &str = "You are Harn. Answer the user.";
+
+const TURN_IN_PROGRESS: &str = "turn in progress";
+const NO_TURN: &str = "no turn";
+const TURN_CANCELLED: &str = "turn cancelled";
+const TURN_FAILED: &str = "turn failed";
+const REPLY_TOO_LARGE: &str = "reply too large";
+const ENCODE_FAILED: &str = "failed to encode event";
+
+/// Failure from the model call.
+///
+/// Detail strings are passed through [`crate::fault::safe_error`].
+/// They do not carry the prompt, the key, or tool output.
+pub(crate) enum CompleterError {
+    /// The cancel token fired.
+    Cancelled,
+    /// The provider key is missing. The string names the provider, not the key.
+    Credentials(String),
+    /// The provider or tool round failed. The string is the cause.
+    Failed(String),
+    /// [`plugin::Hook::BeforeTool`] rejected the call.
+    Plugin(String),
+}
+
+/// Streams one reply. Tests supply a fake. Production uses SuperGlue.
+pub(crate) trait Completer: Send + Sync {
+    /// Send text chunks on `deltas`, then return the full reply.
+    ///
+    /// An empty `tools` registry uses a completion with no tool round.
+    fn complete<'a>(
+        &'a self,
+        system_prompt: &'a str,
+        messages: &'a [TurnMessage],
+        tools: &'a superglue::tools::ToolRegistry,
+        cancel: CancellationToken,
+        deltas: mpsc::Sender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>>;
+}
+
+struct ActiveTurn {
+    command_id: String,
+    cancel: CancellationToken,
+}
+
+struct TurnInner {
+    history: Vec<TurnMessage>,
+    active: Option<ActiveTurn>,
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+}
+
+enum TurnStop {
+    Static(&'static str),
+    Detail(String),
+}
+
+impl TurnStop {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(text) => text,
+            Self::Detail(text) => text,
+        }
+    }
+}
+
+impl From<&'static str> for TurnStop {
+    fn from(text: &'static str) -> Self {
+        Self::Static(text)
+    }
+}
+
+struct Job {
+    command_id: String,
+    prompt: String,
+    cancel: CancellationToken,
+}
+
+/// Transcript, plugin list, and the single active turn.
+pub(crate) struct TurnHub {
+    log: Arc<Mutex<EventLog>>,
+    inner: Mutex<TurnInner>,
+    completer: Arc<dyn Completer>,
+    tools: superglue::tools::ToolRegistry,
+}
+
+impl TurnHub {
+    /// Create a hub that shares `log` with the HTTP routes.
+    pub(crate) fn new(
+        log: Arc<Mutex<EventLog>>,
+        completer: Arc<dyn Completer>,
+        plugins: Vec<Arc<dyn TurnPlugin>>,
+        tools: superglue::tools::ToolRegistry,
+    ) -> Self {
+        Self {
+            log,
+            inner: Mutex::new(TurnInner {
+                history: Vec::new(),
+                active: None,
+                plugins,
+            }),
+            completer,
+            tools,
+        }
+    }
+
+    /// Cancel the active model call. The turn task stores the error event.
+    pub(crate) async fn cancel_active(&self) {
+        let inner = self.inner.lock().await;
+        if let Some(active) = &inner.active {
+            active.cancel.cancel();
+        }
+    }
+
+    /// Number of messages kept after the hard cap.
+    #[cfg(test)]
+    pub(crate) async fn history_len(&self) -> usize {
+        self.inner.lock().await.history.len()
+    }
+
+    /// Dispatch submit and cancel. Other commands stay on [`EventLog::apply`].
+    pub(crate) async fn handle(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+        match &command.command {
+            Some(v1::ui_command::Command::Submit(_)) => self.handle_submit(command).await,
+            Some(v1::ui_command::Command::Cancel(_)) => self.handle_cancel(command).await,
+            _ => CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        }
+    }
+
+    async fn handle_submit(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        let prompt = match &command.command {
+            Some(v1::ui_command::Command::Submit(submit)) => submit.text.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if !valid_token(&command.source) || !prompt_ok(&prompt) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let (ack, job) = {
+            let mut inner = self.inner.lock().await;
+            let mut log = self.log.lock().await;
+            if let Some(ack) = log.stored_ack(&command.command_id) {
+                return CommandOutcome::Ack(ack);
+            }
+            if !log.has_ack_room() {
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, "too many commands"),
+                );
+            }
+            if inner.active.is_some() {
+                return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+            }
+            let event = user_prompt_event(&prompt, &command.command_id);
+            let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
+                Ok(ack) => ack,
+                Err(reason) => return CommandOutcome::BadRequest(reason),
+            };
+            let cancel = CancellationToken::new();
+            inner.active = Some(ActiveTurn {
+                command_id: command.command_id.clone(),
+                cancel: cancel.clone(),
+            });
+            (
+                ack,
+                Job {
+                    command_id: command.command_id,
+                    prompt,
+                    cancel,
+                },
+            )
+        };
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            let command_id = job.command_id.clone();
+            let run = AssertUnwindSafe(hub.run_turn(job));
+            let outcome = run.catch_unwind().await;
+            hub.clear_active(&command_id).await;
+            if outcome.is_err() {
+                hub.store_error(&command_id, TURN_FAILED).await;
+            }
+        });
+        CommandOutcome::Ack(ack)
+    }
+
+    async fn handle_cancel(&self, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, "too many commands"));
+        }
+        let Some(active) = &inner.active else {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, NO_TURN));
+        };
+        active.cancel.cancel();
+        let ack = harn_protocol::v1::CommandAck {
+            command_id: command.command_id.clone(),
+            accepted: true,
+            event_seq: log.last_seq(),
+            error: String::new(),
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
+    async fn reject_stored(&self, command_id: &str, reason: &'static str) -> CommandOutcome {
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(command_id, "too many commands"));
+        }
+        CommandOutcome::Ack(log.store_rejection(command_id, reason))
+    }
+
+    async fn run_turn(&self, job: Job) {
+        let (plugins, history) = {
+            let inner = self.inner.lock().await;
+            (inner.plugins.clone(), inner.history.clone())
+        };
+        let mut prep = TurnPrep {
+            messages: history,
+            system_prompt: SYSTEM_PROMPT.to_string(),
+        };
+        prep.messages.push(TurnMessage {
+            role: TurnRole::User,
+            text: job.prompt.clone(),
+        });
+        if let Err(err) = run_hook(&plugins, Hook::BeforeModel(&mut prep)).await {
+            self.store_error(&job.command_id, err.message).await;
+            return;
+        }
+        if job.cancel.is_cancelled() {
+            self.store_error(&job.command_id, TURN_CANCELLED).await;
+            return;
+        }
+        let reply = match self.drive(&job, &prep).await {
+            Ok(reply) => reply,
+            Err(reason) => {
+                self.store_error(&job.command_id, reason.as_str()).await;
+                return;
+            }
+        };
+        let done = TurnDone {
+            user_text: &job.prompt,
+            assistant_text: &reply,
+        };
+        if let Err(err) = run_hook(&plugins, Hook::AfterModel(&done)).await {
+            self.store_error(&job.command_id, err.message).await;
+            return;
+        }
+        tracing::debug!(
+            user_bytes = done.user_text.len(),
+            assistant_bytes = done.assistant_text.len(),
+            "turn reply"
+        );
+        self.commit(&job.command_id, prep.messages, reply).await;
+    }
+
+    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<String, TurnStop> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let run = self.completer.complete(
+            &prep.system_prompt,
+            &prep.messages,
+            &self.tools,
+            job.cancel.clone(),
+            tx,
+        );
+        tokio::pin!(run);
+        let mut buf = DeltaBuf::default();
+        let mut result = None;
+        loop {
+            tokio::select! {
+                chunk = rx.recv() => {
+                    match chunk {
+                        Some(chunk) => self.absorb(&mut buf, &job.command_id, &chunk).await?,
+                        None => break,
+                    }
+                }
+                value = &mut run, if result.is_none() => {
+                    result = Some(value);
+                }
+            }
+            if buf.too_big {
+                job.cancel.cancel();
+            }
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            self.absorb(&mut buf, &job.command_id, &chunk).await?;
+        }
+        if let Some(piece) = buf.flush() {
+            self.publish_delta(&job.command_id, &piece).await?;
+        }
+        if buf.too_big {
+            return Err(TurnStop::Static(REPLY_TOO_LARGE));
+        }
+        let value = match result {
+            Some(value) => value,
+            None => run.await,
+        };
+        match value {
+            Ok(text) if text.len() > MAX_REPLY_BYTES => Err(TurnStop::Static(REPLY_TOO_LARGE)),
+            Ok(text) => Ok(text),
+            Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
+            Err(
+                CompleterError::Credentials(message)
+                | CompleterError::Failed(message)
+                | CompleterError::Plugin(message),
+            ) => Err(TurnStop::Detail(message)),
+        }
+    }
+
+    async fn absorb(
+        &self,
+        buf: &mut DeltaBuf,
+        command_id: &str,
+        chunk: &str,
+    ) -> Result<(), &'static str> {
+        for piece in buf.push(chunk) {
+            self.publish_delta(command_id, &piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_delta(&self, command_id: &str, text: &str) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.publish_live(SOURCE_SERVER, delta_event(text, command_id))
+            .map_err(|()| ENCODE_FAILED)?;
+        Ok(())
+    }
+
+    async fn commit(&self, command_id: &str, mut messages: Vec<TurnMessage>, assistant: String) {
+        messages.push(TurnMessage {
+            role: TurnRole::Assistant,
+            text: assistant.clone(),
+        });
+        while messages.len() > HISTORY_CAP {
+            messages.remove(0);
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            inner.history = messages;
+        }
+        let mut log = self.log.lock().await;
+        if log
+            .append_stored(SOURCE_SERVER, assistant_event(&assistant, command_id))
+            .is_err()
+        {
+            tracing::warn!("failed to encode event");
+        } else {
+            tracing::info!(event_seq = log.last_seq(), "turn finished");
+        }
+    }
+
+    async fn store_error(&self, command_id: &str, reason: &str) {
+        tracing::debug!(command_id, "turn failed");
+        tracing::warn!(reason, "turn failed");
+        let mut log = self.log.lock().await;
+        if log
+            .append_stored(SOURCE_SERVER, error_event(reason))
+            .is_err()
+        {
+            tracing::warn!("failed to encode event");
+        }
+    }
+
+    async fn clear_active(&self, command_id: &str) {
+        let mut inner = self.inner.lock().await;
+        if inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.command_id == command_id)
+        {
+            inner.active = None;
+        }
+    }
+}
+
+fn prompt_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_PROMPT_BYTES && !text.as_bytes().contains(&0)
+}
+
+#[derive(Default)]
+struct DeltaBuf {
+    pending: String,
+    total: usize,
+    too_big: bool,
+}
+
+impl DeltaBuf {
+    fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.total = self.total.saturating_add(chunk.len());
+        if self.total > MAX_REPLY_BYTES {
+            self.too_big = true;
+            return Vec::new();
+        }
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+        while self.pending.chars().count() >= DELTA_CHARS {
+            out.push(take_chars(&mut self.pending, DELTA_CHARS));
+        }
+        out
+    }
+
+    fn flush(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+}
+
+fn take_chars(buf: &mut String, count: usize) -> String {
+    let mut end = buf.len();
+    for (seen, (idx, _)) in buf.char_indices().enumerate() {
+        if seen == count {
+            end = idx;
+            break;
+        }
+    }
+    buf.drain(..end).collect()
+}
+
+#[cfg(test)]
+mod tests;

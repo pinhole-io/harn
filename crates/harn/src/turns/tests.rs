@@ -1,0 +1,309 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use harn_protocol::v1::AgentEventEnvelope;
+use harn_protocol::{FrameDecoder, cancel_command, decode_message, submit_command};
+use tokio::sync::{Mutex, Notify, broadcast};
+
+use super::plugin::TurnError;
+use super::*;
+use crate::server::log::LiveEvent;
+use superglue::tools::ToolRegistry;
+
+struct Script {
+    chunks: Vec<String>,
+    calls: Arc<AtomicUsize>,
+    system: Arc<Mutex<String>>,
+}
+
+impl Completer for Script {
+    fn complete<'a>(
+        &'a self,
+        system_prompt: &'a str,
+        _messages: &'a [TurnMessage],
+        _tools: &'a ToolRegistry,
+        _cancel: CancellationToken,
+        deltas: mpsc::Sender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>> {
+        let chunks = self.chunks.clone();
+        let calls = Arc::clone(&self.calls);
+        let system = Arc::clone(&self.system);
+        let system_prompt = system_prompt.to_string();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut slot = system.lock().await;
+                *slot = system_prompt;
+            }
+            let mut full = String::new();
+            for chunk in chunks {
+                full.push_str(&chunk);
+                let _ = deltas.send(chunk).await;
+            }
+            Ok(full)
+        })
+    }
+}
+
+struct Gate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Completer for Gate {
+    fn complete<'a>(
+        &'a self,
+        _system_prompt: &'a str,
+        _messages: &'a [TurnMessage],
+        _tools: &'a ToolRegistry,
+        cancel: CancellationToken,
+        deltas: mpsc::Sender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_one();
+            tokio::select! {
+                () = cancel.cancelled() => Err(CompleterError::Cancelled),
+                () = release.notified() => {
+                    let _ = deltas.send("ok".to_string()).await;
+                    Ok("ok".to_string())
+                }
+            }
+        })
+    }
+}
+
+struct Suffix;
+
+impl TurnPlugin for Suffix {
+    fn id(&self) -> &'static str {
+        "suffix"
+    }
+
+    fn on<'a>(
+        &'a self,
+        hook: Hook<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Hook::BeforeModel(prep) = hook {
+                prep.system_prompt.push_str(" RULE");
+            }
+            Ok(())
+        })
+    }
+}
+
+struct FailPlugin;
+
+impl TurnPlugin for FailPlugin {
+    fn id(&self) -> &'static str {
+        "fail"
+    }
+
+    fn on<'a>(
+        &'a self,
+        hook: Hook<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Hook::BeforeModel(_) = hook {
+                return Err(TurnError {
+                    message: "plugin failed",
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+fn script(chunks: &[&str]) -> (Arc<Script>, Arc<AtomicUsize>, Arc<Mutex<String>>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let system = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(Script {
+        chunks: chunks.iter().map(|chunk| (*chunk).to_string()).collect(),
+        calls: Arc::clone(&calls),
+        system: Arc::clone(&system),
+    });
+    (completer, calls, system)
+}
+
+async fn hub(
+    completer: Arc<dyn Completer>,
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
+    let mut log = EventLog::new();
+    match log.record_ready("srv", "0.1.0") {
+        Ok(_) => {}
+        Err(()) => panic!("ready"),
+    }
+    let log = Arc::new(Mutex::new(log));
+    let live = log.lock().await.subscribe(0).live;
+    let hub = Arc::new(TurnHub::new(log, completer, plugins, ToolRegistry::new()));
+    (hub, live)
+}
+
+async fn wait_kind(rx: &mut broadcast::Receiver<LiveEvent>, kind: &str) -> AgentEventEnvelope {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => event,
+            Ok(Err(err)) => panic!("live: {err}"),
+            Err(_) => panic!("timed out waiting for {kind}"),
+        };
+        let envelope = decode_live(&event);
+        if event_kind(&envelope) == kind {
+            return envelope;
+        }
+    }
+}
+
+fn decode_live(event: &LiveEvent) -> AgentEventEnvelope {
+    let mut decoder = FrameDecoder::new();
+    let payloads = match decoder.push(&event.frame) {
+        Ok(payloads) => payloads,
+        Err(err) => panic!("frame: {err}"),
+    };
+    let payload = match payloads.first() {
+        Some(payload) => payload.as_slice(),
+        None => panic!("empty frame"),
+    };
+    match decode_message::<AgentEventEnvelope>(payload) {
+        Ok(envelope) => envelope,
+        Err(err) => panic!("decode: {err}"),
+    }
+}
+
+fn event_kind(envelope: &AgentEventEnvelope) -> &'static str {
+    match envelope
+        .event
+        .as_ref()
+        .and_then(|event| event.event.as_ref())
+    {
+        Some(v1::agent_event::Event::UserPrompt(_)) => "user",
+        Some(v1::agent_event::Event::Delta(_)) => "delta",
+        Some(v1::agent_event::Event::Assistant(_)) => "assistant",
+        Some(v1::agent_event::Event::Error(_)) => "error",
+        _ => "other",
+    }
+}
+
+fn ack_of(outcome: CommandOutcome) -> harn_protocol::v1::CommandAck {
+    match outcome {
+        CommandOutcome::Ack(ack) => ack,
+        CommandOutcome::BadRequest(reason) => panic!("bad request: {reason}"),
+    }
+}
+
+#[tokio::test]
+async fn submit_streams_deltas_and_stores_the_reply() {
+    let (completer, calls, system) = script(&["hello ", "world"]);
+    let (hub, mut live) = hub(completer, vec![Arc::new(Suffix)]).await;
+    let ack = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    assert!(ack.accepted);
+    assert_eq!(ack.event_seq, 2);
+    let assistant = wait_kind(&mut live, "assistant").await;
+    match assistant.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Assistant(event)) => {
+            assert_eq!(event.text, "hello world");
+            assert_eq!(event.command_id, "c1");
+        }
+        _ => panic!("expected assistant"),
+    }
+    let seqs = hub.log.lock().await.stored_seqs();
+    assert_eq!(seqs, vec![1, 2, assistant.event_seq]);
+    assert!(assistant.event_seq > 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let seen = system.lock().await.clone();
+    assert!(seen.ends_with(" RULE"), "{seen}");
+    assert_eq!(hub.history_len().await, 2);
+}
+
+#[tokio::test]
+async fn second_submit_is_busy_until_the_turn_ends() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completer = Arc::new(Gate {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let first = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    assert!(first.accepted);
+    entered.notified().await;
+    let busy = ack_of(hub.handle(submit_command("c2", "other", "cli")).await);
+    assert!(!busy.accepted);
+    assert_eq!(busy.error, TURN_IN_PROGRESS);
+    assert_eq!(hub.log.lock().await.stored_seqs(), vec![1, 2]);
+    release.notify_one();
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(hub.history_len().await, 2);
+}
+
+#[tokio::test]
+async fn cancel_stores_an_error_and_skips_history() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completer = Arc::new(Gate {
+        entered: Arc::clone(&entered),
+        release,
+    });
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let _ = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    entered.notified().await;
+    let ack = ack_of(hub.handle(cancel_command("stop", "cli")).await);
+    assert!(ack.accepted);
+    let error = wait_kind(&mut live, "error").await;
+    match error.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Error(event)) => {
+            assert_eq!(event.message, TURN_CANCELLED);
+        }
+        _ => panic!("expected error"),
+    }
+    assert_eq!(hub.history_len().await, 0);
+}
+
+#[tokio::test]
+async fn history_cap_drops_the_oldest_messages() {
+    let (completer, _, _) = script(&["a"]);
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    for idx in 0..9 {
+        let id = format!("c{idx}");
+        let _ = ack_of(hub.handle(submit_command(&id, "p", "cli")).await);
+        let _ = wait_kind(&mut live, "assistant").await;
+    }
+    assert_eq!(hub.history_len().await, HISTORY_CAP);
+}
+
+#[tokio::test]
+async fn plugin_error_skips_the_model() {
+    let (completer, calls, _) = script(&["a"]);
+    let (hub, mut live) = hub(completer, vec![Arc::new(FailPlugin)]).await;
+    let _ = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    let error = wait_kind(&mut live, "error").await;
+    match error.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Error(event)) => {
+            assert_eq!(event.message, "plugin failed");
+        }
+        _ => panic!("expected error"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(hub.history_len().await, 0);
+}
+
+#[tokio::test]
+async fn long_chunk_is_split_and_not_stored() {
+    let chunk = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    assert_eq!(chunk.chars().count(), 40);
+    let (completer, _, _) = script(&[chunk]);
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let _ = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    let first = wait_kind(&mut live, "delta").await;
+    match first.event.as_ref().and_then(|event| event.event.as_ref()) {
+        Some(v1::agent_event::Event::Delta(event)) => {
+            assert_eq!(event.text.chars().count(), 32)
+        }
+        _ => panic!("expected delta"),
+    }
+    let assistant = wait_kind(&mut live, "assistant").await;
+    let seqs = hub.log.lock().await.stored_seqs();
+    assert_eq!(seqs, vec![1, 2, assistant.event_seq]);
+}

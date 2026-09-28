@@ -6,8 +6,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use harn_protocol::v1::{self, AgentEventEnvelope, CommandAck, ServerInfo};
 use harn_protocol::{
-    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, decode_message,
-    hello_command, ping_command, send_command,
+    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, cancel_command,
+    decode_message, hello_command, ping_command, send_command, submit_command,
 };
 use prost::Message;
 
@@ -23,14 +23,14 @@ pub enum ClientError {
     #[error("invalid url")]
     Url,
     /// The HTTP client could not be built.
-    #[error("client setup failed")]
-    Setup,
+    #[error("client setup failed: {0}")]
+    Setup(String),
     /// The TCP connection failed.
-    #[error("connection failed")]
-    Connection,
+    #[error("connection failed: {0}")]
+    Connection(String),
     /// The server did not answer in time.
-    #[error("request timed out")]
-    Timeout,
+    #[error("request timed out: {0}")]
+    Timeout(String),
     /// The server returned an error status.
     #[error("server returned {status}{detail}")]
     Status {
@@ -40,14 +40,14 @@ pub enum ClientError {
         detail: String,
     },
     /// A protobuf body could not be decoded.
-    #[error("invalid protobuf")]
-    Decode,
+    #[error("invalid protobuf: {0}")]
+    Decode(String),
     /// A frame was larger than the protocol limit or was truncated.
     #[error("invalid frame")]
     Frame,
     /// Stdout could not accept a line.
-    #[error("write failed")]
-    Write,
+    #[error("write failed: {0}")]
+    Write(String),
     /// A `--meta` value is not one `key=value` pair.
     #[error("invalid meta")]
     Meta,
@@ -57,7 +57,7 @@ impl From<ProtocolError> for ClientError {
     fn from(err: ProtocolError) -> Self {
         match err {
             ProtocolError::FrameTooLarge | ProtocolError::InvalidFrame => Self::Frame,
-            ProtocolError::Decode(_) => Self::Decode,
+            ProtocolError::Decode(source) => Self::Decode(crate::fault::safe_error(&source)),
         }
     }
 }
@@ -71,6 +71,11 @@ pub async fn fetch_info(base_url: &str) -> Result<String, ClientError> {
 }
 
 async fn fetch_info_inner(base_url: &str) -> Result<String, ClientError> {
+    let info = fetch_server_info(base_url).await?;
+    Ok(format_info(&info))
+}
+
+pub(crate) async fn fetch_server_info(base_url: &str) -> Result<ServerInfo, ClientError> {
     let url = endpoint(base_url, "/v1/info")?;
     let response = short_client()?
         .get(url)
@@ -82,8 +87,19 @@ async fn fetch_info_inner(base_url: &str) -> Result<String, ClientError> {
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &bytes));
     }
-    let info = decode_message::<ServerInfo>(&bytes)?;
-    Ok(format_info(&info))
+    Ok(decode_message::<ServerInfo>(&bytes)?)
+}
+
+pub(crate) async fn submit_ack(
+    base_url: &str,
+    text: &str,
+    source: &str,
+) -> Result<CommandAck, ClientError> {
+    tracing::debug!(path = "/v1/command", "client request");
+    let command = submit_command(new_command_id().as_str(), text, source);
+    post_ack(base_url, &command)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/command", err))
 }
 
 /// Send hello and return one display line.
@@ -100,6 +116,18 @@ pub async fn post_hello(base_url: &str, source: &str) -> Result<String, ClientEr
 /// Send ping and return one display line.
 pub async fn post_ping(base_url: &str, source: &str) -> Result<String, ClientError> {
     let command = ping_command(new_command_id().as_str(), "1", source);
+    post_command(base_url, &command).await
+}
+
+/// Start one model turn and return the ack line.
+pub async fn post_submit(base_url: &str, text: &str, source: &str) -> Result<String, ClientError> {
+    let command = submit_command(new_command_id().as_str(), text, source);
+    post_command(base_url, &command).await
+}
+
+/// Cancel the active turn and return the ack line.
+pub async fn post_cancel(base_url: &str, source: &str) -> Result<String, ClientError> {
+    let command = cancel_command(new_command_id().as_str(), source);
     post_command(base_url, &command).await
 }
 
@@ -164,34 +192,20 @@ async fn read_events(
     after: u64,
     stop: ReadStop,
 ) -> Result<Option<String>, ClientError> {
-    let url = endpoint(base_url, &format!("/v1/events?after={after}"))?;
-    let response = stream_client()?
-        .get(url)
-        .header("accept", EVENT_STREAM_CONTENT_TYPE)
-        .send()
-        .await
-        .map_err(request_error)?;
-    let status = response.status();
-    if !status.is_success() {
-        let (_status, bytes) = read_limited(response, 4096).await?;
-        return Err(status_error(status.as_u16(), &bytes));
-    }
-    let mut stream = response.bytes_stream();
-    let mut decoder = FrameDecoder::new();
+    let mut live = EventStream::open(base_url, after).await?;
     let mut ctrl_c = std::pin::pin!(async {
         let _ = tokio::signal::ctrl_c().await;
     });
     loop {
-        let next = tokio::select! {
+        let batch = tokio::select! {
             _ = &mut ctrl_c => return Ok(None),
-            chunk = stream.next() => chunk,
+            batch = live.next_batch() => batch?,
         };
-        let Some(chunk) = next else {
+        let Some(events) = batch else {
             return Ok(None);
         };
-        let chunk = chunk.map_err(request_error)?;
-        for payload in decoder.push(&chunk)? {
-            let line = format_payload(&payload)?;
+        for event in events {
+            let line = format_envelope(&event);
             match stop {
                 ReadStop::One => return Ok(Some(line)),
                 ReadStop::Follow => write_line(&line)?,
@@ -200,20 +214,66 @@ async fn read_events(
     }
 }
 
+/// One open `GET /v1/events` body.
+pub(crate) struct EventStream {
+    stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<prost::bytes::Bytes, reqwest::Error>> + Send>,
+    >,
+    decoder: FrameDecoder,
+}
+
+impl EventStream {
+    /// Subscribe to events with a sequence greater than `after`.
+    pub(crate) async fn open(base_url: &str, after: u64) -> Result<Self, ClientError> {
+        let url = endpoint(base_url, &format!("/v1/events?after={after}"))?;
+        let response = stream_client()?
+            .get(url)
+            .header("accept", EVENT_STREAM_CONTENT_TYPE)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            let (_status, bytes) = read_limited(response, 4096).await?;
+            return Err(status_error(status.as_u16(), &bytes));
+        }
+        Ok(Self {
+            stream: Box::pin(response.bytes_stream()),
+            decoder: FrameDecoder::new(),
+        })
+    }
+
+    /// Frames from the next HTTP chunk. `None` means the body ended.
+    pub(crate) async fn next_batch(
+        &mut self,
+    ) -> Result<Option<Vec<AgentEventEnvelope>>, ClientError> {
+        let Some(chunk) = self.stream.as_mut().next().await else {
+            return Ok(None);
+        };
+        let chunk = chunk.map_err(request_error)?;
+        let mut events = Vec::new();
+        for payload in self.decoder.push(&chunk)? {
+            events.push(decode_message(&payload)?);
+        }
+        Ok(Some(events))
+    }
+}
+
 async fn post_command(
     base_url: &str,
     command: &harn_protocol::v1::UiCommand,
 ) -> Result<String, ClientError> {
     tracing::debug!(path = "/v1/command", "client request");
-    post_command_inner(base_url, command)
+    post_ack(base_url, command)
         .await
+        .map(|ack| format_ack(&ack))
         .inspect_err(|err| log_client_failure("/v1/command", err))
 }
 
-async fn post_command_inner(
+async fn post_ack(
     base_url: &str,
     command: &harn_protocol::v1::UiCommand,
-) -> Result<String, ClientError> {
+) -> Result<CommandAck, ClientError> {
     let url = endpoint(base_url, "/v1/command")?;
     let response = short_client()?
         .post(url)
@@ -226,19 +286,20 @@ async fn post_command_inner(
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &bytes));
     }
-    let ack = decode_message::<CommandAck>(&bytes)?;
-    Ok(format_ack(&ack))
+    Ok(decode_message::<CommandAck>(&bytes)?)
 }
 
 fn short_client() -> Result<reqwest::Client, ClientError> {
     base_builder()
         .timeout(Duration::from_secs(5))
         .build()
-        .map_err(|_| ClientError::Setup)
+        .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))
 }
 
 fn stream_client() -> Result<reqwest::Client, ClientError> {
-    base_builder().build().map_err(|_| ClientError::Setup)
+    base_builder()
+        .build()
+        .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))
 }
 
 fn base_builder() -> reqwest::ClientBuilder {
@@ -282,25 +343,23 @@ fn endpoint(base_url: &str, path: &str) -> Result<String, ClientError> {
 }
 
 fn request_error(err: reqwest::Error) -> ClientError {
+    let detail = crate::fault::safe_error(&err);
     if err.is_timeout() {
-        ClientError::Timeout
+        ClientError::Timeout(detail)
     } else {
-        ClientError::Connection
+        ClientError::Connection(detail)
     }
 }
 
 fn status_error(status: u16, body: &[u8]) -> ClientError {
     let text = String::from_utf8_lossy(body);
-    let detail = safe_detail(text.trim());
+    let trimmed = text.trim();
+    let detail = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", crate::fault::sanitize(trimmed))
+    };
     ClientError::Status { status, detail }
-}
-
-fn safe_detail(body: &str) -> String {
-    if body.is_empty() || body.len() > 120 || body.chars().any(|c| c.is_control() || !c.is_ascii())
-    {
-        return String::new();
-    }
-    format!(": {body}")
 }
 
 fn log_client_failure(path: &'static str, err: &ClientError) {
@@ -311,11 +370,6 @@ fn new_command_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("cli-{}-{n}", std::process::id())
-}
-
-fn format_payload(payload: &[u8]) -> Result<String, ClientError> {
-    let envelope = decode_message::<AgentEventEnvelope>(payload)?;
-    Ok(format_envelope(&envelope))
 }
 
 fn format_info(info: &ServerInfo) -> String {
@@ -366,6 +420,21 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
         Some(v1::agent_event::Event::Error(error)) => {
             format!("error message={}", one_line(&error.message))
         }
+        Some(v1::agent_event::Event::UserPrompt(event)) => format!(
+            "user text={} command_id={}",
+            one_line(&event.text),
+            one_line(&event.command_id)
+        ),
+        Some(v1::agent_event::Event::Delta(event)) => format!(
+            "delta text={} command_id={}",
+            one_line(&event.text),
+            one_line(&event.command_id)
+        ),
+        Some(v1::agent_event::Event::Assistant(event)) => format!(
+            "assistant text={} command_id={}",
+            one_line(&event.text),
+            one_line(&event.command_id)
+        ),
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
                 "event name={} command_id={}",
@@ -409,8 +478,9 @@ fn one_line(value: &str) -> String {
 
 fn write_line(line: &str) -> Result<(), ClientError> {
     let mut out = io::stdout().lock();
-    writeln!(out, "{line}").map_err(|_| ClientError::Write)?;
-    out.flush().map_err(|_| ClientError::Write)?;
+    writeln!(out, "{line}").map_err(|err| ClientError::Write(crate::fault::safe_error(&err)))?;
+    out.flush()
+        .map_err(|err| ClientError::Write(crate::fault::safe_error(&err)))?;
     Ok(())
 }
 

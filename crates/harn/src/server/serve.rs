@@ -1,8 +1,11 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
+
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 
-use crate::state::boot_state;
+use super::state::boot_with_model;
 
 /// Failure while starting or running the server.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +25,12 @@ pub enum ServeError {
     /// The initial ready event could not be encoded.
     #[error("failed to record ready event")]
     Ready,
+    /// The model HTTP client could not be built.
+    #[error("failed to build model client: {0}")]
+    Model(String),
+    /// The config named a plugin the catalog cannot enable.
+    #[error("plugin list is invalid: {0}")]
+    Plugins(String),
     /// The accept loop stopped.
     #[error("server stopped: {source}")]
     Serve {
@@ -34,13 +43,23 @@ pub enum ServeError {
 /// Bind `addr` and serve until Ctrl-C.
 ///
 /// `addr` must be a loopback address. A non-loopback address returns
-/// [`ServeError::NotLoopback`] and does not open a socket.
-pub async fn serve(addr: SocketAddr) -> Result<(), ServeError> {
+/// [`ServeError::NotLoopback`] and does not open a socket. `model` is the
+/// model ref from [`crate::Config`]. `plugin_ids` are enabled in that order.
+/// `thinking` is the `reasoning_effort` value from config.
+pub async fn serve(
+    addr: SocketAddr,
+    model: &str,
+    plugin_ids: &[String],
+    thinking: &str,
+) -> Result<(), ServeError> {
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
         return Err(ServeError::NotLoopback);
     }
-    let app = crate::routes::router(boot_state()?);
+    let state = boot_with_model(model, plugin_ids, thinking).await?;
+    let hub = Arc::clone(&state.hub);
+    let shutdown = state.shutdown.clone();
+    let app = super::routes::router(state);
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(source) => {
@@ -57,13 +76,31 @@ pub async fn serve(addr: SocketAddr) -> Result<(), ServeError> {
     };
     println!("listening {bound}");
     tracing::info!(%bound, "listening");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutdown requested");
-        })
-        .await
-        .map_err(|source| ServeError::Serve { source });
+    let force = shutdown.clone();
+    let wait = shutdown.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        tracing::info!("shutdown requested");
+        force.cancel();
+        hub.cancel_active().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        tracing::info!("shutdown forced");
+        std::process::exit(0);
+    });
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.cancelled().await;
+    });
+    let result = tokio::select! {
+        result = server => result.map_err(|source| ServeError::Serve { source }),
+        () = async {
+            wait.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } => Ok(()),
+    };
     match &result {
         Ok(()) => tracing::info!("server stopped"),
         Err(err) => tracing::warn!(error = %err, "server stopped"),
@@ -83,7 +120,7 @@ mod tests {
             Ok(addr) => addr,
             Err(err) => panic!("static address: {err}"),
         };
-        match serve(addr).await {
+        match serve(addr, "openai:gpt-6-luna", &[], "none").await {
             Ok(()) => panic!("non-loopback bind was accepted"),
             Err(err) => assert_eq!(err.to_string(), "bind address is not loopback"),
         }

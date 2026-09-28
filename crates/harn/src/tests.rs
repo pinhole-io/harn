@@ -10,9 +10,9 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::client::{consume_event, fetch_info, post_hello, post_ping, post_send};
-use crate::routes::router;
-use crate::serve::ServeError;
-use crate::state::boot_state;
+use crate::server::ServeError;
+use crate::server::routes::router;
+use crate::server::state::boot_state;
 
 fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     match result {
@@ -21,8 +21,8 @@ fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     }
 }
 
-fn app() -> axum::Router {
-    let state = match boot_state() {
+async fn app() -> axum::Router {
+    let state = match boot_state().await {
         Ok(state) => state,
         Err(err) => panic!("boot: {err}"),
     };
@@ -89,7 +89,7 @@ impl TestServer {
             Err(err) => panic!("local addr: {err}"),
         };
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let app = app();
+        let app = app().await;
         let join = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -171,7 +171,7 @@ async fn client_sends_and_consumes_one_event() {
 
 #[tokio::test]
 async fn http_health_bad_body_idempotent_ack_and_replay() {
-    let app = app();
+    let app = app().await;
 
     let (status, body) = call(&app, get("/health")).await;
     assert_eq!(status, StatusCode::OK);
@@ -283,7 +283,7 @@ async fn http_health_bad_body_idempotent_ack_and_replay() {
 
 #[tokio::test]
 async fn events_require_accept_and_oversize_body_is_rejected() {
-    let app = app();
+    let app = app().await;
     let (status, _) = call(&app, get("/v1/events")).await;
     assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
 

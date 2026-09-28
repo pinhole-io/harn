@@ -32,6 +32,12 @@ message SendEvent {
   map<string, string> meta = 2;
 }
 
+message Submit {
+  string text = 1;
+}
+
+message Cancel {}
+
 message UiCommand {
   string command_id = 1;
   // Caller name copied onto the event. The CLI sends `cli` unless overridden.
@@ -40,6 +46,8 @@ message UiCommand {
     ClientHello hello = 2;
     Ping ping = 3;
     SendEvent send = 4;
+    Submit submit = 6;
+    Cancel cancel = 7;
   }
 }
 
@@ -70,6 +78,21 @@ message UserEvent {
   map<string, string> meta = 3;
 }
 
+message UserPrompt {
+  string text = 1;
+  string command_id = 2;
+}
+
+message Delta {
+  string text = 1;
+  string command_id = 2;
+}
+
+message Assistant {
+  string text = 1;
+  string command_id = 2;
+}
+
 message AgentEvent {
   oneof event {
     ServerReady ready = 1;
@@ -77,6 +100,9 @@ message AgentEvent {
     Pong pong = 3;
     ErrorEvent error = 4;
     UserEvent user = 5;
+    UserPrompt user_prompt = 6;
+    Delta delta = 7;
+    Assistant assistant = 8;
   }
 }
 

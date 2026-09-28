@@ -12,7 +12,7 @@ const ACK_CAPACITY: usize = 1024;
 const BROADCAST_CAPACITY: usize = 256;
 
 const UNKNOWN_COMMAND: &str = "unknown command";
-const INVALID_FIELD: &str = "invalid field";
+pub(crate) const INVALID_FIELD: &str = "invalid field";
 const TOO_MANY: &str = "too many commands";
 pub(crate) const INVALID_COMMAND_ID: &str = "invalid command_id";
 pub(crate) const ENCODE_FAILED: &str = "failed to encode event";
@@ -152,6 +152,70 @@ impl EventLog {
     }
 
     fn append(&mut self, source: &str, event: AgentEvent) -> Result<u64, ()> {
+        self.issue_frame(source, event, true)
+    }
+
+    fn remember(&mut self, ack: CommandAck) {
+        self.acks.insert(ack.command_id.clone(), ack);
+    }
+
+    /// Return the ack stored for `command_id`, if this log has seen it.
+    pub(crate) fn stored_ack(&self, command_id: &str) -> Option<CommandAck> {
+        self.acks.get(command_id).cloned()
+    }
+
+    /// True when another command id can be stored.
+    pub(crate) fn has_ack_room(&self) -> bool {
+        self.acks.len() < self.ack_capacity
+    }
+
+    /// Store a rejected ack and return it.
+    pub(crate) fn store_rejection(&mut self, command_id: &str, reason: &'static str) -> CommandAck {
+        let ack = rejected(command_id, self.last_seq(), reason);
+        self.remember(ack.clone());
+        ack
+    }
+
+    /// Append a stored event and remember the accepted ack.
+    pub(crate) fn store_acceptance(
+        &mut self,
+        command_id: &str,
+        source: &str,
+        event: AgentEvent,
+    ) -> Result<CommandAck, &'static str> {
+        let seq = self.append(source, event).map_err(|_| ENCODE_FAILED)?;
+        let ack = accepted(command_id, seq);
+        self.remember(ack.clone());
+        Ok(ack)
+    }
+
+    /// Append a stored event and do not change the ack map.
+    pub(crate) fn append_stored(&mut self, source: &str, event: AgentEvent) -> Result<u64, ()> {
+        self.append(source, event)
+    }
+
+    /// Build a rejection without storing it.
+    pub(crate) fn rejection(&self, command_id: &str, reason: &'static str) -> CommandAck {
+        rejected(command_id, self.last_seq(), reason)
+    }
+
+    /// Remember an ack that has no new event. Cancel uses this.
+    pub(crate) fn remember_ack(&mut self, ack: CommandAck) {
+        self.remember(ack);
+    }
+
+    /// Sequences kept in the deque.
+    #[cfg(test)]
+    pub(crate) fn stored_seqs(&self) -> Vec<u64> {
+        self.frames.iter().map(|event| event.seq).collect()
+    }
+
+    /// Issue a sequence and broadcast `event` without keeping it in the deque.
+    pub(crate) fn publish_live(&mut self, source: &str, event: AgentEvent) -> Result<u64, ()> {
+        self.issue_frame(source, event, false)
+    }
+
+    fn issue_frame(&mut self, source: &str, event: AgentEvent, store: bool) -> Result<u64, ()> {
         let seq = self.seqs.peek();
         let frame = encode_frame(&envelope(seq, source, event)).map_err(|_| ())?;
         let seq = self.seqs.issue();
@@ -159,16 +223,14 @@ impl EventLog {
             seq,
             frame: Bytes::from(frame),
         };
-        self.frames.push_back(live.clone());
-        while self.frames.len() > self.event_capacity {
-            self.frames.pop_front();
+        if store {
+            self.frames.push_back(live.clone());
+            while self.frames.len() > self.event_capacity {
+                self.frames.pop_front();
+            }
         }
         self.live.send(live).ok();
         Ok(seq)
-    }
-
-    fn remember(&mut self, ack: CommandAck) {
-        self.acks.insert(ack.command_id.clone(), ack);
     }
 }
 
@@ -197,6 +259,10 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
             }
             Ok(user_event(&send.name, &command.command_id, &send.meta))
         }
+        // Submit and cancel run in the turn hub. `apply` must not start a model call.
+        Some(v1::ui_command::Command::Submit(_) | v1::ui_command::Command::Cancel(_)) => {
+            Err(UNKNOWN_COMMAND)
+        }
     }
 }
 
@@ -215,11 +281,11 @@ fn valid_meta_value(value: &str) -> bool {
     valid_field(value) && !value.chars().any(|c| c.is_whitespace())
 }
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     !value.is_empty() && valid_field(value) && !value.chars().any(|c| c.is_whitespace())
 }
 
-fn valid_command_id(value: &str) -> bool {
+pub(crate) fn valid_command_id(value: &str) -> bool {
     !value.is_empty() && valid_field(value) && value.len() <= MAX_ID_LEN
 }
 

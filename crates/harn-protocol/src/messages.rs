@@ -120,6 +120,56 @@ pub fn user_event(name: &str, command_id: &str, meta: &HashMap<String, String>) 
     }
 }
 
+/// Build a command that starts one model turn.
+pub fn submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Submit(v1::Submit {
+            text: text.to_string(),
+        })),
+    }
+}
+
+/// Build a command that cancels the active turn.
+pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Cancel(v1::Cancel {})),
+    }
+}
+
+/// Build the stored user prompt for [`submit_command`].
+pub fn user_prompt_event(text: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::UserPrompt(v1::UserPrompt {
+            text: text.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
+/// Build one live text chunk. The log does not store this event.
+pub fn delta_event(text: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Delta(v1::Delta {
+            text: text.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
+/// Build the stored assistant reply.
+pub fn assistant_event(text: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Assistant(v1::Assistant {
+            text: text.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
 fn meta_map(meta: &[(&str, &str)]) -> HashMap<String, String> {
     meta.iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))

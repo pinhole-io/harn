@@ -1,23 +1,29 @@
-//! Harn server and command-line client.
+//! Harn server.
 //!
 //! The server keeps one event log. Clients attach to the server.
 //! There is no session id on the wire.
 
-mod bind;
+mod chat;
 mod client;
-mod log;
+mod config;
+mod fault;
 mod observe;
-mod routes;
-mod serve;
-mod state;
+mod server;
+mod turns;
 
-pub use bind::{BindError, parse_bind};
+#[path = "plugins/tools-core/mod.rs"]
+mod tools_core;
+
+pub use config::{CliOverrides, Config, ConfigError};
+pub use turns::{PluginReport, PluginStatus, plugin_report};
+
+pub use chat::chat;
 pub use client::{
-    ClientError, DEFAULT_SOURCE, consume_event, fetch_info, follow_events, parse_meta, post_hello,
-    post_ping, post_send,
+    ClientError, DEFAULT_SOURCE, consume_event, fetch_info, follow_events, parse_meta, post_cancel,
+    post_hello, post_ping, post_send, post_submit,
 };
 pub use observe::init_tracing;
-pub use serve::{ServeError, serve};
+pub use server::{BindError, ServeError, parse_bind, serve};
 
 #[cfg(test)]
 mod tests;

@@ -14,11 +14,12 @@ use harn_protocol::{
 };
 use prost::Message;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
-use crate::log::{
+use super::log::{
     CommandOutcome, ENCODE_FAILED, EVENT_GAP, EVENT_LAGGED, LiveEvent, SOURCE_SERVER, Subscription,
 };
-use crate::state::AppState;
+use super::state::AppState;
 
 const ACCEPT_REQUIRED: &str = "accept header is required";
 const CONTENT_TYPE_REQUIRED: &str = "content type is required";
@@ -82,7 +83,12 @@ async fn events(
     } else {
         None
     };
-    let body = Body::from_stream(event_stream(subscription, gap, after));
+    let body = Body::from_stream(event_stream(
+        subscription,
+        gap,
+        after,
+        state.shutdown.clone(),
+    ));
     ([(header::CONTENT_TYPE, EVENT_STREAM_CONTENT_TYPE)], body).into_response()
 }
 
@@ -99,7 +105,12 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         }
     };
     let kind = command_kind(&command);
-    let outcome = state.log.lock().await.apply(command);
+    let outcome = match &command.command {
+        Some(v1::ui_command::Command::Submit(_) | v1::ui_command::Command::Cancel(_)) => {
+            state.hub.handle(command).await
+        }
+        _ => state.log.lock().await.apply(command),
+    };
     match outcome {
         CommandOutcome::Ack(ack) => {
             tracing::debug!(command_id = %ack.command_id, "command");
@@ -122,6 +133,8 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Hello(_)) => "hello",
         Some(v1::ui_command::Command::Ping(_)) => "ping",
         Some(v1::ui_command::Command::Send(_)) => "send",
+        Some(v1::ui_command::Command::Submit(_)) => "submit",
+        Some(v1::ui_command::Command::Cancel(_)) => "cancel",
         None => "unknown",
     }
 }
@@ -130,6 +143,7 @@ fn event_stream(
     subscription: Subscription,
     gap: Option<Bytes>,
     after: u64,
+    shutdown: CancellationToken,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
     let state = StreamState {
         gap,
@@ -137,6 +151,7 @@ fn event_stream(
         rx: subscription.live,
         last_seq: after,
         stop: false,
+        shutdown,
     };
     stream::unfold(state, next_frame)
 }
@@ -147,6 +162,7 @@ struct StreamState {
     rx: broadcast::Receiver<LiveEvent>,
     last_seq: u64,
     stop: bool,
+    shutdown: CancellationToken,
 }
 
 async fn next_frame(mut state: StreamState) -> Option<(Result<Bytes, Infallible>, StreamState)> {
@@ -163,25 +179,30 @@ async fn next_frame(mut state: StreamState) -> Option<(Result<Bytes, Infallible>
         return Some((Ok(event.frame), state));
     }
     loop {
-        match state.rx.recv().await {
-            Ok(event) => {
-                if event.seq <= state.last_seq {
-                    continue;
+        tokio::select! {
+            () = state.shutdown.cancelled() => return None,
+            received = state.rx.recv() => {
+                match received {
+                    Ok(event) => {
+                        if event.seq <= state.last_seq {
+                            continue;
+                        }
+                        state.last_seq = event.seq;
+                        log_frame(&event.frame);
+                        return Some((Ok(event.frame), state));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state.stop = true;
+                        let frame = match error_frame(EVENT_LAGGED) {
+                            Ok(frame) => frame,
+                            Err(()) => return None,
+                        };
+                        log_frame(&frame);
+                        return Some((Ok(frame), state));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                state.last_seq = event.seq;
-                log_frame(&event.frame);
-                return Some((Ok(event.frame), state));
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                state.stop = true;
-                let frame = match error_frame(EVENT_LAGGED) {
-                    Ok(frame) => frame,
-                    Err(()) => return None,
-                };
-                log_frame(&frame);
-                return Some((Ok(frame), state));
-            }
-            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
@@ -270,6 +291,23 @@ mod tests {
         assert_eq!(parse_after(None), Ok(0));
         assert_eq!(parse_after(Some("")), Ok(0));
         assert_eq!(parse_after(Some("after=4")), Ok(4));
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_event_stream() {
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let state = super::StreamState {
+            gap: None,
+            replay: std::collections::VecDeque::new(),
+            rx,
+            last_seq: 0,
+            stop: false,
+            shutdown,
+        };
+        assert!(super::next_frame(state).await.is_none());
+        drop(tx);
     }
 
     #[test]

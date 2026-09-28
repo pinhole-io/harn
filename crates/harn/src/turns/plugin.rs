@@ -1,0 +1,408 @@
+//! In-process turn plugins.
+//!
+//! Add a hook by adding a [`Hook`] variant, then call [`run_hook`] with that
+//! variant from the turn. A plugin matches the variants it handles. The default
+//! [`TurnPlugin::on`] returns `Ok`.
+//!
+//! Add a plugin by registering it in [`catalog`]. The config `plugins` list
+//! enables ids in that order. The server starts with an empty list.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// One chat message the model will see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnMessage {
+    /// `user` or `assistant`.
+    pub(crate) role: TurnRole,
+    /// Message text.
+    pub(crate) text: String,
+}
+
+/// Role stored in the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnRole {
+    /// Text from the caller.
+    User,
+    /// Text from the model.
+    Assistant,
+}
+
+impl TurnRole {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// Mutable view of the next model call.
+pub(crate) struct TurnPrep {
+    /// Prior transcript plus the new user message. A plugin may edit this list.
+    pub(crate) messages: Vec<TurnMessage>,
+    /// System text. A plugin may append to it.
+    pub(crate) system_prompt: String,
+}
+
+/// Read-only view of a finished reply.
+pub(crate) struct TurnDone<'a> {
+    /// User text for this turn.
+    pub(crate) user_text: &'a str,
+    /// Final assistant text.
+    pub(crate) assistant_text: &'a str,
+}
+
+/// Failure from a plugin. `message` is safe to store on the event bus.
+pub(crate) struct TurnError {
+    /// Static client-facing reason.
+    pub(crate) message: &'static str,
+}
+
+/// One tool call a plugin may accept or reject.
+pub(crate) struct ToolRequest<'a> {
+    /// Tool name. This is the only field logs may record.
+    pub(crate) name: &'a str,
+    /// Arguments the model sent. Do not log this value.
+    pub(crate) arguments: &'a serde_json::Value,
+}
+
+/// One point where the turn calls plugins.
+///
+/// Add a variant here, then pass it to [`run_hook`] from the turn.
+pub(crate) enum Hook<'a> {
+    /// Edit the next model call.
+    BeforeModel(&'a mut TurnPrep),
+    /// Read the finished reply. History commits only after every plugin returns `Ok`.
+    AfterModel(&'a TurnDone<'a>),
+    /// Accept or reject one tool call. The default allows the call.
+    BeforeTool(&'a ToolRequest<'a>),
+}
+
+/// Hook set the base loop calls around one model request.
+pub(crate) trait TurnPlugin: Send + Sync {
+    /// Stable name used in the config list and in logs.
+    fn id(&self) -> &'static str;
+
+    /// Tools this plugin adds. The default adds none.
+    ///
+    /// Boot wraps each tool so [`Hook::BeforeTool`] runs before the tool.
+    fn tools(&self) -> Vec<std::sync::Arc<dyn superglue::tools::Tool>> {
+        Vec::new()
+    }
+
+    /// Handle `hook`. The default ignores every hook.
+    fn on<'a>(
+        &'a self,
+        hook: Hook<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
+        if let Hook::BeforeTool(request) = &hook {
+            // A later plugin reads these fields. Keep them live on the default path.
+            let _ = (request.name, request.arguments);
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Most plugins the process will load.
+pub(crate) const MAX_PLUGINS: usize = 32;
+
+const INVALID_PLUGIN: &str = "invalid plugin";
+const DUPLICATE_PLUGIN: &str = "duplicate plugin";
+const UNKNOWN_PLUGIN: &str = "unknown plugin";
+const TOO_MANY_PLUGINS: &str = "too many plugins";
+
+/// Failure while registering or enabling a plugin. `message` is static.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PluginError {
+    /// Static reason.
+    pub(crate) message: &'static str,
+}
+
+impl PluginError {
+    pub(crate) const fn duplicate() -> Self {
+        Self {
+            message: DUPLICATE_PLUGIN,
+        }
+    }
+}
+
+/// Known plugins. [`catalog`] is the list the server can enable.
+pub(crate) struct PluginRegistry {
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+}
+
+/// One built-in plugin and whether the config list names it.
+pub struct PluginStatus {
+    /// Plugin id.
+    pub id: &'static str,
+    /// `true` when `enabled` contains this id.
+    pub enabled: bool,
+}
+
+/// Catalog rows plus config ids that are not in the catalog.
+pub struct PluginReport {
+    /// Built-in plugins in catalog order.
+    pub known: Vec<PluginStatus>,
+    /// Config ids that [`catalog`] does not contain.
+    pub unknown: Vec<String>,
+}
+
+impl PluginRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            plugins: Vec::new(),
+        }
+    }
+
+    /// Append `plugin`. A duplicate or invalid id is rejected.
+    pub(crate) fn register(&mut self, plugin: Arc<dyn TurnPlugin>) -> Result<(), PluginError> {
+        if self.plugins.len() >= MAX_PLUGINS {
+            return Err(PluginError {
+                message: TOO_MANY_PLUGINS,
+            });
+        }
+        let id = plugin.id();
+        if !valid_plugin_id(id) {
+            return Err(PluginError {
+                message: INVALID_PLUGIN,
+            });
+        }
+        if self.plugins.iter().any(|item| item.id() == id) {
+            return Err(PluginError {
+                message: DUPLICATE_PLUGIN,
+            });
+        }
+        self.plugins.push(plugin);
+        Ok(())
+    }
+
+    /// Ids in registration order.
+    pub(crate) fn ids(&self) -> Vec<&'static str> {
+        self.plugins.iter().map(|plugin| plugin.id()).collect()
+    }
+
+    /// Plugins named by `ids`, in that order.
+    pub(crate) fn enable(&self, ids: &[String]) -> Result<Vec<Arc<dyn TurnPlugin>>, PluginError> {
+        if ids.len() > MAX_PLUGINS {
+            return Err(PluginError {
+                message: TOO_MANY_PLUGINS,
+            });
+        }
+        let mut selected = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !valid_plugin_id(id) {
+                return Err(PluginError {
+                    message: INVALID_PLUGIN,
+                });
+            }
+            if selected
+                .iter()
+                .any(|plugin: &Arc<dyn TurnPlugin>| plugin.id() == id)
+            {
+                return Err(PluginError {
+                    message: DUPLICATE_PLUGIN,
+                });
+            }
+            let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id() == id) else {
+                return Err(PluginError {
+                    message: UNKNOWN_PLUGIN,
+                });
+            };
+            selected.push(Arc::clone(plugin));
+        }
+        Ok(selected)
+    }
+}
+
+/// Built-in plugins. Push a plugin onto [`builtins`] so config and `harn plugins` can see it.
+pub(crate) fn catalog() -> Result<PluginRegistry, PluginError> {
+    let mut registry = PluginRegistry::new();
+    for plugin in builtins() {
+        registry.register(plugin)?;
+    }
+    Ok(registry)
+}
+
+fn builtins() -> Vec<Arc<dyn TurnPlugin>> {
+    vec![Arc::new(crate::tools_core::ToolsCore::from_env())]
+}
+
+/// Compare `enabled` with [`catalog`].
+pub fn plugin_report(enabled: &[String]) -> PluginReport {
+    let Ok(catalog) = catalog() else {
+        return PluginReport {
+            known: Vec::new(),
+            unknown: enabled.to_vec(),
+        };
+    };
+    let ids = catalog.ids();
+    let known = ids
+        .iter()
+        .map(|id| PluginStatus {
+            id,
+            enabled: enabled.iter().any(|name| name == id),
+        })
+        .collect();
+    let unknown = enabled
+        .iter()
+        .filter(|name| !ids.iter().any(|id| id == name))
+        .cloned()
+        .collect();
+    PluginReport { known, unknown }
+}
+
+/// A plugin id: non-empty, no spaces, no control characters, at most 128 bytes.
+pub(crate) fn valid_plugin_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|ch| !ch.is_whitespace() && !ch.is_control())
+}
+
+/// Call `hook` on each plugin. The first error stops the rest.
+pub(crate) async fn run_hook(
+    plugins: &[Arc<dyn TurnPlugin>],
+    mut hook: Hook<'_>,
+) -> Result<(), TurnError> {
+    for plugin in plugins {
+        let step = match &mut hook {
+            Hook::BeforeModel(prep) => plugin.on(Hook::BeforeModel(prep)).await,
+            Hook::AfterModel(done) => plugin.on(Hook::AfterModel(done)).await,
+            Hook::BeforeTool(request) => plugin.on(Hook::BeforeTool(request)).await,
+        };
+        if let Err(err) = step {
+            tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        Hook, PluginError, PluginRegistry, TurnDone, TurnPlugin, TurnPrep, catalog, plugin_report,
+        run_hook,
+    };
+
+    struct Named(&'static str);
+
+    impl TurnPlugin for Named {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    fn registry(ids: &[&'static str]) -> PluginRegistry {
+        let mut registry = PluginRegistry::new();
+        for id in ids {
+            match registry.register(Arc::new(Named(id))) {
+                Ok(()) => {}
+                Err(err) => panic!("register {id}: {}", err.message),
+            }
+        }
+        registry
+    }
+
+    #[test]
+    fn enable_follows_the_requested_order() {
+        let registry = registry(&["one", "two"]);
+        let enabled = match registry.enable(&["two".to_string(), "one".to_string()]) {
+            Ok(enabled) => enabled,
+            Err(err) => panic!("enable: {}", err.message),
+        };
+        let ids: Vec<&str> = enabled.iter().map(|plugin| plugin.id()).collect();
+        assert_eq!(ids, ["two", "one"]);
+    }
+
+    #[test]
+    fn unknown_and_duplicate_ids_fail() {
+        let registry = registry(&["one"]);
+        assert_eq!(
+            registry.enable(&["missing".to_string()]).map(|_| ()),
+            Err(PluginError {
+                message: "unknown plugin"
+            })
+        );
+        assert_eq!(
+            registry
+                .enable(&["one".to_string(), "one".to_string()])
+                .map(|_| ()),
+            Err(PluginError {
+                message: "duplicate plugin"
+            })
+        );
+    }
+
+    #[test]
+    fn catalog_report_marks_unknown_ids() {
+        let report = plugin_report(&["missing".to_string()]);
+        assert_eq!(report.known.len(), 1);
+        assert_eq!(report.known[0].id, "tools-core");
+        assert!(!report.known[0].enabled);
+        assert_eq!(report.unknown, ["missing".to_string()]);
+        let ids = match catalog() {
+            Ok(catalog) => catalog.ids(),
+            Err(err) => panic!("catalog: {}", err.message),
+        };
+        assert_eq!(ids, ["tools-core"]);
+    }
+
+    #[test]
+    fn tools_are_empty_unless_tools_core_is_enabled() {
+        let catalog = match catalog() {
+            Ok(catalog) => catalog,
+            Err(err) => panic!("catalog: {}", err.message),
+        };
+        let disabled = match catalog.enable(&[]) {
+            Ok(plugins) => plugins,
+            Err(err) => panic!("enable: {}", err.message),
+        };
+        assert!(disabled.is_empty());
+        assert!(Named("one").tools().is_empty());
+        let enabled = match catalog.enable(&["tools-core".to_string()]) {
+            Ok(plugins) => plugins,
+            Err(err) => panic!("enable tools-core: {}", err.message),
+        };
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].tools().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn default_hook_accepts_both_points() {
+        let plugin = Named("one");
+        let mut prep = TurnPrep {
+            messages: Vec::new(),
+            system_prompt: String::new(),
+        };
+        match plugin.on(Hook::BeforeModel(&mut prep)).await {
+            Ok(()) => {}
+            Err(err) => panic!("before: {}", err.message),
+        }
+        let done = TurnDone {
+            user_text: "hi",
+            assistant_text: "ok",
+        };
+        match plugin.on(Hook::AfterModel(&done)).await {
+            Ok(()) => {}
+            Err(err) => panic!("after: {}", err.message),
+        }
+        match run_hook(&[Arc::new(Named("one"))], Hook::AfterModel(&done)).await {
+            Ok(()) => {}
+            Err(err) => panic!("run: {}", err.message),
+        }
+        let request = super::ToolRequest {
+            name: "read",
+            arguments: &serde_json::json!({}),
+        };
+        match run_hook(&[Arc::new(Named("one"))], Hook::BeforeTool(&request)).await {
+            Ok(()) => {}
+            Err(err) => panic!("before tool: {}", err.message),
+        }
+    }
+}

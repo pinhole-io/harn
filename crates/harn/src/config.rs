@@ -1,0 +1,517 @@
+//! Process settings.
+//!
+//! Load order, lowest first: built-in defaults, `config.toml`, environment, then CLI flags.
+//! A missing default file is fine. `HARN_CONFIG` must name a file that exists.
+//! Provider keys stay in the environment. This file does not store them.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// Default model. A name with no provider prefix uses OpenAI.
+pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
+
+/// Default thinking level. Sent as `reasoning_effort`.
+pub(crate) const DEFAULT_THINKING: &str = "none";
+
+const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const DEFAULT_LISTEN: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4097);
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+const MAX_MODEL_LEN: usize = 256;
+const FILE_NAME: &str = "config.toml";
+
+/// Listen address and model name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Loopback socket the server binds.
+    pub listen: SocketAddr,
+    /// Model ref passed to SuperGlue.
+    pub model: String,
+    /// Plugin ids to enable, in call order.
+    pub plugins: Vec<String>,
+    /// Thinking level sent as `reasoning_effort`.
+    pub thinking: String,
+}
+
+/// Explicit CLI values. `None` means the flag was omitted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CliOverrides<'a> {
+    /// `--host` value.
+    pub host: Option<&'a str>,
+    /// `--port` value.
+    pub port: Option<u16>,
+    /// `--model` value.
+    pub model: Option<&'a str>,
+}
+
+/// Failure while loading settings.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The file could not be read.
+    #[error("failed to read config: {0}")]
+    Read(String),
+    /// `HARN_CONFIG` names a file that is not there.
+    #[error("config file is missing")]
+    Missing,
+    /// The file is larger than the cap.
+    #[error("config file is too large")]
+    TooLarge,
+    /// The file is not valid TOML, or it has an unknown key.
+    #[error("config file is invalid: {0}")]
+    Invalid(String),
+    /// The listen value is not an IP socket address.
+    #[error("invalid bind address")]
+    InvalidAddress,
+    /// The listen address is not loopback.
+    #[error("bind address is not loopback")]
+    NotLoopback,
+    /// The model name is empty or has spaces or control characters.
+    #[error("invalid model")]
+    InvalidModel,
+    /// A plugin id is empty, too long, or repeated.
+    #[error("invalid plugin")]
+    InvalidPlugin,
+    /// The thinking level is not one of the known names.
+    #[error("invalid thinking level")]
+    InvalidThinking,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    listen: Option<String>,
+    model: Option<String>,
+    plugins: Option<Vec<String>>,
+    thinking: Option<String>,
+}
+
+struct Layers<'a> {
+    file: Option<&'a str>,
+    listen_env: Option<&'a str>,
+    model_env: Option<&'a str>,
+    host: Option<&'a str>,
+    port: Option<u16>,
+    model: Option<&'a str>,
+    plugins_env: Option<&'a str>,
+    thinking_env: Option<&'a str>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_LISTEN,
+            model: DEFAULT_MODEL.to_string(),
+            plugins: vec![crate::tools_core::ID.to_string()],
+            thinking: DEFAULT_THINKING.to_string(),
+        }
+    }
+}
+
+impl Config {
+    /// `http://` plus the listen address.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.listen)
+    }
+
+    /// Load defaults, the config file, the environment, then `overrides`.
+    pub fn load(overrides: CliOverrides<'_>) -> Result<Self, ConfigError> {
+        let explicit = env_nonempty("HARN_CONFIG");
+        let xdg = env_nonempty("XDG_CONFIG_HOME");
+        let home = env_nonempty("HOME");
+        let required = explicit.is_some();
+        let path = config_path(explicit.as_deref(), xdg.as_deref(), home.as_deref());
+        let file = match &path {
+            Some(path) => read_config_text(path, required)?,
+            None => None,
+        };
+        let listen_env = env_nonempty("HARN_LISTEN");
+        let model_env = env_nonempty("HARN_MODEL");
+        let plugins_env = env_nonempty("HARN_PLUGINS");
+        let thinking_env = env_nonempty("HARN_THINKING");
+        from_layers(Layers {
+            file: file.as_deref(),
+            listen_env: listen_env.as_deref(),
+            model_env: model_env.as_deref(),
+            host: overrides.host,
+            port: overrides.port,
+            model: overrides.model,
+            plugins_env: plugins_env.as_deref(),
+            thinking_env: thinking_env.as_deref(),
+        })
+    }
+}
+
+fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
+    let mut config = Config::default();
+    if let Some(text) = layers.file {
+        apply_file(&mut config, text)?;
+    }
+    if let Some(value) = layers.listen_env {
+        apply_listen(&mut config.listen, value, true)?;
+    }
+    if let Some(value) = layers.model_env {
+        apply_model(&mut config.model, value, true)?;
+    }
+    if let Some(value) = layers.plugins_env {
+        apply_plugin_list(&mut config.plugins, value, true)?;
+    }
+    if let Some(value) = layers.thinking_env {
+        apply_thinking(&mut config.thinking, value, true)?;
+    }
+    apply_cli(&mut config, layers.host, layers.port, layers.model)?;
+    Ok(config)
+}
+
+fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
+    let file: FileConfig =
+        toml::from_str(text).map_err(|err| ConfigError::Invalid(crate::fault::safe_error(&err)))?;
+    if let Some(value) = file.listen {
+        apply_listen(&mut config.listen, &value, false)?;
+    }
+    if let Some(value) = file.model {
+        apply_model(&mut config.model, &value, false)?;
+    }
+    if let Some(value) = file.plugins {
+        set_plugins(&mut config.plugins, &value)?;
+    }
+    if let Some(value) = file.thinking {
+        apply_thinking(&mut config.thinking, &value, false)?;
+    }
+    Ok(())
+}
+
+fn apply_cli(
+    config: &mut Config,
+    host: Option<&str>,
+    port: Option<u16>,
+    model: Option<&str>,
+) -> Result<(), ConfigError> {
+    if host.is_some() || port.is_some() {
+        let fallback_host = config.listen.ip().to_string();
+        let host = host.unwrap_or(fallback_host.as_str()).trim();
+        if host.is_empty() {
+            return Err(ConfigError::InvalidAddress);
+        }
+        let port = port.unwrap_or(config.listen.port());
+        config.listen = crate::server::parse_bind(host, port).map_err(|err| match err {
+            crate::server::BindError::InvalidAddress => ConfigError::InvalidAddress,
+            crate::server::BindError::NotLoopback => ConfigError::NotLoopback,
+        })?;
+    }
+    if let Some(value) = model {
+        apply_model(&mut config.model, value, false)?;
+    }
+    Ok(())
+}
+
+fn apply_listen(
+    slot: &mut SocketAddr,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidAddress);
+    }
+    let addr: SocketAddr = value.parse().map_err(|_| ConfigError::InvalidAddress)?;
+    if !addr.ip().is_loopback() {
+        return Err(ConfigError::NotLoopback);
+    }
+    *slot = addr;
+    Ok(())
+}
+
+fn apply_model(slot: &mut String, value: &str, empty_means_unset: bool) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidModel);
+    }
+    if !valid_model(value) {
+        return Err(ConfigError::InvalidModel);
+    }
+    *slot = value.to_string();
+    Ok(())
+}
+
+fn apply_thinking(
+    slot: &mut String,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidThinking);
+    }
+    let level = value.to_ascii_lowercase();
+    if !THINKING_LEVELS.contains(&level.as_str()) {
+        return Err(ConfigError::InvalidThinking);
+    }
+    *slot = level;
+    Ok(())
+}
+
+fn apply_plugin_list(
+    slot: &mut Vec<String>,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidPlugin);
+    }
+    let ids: Vec<String> = value
+        .split(',')
+        .map(|piece| piece.trim().to_string())
+        .collect();
+    set_plugins(slot, &ids)
+}
+
+fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError> {
+    if ids.len() > crate::turns::MAX_PLUGINS {
+        return Err(ConfigError::InvalidPlugin);
+    }
+    let mut seen = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !crate::turns::valid_plugin_id(id) || seen.iter().any(|item| item == id) {
+            return Err(ConfigError::InvalidPlugin);
+        }
+        seen.push(id.clone());
+    }
+    *slot = seen;
+    Ok(())
+}
+
+fn valid_model(value: &str) -> bool {
+    value.len() <= MAX_MODEL_LEN
+        && value
+            .chars()
+            .all(|ch| !ch.is_whitespace() && !ch.is_control())
+}
+
+pub(crate) fn config_path(
+    explicit: Option<&str>,
+    xdg: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = nonempty(explicit) {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(xdg) = nonempty(xdg) {
+        return Some(Path::new(xdg).join("harn").join(FILE_NAME));
+    }
+    if let Some(home) = nonempty(home) {
+        return Some(Path::new(home).join(".config").join("harn").join(FILE_NAME));
+    }
+    None
+}
+
+fn read_config_text(path: &Path, required: bool) -> Result<Option<String>, ConfigError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if required {
+                return Err(ConfigError::Missing);
+            }
+            return Ok(None);
+        }
+        Err(err) => return Err(ConfigError::Read(crate::fault::safe_error(&err))),
+    };
+    if meta.len() > MAX_CONFIG_BYTES as u64 {
+        return Err(ConfigError::TooLarge);
+    }
+    if !meta.is_file() {
+        return Err(ConfigError::Invalid("not a file".to_string()));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::TooLarge);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| ConfigError::Invalid(crate::fault::safe_error(&err)))
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, ConfigError, Layers, config_path, from_layers};
+
+    fn layers<'a>(file: Option<&'a str>) -> Layers<'a> {
+        Layers {
+            file,
+            listen_env: None,
+            model_env: None,
+            host: None,
+            port: None,
+            model: None,
+            plugins_env: None,
+            thinking_env: None,
+        }
+    }
+
+    #[test]
+    fn missing_file_uses_defaults() {
+        let config = match from_layers(layers(None)) {
+            Ok(config) => config,
+            Err(err) => panic!("defaults: {err}"),
+        };
+        assert_eq!(config, Config::default());
+        assert_eq!(config.plugins, ["tools-core"]);
+        assert_eq!(config.thinking, "none");
+        assert_eq!(config.url(), "http://127.0.0.1:4097");
+    }
+
+    #[test]
+    fn thinking_file_then_env() {
+        let file_only = match from_layers(layers(Some("thinking = \"HIGH\"\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("thinking file: {err}"),
+        };
+        assert_eq!(file_only.thinking, "high");
+        let mut with_env = layers(Some("thinking = \"HIGH\"\n"));
+        with_env.thinking_env = Some("low");
+        let config = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("thinking env: {err}"),
+        };
+        assert_eq!(config.thinking, "low");
+    }
+
+    #[test]
+    fn unknown_thinking_level_is_invalid() {
+        let err = match from_layers(layers(Some("thinking = \"maxed\"\n"))) {
+            Ok(_) => panic!("unknown thinking level was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::InvalidThinking);
+    }
+
+    #[test]
+    fn empty_plugin_list_clears_the_default() {
+        let config = match from_layers(layers(Some("plugins = []\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("empty plugins: {err}"),
+        };
+        assert!(config.plugins.is_empty());
+    }
+
+    #[test]
+    fn file_then_env_then_cli() {
+        let mut layers = layers(Some(
+            "listen = \"127.0.0.1:4100\"\nmodel = \"openai:from-file\"\n",
+        ));
+        layers.listen_env = Some("127.0.0.1:4200");
+        layers.model_env = Some("openai:from-env");
+        layers.port = Some(4300);
+        layers.model = Some("openai:from-cli");
+        let config = match from_layers(layers) {
+            Ok(config) => config,
+            Err(err) => panic!("layers: {err}"),
+        };
+        assert_eq!(config.listen.port(), 4300);
+        assert_eq!(config.model, "openai:from-cli");
+    }
+
+    #[test]
+    fn blank_env_does_not_clear_the_file() {
+        let mut layers = layers(Some("model = \"openai:from-file\"\n"));
+        layers.model_env = Some("   ");
+        let config = match from_layers(layers) {
+            Ok(config) => config,
+            Err(err) => panic!("blank env: {err}"),
+        };
+        assert_eq!(config.model, "openai:from-file");
+    }
+
+    #[test]
+    fn public_listen_is_rejected() {
+        let err = match from_layers(layers(Some("listen = \"10.1.2.3:4097\"\n"))) {
+            Ok(_) => panic!("public listen was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::NotLoopback);
+    }
+
+    #[test]
+    fn plugins_file_then_env() {
+        let mut layers = layers(Some("plugins = [\"one\", \"two\"]\n"));
+        layers.plugins_env = Some("two, one");
+        let config = match from_layers(layers) {
+            Ok(config) => config,
+            Err(err) => panic!("plugins: {err}"),
+        };
+        assert_eq!(config.plugins, ["two", "one"]);
+    }
+
+    #[test]
+    fn duplicate_plugin_is_invalid() {
+        let err = match from_layers(layers(Some("plugins = [\"one\", \"one\"]\n"))) {
+            Ok(_) => panic!("duplicate plugin was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::InvalidPlugin);
+    }
+
+    #[test]
+    fn unknown_key_is_invalid() {
+        let err = match from_layers(layers(Some("token = \"secret\"\n"))) {
+            Ok(_) => panic!("unknown key was accepted"),
+            Err(err) => err,
+        };
+        match err {
+            ConfigError::Invalid(detail) => {
+                assert!(detail.contains("token"), "{detail}");
+                assert!(!detail.contains("secret"), "{detail}");
+            }
+            other => panic!("expected invalid config, got {other}"),
+        }
+    }
+
+    #[test]
+    fn config_path_prefers_the_explicit_file() {
+        let path = config_path(Some("/tmp/harn.toml"), Some("/xdg"), Some("/home/user"));
+        assert_eq!(
+            path.as_deref(),
+            Some(std::path::Path::new("/tmp/harn.toml"))
+        );
+    }
+
+    #[test]
+    fn config_path_uses_xdg_then_home() {
+        let xdg = config_path(None, Some("/xdg"), Some("/home/user"));
+        assert_eq!(
+            xdg.as_deref(),
+            Some(std::path::Path::new("/xdg/harn/config.toml"))
+        );
+        let home = config_path(None, None, Some("/home/user"));
+        assert_eq!(
+            home.as_deref(),
+            Some(std::path::Path::new("/home/user/.config/harn/config.toml"))
+        );
+        assert_eq!(config_path(None, Some("  "), Some("  ")), None);
+    }
+}
