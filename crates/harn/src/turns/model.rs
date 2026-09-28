@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::plugin::TurnMessage;
-use super::{Completer, CompleterError};
+use super::{Completer, CompleterError, ModelReply, StreamPiece, TokenCounts};
 use crate::server::ServeError;
 
 /// Production completer. Credentials come from [`superglue::providers::ProviderCredentials::from_env`].
@@ -39,8 +39,8 @@ impl Completer for SuperGlueCompleter {
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>> {
+        deltas: mpsc::Sender<StreamPiece>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
             let messages = messages
                 .iter()
@@ -65,19 +65,32 @@ impl Completer for SuperGlueCompleter {
             options.extra_json = Some(serde_json::json!({
                 "reasoning_effort": self.thinking,
             }));
+            let last_usage = Arc::new(std::sync::Mutex::new(None));
+            let (chunks, notify) = forward_state();
+            watch_model(
+                &mut options,
+                Arc::clone(&last_usage),
+                Arc::clone(&chunks),
+                Arc::clone(&notify),
+            )
+            .await;
             let hooks = superglue::hooks::HookRegistry::new();
             let guardrails = superglue::guardrails::GuardrailRegistry::new();
-            let (chunks, notify) = forward_state();
             let chunks_cb = Arc::clone(&chunks);
             let notify_cb = Arc::clone(&notify);
             let use_tools = !tools.list_specs().await.is_empty();
             let outcome = async move {
+                let reason_chunks = Arc::clone(&chunks_cb);
+                let reason_notify = Arc::clone(&notify_cb);
                 let on_delta = move |chunk: String| {
-                    match chunks_cb.lock() {
-                        Ok(mut guard) => guard.push(chunk),
-                        Err(poisoned) => poisoned.into_inner().push(chunk),
-                    }
-                    notify_cb.notify_one();
+                    push_piece(&chunks_cb, &notify_cb, StreamPiece::Text(chunk));
+                };
+                let on_reasoning = move |chunk: String| {
+                    push_piece(
+                        &reason_chunks,
+                        &reason_notify,
+                        StreamPiece::Reasoning(chunk),
+                    );
                 };
                 if use_tools {
                     superglue::chat::stream_complete_with_tools(
@@ -88,10 +101,10 @@ impl Completer for SuperGlueCompleter {
                         messages,
                         &options,
                         on_delta,
-                        |_chunk: String| {},
+                        on_reasoning,
                     )
                     .await
-                    .map(|item| item.content)
+                    .map(|item| (item.content, item.usage))
                 } else {
                     superglue::chat::stream_complete(
                         &self.http,
@@ -102,7 +115,7 @@ impl Completer for SuperGlueCompleter {
                         on_delta,
                     )
                     .await
-                    .map(|item| item.content)
+                    .map(|item| (item.content, item.usage))
                 }
             };
             tokio::pin!(outcome);
@@ -131,7 +144,11 @@ impl Completer for SuperGlueCompleter {
                 }
             }
             match done {
-                Some(Ok(content)) => Ok(content),
+                Some(Ok((text, reported))) => {
+                    let usage =
+                        take_usage(&last_usage).or_else(|| reported.as_ref().and_then(counts_from));
+                    Ok(ModelReply { text, usage })
+                }
                 Some(Err(err)) => Err(map_chat_error(&err)),
                 None => Err(CompleterError::Failed(
                     "model call returned no result".to_string(),
@@ -141,14 +158,86 @@ impl Completer for SuperGlueCompleter {
     }
 }
 
-fn forward_state() -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>) {
+async fn watch_model(
+    options: &mut superglue::chat::ChatOptions,
+    usage_slot: Arc<std::sync::Mutex<Option<TokenCounts>>>,
+    chunks: Arc<std::sync::Mutex<Vec<StreamPiece>>>,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    let emitter = Arc::new(superglue::events::StatusEmitter::new());
+    options.status_emitter = Some(Arc::clone(&emitter));
+    emitter
+        .subscribe(Arc::new(superglue::events::FnSubscriber(
+            move |event: superglue::events::ProcessEvent| {
+                if event.kind == superglue::events::ProcessEventKind::ReasoningDelta {
+                    let Some(text) = event.metadata.get("delta") else {
+                        return;
+                    };
+                    if text.is_empty() {
+                        return;
+                    }
+                    push_piece(&chunks, &notify, StreamPiece::Reasoning(text.clone()));
+                    return;
+                }
+                if event.kind != superglue::events::ProcessEventKind::LlmCallEnd {
+                    return;
+                }
+                let Some(usage) = event.usage else {
+                    return;
+                };
+                let Some(counts) = counts_from(&usage) else {
+                    return;
+                };
+                match usage_slot.lock() {
+                    Ok(mut guard) => *guard = Some(counts),
+                    Err(poisoned) => *poisoned.into_inner() = Some(counts),
+                }
+            },
+        )))
+        .await;
+}
+
+fn push_piece(
+    chunks: &std::sync::Mutex<Vec<StreamPiece>>,
+    notify: &tokio::sync::Notify,
+    piece: StreamPiece,
+) {
+    match chunks.lock() {
+        Ok(mut guard) => guard.push(piece),
+        Err(poisoned) => poisoned.into_inner().push(piece),
+    }
+    notify.notify_one();
+}
+
+fn take_usage(slot: &std::sync::Mutex<Option<TokenCounts>>) -> Option<TokenCounts> {
+    match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+fn counts_from(usage: &superglue::proto::Usage) -> Option<TokenCounts> {
+    let cached_tokens = usage.cached_tokens.unwrap_or(0);
+    if usage.prompt_tokens == 0 && cached_tokens == 0 {
+        return None;
+    }
+    Some(TokenCounts {
+        prompt_tokens: usage.prompt_tokens,
+        cached_tokens,
+    })
+}
+
+fn forward_state() -> (
+    Arc<std::sync::Mutex<Vec<StreamPiece>>>,
+    Arc<tokio::sync::Notify>,
+) {
     (
         Arc::new(std::sync::Mutex::new(Vec::new())),
         Arc::new(tokio::sync::Notify::new()),
     )
 }
 
-fn take_chunks(chunks: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+fn take_chunks(chunks: &std::sync::Mutex<Vec<StreamPiece>>) -> Vec<StreamPiece> {
     match chunks.lock() {
         Ok(mut guard) => std::mem::take(&mut *guard),
         Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),

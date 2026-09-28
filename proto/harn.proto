@@ -91,6 +91,16 @@ message Delta {
 message Assistant {
   string text = 1;
   string command_id = 2;
+  // Latest prompt size from the provider. Absent when the provider sent no usage.
+  optional uint32 prompt_tokens = 3;
+  // Cached prompt tokens from that same call. Absent when unknown.
+  optional uint32 cached_tokens = 4;
+}
+
+// One live piece of model reasoning. The log does not store this event.
+message Reasoning {
+  string text = 1;
+  string command_id = 2;
 }
 
 enum ToolPhase {
@@ -124,6 +134,7 @@ message AgentEvent {
     Delta delta = 7;
     Assistant assistant = 8;
     ToolEvent tool = 9;
+    Reasoning reasoning = 10;
   }
 }
 

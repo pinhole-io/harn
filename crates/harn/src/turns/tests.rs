@@ -22,8 +22,8 @@ impl Completer for Script {
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         _cancel: CancellationToken,
-        deltas: mpsc::Sender<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>> {
+        deltas: mpsc::Sender<StreamPiece>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
         let system = Arc::clone(&self.system);
@@ -37,9 +37,12 @@ impl Completer for Script {
             let mut full = String::new();
             for chunk in chunks {
                 full.push_str(&chunk);
-                let _ = deltas.send(chunk).await;
+                let _ = deltas.send(StreamPiece::Text(chunk)).await;
             }
-            Ok(full)
+            Ok(ModelReply {
+                text: full,
+                usage: None,
+            })
         })
     }
 }
@@ -56,8 +59,8 @@ impl Completer for Gate {
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>> {
+        deltas: mpsc::Sender<StreamPiece>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         Box::pin(async move {
@@ -65,8 +68,11 @@ impl Completer for Gate {
             tokio::select! {
                 () = cancel.cancelled() => Err(CompleterError::Cancelled),
                 () = release.notified() => {
-                    let _ = deltas.send("ok".to_string()).await;
-                    Ok("ok".to_string())
+                    let _ = deltas.send(StreamPiece::Text("ok".to_string())).await;
+                    Ok(ModelReply {
+                        text: "ok".to_string(),
+                        usage: None,
+                    })
                 }
             }
         })

@@ -430,6 +430,11 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             one_line(&event.text),
             one_line(&event.command_id)
         ),
+        Some(v1::agent_event::Event::Reasoning(event)) => format!(
+            "reasoning bytes={} command_id={}",
+            event.text.len(),
+            one_line(&event.command_id)
+        ),
         Some(v1::agent_event::Event::Assistant(event)) => format!(
             "assistant text={} command_id={}",
             one_line(&event.text),

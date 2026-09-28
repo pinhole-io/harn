@@ -2,6 +2,46 @@ export const EMPTY_PROMPT = 'Ask harn anything'
 export const MODEL_LABEL = 'model · Ctrl+.'
 export const TOKEN_LABEL = '0 tokens'
 
+export function formatTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000
+    return Number.isInteger(millions) || millions >= 10
+      ? `${Math.round(millions)}M`
+      : `${millions.toFixed(1)}M`
+  }
+  if (tokens >= 10_000) return `${Math.floor(tokens / 1_000)}k`
+  if (tokens >= 1_000) {
+    const thousands = tokens / 1_000
+    return Number.isInteger(thousands) ? `${Math.round(thousands)}k` : `${thousands.toFixed(1)}k`
+  }
+  return String(tokens)
+}
+
+export function usageLabel(prompt: number | undefined): string {
+  return `${formatTokenCount(prompt ?? 0)} tokens`
+}
+
+export function cachedLabel(
+  prompt: number | undefined,
+  cached: number | undefined,
+): string | undefined {
+  if (cached === undefined || cached <= 0) return undefined
+  const percent = cacheHitPercent(prompt, cached)
+  return percent === undefined ? undefined : `${percent}%`
+}
+
+export function meterLabel(prompt: number | undefined, cached: number | undefined): string {
+  const cache = cachedLabel(prompt, cached)
+  const tokens = usageLabel(prompt)
+  return cache ? `${tokens} ${cache}` : tokens
+}
+
+function cacheHitPercent(prompt: number | undefined, cached: number): number | undefined {
+  if (cached <= 0 || prompt === undefined || prompt <= 0) return undefined
+  const total = cached > prompt ? prompt + cached : prompt
+  return Math.max(0, Math.min(100, Math.round((cached * 100) / total)))
+}
+
 export function composerPlaceholder(busy: boolean): string {
   return busy ? 'Working...' : 'Accepting all tool requests...'
 }

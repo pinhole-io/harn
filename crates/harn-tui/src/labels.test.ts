@@ -1,10 +1,20 @@
 import { expect, test } from 'bun:test'
 
-import { composerHint, composerPlaceholder, composerSize, MODEL_LABEL, TOKEN_LABEL } from './labels'
+import {
+  composerHint,
+  composerPlaceholder,
+  composerSize,
+  MODEL_LABEL,
+  meterLabel,
+  TOKEN_LABEL,
+} from './labels'
 
 test('the composer labels stay static', () => {
   expect(MODEL_LABEL).toBe('model · Ctrl+.')
   expect(TOKEN_LABEL).toBe('0 tokens')
+  expect(meterLabel(undefined, undefined)).toBe('0 tokens')
+  expect(meterLabel(12_400, 8_200)).toBe('12k tokens 66%')
+  expect(meterLabel(1_500, 0)).toBe('1.5k tokens')
   expect(composerPlaceholder(false)).toBe('Accepting all tool requests...')
   expect(composerPlaceholder(true)).toBe('Working...')
   expect(composerHint(false)).toBe('Enter send · Shift+Enter newline')

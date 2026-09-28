@@ -98,14 +98,15 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         for (const envelope of batch) {
           const view = viewEvent(envelope, ack.commandId)
           if (view.kind === 'ignore') continue
-          if (view.kind === 'delta') debug('event', { kind: view.kind, commandId: ack.commandId })
-          else info('event', { kind: view.kind, commandId: ack.commandId })
+          if (view.kind === 'delta' || view.kind === 'reasoning') {
+            debug('event', { kind: view.kind, commandId: ack.commandId })
+          } else info('event', { kind: view.kind, commandId: ack.commandId })
           setSession((current) => applyView(current, view).session)
           if (view.kind === 'assistant' || view.kind === 'error') {
             finished = true
             break
           }
-          if (view.kind === 'delta') {
+          if (view.kind === 'delta' || view.kind === 'reasoning') {
             await paint()
             if (turn !== turnRef.current) return
             if (stop.signal.aborted) break
@@ -139,7 +140,10 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   }
 
+  const last = session.lines.at(-1)
   const empty = session.lines.length === 0
+  const placeholder = session.busy && !session.sawDelta && last?.role !== 'reasoning'
+  const streaming = session.busy && (session.sawDelta || last?.role === 'reasoning')
   return (
     <box
       style={{
@@ -163,13 +167,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
           </text>
         </box>
       ) : (
-        <Transcript
-          lines={session.lines}
-          thinking={session.busy && !session.sawDelta}
-          streaming={session.busy && session.sawDelta}
-        />
+        <Transcript lines={session.lines} thinking={placeholder} streaming={streaming} />
       )}
-      <Composer busy={session.busy} status={link} onSubmit={onSubmit} />
+      <Composer busy={session.busy} status={link} usage={session.usage} onSubmit={onSubmit} />
     </box>
   )
 }

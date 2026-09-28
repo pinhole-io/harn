@@ -1,16 +1,18 @@
 import type { TextareaRenderable } from '@opentui/core'
 import { useRef, useState } from 'react'
 
-import { composerHint, composerPlaceholder, composerSize, MODEL_LABEL, TOKEN_LABEL } from './labels'
+import { composerHint, composerPlaceholder, composerSize, MODEL_LABEL, meterLabel } from './labels'
 import { theme } from './theme'
 
 export function Composer({
   busy,
   status,
+  usage,
   onSubmit,
 }: {
   busy: boolean
   status: 'connected' | 'offline'
+  usage: { prompt: number; cached: number } | null
   onSubmit: (text: string) => void
 }) {
   const area = useRef<TextareaRenderable | null>(null)
@@ -57,7 +59,7 @@ export function Composer({
           top: -1,
         }}
       >
-        <text fg={theme.textFaint}>{TOKEN_LABEL}</text>
+        <text fg={theme.textFaint}>{meterLabel(usage?.prompt, usage?.cached)}</text>
       </box>
       <box
         style={{

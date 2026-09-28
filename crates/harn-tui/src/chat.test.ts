@@ -49,6 +49,22 @@ describe('view', () => {
     const reply = envelope('assistant', { text: 'Hi', commandId: 'c1' })
     expect(viewEvent(reply, 'c1')).toEqual({ kind: 'assistant', text: 'Hi' })
 
+    const counted = create(AgentEventEnvelopeSchema, {
+      eventSeq: 1n,
+      source: 'server',
+      event: create(AgentEventSchema, {
+        event: {
+          case: 'assistant',
+          value: { text: 'Hi', commandId: 'c1', promptTokens: 12400, cachedTokens: 8200 },
+        },
+      }),
+    })
+    expect(viewEvent(counted, 'c1')).toEqual({
+      kind: 'assistant',
+      text: 'Hi',
+      usage: { prompt: 12400, cached: 8200 },
+    })
+
     const error = envelope('error', { message: 'turn failed' })
     expect(viewEvent(error, 'c1')).toEqual({ kind: 'error', text: 'turn failed' })
 
@@ -60,10 +76,32 @@ describe('view', () => {
     let session = beginTurn(emptySession(), 'hello')
     session = applyView(session, { kind: 'delta', text: 'Hi' }).session
     session = applyView(session, { kind: 'delta', text: ' there' }).session
-    const done = applyView(session, { kind: 'assistant', text: 'Hi there' })
+    const done = applyView(session, {
+      kind: 'assistant',
+      text: 'Hi there',
+      usage: { prompt: 1500, cached: 0 },
+    })
     expect(done.done).toBe(true)
     expect(done.session.busy).toBe(false)
+    expect(done.session.usage).toEqual({ prompt: 1500, cached: 0 })
     expect(done.session.lines.map((line) => line.text)).toEqual(['hello', 'Hi there'])
+  })
+
+  test('reasoning grows one line and stays ahead of the reply', () => {
+    let session = beginTurn(emptySession(), 'hello')
+    const thinking = applyView(session, { kind: 'reasoning', text: 'Look ' }).session
+    const more = applyView(thinking, { kind: 'reasoning', text: 'again' }).session
+    expect(more.sawDelta).toBe(false)
+    expect(more.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:hello',
+      'reasoning:Look again',
+    ])
+    const done = applyView(more, { kind: 'assistant', text: 'Hi' })
+    expect(done.session.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:hello',
+      'reasoning:Look again',
+      'assistant:Hi',
+    ])
   })
 
   test('a reply without deltas is shown once', () => {

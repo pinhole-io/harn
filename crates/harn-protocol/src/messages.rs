@@ -160,6 +160,16 @@ pub fn delta_event(text: &str, command_id: &str) -> AgentEvent {
     }
 }
 
+/// Build one live reasoning chunk. The log does not store this event.
+pub fn reasoning_event(text: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Reasoning(v1::Reasoning {
+            text: text.to_string(),
+            command_id: command_id.to_string(),
+        })),
+    }
+}
+
 /// Build a stored tool event.
 ///
 /// `error` is a short reason. `arguments` is the JSON object the model passed.
@@ -183,12 +193,27 @@ pub fn tool_event(
     }
 }
 
-/// Build the stored assistant reply.
+/// Build the stored assistant reply. Usage fields stay absent.
 pub fn assistant_event(text: &str, command_id: &str) -> AgentEvent {
+    assistant_with_usage(text, command_id, None, None)
+}
+
+/// Build the stored assistant reply with the provider's latest token counts.
+///
+/// `prompt_tokens` is the prompt size of the latest model call.
+/// `cached_tokens` is the cache hit count from that same call.
+pub fn assistant_with_usage(
+    text: &str,
+    command_id: &str,
+    prompt_tokens: Option<u32>,
+    cached_tokens: Option<u32>,
+) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::Assistant(v1::Assistant {
             text: text.to_string(),
             command_id: command_id.to_string(),
+            prompt_tokens,
+            cached_tokens,
         })),
     }
 }

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use harn_protocol::v1::{self, UiCommand};
-use harn_protocol::{assistant_event, delta_event, error_event, user_prompt_event};
+use harn_protocol::{
+    assistant_with_usage, delta_event, error_event, reasoning_event, user_prompt_event,
+};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -56,19 +58,40 @@ pub(crate) enum CompleterError {
     Plugin(String),
 }
 
+/// One streamed piece from the model.
+pub(crate) enum StreamPiece {
+    /// Visible reply text.
+    Text(String),
+    /// Model reasoning. This is not part of the reply.
+    Reasoning(String),
+}
+
+/// Token counts from the latest model call. Absent fields mean the provider sent none.
+pub(crate) struct TokenCounts {
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+}
+
+/// One finished model call.
+pub(crate) struct ModelReply {
+    pub text: String,
+    pub usage: Option<TokenCounts>,
+}
+
 /// Streams one reply. Tests supply a fake. Production uses SuperGlue.
 pub(crate) trait Completer: Send + Sync {
     /// Send text chunks on `deltas`, then return the full reply.
     ///
     /// An empty `tools` registry uses a completion with no tool round.
+    /// `usage` is the latest call, not a sum across tool rounds.
     fn complete<'a>(
         &'a self,
         system_prompt: &'a str,
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, CompleterError>> + Send + 'a>>;
+        deltas: mpsc::Sender<StreamPiece>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>>;
 }
 
 struct ActiveTurn {
@@ -295,7 +318,7 @@ impl TurnHub {
         };
         let done = TurnDone {
             user_text: &job.prompt,
-            assistant_text: &reply,
+            assistant_text: &reply.text,
         };
         if let Err(err) = run_hook(&plugins, Hook::AfterModel(&done)).await {
             self.store_error(&job.command_id, err.message).await;
@@ -309,7 +332,7 @@ impl TurnHub {
         self.commit(&job.command_id, prep.messages, reply).await;
     }
 
-    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<String, TurnStop> {
+    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<ModelReply, TurnStop> {
         let (tx, mut rx) = mpsc::channel(8);
         let run = self.completer.complete(
             &prep.system_prompt,
@@ -319,13 +342,17 @@ impl TurnHub {
             tx,
         );
         tokio::pin!(run);
-        let mut buf = DeltaBuf::default();
+        let mut text_buf = DeltaBuf::default();
+        let mut reason_buf = DeltaBuf::default();
         let mut result = None;
         loop {
             tokio::select! {
                 chunk = rx.recv() => {
                     match chunk {
-                        Some(chunk) => self.absorb(&mut buf, &job.command_id, &chunk).await?,
+                        Some(chunk) => {
+                            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, chunk)
+                                .await?;
+                        }
                         None => break,
                     }
                 }
@@ -333,17 +360,21 @@ impl TurnHub {
                     result = Some(value);
                 }
             }
-            if buf.too_big {
+            if text_buf.too_big {
                 job.cancel.cancel();
             }
         }
         while let Ok(chunk) = rx.try_recv() {
-            self.absorb(&mut buf, &job.command_id, &chunk).await?;
+            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, chunk)
+                .await?;
         }
-        if let Some(piece) = buf.flush() {
+        if let Some(piece) = text_buf.flush() {
             self.publish_delta(&job.command_id, &piece).await?;
         }
-        if buf.too_big {
+        if let Some(piece) = reason_buf.flush() {
+            self.publish_reasoning(&job.command_id, &piece).await?;
+        }
+        if text_buf.too_big {
             return Err(TurnStop::Static(REPLY_TOO_LARGE));
         }
         let value = match result {
@@ -351,8 +382,10 @@ impl TurnHub {
             None => run.await,
         };
         match value {
-            Ok(text) if text.len() > MAX_REPLY_BYTES => Err(TurnStop::Static(REPLY_TOO_LARGE)),
-            Ok(text) => Ok(text),
+            Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
+                Err(TurnStop::Static(REPLY_TOO_LARGE))
+            }
+            Ok(reply) => Ok(reply),
             Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
             Err(
                 CompleterError::Credentials(message)
@@ -362,14 +395,30 @@ impl TurnHub {
         }
     }
 
-    async fn absorb(
+    async fn absorb_piece(
         &self,
-        buf: &mut DeltaBuf,
+        text: &mut DeltaBuf,
+        reason: &mut DeltaBuf,
         command_id: &str,
-        chunk: &str,
+        piece: StreamPiece,
     ) -> Result<(), &'static str> {
-        for piece in buf.push(chunk) {
-            self.publish_delta(command_id, &piece).await?;
+        match piece {
+            StreamPiece::Text(chunk) => {
+                for piece in text.push(&chunk) {
+                    self.publish_delta(command_id, &piece).await?;
+                }
+            }
+            StreamPiece::Reasoning(chunk) => {
+                if reason.too_big {
+                    return Ok(());
+                }
+                for piece in reason.push(&chunk) {
+                    self.publish_reasoning(command_id, &piece).await?;
+                }
+                if reason.too_big {
+                    tracing::warn!("reasoning truncated");
+                }
+            }
         }
         Ok(())
     }
@@ -381,10 +430,17 @@ impl TurnHub {
         Ok(())
     }
 
-    async fn commit(&self, command_id: &str, mut messages: Vec<TurnMessage>, assistant: String) {
+    async fn publish_reasoning(&self, command_id: &str, text: &str) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.publish_live(SOURCE_SERVER, reasoning_event(text, command_id))
+            .map_err(|()| ENCODE_FAILED)?;
+        Ok(())
+    }
+
+    async fn commit(&self, command_id: &str, mut messages: Vec<TurnMessage>, reply: ModelReply) {
         messages.push(TurnMessage {
             role: TurnRole::Assistant,
-            text: assistant.clone(),
+            text: reply.text.clone(),
         });
         while messages.len() > HISTORY_CAP {
             messages.remove(0);
@@ -393,14 +449,24 @@ impl TurnHub {
             let mut inner = self.inner.lock().await;
             inner.history = messages;
         }
+        let prompt_tokens = reply.usage.as_ref().map(|usage| usage.prompt_tokens);
+        let cached_tokens = reply.usage.as_ref().map(|usage| usage.cached_tokens);
+        let event = assistant_with_usage(
+            &reply.text,
+            command_id,
+            prompt_tokens,
+            reply.usage.as_ref().map(|usage| usage.cached_tokens),
+        );
         let mut log = self.log.lock().await;
-        if log
-            .append_stored(SOURCE_SERVER, assistant_event(&assistant, command_id))
-            .is_err()
-        {
+        if log.append_stored(SOURCE_SERVER, event).is_err() {
             tracing::warn!("failed to encode event");
         } else {
-            tracing::info!(event_seq = log.last_seq(), "turn finished");
+            tracing::info!(
+                event_seq = log.last_seq(),
+                prompt_tokens,
+                cached_tokens,
+                "turn finished"
+            );
         }
     }
 

@@ -16,7 +16,7 @@ export function Transcript({
   thinking: boolean
   streaming: boolean
 }) {
-  const dots = useThinkingDots(thinking)
+  const dots = useThinkingDots(thinking || streaming)
   const live = streaming ? lines.length - 1 : -1
   return (
     <scrollbox
@@ -26,7 +26,7 @@ export function Transcript({
       style={{ flexGrow: 1, minHeight: 0, width: '100%' }}
     >
       {lines.map((line, index) => (
-        <Message key={`${index}-${line.role}`} line={line} streaming={index === live} />
+        <Message key={`${index}-${line.role}`} line={line} streaming={index === live} dots={dots} />
       ))}
       {thinking ? (
         <text fg={theme.textFaint} wrapMode="word">
@@ -37,7 +37,19 @@ export function Transcript({
   )
 }
 
-function Message({ line, streaming }: { line: Line; streaming: boolean }) {
+function Message({ line, streaming, dots }: { line: Line; streaming: boolean; dots: string }) {
+  if (line.role === 'reasoning') {
+    return (
+      <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
+        <text fg={theme.textFaint} wrapMode="word">
+          <span fg={theme.reasoning}>💭</span> thinking{streaming ? dots : ''}
+        </text>
+        <Indent>
+          <Body text={line.text} streaming={streaming} fg={theme.reasoning} />
+        </Indent>
+      </box>
+    )
+  }
   return (
     <box
       style={{
@@ -48,25 +60,25 @@ function Message({ line, streaming }: { line: Line; streaming: boolean }) {
     >
       <text fg={roleColor(line.role)}>● {roleName(line.role)}</text>
       <Indent>
-        <Body text={line.text} streaming={streaming && line.role === 'assistant'} />
+        <Body text={line.text} streaming={streaming && line.role === 'assistant'} fg={theme.text} />
       </Indent>
     </box>
   )
 }
 
-function Body({ text, streaming }: { text: string; streaming: boolean }) {
+function Body({ text, streaming, fg }: { text: string; streaming: boolean; fg: string }) {
   const shown = visible(text)
-  const fade = useStreamFade(shown, streaming, theme.text)
+  const fade = useStreamFade(shown, streaming, fg)
   if (!fade.active || fade.chunks.length === 0) {
     return (
-      <text fg={theme.text} wrapMode="word">
+      <text fg={fg} wrapMode="word">
         {shown}
       </text>
     )
   }
   return (
     <text wrapMode="word">
-      {fade.head ? <span fg={theme.text}>{fade.head}</span> : null}
+      {fade.head ? <span fg={fg}>{fade.head}</span> : null}
       {fade.chunks.map((chunk) => (
         <span key={chunk.key} fg={chunk.fg}>
           {chunk.text}
@@ -90,12 +102,14 @@ function Indent({ children }: { children: ReactNode }) {
 function roleName(role: Role): string {
   if (role === 'user') return 'you'
   if (role === 'assistant') return 'harn'
+  if (role === 'reasoning') return 'thinking'
   return 'error'
 }
 
 function roleColor(role: Role): string {
   if (role === 'user') return theme.user
   if (role === 'assistant') return theme.agent
+  if (role === 'reasoning') return theme.reasoning
   return theme.error
 }
 
