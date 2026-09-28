@@ -435,6 +435,15 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             one_line(&event.text),
             one_line(&event.command_id)
         ),
+        Some(v1::agent_event::Event::Tool(event)) => format!(
+            "tool phase={} name={} ok={} command_id={} error={} arguments={}",
+            tool_phase(event.phase),
+            one_line(&event.name),
+            event.ok,
+            one_line(&event.command_id),
+            one_line(&event.error),
+            one_line(&event.arguments)
+        ),
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
                 "event name={} command_id={}",
@@ -451,6 +460,15 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
         envelope.event_seq,
         one_line(&envelope.source)
     )
+}
+
+fn tool_phase(phase: i32) -> &'static str {
+    match v1::ToolPhase::try_from(phase) {
+        Ok(v1::ToolPhase::Call) => "call",
+        Ok(v1::ToolPhase::Result) => "result",
+        Ok(v1::ToolPhase::Blocked) => "blocked",
+        _ => "unspecified",
+    }
 }
 
 fn format_meta(meta: &HashMap<String, String>) -> String {

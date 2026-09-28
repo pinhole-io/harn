@@ -160,6 +160,29 @@ pub fn delta_event(text: &str, command_id: &str) -> AgentEvent {
     }
 }
 
+/// Build a stored tool event.
+///
+/// `error` is a short reason. `arguments` is the JSON object the model passed.
+pub fn tool_event(
+    command_id: &str,
+    name: &str,
+    phase: v1::ToolPhase,
+    ok: bool,
+    error: &str,
+    arguments: &str,
+) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Tool(v1::ToolEvent {
+            command_id: command_id.to_string(),
+            name: name.to_string(),
+            phase: phase as i32,
+            ok,
+            error: error.to_string(),
+            arguments: arguments.to_string(),
+        })),
+    }
+}
+
 /// Build the stored assistant reply.
 pub fn assistant_event(text: &str, command_id: &str) -> AgentEvent {
     AgentEvent {

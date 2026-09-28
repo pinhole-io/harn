@@ -137,7 +137,14 @@ async fn hub(
     }
     let log = Arc::new(Mutex::new(log));
     let live = log.lock().await.subscribe(0).live;
-    let hub = Arc::new(TurnHub::new(log, completer, plugins, ToolRegistry::new()));
+    let bus = Arc::new(super::ToolBus::new(Arc::clone(&log)));
+    let hub = Arc::new(TurnHub::new(
+        log,
+        completer,
+        plugins,
+        ToolRegistry::new(),
+        bus,
+    ));
     (hub, live)
 }
 

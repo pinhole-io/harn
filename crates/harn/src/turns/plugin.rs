@@ -62,9 +62,36 @@ pub(crate) struct TurnError {
 
 /// One tool call a plugin may accept or reject.
 pub(crate) struct ToolRequest<'a> {
-    /// Tool name. This is the only field logs may record.
+    /// Tool name. Tracing records this name. The tool event also stores the arguments.
     pub(crate) name: &'a str,
     /// Arguments the model sent. Do not log this value.
+    pub(crate) arguments: &'a serde_json::Value,
+}
+
+/// Where a tool call is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolPoint {
+    /// The call is about to run.
+    Call,
+    /// The call finished.
+    Result,
+    /// A plugin rejected the call.
+    Blocked,
+}
+
+/// Read-only notice of one tool call.
+pub(crate) struct ToolNotice<'a> {
+    /// Active turn. Empty when the call has no turn.
+    pub(crate) command_id: &'a str,
+    /// Tool name.
+    pub(crate) name: &'a str,
+    /// Call, result, or blocked.
+    pub(crate) point: ToolPoint,
+    /// `true` when `point` is a successful result.
+    pub(crate) ok: bool,
+    /// Short reason when the call is blocked or the result is not ok.
+    pub(crate) error: &'a str,
+    /// Arguments the model passed.
     pub(crate) arguments: &'a serde_json::Value,
 }
 
@@ -78,6 +105,8 @@ pub(crate) enum Hook<'a> {
     AfterModel(&'a TurnDone<'a>),
     /// Accept or reject one tool call. The default allows the call.
     BeforeTool(&'a ToolRequest<'a>),
+    /// Read one tool call, result, or block. The default ignores it.
+    Tool(&'a ToolNotice<'a>),
 }
 
 /// Hook set the base loop calls around one model request.
@@ -272,6 +301,7 @@ pub(crate) async fn run_hook(
             Hook::BeforeModel(prep) => plugin.on(Hook::BeforeModel(prep)).await,
             Hook::AfterModel(done) => plugin.on(Hook::AfterModel(done)).await,
             Hook::BeforeTool(request) => plugin.on(Hook::BeforeTool(request)).await,
+            Hook::Tool(notice) => plugin.on(Hook::Tool(notice)).await,
         };
         if let Err(err) = step {
             tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
@@ -279,6 +309,23 @@ pub(crate) async fn run_hook(
         }
     }
     Ok(())
+}
+
+/// Tell every plugin about one tool notice. One plugin error does not stop the rest.
+pub(crate) async fn notify_tool(plugins: &[Arc<dyn TurnPlugin>], notice: &ToolNotice<'_>) {
+    let _ = (
+        notice.command_id,
+        notice.name,
+        notice.point,
+        notice.ok,
+        notice.error,
+        notice.arguments,
+    );
+    for plugin in plugins {
+        if let Err(err) = plugin.on(Hook::Tool(notice)).await {
+            tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
+        }
+    }
 }
 
 #[cfg(test)]

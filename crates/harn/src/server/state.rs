@@ -54,10 +54,17 @@ pub(crate) async fn boot_with(
     log.record_ready(&server_id, version)
         .map_err(|_| ServeError::Ready)?;
     let log = Arc::new(Mutex::new(log));
-    let tools = crate::turns::registry_from(&plugins)
+    let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log)));
+    let tools = crate::turns::registry_from(&plugins, Arc::clone(&bus))
         .await
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    let hub = Arc::new(TurnHub::new(Arc::clone(&log), completer, plugins, tools));
+    let hub = Arc::new(TurnHub::new(
+        Arc::clone(&log),
+        completer,
+        plugins,
+        tools,
+        bus,
+    ));
     Ok(AppState {
         server_id,
         version,

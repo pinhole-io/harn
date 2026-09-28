@@ -93,6 +93,26 @@ message Assistant {
   string command_id = 2;
 }
 
+enum ToolPhase {
+  TOOL_PHASE_UNSPECIFIED = 0;
+  TOOL_PHASE_CALL = 1;
+  TOOL_PHASE_RESULT = 2;
+  TOOL_PHASE_BLOCKED = 3;
+}
+
+// One tool call during a turn.
+message ToolEvent {
+  string command_id = 1;
+  string name = 2;
+  ToolPhase phase = 3;
+  // Meaningful when phase is TOOL_PHASE_RESULT.
+  bool ok = 4;
+  // Short reason when the call is blocked or the result is not ok.
+  string error = 5;
+  // JSON object the model passed. The same value is on call, result, and blocked.
+  string arguments = 6;
+}
+
 message AgentEvent {
   oneof event {
     ServerReady ready = 1;
@@ -103,6 +123,7 @@ message AgentEvent {
     UserPrompt user_prompt = 6;
     Delta delta = 7;
     Assistant assistant = 8;
+    ToolEvent tool = 9;
   }
 }
 

@@ -1,16 +1,75 @@
 //! Wrap each plugin tool so `Hook::BeforeTool` can reject the call.
+//!
+//! Each call stores a tool event and notifies plugins. The event has the tool
+//! name, the arguments, and a short reason. The tracing line records the name
+//! and the reason only.
 
 use std::sync::Arc;
 
+use harn_protocol::tool_event;
+use harn_protocol::v1;
 use superglue::tools::{Tool, ToolInvokeError, ToolRegistry, ToolSpec};
+use tokio::sync::Mutex;
 
-use super::plugin::{Hook, PluginError, ToolRequest, TurnPlugin, run_hook};
+use super::plugin::{
+    Hook, PluginError, ToolNotice, ToolPoint, ToolRequest, TurnPlugin, notify_tool, run_hook,
+};
+use crate::server::log::{EventLog, SOURCE_SERVER};
+
+/// Shared turn id and event log for tool events.
+pub(crate) struct ToolBus {
+    log: Arc<Mutex<EventLog>>,
+    command_id: Mutex<Option<String>>,
+}
+
+impl ToolBus {
+    pub(crate) fn new(log: Arc<Mutex<EventLog>>) -> Self {
+        Self {
+            log,
+            command_id: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn set_command(&self, command_id: &str) {
+        *self.command_id.lock().await = Some(command_id.to_string());
+    }
+
+    pub(crate) async fn clear_command(&self) {
+        *self.command_id.lock().await = None;
+    }
+
+    async fn command(&self) -> Option<String> {
+        self.command_id.lock().await.clone()
+    }
+
+    async fn store(
+        &self,
+        command_id: &str,
+        name: &str,
+        point: ToolPoint,
+        ok: bool,
+        error: &str,
+        arguments: &str,
+    ) {
+        let phase = match point {
+            ToolPoint::Call => v1::ToolPhase::Call,
+            ToolPoint::Result => v1::ToolPhase::Result,
+            ToolPoint::Blocked => v1::ToolPhase::Blocked,
+        };
+        let event = tool_event(command_id, name, phase, ok, error, arguments);
+        let mut log = self.log.lock().await;
+        if log.append_stored(SOURCE_SERVER, event).is_err() {
+            tracing::warn!("failed to encode event");
+        }
+    }
+}
 
 /// Build one registry from `plugins`, in order.
 ///
 /// A repeated tool name fails with the duplicate-plugin error.
 pub(crate) async fn registry_from(
     plugins: &[Arc<dyn TurnPlugin>],
+    bus: Arc<ToolBus>,
 ) -> Result<ToolRegistry, PluginError> {
     let registry = ToolRegistry::new();
     for plugin in plugins {
@@ -18,6 +77,7 @@ pub(crate) async fn registry_from(
             let gated = Arc::new(GatedTool {
                 inner: tool,
                 plugins: plugins.to_vec(),
+                bus: Arc::clone(&bus),
             });
             if registry.register(gated).await.is_err() {
                 tracing::warn!("duplicate tool");
@@ -31,6 +91,7 @@ pub(crate) async fn registry_from(
 struct GatedTool {
     inner: Arc<dyn Tool>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
+    bus: Arc<ToolBus>,
 }
 
 #[async_trait::async_trait]
@@ -53,13 +114,103 @@ impl Tool for GatedTool {
             name: &name,
             arguments: &arguments,
         };
+        self.announce(&name, &arguments, ToolPoint::Call, false, "")
+            .await;
         if let Err(err) = run_hook(&self.plugins, Hook::BeforeTool(&request)).await {
+            let reason = crate::fault::sanitize(err.message);
+            tracing::warn!(tool = %name, reason, "tool blocked");
+            self.announce(&name, &arguments, ToolPoint::Blocked, false, &reason)
+                .await;
             return Err(ToolInvokeError::handler(
                 err.message,
                 Some("plugin".to_string()),
             ));
         }
-        self.inner.call(arguments).await
+        match self.inner.call(arguments.clone()).await {
+            Ok(value) => {
+                if let Some(reason) = tool_failure(&value) {
+                    tracing::warn!(tool = %name, reason, "tool failed");
+                    self.announce(&name, &arguments, ToolPoint::Result, false, &reason)
+                        .await;
+                } else {
+                    self.announce(&name, &arguments, ToolPoint::Result, true, "")
+                        .await;
+                }
+                Ok(value)
+            }
+            Err(err) => {
+                let reason = invoke_reason(&err);
+                tracing::warn!(tool = %name, reason, "tool failed");
+                self.announce(&name, &arguments, ToolPoint::Result, false, &reason)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl GatedTool {
+    async fn announce(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+        point: ToolPoint,
+        ok: bool,
+        error: &str,
+    ) {
+        let command_id = self.bus.command().await;
+        if let Some(command_id) = &command_id {
+            self.bus
+                .store(
+                    command_id,
+                    name,
+                    point,
+                    ok,
+                    error,
+                    &argument_json(arguments),
+                )
+                .await;
+        }
+        let notice = ToolNotice {
+            command_id: command_id.as_deref().unwrap_or(""),
+            name,
+            point,
+            ok,
+            error,
+            arguments,
+        };
+        notify_tool(&self.plugins, &notice).await;
+    }
+}
+
+const MAX_ARG_BYTES: usize = 512 * 1024;
+
+fn argument_json(arguments: &serde_json::Value) -> String {
+    let text = arguments.to_string();
+    if text.len() <= MAX_ARG_BYTES {
+        text
+    } else {
+        r#"{"error":"arguments too large"}"#.to_string()
+    }
+}
+
+fn tool_failure(value: &serde_json::Value) -> Option<String> {
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    let raw = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    Some(crate::fault::sanitize(raw))
+}
+
+fn invoke_reason(err: &ToolInvokeError) -> String {
+    match err {
+        ToolInvokeError::HandlerFailed { message, .. } => crate::fault::sanitize(message),
+        ToolInvokeError::UnknownTool { .. } | ToolInvokeError::DuplicateRegistration { .. } => {
+            crate::fault::sanitize(&err.to_string())
+        }
     }
 }
 
@@ -69,8 +220,18 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use std::sync::Mutex as StdMutex;
+
+    use harn_protocol::v1::AgentEventEnvelope;
+    use harn_protocol::{FrameDecoder, decode_message};
+
     use super::*;
+    use crate::server::log::EventLog;
     use crate::turns::plugin::{TurnError, TurnPlugin};
+
+    fn test_bus() -> Arc<ToolBus> {
+        Arc::new(ToolBus::new(Arc::new(Mutex::new(EventLog::new()))))
+    }
 
     struct HitTool {
         hits: Arc<AtomicUsize>,
@@ -166,7 +327,7 @@ mod tests {
                 hits: Arc::clone(&hits),
             }),
         ];
-        let registry = match registry_from(&plugins).await {
+        let registry = match registry_from(&plugins, test_bus()).await {
             Ok(registry) => registry,
             Err(err) => panic!("registry: {}", err.message),
         };
@@ -190,7 +351,7 @@ mod tests {
         let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(Counting {
             hits: Arc::clone(&hits),
         })];
-        let registry = match registry_from(&plugins).await {
+        let registry = match registry_from(&plugins, test_bus()).await {
             Ok(registry) => registry,
             Err(err) => panic!("registry: {}", err.message),
         };
@@ -201,11 +362,182 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
+    struct FailTool;
+
+    #[async_trait::async_trait]
+    impl Tool for FailTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("fail", serde_json::json!({"type": "object"}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, ToolInvokeError> {
+            Ok(serde_json::json!({"ok": false, "error": "not found"}))
+        }
+    }
+
+    struct Failing;
+
+    impl TurnPlugin for Failing {
+        fn id(&self) -> &'static str {
+            "failing"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(FailTool)]
+        }
+    }
+
+    #[test]
+    fn tool_failure_reads_the_short_error() {
+        let failed = serde_json::json!({"ok": false, "error": "not found"});
+        assert_eq!(tool_failure(&failed).as_deref(), Some("not found"));
+        let ok = serde_json::json!({"ok": true, "stdout": "hello"});
+        assert!(tool_failure(&ok).is_none());
+        let bare = serde_json::json!({"ok": false});
+        assert_eq!(tool_failure(&bare).as_deref(), Some("unknown error"));
+    }
+
+    #[tokio::test]
+    async fn failed_tool_result_is_returned() {
+        let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(Failing)];
+        let registry = match registry_from(&plugins, test_bus()).await {
+            Ok(registry) => registry,
+            Err(err) => panic!("registry: {}", err.message),
+        };
+        match registry.invoke("fail", serde_json::json!({})).await {
+            Ok(value) => assert_eq!(
+                value,
+                serde_json::json!({"ok": false, "error": "not found"})
+            ),
+            Err(err) => panic!("invoke: {err}"),
+        }
+    }
+
+    type Note = (String, ToolPoint, bool, String, String);
+
+    struct Seen {
+        notes: Arc<StdMutex<Vec<Note>>>,
+    }
+
+    impl TurnPlugin for Seen {
+        fn id(&self) -> &'static str {
+            "seen"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(FailTool)]
+        }
+
+        fn on<'a>(
+            &'a self,
+            hook: Hook<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
+            let notes = Arc::clone(&self.notes);
+            Box::pin(async move {
+                if let Hook::Tool(notice) = hook
+                    && let Ok(mut saved) = notes.lock()
+                {
+                    saved.push((
+                        notice.name.to_string(),
+                        notice.point,
+                        notice.ok,
+                        notice.error.to_string(),
+                        notice.arguments.to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_call_is_stored_and_given_to_plugins() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        let bus = Arc::new(ToolBus::new(Arc::clone(&log)));
+        bus.set_command("cmd-1").await;
+        let seen = Arc::new(Seen {
+            notes: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::clone(&seen) as Arc<dyn TurnPlugin>];
+        let registry = match registry_from(&plugins, bus).await {
+            Ok(registry) => registry,
+            Err(err) => panic!("registry: {}", err.message),
+        };
+        match registry
+            .invoke("fail", serde_json::json!({"path": "note.txt"}))
+            .await
+        {
+            Ok(value) => assert_eq!(
+                value,
+                serde_json::json!({"ok": false, "error": "not found"})
+            ),
+            Err(err) => panic!("invoke: {err}"),
+        }
+        let notes = match seen.notes.lock() {
+            Ok(notes) => notes.clone(),
+            Err(_) => panic!("notes lock"),
+        };
+        assert_eq!(
+            notes,
+            vec![
+                (
+                    "fail".to_string(),
+                    ToolPoint::Call,
+                    false,
+                    String::new(),
+                    r#"{"path":"note.txt"}"#.to_string()
+                ),
+                (
+                    "fail".to_string(),
+                    ToolPoint::Result,
+                    false,
+                    "not found".to_string(),
+                    r#"{"path":"note.txt"}"#.to_string()
+                ),
+            ]
+        );
+        let replay = log.lock().await.subscribe(0).replay;
+        assert_eq!(replay.len(), 2);
+        let mut phases = Vec::new();
+        for event in &replay {
+            let mut decoder = FrameDecoder::new();
+            let payloads = match decoder.push(&event.frame) {
+                Ok(payloads) => payloads,
+                Err(err) => panic!("frame: {err}"),
+            };
+            let payload = match payloads.first() {
+                Some(payload) => payload.as_slice(),
+                None => panic!("empty frame"),
+            };
+            let envelope = match decode_message::<AgentEventEnvelope>(payload) {
+                Ok(envelope) => envelope,
+                Err(err) => panic!("decode: {err}"),
+            };
+            let Some(v1::agent_event::Event::Tool(tool)) =
+                envelope.event.as_ref().and_then(|body| body.event.as_ref())
+            else {
+                panic!("expected a tool event");
+            };
+            assert_eq!(tool.command_id, "cmd-1");
+            assert_eq!(tool.name, "fail");
+            assert_eq!(tool.arguments, r#"{"path":"note.txt"}"#);
+            assert!(tool.error.is_empty() || tool.error == "not found");
+            phases.push(tool.phase);
+        }
+        assert_eq!(
+            phases,
+            vec![v1::ToolPhase::Call as i32, v1::ToolPhase::Result as i32]
+        );
+    }
+
     #[tokio::test]
     async fn duplicate_tool_name_fails() {
         let core = crate::tools_core::ToolsCore::new(std::path::PathBuf::from("."));
         let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(core), Arc::new(AlsoRead)];
-        match registry_from(&plugins).await {
+        match registry_from(&plugins, test_bus()).await {
             Ok(_) => panic!("duplicate tool was accepted"),
             Err(err) => assert_eq!(err, PluginError::duplicate()),
         }

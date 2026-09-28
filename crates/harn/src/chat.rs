@@ -102,6 +102,7 @@ fn view_event<'a>(event: &'a AgentEventEnvelope, command_id: &str) -> View<'a> {
             View::Assistant(&reply.text)
         }
         Some(v1::agent_event::Event::Error(error)) => View::Error(&error.message),
+        Some(v1::agent_event::Event::Tool(_)) => View::Ignore,
         _ => View::Ignore,
     }
 }

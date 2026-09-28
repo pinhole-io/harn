@@ -23,7 +23,7 @@ use crate::server::log::{
 };
 use plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook};
 
-pub(crate) use gate::registry_from;
+pub(crate) use gate::{ToolBus, registry_from};
 pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::{MAX_PLUGINS, TurnPlugin, catalog, valid_plugin_id};
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
@@ -114,6 +114,7 @@ pub(crate) struct TurnHub {
     inner: Mutex<TurnInner>,
     completer: Arc<dyn Completer>,
     tools: superglue::tools::ToolRegistry,
+    bus: Arc<ToolBus>,
 }
 
 impl TurnHub {
@@ -123,6 +124,7 @@ impl TurnHub {
         completer: Arc<dyn Completer>,
         plugins: Vec<Arc<dyn TurnPlugin>>,
         tools: superglue::tools::ToolRegistry,
+        bus: Arc<ToolBus>,
     ) -> Self {
         Self {
             log,
@@ -133,6 +135,7 @@ impl TurnHub {
             }),
             completer,
             tools,
+            bus,
         }
     }
 
@@ -257,6 +260,12 @@ impl TurnHub {
     }
 
     async fn run_turn(&self, job: Job) {
+        self.bus.set_command(&job.command_id).await;
+        self.run_turn_inner(job).await;
+        self.bus.clear_command().await;
+    }
+
+    async fn run_turn_inner(&self, job: Job) {
         let (plugins, history) = {
             let inner = self.inner.lock().await;
             (inner.plugins.clone(), inner.history.clone())
@@ -408,6 +417,7 @@ impl TurnHub {
     }
 
     async fn clear_active(&self, command_id: &str) {
+        self.bus.clear_command().await;
         let mut inner = self.inner.lock().await;
         if inner
             .active
