@@ -2,8 +2,10 @@
 //!
 //! A loopback client can submit a prompt. The model can then call these tools.
 //! A path outside the root is rejected. A file over 256 KiB is rejected.
+//! `ls` lists a directory. It does not return file contents.
 //! An error is a short JSON value and does not include file contents.
 
+mod list;
 mod path;
 
 use std::io::Read;
@@ -49,6 +51,7 @@ impl TurnPlugin for ToolsCore {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         [
             Kind::Read,
+            Kind::List,
             Kind::Write,
             Kind::Create,
             Kind::Edit,
@@ -68,6 +71,7 @@ impl TurnPlugin for ToolsCore {
 #[derive(Clone, Copy)]
 enum Kind {
     Read,
+    List,
     Write,
     Create,
     Edit,
@@ -85,8 +89,13 @@ impl Tool for FileTool {
         let (name, description, schema) = match self.kind {
             Kind::Read => (
                 "read",
-                "Read a text file under the workspace root.",
+                "Read a text file under the workspace root. Do not pass a directory. Use ls to list a directory.",
                 path_schema(),
+            ),
+            Kind::List => (
+                "ls",
+                "List files and directories under a workspace path. Shallow by default. Pass paths to list up to 8 directories.",
+                list::schema(),
             ),
             Kind::Write => (
                 "write",
@@ -122,6 +131,7 @@ impl Tool for FileTool {
     ) -> Result<serde_json::Value, ToolInvokeError> {
         let result = match self.kind {
             Kind::Read => read_file(&self.root, &arguments),
+            Kind::List => list::list_dir(&self.root, &arguments),
             Kind::Write => write_file(&self.root, &arguments, false),
             Kind::Create => write_file(&self.root, &arguments, true),
             Kind::Edit => edit_file(&self.root, &arguments),
