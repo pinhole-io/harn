@@ -1,0 +1,158 @@
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
+import { FrameDecoder, MAX_FRAME_LEN } from './frame'
+import {
+  type AgentEventEnvelope,
+  AgentEventEnvelopeSchema,
+  type CommandAck,
+  CommandAckSchema,
+  type ServerInfo,
+  ServerInfoSchema,
+  UiCommandSchema,
+} from './gen/harn_pb'
+
+export const SOURCE = 'tui'
+export const PROTOBUF_CONTENT_TYPE = 'application/x-protobuf'
+export const EVENT_STREAM_CONTENT_TYPE = 'application/x-harn-events'
+
+export class ClientError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ClientError'
+  }
+}
+
+let nextId = 1
+
+export function newCommandId(): string {
+  const id = `tui-${process.pid}-${nextId}`
+  nextId += 1
+  return id
+}
+
+export async function fetchInfo(baseUrl: string, signal?: AbortSignal): Promise<ServerInfo> {
+  const bytes = await request(baseUrl, '/v1/info', { method: 'GET', signal })
+  return fromBinary(ServerInfoSchema, bytes)
+}
+
+export async function submit(
+  baseUrl: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'submit', value: { text } })
+}
+
+export async function cancel(baseUrl: string): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), undefined, { case: 'cancel', value: {} })
+}
+
+export class EventStream {
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array>
+  private readonly decoder = new FrameDecoder()
+
+  private constructor(body: ReadableStream<Uint8Array>) {
+    this.reader = body.getReader()
+  }
+
+  static async open(baseUrl: string, after: bigint, signal?: AbortSignal): Promise<EventStream> {
+    let response: Response
+    try {
+      response = await fetch(`${endpoint(baseUrl, '/v1/events')}?after=${after.toString()}`, {
+        headers: { accept: EVENT_STREAM_CONTENT_TYPE },
+        signal,
+      })
+    } catch (err) {
+      throw connectionError(err)
+    }
+    if (!response.ok) {
+      throw new ClientError(
+        statusMessage(response.status, new Uint8Array(await response.arrayBuffer())),
+      )
+    }
+    if (!response.body) throw new ClientError('server unavailable')
+    return new EventStream(response.body)
+  }
+
+  /** Complete frames from the next chunk. `null` means the body ended. */
+  async nextBatch(): Promise<AgentEventEnvelope[] | null> {
+    const chunk = await this.reader.read()
+    if (chunk.done) return null
+    if (!chunk.value) return []
+    let payloads: Uint8Array<ArrayBufferLike>[]
+    try {
+      payloads = this.decoder.push(chunk.value)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'invalid event'
+      throw new ClientError(message === 'frame too large' ? message : 'invalid event')
+    }
+    try {
+      return payloads.map((payload) => fromBinary(AgentEventEnvelopeSchema, payload))
+    } catch {
+      throw new ClientError('invalid event')
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.reader.cancel().catch(() => undefined)
+  }
+}
+
+async function post(
+  baseUrl: string,
+  commandId: string,
+  signal: AbortSignal | undefined,
+  command:
+    | { case: 'submit'; value: { text: string } }
+    | { case: 'cancel'; value: Record<string, never> },
+): Promise<CommandAck> {
+  const body = toBinary(
+    UiCommandSchema,
+    create(UiCommandSchema, {
+      commandId,
+      source: SOURCE,
+      command,
+    }),
+  )
+  const bytes = await request(baseUrl, '/v1/command', {
+    method: 'POST',
+    headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
+    body,
+    signal,
+  })
+  return fromBinary(CommandAckSchema, bytes)
+}
+
+async function request(baseUrl: string, path: string, init: RequestInit): Promise<Uint8Array> {
+  let response: Response
+  try {
+    response = await fetch(endpoint(baseUrl, path), init)
+  } catch (err) {
+    throw connectionError(err)
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  if (bytes.byteLength > MAX_FRAME_LEN) throw new ClientError('response too large')
+  if (!response.ok) throw new ClientError(statusMessage(response.status, bytes))
+  return bytes
+}
+
+function endpoint(baseUrl: string, path: string): string {
+  return new URL(path, `${baseUrl}/`).toString()
+}
+
+function connectionError(err: unknown): ClientError {
+  if (isAbort(err)) throw err
+  return new ClientError('server unavailable')
+}
+
+function statusMessage(status: number, bytes: Uint8Array): string {
+  const text = new TextDecoder()
+    .decode(bytes)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, 160)
+  return text ? `http ${status}: ${text}` : `http ${status}`
+}
+
+export function isAbort(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError'
+}

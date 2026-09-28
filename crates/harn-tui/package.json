@@ -1,0 +1,32 @@
+{
+  "name": "harn-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "proto:generate": "bun run scripts/generate-proto.mjs",
+    "predev": "bun run proto:generate",
+    "dev": "bun --watch run src/index.tsx",
+    "prestart": "bun run proto:generate",
+    "start": "bun run src/index.tsx",
+    "pretest": "bun run proto:generate",
+    "test": "bun test src",
+    "pretypecheck": "bun run proto:generate",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src scripts",
+    "format": "biome format --write src scripts"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.14.0",
+    "@opentui/core": "0.5.8",
+    "@opentui/react": "0.5.8",
+    "react": "19.2.4"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.10",
+    "@bufbuild/protoc-gen-es": "2.14.0",
+    "@types/bun": "1.4.0",
+    "@types/react": "19.2.8",
+    "typescript": "7.0.2"
+  }
+}
