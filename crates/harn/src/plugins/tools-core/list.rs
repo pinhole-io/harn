@@ -50,33 +50,61 @@ pub(super) fn schema() -> Value {
     })
 }
 
-pub(super) fn list_dir(root: &Path, arguments: &Value) -> Result<Value, String> {
+pub(super) async fn list_dir(
+    root: &Path,
+    arguments: &Value,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<Value, String> {
     let paths = requested_paths(arguments)?;
     let max_depth = requested_depth(arguments);
     let root = root
         .canonicalize()
         .map_err(|_| "invalid path".to_string())?;
     if paths.len() == 1 {
-        return list_one(&root, &paths[0], max_depth);
+        return list_one(&root, &paths[0], max_depth, sandbox).await;
     }
-    let results: Vec<Value> = paths
-        .iter()
-        .map(|path| match list_one(&root, path, max_depth) {
+    let mut results = Vec::with_capacity(paths.len());
+    for path in &paths {
+        results.push(match list_one(&root, path, max_depth, sandbox).await {
             Ok(value) => value,
             Err(message) => json!({"path": path, "error": message, "entries": []}),
-        })
-        .collect();
+        });
+    }
     Ok(json!({"ok": true, "results": results}))
 }
 
-fn list_one(root: &Path, raw: &str, max_depth: usize) -> Result<Value, String> {
+async fn list_one(
+    root: &Path,
+    raw: &str,
+    max_depth: usize,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<Value, String> {
     let dir = super::path::resolve(root, raw).map_err(ToString::to_string)?;
-    let meta = std::fs::metadata(&dir).map_err(|err| io_message(&err))?;
-    if !meta.is_dir() {
-        return Err("not a directory".to_string());
-    }
-    let mut entries = Vec::new();
-    let truncated = collect(root, &dir, 0, max_depth, &mut entries);
+    let (entries, truncated) = match sandbox {
+        harn_sandbox::SandboxType::Off => {
+            let meta = std::fs::metadata(&dir).map_err(|err| io_message(&err))?;
+            if !meta.is_dir() {
+                return Err("not a directory".to_string());
+            }
+            let mut entries = Vec::new();
+            let truncated = collect(root, &dir, 0, max_depth, &mut entries);
+            (entries, truncated)
+        }
+        harn_sandbox::SandboxType::Bubblewrap => {
+            let listing = harn_sandbox::list(&dir, max_depth).await?;
+            let entries = listing
+                .entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "path": display_path(root, &entry.path),
+                        "kind": if entry.is_dir { "dir" } else { "file" },
+                    })
+                })
+                .collect();
+            (entries, listing.truncated)
+        }
+    };
     Ok(json!({
         "ok": true,
         "path": raw,
@@ -193,7 +221,9 @@ mod tests {
     fn temp_dir() -> TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("harn-ls-{}-{n}", std::process::id()));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/harn-sandbox")
+            .join(format!("harn-ls-{}-{n}", std::process::id()));
         match std::fs::create_dir_all(&path) {
             Ok(()) => TempDir(path),
             Err(err) => panic!("temp dir: {err}"),

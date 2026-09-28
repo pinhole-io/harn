@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/harn-protocol", "crates/harn"]
+members = ["crates/harn-protocol", "crates/harn-sandbox", "crates/harn"]
 resolver = "2"
 
 [workspace.package]

@@ -16,6 +16,7 @@ axum = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 harn-protocol = { path = "../harn-protocol" }
+harn-sandbox = { path = "../harn-sandbox" }
 prost = { workspace = true }
 superglue = { path = "../../../superglue", default-features = false }
 reqwest = { workspace = true }

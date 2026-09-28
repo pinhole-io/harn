@@ -4,10 +4,13 @@
 //! A relative path starts at the workspace root. An absolute path is used as given.
 //! A file over 256 KiB is rejected.
 //! `ls` lists a directory. It does not return file contents.
+//! `shell` runs a command in the workspace root.
+//! Each tool carries a [`harn_sandbox::SandboxType`]. `Off` uses the host.
 //! An error is a short JSON value and does not include file contents.
 
 mod list;
 mod path;
+mod shell;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -50,19 +53,23 @@ impl TurnPlugin for ToolsCore {
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        // Each pair is one tool and its sandbox. Change a tool to
+        // `SandboxType::Bubblewrap` here to run that tool inside Sandy.
         [
-            Kind::Read,
-            Kind::List,
-            Kind::Write,
-            Kind::Create,
-            Kind::Edit,
-            Kind::Delete,
+            (Kind::Read, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::List, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Write, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Create, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Edit, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Delete, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Shell, harn_sandbox::SandboxType::Bubblewrap),
         ]
         .into_iter()
-        .map(|kind| {
+        .map(|(kind, sandbox)| {
             Arc::new(FileTool {
                 root: Arc::clone(&self.root),
                 kind,
+                sandbox,
             }) as Arc<dyn Tool>
         })
         .collect()
@@ -77,11 +84,13 @@ enum Kind {
     Create,
     Edit,
     Delete,
+    Shell,
 }
 
 struct FileTool {
     root: Arc<PathBuf>,
     kind: Kind,
+    sandbox: harn_sandbox::SandboxType,
 }
 
 #[async_trait::async_trait]
@@ -118,6 +127,11 @@ impl Tool for FileTool {
                 "Delete one file. A relative path starts at the workspace root.",
                 path_schema(),
             ),
+            Kind::Shell => (
+                "shell",
+                "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB.",
+                shell_schema(),
+            ),
         };
         ToolSpec::new(name, schema).with_description(description)
     }
@@ -131,18 +145,27 @@ impl Tool for FileTool {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolInvokeError> {
         let result = match self.kind {
-            Kind::Read => read_file(&self.root, &arguments),
-            Kind::List => list::list_dir(&self.root, &arguments),
-            Kind::Write => write_file(&self.root, &arguments, false),
-            Kind::Create => write_file(&self.root, &arguments, true),
-            Kind::Edit => edit_file(&self.root, &arguments),
-            Kind::Delete => delete_file(&self.root, &arguments),
+            Kind::Read => read_file(&self.root, &arguments, self.sandbox).await,
+            Kind::List => list::list_dir(&self.root, &arguments, self.sandbox).await,
+            Kind::Write => write_file(&self.root, &arguments, false, self.sandbox).await,
+            Kind::Create => write_file(&self.root, &arguments, true, self.sandbox).await,
+            Kind::Edit => edit_file(&self.root, &arguments, self.sandbox).await,
+            Kind::Delete => delete_file(&self.root, &arguments, self.sandbox).await,
+            Kind::Shell => shell::run(&self.root, &arguments, self.sandbox).await,
         };
         Ok(match result {
             Ok(value) => value,
             Err(message) => serde_json::json!({"ok": false, "error": message}),
         })
     }
+}
+
+fn shell_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {"command": {"type": "string"}},
+        "required": ["command"]
+    })
 }
 
 fn path_schema() -> serde_json::Value {
@@ -176,22 +199,41 @@ fn edit_schema() -> serde_json::Value {
     })
 }
 
-fn read_file(root: &Path, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
+async fn read_file(
+    root: &Path,
+    arguments: &serde_json::Value,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
-    let text = read_text(&path)?;
+    let text = match sandbox {
+        harn_sandbox::SandboxType::Off => read_text(&path)?,
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path).await?,
+    };
     Ok(serde_json::json!({"ok": true, "text": text}))
 }
 
-fn write_file(
+async fn write_file(
     root: &Path,
     arguments: &serde_json::Value,
     create_only: bool,
+    sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
     let content = required_str(arguments, "content")?;
     if content.len() > MAX_FILE_BYTES as usize {
         return Err("file too large".to_string());
     }
+    match sandbox {
+        harn_sandbox::SandboxType::Off => write_host(&path, content, create_only)?,
+        harn_sandbox::SandboxType::Bubblewrap if create_only => {
+            harn_sandbox::create(&path, content).await?;
+        }
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(&path, content).await?,
+    }
+    Ok(serde_json::json!({"ok": true}))
+}
+
+fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     if create_only {
@@ -199,28 +241,49 @@ fn write_file(
     } else {
         options.create(true).truncate(true);
     }
-    let mut file = options.open(&path).map_err(|err| io_message(&err))?;
+    let mut file = options.open(path).map_err(|err| io_message(&err))?;
     std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|err| io_message(&err))?;
-    Ok(serde_json::json!({"ok": true}))
+    Ok(())
 }
 
-fn edit_file(root: &Path, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
+async fn edit_file(
+    root: &Path,
+    arguments: &serde_json::Value,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
     let old = required_str(arguments, "old_string")?;
     let new = required_str(arguments, "new_string")?;
-    let text = read_text(&path)?;
+    let text = match sandbox {
+        harn_sandbox::SandboxType::Off => read_text(&path)?,
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path).await?,
+    };
     let updated = replace_one(&text, old, new)?;
-    std::fs::write(&path, updated.as_bytes()).map_err(|err| io_message(&err))?;
+    match sandbox {
+        harn_sandbox::SandboxType::Off => {
+            std::fs::write(&path, updated.as_bytes()).map_err(|err| io_message(&err))?;
+        }
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(&path, &updated).await?,
+    }
     Ok(serde_json::json!({"ok": true}))
 }
 
-fn delete_file(root: &Path, arguments: &serde_json::Value) -> Result<serde_json::Value, String> {
+async fn delete_file(
+    root: &Path,
+    arguments: &serde_json::Value,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
-    let meta = std::fs::metadata(&path).map_err(|err| io_message(&err))?;
-    if !meta.is_file() {
-        return Err("not a file".to_string());
+    match sandbox {
+        harn_sandbox::SandboxType::Off => {
+            let meta = std::fs::metadata(&path).map_err(|err| io_message(&err))?;
+            if !meta.is_file() {
+                return Err("not a file".to_string());
+            }
+            std::fs::remove_file(&path).map_err(|err| io_message(&err))?;
+        }
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::delete(&path).await?,
     }
-    std::fs::remove_file(&path).map_err(|err| io_message(&err))?;
     Ok(serde_json::json!({"ok": true}))
 }
 
@@ -303,7 +366,9 @@ mod tests {
     fn temp_dir() -> TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("harn-tools-{}-{n}", std::process::id()));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/harn-sandbox")
+            .join(format!("harn-tools-{}-{n}", std::process::id()));
         match std::fs::create_dir_all(&path) {
             Ok(()) => TempDir(path),
             Err(err) => panic!("temp dir: {err}"),
@@ -366,7 +431,8 @@ mod tests {
         .await;
         assert_eq!(
             created.get("ok").and_then(serde_json::Value::as_bool),
-            Some(true)
+            Some(true),
+            "{created}"
         );
         assert_eq!(read_fixture(&note), "alpha");
 
@@ -504,5 +570,76 @@ mod tests {
             Some("secret")
         );
         assert_eq!(read_fixture(&secret), "secret");
+    }
+
+    #[tokio::test]
+    async fn shell_off_echoes_in_the_workspace() {
+        let dir = temp_dir();
+        let tool = FileTool {
+            root: Arc::new(dir.0.clone()),
+            kind: Kind::Shell,
+            sandbox: harn_sandbox::SandboxType::Off,
+        };
+        let value = call(&tool, serde_json::json!({"command": "echo hello"})).await;
+        assert_eq!(
+            value.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "{value}"
+        );
+        assert_eq!(
+            value.get("exit_code").and_then(serde_json::Value::as_i64),
+            Some(0),
+            "{value}"
+        );
+        assert_eq!(
+            value.get("stdout").and_then(serde_json::Value::as_str),
+            Some("hello\n"),
+            "{value}"
+        );
+        assert_eq!(
+            value.get("truncated").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "{value}"
+        );
+        let failed = call(&tool, serde_json::json!({"command": "exit 7"})).await;
+        assert_eq!(
+            failed.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "{failed}"
+        );
+        assert_eq!(
+            failed.get("exit_code").and_then(serde_json::Value::as_i64),
+            Some(7),
+            "{failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_off_refuses_a_workspace_wipe() {
+        let dir = temp_dir();
+        let marker = dir.0.join("kept.txt");
+        write_fixture(&marker, "kept");
+        let nested = dir.0.join("nested");
+        match std::fs::create_dir(&nested) {
+            Ok(()) => {}
+            Err(err) => panic!("mkdir: {err}"),
+        }
+        write_fixture(&nested.join("note.txt"), "note");
+        let tool = FileTool {
+            root: Arc::new(dir.0.clone()),
+            kind: Kind::Shell,
+            sandbox: harn_sandbox::SandboxType::Off,
+        };
+        let wiped = call(&tool, serde_json::json!({"command": "rm -rf ."})).await;
+        assert_error(&wiped, "destructive command");
+        assert_eq!(read_fixture(&marker), "kept");
+        let removed = call(&tool, serde_json::json!({"command": "rm -rf nested"})).await;
+        assert_eq!(
+            removed.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "{removed}"
+        );
+        assert!(!nested.exists());
+        assert_eq!(read_fixture(&marker), "kept");
     }
 }

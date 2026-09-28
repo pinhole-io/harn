@@ -1,0 +1,15 @@
+[package]
+name = "harn-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Bubblewrap file operations for harn tools"
+
+[lints]
+workspace = true
+
+[dependencies]
+sandy = { path = "../../../sandy", default-features = false }
+tokio = { workspace = true }

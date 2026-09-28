@@ -1,0 +1,499 @@
+//! File operations inside Sandy bubblewrap.
+//!
+//! File tools use a fixed shell command. The path is loaded into `HARN_PATH`
+//! from `./harn-path`. A write reads `./harn-body` and copies those bytes to
+//! `HARN_PATH`. Neither value is interpolated into the command.
+//!
+//! Sandy copies the process environment into the sandbox. This crate does not
+//! set `HARN_PATH` there, because that races with other threads.
+//!
+//! A missing `bwrap` returns an error and does not change the target file.
+//! Network stays off. A write binds only the parent directory as writable.
+//! [`shell`] runs the caller command. Its working directory is the only writable root.
+//! A command that wipes `/` or the workspace is refused and does not start.
+//!
+//! A loopback client can submit a prompt. The model can then call a tool that
+//! uses this crate. The worst input is a path, a body, or a shell command.
+//! A failure is a short string and does not include file contents.
+
+mod command;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use sandy::{BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult, SandboxError};
+
+/// How one tool runs its file operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxType {
+    /// Use the host filesystem.
+    Off,
+    /// Run the operation inside bubblewrap. Fail closed when `bwrap` is missing.
+    Bubblewrap,
+}
+
+/// One directory entry from [`list`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Absolute path.
+    pub path: PathBuf,
+    /// `true` when the entry is a directory. A symlink is a file.
+    pub is_dir: bool,
+}
+
+/// A capped directory listing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listing {
+    /// Entries under the requested directory.
+    pub entries: Vec<DirEntry>,
+    /// `true` when the walk stopped at the entry cap.
+    pub truncated: bool,
+}
+
+const MAX_FILE_BYTES: usize = 256 * 1024;
+const MAX_LIST_ENTRIES: usize = 500;
+const MAX_DEPTH: usize = 8;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+const READ_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
+if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
+cat -- "$HARN_PATH""#;
+
+const WRITE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+cat ./harn-body > "$HARN_PATH""#;
+
+const CREATE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+if [ -e "$HARN_PATH" ]; then echo exists >&2; exit 17; fi
+cat ./harn-body > "$HARN_PATH""#;
+
+const DELETE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
+if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
+rm -- "$HARN_PATH""#;
+
+const LIST_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+IFS= read -r HARN_DEPTH < ./harn-depth || exit 1
+if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
+if [ ! -d "$HARN_PATH" ]; then echo notdir >&2; exit 3; fi
+find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .tox -o -name .mypy_cache -o -name .pytest_cache -o -name vendor \) -prune \) -o -printf '%y\t%p\0'"#;
+
+/// Read a text file inside bubblewrap.
+pub async fn read(path: &Path) -> Result<String, String> {
+    ensure_available()?;
+    let control = Control::create(path, None, None)?;
+    let policy = policy(&control.dir, None, MAX_FILE_BYTES)?;
+    let result = run(&policy, READ_CMD).await?;
+    match result.exit_code {
+        Some(0) => Ok(result.stdout),
+        Some(2) => Err("not found".to_string()),
+        Some(3) => Err("not a file".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+/// Create or replace a text file inside bubblewrap.
+pub async fn write(path: &Path, content: &str) -> Result<(), String> {
+    store(path, content, false).await
+}
+
+/// Create a text file that does not already exist.
+pub async fn create(path: &Path, content: &str) -> Result<(), String> {
+    store(path, content, true).await
+}
+
+/// Delete one file inside bubblewrap.
+pub async fn delete(path: &Path) -> Result<(), String> {
+    ensure_available()?;
+    let parent = parent_dir(path)?;
+    let control = Control::create(path, None, None)?;
+    let policy = policy(&control.dir, Some(parent), 4096)?;
+    let result = run(&policy, DELETE_CMD).await?;
+    match result.exit_code {
+        Some(0) => Ok(()),
+        Some(2) => Err("not found".to_string()),
+        Some(3) => Err("not a file".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+/// One finished shell command.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShellOutput {
+    /// Process exit code.
+    pub exit_code: i32,
+    /// Standard output, at most 256 KiB.
+    pub stdout: String,
+    /// Standard error, at most 256 KiB.
+    pub stderr: String,
+    /// `true` when either stream stopped at the byte cap.
+    pub truncated: bool,
+}
+
+/// Refuse `command` when it would wipe `/`, the workspace, or a path outside
+/// `cwd`. The process does not start.
+pub use command::check_command;
+
+/// Run `command` with `sh -c` inside bubblewrap.
+///
+/// The working directory is `cwd`, and that directory is the only writable
+/// root. Network stays off. A missing `bwrap` returns an error and does not
+/// run the command. A destructive command returns an error and does not run.
+pub async fn shell(cwd: &Path, command: &str) -> Result<ShellOutput, String> {
+    shell_when(BubblewrapSandbox.is_available(), cwd, command).await
+}
+
+async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellOutput, String> {
+    if command.is_empty() || command.contains('\0') {
+        return Err("invalid command".to_string());
+    }
+    let cwd = cwd.canonicalize().map_err(|_| "invalid path".to_string())?;
+    if !cwd.is_dir() {
+        return Err("invalid path".to_string());
+    }
+    check_command(&cwd, command)?;
+    gate(available)?;
+    let policy = ExecPolicy {
+        cwd: cwd.clone(),
+        writable_roots: vec![cwd],
+        allow_network: false,
+        env: EnvPolicy::Clean {
+            allowlist: Vec::new(),
+        },
+        max_output_bytes: MAX_FILE_BYTES,
+    };
+    match BubblewrapSandbox.run_shell(&policy, command, TIMEOUT).await {
+        Ok(result) => {
+            let exit_code = result
+                .exit_code
+                .ok_or_else(|| "sandbox failed".to_string())?;
+            Ok(ShellOutput {
+                exit_code,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                truncated: false,
+            })
+        }
+        Err(SandboxError::OutputLimitExceeded(_)) => Err("output too large".to_string()),
+        Err(SandboxError::TimedOut(_)) => Err("timed out".to_string()),
+        Err(_) => Err("sandbox failed".to_string()),
+    }
+}
+
+/// List a directory inside bubblewrap.
+///
+/// `max_depth` uses the same meaning as the host walk: `0` lists only the
+/// directory's children. The result skips junk directories and stops at 500
+/// entries.
+pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
+    ensure_available()?;
+    let depth = max_depth.min(MAX_DEPTH).saturating_add(1);
+    let control = Control::create(dir, None, Some(depth))?;
+    let policy = policy(&control.dir, None, 1024 * 1024)?;
+    let result = run(&policy, LIST_CMD).await?;
+    match result.exit_code {
+        Some(0 | 1) => Ok(parse_listing(&result.stdout)),
+        Some(2) => Err("not found".to_string()),
+        Some(3) => Err("not a directory".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+async fn store(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
+    write_when(BubblewrapSandbox.is_available(), path, content, create_only).await
+}
+
+async fn write_when(
+    available: bool,
+    path: &Path,
+    content: &str,
+    create_only: bool,
+) -> Result<(), String> {
+    gate(available)?;
+    if content.len() > MAX_FILE_BYTES {
+        return Err("file too large".to_string());
+    }
+    let parent = parent_dir(path)?;
+    let control = Control::create(path, Some(content), None)?;
+    let policy = policy(&control.dir, Some(parent), 4096)?;
+    let command = if create_only { CREATE_CMD } else { WRITE_CMD };
+    let result = run(&policy, command).await?;
+    match result.exit_code {
+        Some(0) => Ok(()),
+        Some(17) => Err("already exists".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+fn ensure_available() -> Result<(), String> {
+    gate(BubblewrapSandbox.is_available())
+}
+
+fn gate(available: bool) -> Result<(), String> {
+    if available {
+        Ok(())
+    } else {
+        Err("sandbox unavailable".to_string())
+    }
+}
+
+fn parent_dir(path: &Path) -> Result<&Path, String> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "invalid path".to_string())
+}
+
+fn policy(
+    cwd: &Path,
+    writable: Option<&Path>,
+    max_output_bytes: usize,
+) -> Result<ExecPolicy, String> {
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|_| "sandbox failed".to_string())?;
+    let mut writable_roots = Vec::new();
+    if let Some(root) = writable {
+        let root = root.canonicalize().map_err(|_| "not found".to_string())?;
+        writable_roots.push(root);
+    }
+    Ok(ExecPolicy {
+        cwd,
+        writable_roots,
+        allow_network: false,
+        env: EnvPolicy::Clean {
+            allowlist: Vec::new(),
+        },
+        max_output_bytes,
+    })
+}
+
+async fn run(policy: &ExecPolicy, command: &str) -> Result<ExecResult, String> {
+    match BubblewrapSandbox.run_shell(policy, command, TIMEOUT).await {
+        Ok(result) => Ok(result),
+        Err(SandboxError::OutputLimitExceeded(_)) => Err("file too large".to_string()),
+        Err(_) => Err("sandbox failed".to_string()),
+    }
+}
+
+fn parse_listing(stdout: &str) -> Listing {
+    let mut entries = Vec::new();
+    for record in stdout.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some((kind, path)) = record.split_once('\t') else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        entries.push(DirEntry {
+            path: PathBuf::from(path),
+            is_dir: kind == "d",
+        });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let truncated = entries.len() > MAX_LIST_ENTRIES;
+    entries.truncate(MAX_LIST_ENTRIES);
+    Listing { entries, truncated }
+}
+
+struct Control {
+    dir: PathBuf,
+}
+
+impl Control {
+    fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, String> {
+        let bytes = path_bytes(path)?;
+        let dir = fresh_dir()?;
+        let mut path_line = bytes;
+        path_line.push(b'\n');
+        write_bytes(&dir.join("harn-path"), &path_line)?;
+        if let Some(body) = body {
+            write_bytes(&dir.join("harn-body"), body.as_bytes())?;
+        }
+        if let Some(depth) = depth {
+            write_bytes(&dir.join("harn-depth"), format!("{depth}\n").as_bytes())?;
+        }
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn path_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    if !path.is_absolute() {
+        return Err("invalid path".to_string());
+    }
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
+        return Err("invalid path".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn fresh_dir() -> Result<PathBuf, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = control_root().join(format!("harn-sandbox-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&path).map_err(|_| "sandbox failed".to_string())?;
+    Ok(path)
+}
+
+fn control_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/harn-sandbox")
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|_| "sandbox failed".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir() -> TempDir {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = control_root().join(format!("harn-sandbox-test-{}-{n}", std::process::id()));
+        match std::fs::create_dir_all(&path) {
+            Ok(()) => TempDir(path),
+            Err(err) => panic!("temp dir: {err}"),
+        }
+    }
+
+    fn read_text(path: &Path) -> String {
+        match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => panic!("read: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_gate_does_not_change_the_file() {
+        let dir = temp_dir();
+        let file = dir.0.join("note.txt");
+        match std::fs::write(&file, "before") {
+            Ok(()) => {}
+            Err(err) => panic!("fixture: {err}"),
+        }
+        let err = match write_when(false, &file, "after", false).await {
+            Ok(()) => panic!("write ran with the gate closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(read_text(&file), "before");
+    }
+
+    #[tokio::test]
+    async fn missing_bwrap_does_not_change_the_file() {
+        if BubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let file = dir.0.join("note.txt");
+        match std::fs::write(&file, "before") {
+            Ok(()) => {}
+            Err(err) => panic!("fixture: {err}"),
+        }
+        let err = match write(&file, "after").await {
+            Ok(()) => panic!("write ran without bwrap"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(read_text(&file), "before");
+    }
+
+    #[tokio::test]
+    async fn read_and_write_round_trip_when_bwrap_is_present() {
+        if !BubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let file = dir.0.join("note.txt");
+        match write(&file, "after").await {
+            Ok(()) => {}
+            Err(err) => panic!("write: {err}"),
+        }
+        let text = match read(&file).await {
+            Ok(text) => text,
+            Err(err) => panic!("read: {err}"),
+        };
+        assert_eq!(text, "after");
+        assert_eq!(read_text(&file), "after");
+    }
+
+    #[tokio::test]
+    async fn closed_gate_does_not_run_the_command() {
+        let dir = temp_dir();
+        let marker = dir.0.join("ran");
+        let err = match shell_when(false, &dir.0, "touch ran").await {
+            Ok(_) => panic!("shell ran with the gate closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "sandbox unavailable");
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn missing_bwrap_does_not_run_the_command() {
+        if BubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let marker = dir.0.join("ran");
+        let err = match shell(&dir.0, "touch ran").await {
+            Ok(_) => panic!("shell ran without bwrap"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "sandbox unavailable");
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn echo_round_trip_when_bwrap_is_present() {
+        if !BubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let output = match shell(&dir.0, "echo hello").await {
+            Ok(output) => output,
+            Err(err) => panic!("shell: {err}"),
+        };
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "hello\n");
+        assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    async fn destructive_command_does_not_run() {
+        let dir = temp_dir();
+        let marker = dir.0.join("kept.txt");
+        match std::fs::write(&marker, "kept") {
+            Ok(()) => {}
+            Err(err) => panic!("fixture: {err}"),
+        }
+        let err = match shell(&dir.0, "rm -rf --no-preserve-root /").await {
+            Ok(_) => panic!("destructive command ran"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "destructive command");
+        assert_eq!(read_text(&marker), "kept");
+    }
+}

@@ -370,7 +370,7 @@ mod tests {
             Err(err) => panic!("enable tools-core: {}", err.message),
         };
         assert_eq!(enabled.len(), 1);
-        assert_eq!(enabled[0].tools().len(), 6);
+        assert_eq!(enabled[0].tools().len(), 7);
     }
 
     #[tokio::test]
