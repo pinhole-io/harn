@@ -272,7 +272,7 @@ impl TurnHub {
         };
         let mut prep = TurnPrep {
             messages: history,
-            system_prompt: SYSTEM_PROMPT.to_string(),
+            system_prompt: crate::rules::with_rules(SYSTEM_PROMPT, &job.prompt),
         };
         prep.messages.push(TurnMessage {
             role: TurnRole::User,

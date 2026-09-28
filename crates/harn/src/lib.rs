@@ -8,6 +8,7 @@ mod client;
 mod config;
 mod fault;
 mod observe;
+mod rules;
 mod server;
 mod turns;
 
