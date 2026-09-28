@@ -1,14 +1,17 @@
-//! Resolve a user path and keep it under one root.
+//! Resolve a user path.
+//!
+//! A relative path starts at `root`. An absolute path is used as given.
+//! An existing path is canonicalized, so a symlink is followed.
 
 use std::path::{Component, Path, PathBuf};
 
 const MAX_SYMLINKS: usize = 8;
 
-/// Resolve `raw` under `root`.
+/// Resolve `raw`.
 ///
+/// A relative path starts at `root`. An absolute path does not.
 /// An existing path is canonicalized, so a symlink is followed.
 /// A missing path canonicalizes the parent, then joins the final name.
-/// The result must stay under `root`.
 pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
     if raw.is_empty() || raw.contains('\0') {
         return Err("invalid path");
@@ -26,24 +29,14 @@ pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
                     parent.join(target)
                 };
                 current = normalize(&joined)?;
-                if !current.starts_with(&root) {
-                    return Err("path rejected");
-                }
             }
             Ok(_) => {
-                let canon = current.canonicalize().map_err(|_| "path rejected")?;
-                if !canon.starts_with(&root) {
-                    return Err("path rejected");
-                }
-                return Ok(canon);
+                return current.canonicalize().map_err(|_| "path rejected");
             }
             Err(_) => {
                 let parent = current.parent().ok_or("invalid path")?;
                 let name = current.file_name().ok_or("invalid path")?;
                 let parent = parent.canonicalize().map_err(|_| "invalid path")?;
-                if !parent.starts_with(&root) {
-                    return Err("path rejected");
-                }
                 return Ok(parent.join(name));
             }
         }
@@ -58,9 +51,6 @@ fn lexical_join(root: &Path, raw: &Path) -> Result<PathBuf, &'static str> {
         root.to_path_buf()
     };
     push_components(&mut out, raw)?;
-    if !out.starts_with(root) {
-        return Err("path rejected");
-    }
     Ok(out)
 }
 

@@ -1,7 +1,8 @@
-//! File tools bounded to one workspace root.
+//! File tools.
 //!
 //! A loopback client can submit a prompt. The model can then call these tools.
-//! A path outside the root is rejected. A file over 256 KiB is rejected.
+//! A relative path starts at the workspace root. An absolute path is used as given.
+//! A file over 256 KiB is rejected.
 //! `ls` lists a directory. It does not return file contents.
 //! An error is a short JSON value and does not include file contents.
 
@@ -89,17 +90,17 @@ impl Tool for FileTool {
         let (name, description, schema) = match self.kind {
             Kind::Read => (
                 "read",
-                "Read a text file under the workspace root. Do not pass a directory. Use ls to list a directory.",
+                "Read a text file. A relative path starts at the workspace root. Do not pass a directory. Use ls to list a directory.",
                 path_schema(),
             ),
             Kind::List => (
                 "ls",
-                "List files and directories under a workspace path. Shallow by default. Pass paths to list up to 8 directories.",
+                "List files and directories. A relative path starts at the workspace root. Shallow by default. Pass paths to list up to 8 directories.",
                 list::schema(),
             ),
             Kind::Write => (
                 "write",
-                "Create or replace a text file under the workspace root.",
+                "Create or replace a text file. A relative path starts at the workspace root.",
                 content_schema(),
             ),
             Kind::Create => (
@@ -114,7 +115,7 @@ impl Tool for FileTool {
             ),
             Kind::Delete => (
                 "delete",
-                "Delete one file under the workspace root.",
+                "Delete one file. A relative path starts at the workspace root.",
                 path_schema(),
             ),
         };
@@ -351,7 +352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_file_operation_stays_in_the_root() {
+    async fn each_file_operation() {
         let dir = temp_dir();
         let outside = temp_dir();
         let core = ToolsCore::new(dir.0.clone());
@@ -449,13 +450,6 @@ mod tests {
         assert_error(&denied, "not a file");
         assert!(folder.is_dir());
 
-        let escaped = call(
-            tool(&tools, "read"),
-            serde_json::json!({"path": "../outside.txt"}),
-        )
-        .await;
-        assert_error(&escaped, "path rejected");
-
         let outside_file = outside.0.join("secret.txt");
         write_fixture(&outside_file, "secret");
         let absolute = call(
@@ -463,8 +457,23 @@ mod tests {
             serde_json::json!({"path": outside_file.to_string_lossy()}),
         )
         .await;
-        assert_error(&absolute, "path rejected");
-        assert_eq!(read_fixture(&outside_file), "secret");
+        assert_eq!(
+            absolute.get("text").and_then(serde_json::Value::as_str),
+            Some("secret")
+        );
+        let outside_name = match outside.0.file_name().and_then(|name| name.to_str()) {
+            Some(name) => name,
+            None => panic!("outside dir has no name"),
+        };
+        let relative = call(
+            tool(&tools, "read"),
+            serde_json::json!({"path": format!("../{outside_name}/secret.txt")}),
+        )
+        .await;
+        assert_eq!(
+            relative.get("text").and_then(serde_json::Value::as_str),
+            Some("secret")
+        );
 
         let huge = "x".repeat(MAX_FILE_BYTES as usize + 1);
         let too_big = call(
@@ -477,7 +486,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn symlink_that_leaves_the_root_is_rejected() {
+    async fn symlink_outside_the_root_is_followed() {
         let dir = temp_dir();
         let outside = temp_dir();
         let secret = outside.0.join("secret.txt");
@@ -490,7 +499,10 @@ mod tests {
         let core = ToolsCore::new(dir.0.clone());
         let tools = core.tools();
         let value = call(tool(&tools, "read"), serde_json::json!({"path": "link"})).await;
-        assert_error(&value, "path rejected");
+        assert_eq!(
+            value.get("text").and_then(serde_json::Value::as_str),
+            Some("secret")
+        );
         assert_eq!(read_fixture(&secret), "secret");
     }
 }

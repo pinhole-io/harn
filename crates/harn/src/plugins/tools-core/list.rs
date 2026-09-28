@@ -1,6 +1,7 @@
-//! List directories under the workspace root.
+//! List directories.
 //!
-//! The walk is shallow. Junk directories are omitted. The result is capped.
+//! A relative path starts at the workspace root. The walk is shallow.
+//! Junk directories are omitted. The result is capped.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,7 @@ pub(super) fn schema() -> Value {
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Directory under the workspace root. Default is `.`."
+                "description": "Directory path. A relative path starts at the workspace root. Default is `.`."
             },
             "paths": {
                 "type": "array",
@@ -140,12 +141,9 @@ fn collect(root: &Path, dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let Some(rel) = relative(root, &path) else {
-            continue;
-        };
         let is_dir = meta.is_dir();
         out.push(json!({
-            "path": rel,
+            "path": display_path(root, &path),
             "kind": if is_dir { "dir" } else { "file" },
         }));
         if is_dir && depth < max_depth && collect(root, &path, depth + 1, max_depth, out) {
@@ -161,13 +159,10 @@ fn skipped(path: &Path) -> bool {
         .is_some_and(|name| SKIP_DIRS.contains(&name))
 }
 
-fn relative(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
-    let text = rel.to_string_lossy();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.into_owned())
+fn display_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+        _ => path.to_string_lossy().into_owned(),
     }
 }
 
@@ -269,7 +264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_several_paths_and_rejects_escape() {
+    async fn lists_several_paths_and_follows_a_symlink() {
         let dir = temp_dir();
         let outside = temp_dir();
         write_fixture(&dir.0.join("a.txt"), "a");
@@ -294,11 +289,12 @@ mod tests {
             Some("not found")
         );
 
-        let escaped = call(&dir.0, serde_json::json!({"path": "link"})).await;
-        assert_eq!(
-            escaped.get("error").and_then(serde_json::Value::as_str),
-            Some("path rejected")
-        );
+        let followed = call(&dir.0, serde_json::json!({"path": "link"})).await;
+        let secret = match outside.0.join("secret.txt").canonicalize() {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(err) => panic!("secret: {err}"),
+        };
+        assert!(names(&followed).iter().any(|path| path == &secret));
         assert_eq!(
             std::fs::read_to_string(outside.0.join("secret.txt"))
                 .ok()
