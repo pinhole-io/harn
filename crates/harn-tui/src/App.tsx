@@ -97,6 +97,10 @@ async function reconnectEventStream(
 const FPS_POLL_MS = 1000
 const MAX_CACHED_CONVERSATIONS = 32
 
+export function isTurnCancelKey(name: string): boolean {
+  return name === 'escape' || name === 'esc'
+}
+
 function Fps() {
   const renderer = useRenderer()
   const [fps, setFps] = useState(0)
@@ -839,6 +843,11 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       mention.openRef.current
     )
       return
+    if (busyRef.current && isTurnCancelKey(key.name)) {
+      key.preventDefault()
+      cancelRef.current?.()
+      return
+    }
     if (key.name === 'tab' && !key.ctrl && !key.shift) {
       key.preventDefault()
       openModels(false)

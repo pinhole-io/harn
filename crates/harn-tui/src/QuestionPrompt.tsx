@@ -13,6 +13,71 @@ type QuestionPromptProps = {
   onCancel: () => void
 }
 
+type TerminalDimensions = {
+  width: number
+  height: number
+}
+
+type QuestionPromptLayout = {
+  width: number
+  height: number
+  promptHeight: number
+  listHeight: number
+  left: number
+  top: number
+}
+
+function wrappedRows(text: string, width: number): number {
+  const words = text.trim().split(/\s+/)
+  let rows = 1
+  let used = 0
+
+  for (const word of words) {
+    let remaining = Array.from(word).length
+    if (used > 0 && used + 1 + remaining <= width) {
+      used += 1 + remaining
+      continue
+    }
+    if (used > 0) {
+      rows += 1
+      used = 0
+    }
+    while (remaining > width) {
+      rows += 1
+      remaining -= width
+    }
+    used = remaining
+  }
+
+  return rows
+}
+
+export function questionPromptLayout(
+  question: InputQuestion,
+  dimensions: TerminalDimensions,
+): QuestionPromptLayout {
+  const width = Math.max(1, Math.min(80, dimensions.width - 2))
+  const contentWidth = Math.max(1, width - 4)
+  const promptRows = wrappedRows(question.prompt, contentWidth)
+  const optionCount = question.kind === 'select' ? question.options.length : 2
+  const desiredBodyRows = question.kind === 'text' ? 4 : Math.min(5, optionCount)
+  const minimumHeight = question.kind === 'text' ? 9 : 8
+  const maximumHeight = Math.max(1, Math.min(16, dimensions.height - 2))
+  const height = Math.min(maximumHeight, Math.max(minimumHeight, promptRows + desiredBodyRows + 4))
+  const promptHeight = Math.min(promptRows, Math.max(1, height - 5))
+  const bodyHeight = Math.max(1, height - promptHeight - 4)
+  const listHeight = question.kind === 'text' ? bodyHeight : Math.min(optionCount, bodyHeight)
+
+  return {
+    width,
+    height,
+    promptHeight,
+    listHeight,
+    left: Math.max(0, Math.floor((dimensions.width - width) / 2)),
+    top: Math.max(0, Math.floor((dimensions.height - height) / 2)),
+  }
+}
+
 export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptProps) {
   const dimensions = useTerminalDimensions()
   const area = useRef<TextareaRenderable | null>(null)
@@ -27,11 +92,10 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
     question.kind === 'boolean' ? (question.defaultValue ? 0 : 1) : 0,
   )
   const active = clampIndex(selected, options.length)
-  const width = Math.max(34, Math.min(80, dimensions.width - 2))
-  const height = question.kind === 'text' ? Math.max(9, Math.min(16, dimensions.height - 2)) : 8
-  const left = Math.max(0, Math.floor((dimensions.width - width) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - height) / 2))
-  const listHeight = Math.max(2, height - 5)
+  const { width, height, promptHeight, listHeight, left, top } = questionPromptLayout(
+    question,
+    dimensions,
+  )
   const start = Math.max(
     0,
     Math.min(active - Math.floor(listHeight / 2), options.length - listHeight),
@@ -95,8 +159,10 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
           width,
         }}
       >
-        <box style={{ flexShrink: 0, height: 2, width: '100%' }}>
-          <text fg={theme.text}>{question.prompt}</text>
+        <box style={{ flexShrink: 0, height: promptHeight, width: '100%' }}>
+          <text fg={theme.text} wrapMode="word" truncate>
+            {question.prompt}
+          </text>
         </box>
         {question.kind === 'text' ? (
           <textarea
@@ -111,7 +177,7 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
             style={{
               flexShrink: 0,
               width: '100%',
-              height: Math.max(1, height - 5),
+              height: listHeight,
               minHeight: 1,
             }}
             keyBindings={[
@@ -131,9 +197,13 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
             const row = start + index
             const marked = row === active
             return (
-              <text key={option.value} fg={marked ? theme.accent : theme.text}>
-                {marked ? '> ' : '  '}
-                {option.label}
+              <text
+                key={option.value}
+                fg={marked ? theme.accent : theme.text}
+                wrapMode="none"
+                truncate
+              >
+                {`${marked ? '> ' : '  '}${option.label}`}
               </text>
             )
           })
