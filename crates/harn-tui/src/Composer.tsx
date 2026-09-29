@@ -1,5 +1,5 @@
 import type { TextareaRenderable } from '@opentui/core'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   composerHint,
@@ -22,6 +22,7 @@ export function Composer({
   slash = false,
   mention = false,
   onDraft,
+  prefill,
   onSlashKey,
   onSlashEnter,
   onMentionKey,
@@ -37,6 +38,7 @@ export function Composer({
   slash?: boolean
   mention?: boolean
   onDraft?: (text: string, cursor: number) => void
+  prefill?: string | null
   onSlashKey?: (key: 'up' | 'down' | 'esc') => void
   onSlashEnter?: () => string | false
   onMentionKey?: (key: 'up' | 'down' | 'esc') => void
@@ -47,6 +49,14 @@ export function Composer({
   const [draft, setDraft] = useState('')
   const [draftKey, setDraftKey] = useState(0)
   const size = composerSize(draft)
+
+  useEffect(() => {
+    if (prefill === undefined || !area.current) return
+    area.current.setText(prefill ?? '')
+    area.current.cursorOffset = prefill?.length ?? 0
+    setDraft(prefill ?? '')
+    onDraft?.(prefill ?? '', prefill?.length ?? 0)
+  }, [prefill])
 
   function remember(): void {
     const text = area.current?.plainText ?? ''

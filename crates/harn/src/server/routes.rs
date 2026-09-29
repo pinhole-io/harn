@@ -28,13 +28,19 @@ const INVALID_PROTOBUF: &str = "invalid protobuf";
 
 /// Build the HTTP router for one booted [`AppState`].
 pub(crate) fn router(state: AppState) -> Router {
-    Router::new()
+    let plugin_routes = state
+        .plugins
+        .iter()
+        .fold(Router::<AppState>::new(), |router, plugin| {
+            router.merge(plugin.routes())
+        });
+    Router::<AppState>::new()
         .route("/health", get(health))
         .route("/v1/info", get(info))
         .route("/v1/models", get(models))
         .route("/v1/events", get(events))
-        .route("/v1/session", get(session_view))
         .route("/v1/command", post(command))
+        .merge(plugin_routes)
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
         .with_state(state)
 }
@@ -59,13 +65,9 @@ async fn info(State(state): State<AppState>) -> Response {
         workspace: crate::rules::workspace_root().display().to_string(),
         session_id,
         leaf_id,
+        sessions_enabled: state.hub.sessions_enabled().await,
     };
     protobuf(body.encode_to_vec())
-}
-
-async fn session_view(State(state): State<AppState>) -> Response {
-    let snapshot = state.hub.snapshot().await;
-    protobuf(snapshot.encode_to_vec())
 }
 
 async fn models() -> Response {

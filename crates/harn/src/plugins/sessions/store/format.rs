@@ -51,7 +51,7 @@ pub(crate) enum Body {
         first_kept_id: String,
         tokens_before: u32,
     },
-    /// A summary of the path left by a branch.
+    /// A branch navigation marker, optionally carrying a summary.
     Branch { from_id: String, summary: String },
 }
 

@@ -18,12 +18,14 @@ import {
 type SlashHost = {
   busy: boolean
   pickerOpen: boolean
+  sessionsEnabled: boolean
   onHelp: (text: string) => void
   onConfig: () => void
   onNew: () => void
   onCompact: (instructions: string) => void
   onFork: () => void
   onBranch: () => void
+  onTree: () => void
   onError: (message: string) => void
   onSkill: (display: string, submitted: string) => void
 }
@@ -56,7 +58,10 @@ export function useSlash(host: SlashHost): {
   const open = query !== null && held !== draft && !host.busy && !host.pickerOpen
   const openRef = useRef(open)
   openRef.current = open
-  const items = useMemo(() => (query === null ? [] : slashItems(skills, query)), [query, skills])
+  const items = useMemo(
+    () => (query === null ? [] : slashItems(skills, query, host.sessionsEnabled)),
+    [host.sessionsEnabled, query, skills],
+  )
 
   useEffect(() => {
     setSelected(0)
@@ -75,7 +80,7 @@ export function useSlash(host: SlashHost): {
       return
     }
     if (action.kind === 'help') {
-      current.onHelp(helpText(skillsRef.current))
+      current.onHelp(helpText(skillsRef.current, current.sessionsEnabled))
       return
     }
     if (action.kind === 'config') {
@@ -96,6 +101,10 @@ export function useSlash(host: SlashHost): {
     }
     if (action.kind === 'branch') {
       current.onBranch()
+      return
+    }
+    if (action.kind === 'tree') {
+      current.onTree()
       return
     }
     const problem = promptProblem(action.submitted)
@@ -123,13 +132,13 @@ export function useSlash(host: SlashHost): {
     onSlashEnter() {
       const currentQuery = slashQuery(draftRef.current)
       if (currentQuery === null) return false
-      const rows = slashItems(skillsRef.current, currentQuery)
+      const rows = slashItems(skillsRef.current, currentQuery, hostRef.current.sessionsEnabled)
       const item = rows[clampIndex(selectedRef.current, rows.length)]
       if (!item) return false
       return slashChoice(item)
     },
     consume(text) {
-      const action = resolveSlash(text, skillsRef.current)
+      const action = resolveSlash(text, skillsRef.current, hostRef.current.sessionsEnabled)
       if (action.kind === 'prompt') return false
       apply(action)
       return true

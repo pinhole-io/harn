@@ -117,13 +117,13 @@ fn a_bad_header_starts_a_fresh_session_and_leaves_the_file() {
 }
 
 #[test]
-fn branch_follows_the_new_leaf_and_a_full_file_does_not_move_it() {
+fn tree_navigation_before_a_user_entry_and_a_full_file_does_not_move_it() {
     let mut session = Session::memory("/work");
     let first = must(session.append_user("one"), "user");
     must(session.append_assistant(assistant("a")), "assistant");
     must(session.append_user("two"), "user");
     let leaf = some(session.leaf_id(), "leaf").to_string();
-    must(session.branch(&first, "left the second turn"), "branch");
+    must(session.branch_to(&first, None), "branch");
     must(session.append_user("other"), "user");
     let projection = session.projection();
     assert_eq!(
@@ -132,18 +132,78 @@ fn branch_follows_the_new_leaf_and_a_full_file_does_not_move_it() {
             .iter()
             .map(|message| message.text.as_str())
             .collect::<Vec<_>>(),
-        vec!["one", "other"]
+        vec!["other"]
     );
-    assert!(projection.system_note.contains("left the second turn"));
+    assert!(projection.system_note.is_empty());
     let current = some(session.leaf_id(), "leaf").to_string();
     session.testing_set_bytes(MAX_SESSION_BYTES);
-    let err = match session.branch(&first, "again") {
+    let err = match session.branch_to(&first, None) {
         Ok(()) => panic!("expected a full file"),
         Err(err) => err,
     };
     assert!(matches!(err, SessionError::TooLarge));
     assert_eq!(session.leaf_id(), Some(current.as_str()));
     assert_ne!(session.leaf_id(), Some(leaf.as_str()));
+}
+
+#[test]
+fn tree_navigation_before_a_user_entry_keeps_the_prompt_out_of_the_active_path() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("one"), "user");
+    must(
+        session.append_assistant(assistant("first reply")),
+        "assistant",
+    );
+    let second = must(session.append_user("two"), "user");
+    must(
+        session.append_assistant(assistant("second reply")),
+        "assistant",
+    );
+
+    must(session.branch_to(&second, None), "branch");
+
+    assert_eq!(session.projection().messages.len(), 2);
+    assert_eq!(
+        session
+            .projection()
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["one", "first reply"]
+    );
+    assert!(
+        session.entries().iter().any(
+            |entry| matches!(entry.body, Body::Branch { ref summary, .. } if summary.is_empty())
+        )
+    );
+}
+
+#[test]
+fn tree_navigation_to_an_assistant_keeps_the_conversation_visible() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("one"), "user");
+    let assistant_id = must(
+        session.append_assistant(assistant("first reply")),
+        "assistant",
+    );
+    must(session.append_user("two"), "user");
+    must(
+        session.append_assistant(assistant("second reply")),
+        "assistant",
+    );
+
+    must(session.branch_to(&assistant_id, None), "tree navigation");
+
+    assert_eq!(
+        session
+            .projection()
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["one", "first reply"]
+    );
 }
 
 #[test]

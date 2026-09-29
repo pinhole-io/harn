@@ -87,7 +87,7 @@ export function sessionFromSnapshot(snapshot: SessionSnapshot): Session {
       if (view.kind === 'tool') lines.push(toolLine(view.name, view.detail, view.state, ''))
     } else if (body.case === 'compaction') {
       lines.push({ role: 'assistant', text: `Summary: ${body.value.summary}` })
-    } else if (body.case === 'branchSummary') {
+    } else if (body.case === 'branchSummary' && body.value.summary) {
       lines.push({ role: 'assistant', text: `Branch: ${body.value.summary}` })
     }
   }
@@ -108,6 +108,48 @@ export function branchChoices(snapshot: SessionSnapshot): BranchChoice[] {
     })
   }
   return choices
+}
+
+/** All visible session entries for Pi-style tree navigation. */
+export function treeChoices(snapshot: SessionSnapshot): BranchChoice[] {
+  const active = new Set(activeEntries(snapshot).map((entry) => entry.id))
+  const choices: BranchChoice[] = []
+  for (const entry of snapshot.entries) {
+    const text = treeEntryText(entry)
+    if (!text) continue
+    choices.push({
+      id: entry.id,
+      text: clipChoice(text),
+      active: active.has(entry.id),
+    })
+  }
+  return choices
+}
+
+function treeEntryText(entry: SessionEntry): string | null {
+  switch (entry.body.case) {
+    case 'user':
+      return entry.body.value.text
+    case 'assistant':
+      return `assistant: ${entry.body.value.text}`
+    case 'tool':
+      return `tool: ${entry.body.value.name}`
+    case 'modelChange':
+      return `model: ${entry.body.value.model}`
+    case 'thinkingChange':
+      return `thinking: ${entry.body.value.thinkingLevel}`
+    case 'compaction':
+      return `summary: ${entry.body.value.summary}`
+    case 'branchSummary':
+      return entry.body.value.summary ? `branch: ${entry.body.value.summary}` : null
+    default:
+      return null
+  }
+}
+
+function clipChoice(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim()
+  return compact.length > 80 ? compact.slice(0, 80) : compact
 }
 
 export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View {

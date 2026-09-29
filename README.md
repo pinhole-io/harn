@@ -96,13 +96,15 @@ Slash commands in the composer:
 | `/fork` | Copy the current path into a new session |
 | `/branch` | Continue from an earlier user message |
 
+Session commands are available when the `sessions` plugin is enabled.
+
 A skill is a directory `~/.harn/skills/<id>/SKILL.md`. The id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt. `HARN_HOME` replaces `~/.harn`.
 
 ## Sessions
 
-The server stores the chat in `$HARN_HOME/sessions/--<workspace>--/<timestamp>_<id>.jsonl`. `HARN_HOME` defaults to `~/.harn`. `HARN_SESSION_DIR` replaces the sessions root.
+Enable `sessions` in `plugins` to store the chat in `$HARN_HOME/sessions/--<workspace>--/<timestamp>_<id>.jsonl`. `HARN_HOME` defaults to `~/.harn`. `HARN_SESSION_DIR` replaces the sessions root.
 
-On boot, the server opens the newest file for this workspace. `/new` leaves that file on disk and starts an empty session. The next user message creates the new file.
+On boot, the plugin opens the newest file for this workspace. `/new` leaves that file on disk and starts an empty session. The next user message creates the new file.
 
 `/compact` summarizes older messages and keeps the recent tail. `/fork` copies the current path into a new file. `/branch` continues from an earlier user message and writes a short summary of the path you left.
 
@@ -160,7 +162,7 @@ The file is at most 64 KiB. Unknown keys are rejected.
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core"]
+plugins = ["tools-core", "sessions"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -169,7 +171,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core"]` | Ids in call order. `[]` enables none |
+| `plugins` | `["tools-core", "sessions"]` | Ids in call order. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -184,6 +186,7 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 | `HARN_MAX_TOOL_ROUNDS` | `max_tool_rounds` |
 | `HARN_WORKSPACE` | Tool root and project rules directory |
 | `HARN_HOME` | User directory, default `~/.harn` |
+| `HARN_SESSION_DIR` | Session directory, replacing `$HARN_HOME/sessions` |
 | `HARN_RULES_DIR` | User rules directory |
 | `OPENAI_API_KEY` | OpenAI key (other providers use the SuperGlue env name) |
 | `OPENAI_BASE_URL` | OpenAI base URL |

@@ -12,6 +12,7 @@ import {
   formatToolTime,
   sessionFromSnapshot,
   toolDetail,
+  treeChoices,
   viewEvent,
 } from './chat'
 import { encodeFrame, FrameDecoder, MAX_FRAME_LEN } from './frame'
@@ -226,6 +227,31 @@ describe('view', () => {
 })
 
 describe('session snapshot', () => {
+  test('an empty branch marker is not shown in the transcript', () => {
+    const snapshot = {
+      id: 's',
+      version: 1,
+      cwd: '/work',
+      parentSession: '',
+      leafId: 'branch',
+      entries: [
+        userEntry('u1', '', 'one'),
+        assistantEntry('a1', 'u1', 'first', ''),
+        {
+          id: 'branch',
+          parentId: 'a1',
+          timestamp: '',
+          body: {
+            case: 'branchSummary' as const,
+            value: { fromId: 'a1', summary: '' },
+          },
+        },
+      ],
+    } as SessionSnapshot
+
+    expect(sessionFromSnapshot(snapshot).lines.map((line) => line.text)).toEqual(['one', 'first'])
+  })
+
   test('the active path drops a side branch and keeps every user choice', () => {
     const snapshot = {
       id: 's',
@@ -254,6 +280,13 @@ describe('session snapshot', () => {
       { id: 'u1', text: 'one', active: true },
       { id: 'u2', text: 'two', active: true },
       { id: 'u3', text: 'side', active: false },
+    ])
+    expect(treeChoices(snapshot).map((choice) => choice.text)).toEqual([
+      'one',
+      'assistant: first',
+      'two',
+      'assistant: second',
+      'side',
     ])
   })
 })

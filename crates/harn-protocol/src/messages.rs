@@ -162,13 +162,24 @@ pub fn new_session_command(command_id: &str, source: &str) -> UiCommand {
     }
 }
 
-/// Build a command that moves the leaf to `entry_id`.
+/// Build a command that navigates to `entry_id`.
 pub fn branch_command(command_id: &str, entry_id: &str, source: &str) -> UiCommand {
+    branch_command_with_summary(command_id, entry_id, false, source)
+}
+
+/// Build a branch command with an optional abandoned-path summary.
+pub fn branch_command_with_summary(
+    command_id: &str,
+    entry_id: &str,
+    summarize: bool,
+    source: &str,
+) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
         command: Some(v1::ui_command::Command::Branch(v1::Branch {
             entry_id: entry_id.to_string(),
+            summarize,
         })),
     }
 }

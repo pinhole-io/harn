@@ -17,7 +17,7 @@ export type SlashItem = {
   id: string
   group: 'Commands' | 'Skills'
   description: string
-  kind: 'help' | 'config' | 'new' | 'compact' | 'fork' | 'branch' | 'skill'
+  kind: 'help' | 'config' | 'new' | 'compact' | 'fork' | 'branch' | 'tree' | 'skill'
 }
 
 export type SlashRun =
@@ -29,6 +29,7 @@ export type SlashRun =
   | { kind: 'compact'; instructions: string }
   | { kind: 'fork' }
   | { kind: 'branch' }
+  | { kind: 'tree' }
   | { kind: 'skill'; display: string; submitted: string }
   | { kind: 'unknown' }
 
@@ -38,11 +39,18 @@ const COMMANDS: readonly SlashItem[] = [
   { id: 'new', group: 'Commands', description: 'start a new session', kind: 'new' },
   { id: 'compact', group: 'Commands', description: 'summarize older messages', kind: 'compact' },
   { id: 'fork', group: 'Commands', description: 'copy this path to a new session', kind: 'fork' },
+  { id: 'clone', group: 'Commands', description: 'clone this path to a new session', kind: 'fork' },
   {
     id: 'branch',
     group: 'Commands',
     description: 'continue from an earlier message',
     kind: 'branch',
+  },
+  {
+    id: 'tree',
+    group: 'Commands',
+    description: 'navigate the session tree',
+    kind: 'tree',
   },
 ]
 
@@ -63,10 +71,26 @@ export function slashQuery(draft: string): string | null {
   return match[1] ?? ''
 }
 
-export function slashItems(skills: readonly SlashSkill[], query: string): SlashItem[] {
+function commands(sessionsEnabled: boolean): readonly SlashItem[] {
+  if (sessionsEnabled) return COMMANDS
+  return COMMANDS.filter(
+    (item) =>
+      item.kind !== 'new' &&
+      item.kind !== 'compact' &&
+      item.kind !== 'fork' &&
+      item.kind !== 'branch' &&
+      item.kind !== 'tree',
+  )
+}
+
+export function slashItems(
+  skills: readonly SlashSkill[],
+  query: string,
+  sessionsEnabled = true,
+): SlashItem[] {
   const needle = query.trim().toLowerCase()
   const rows: SlashItem[] = [
-    ...COMMANDS,
+    ...commands(sessionsEnabled),
     ...skills.map((skill) => ({
       id: skill.id,
       group: 'Skills' as const,
@@ -81,9 +105,9 @@ export function slashItems(skills: readonly SlashSkill[], query: string): SlashI
   })
 }
 
-export function helpText(skills: readonly SlashSkill[]): string {
+export function helpText(skills: readonly SlashSkill[], sessionsEnabled = true): string {
   const lines = ['Commands']
-  for (const command of COMMANDS) {
+  for (const command of commands(sessionsEnabled)) {
     lines.push(`/${command.id}  ${command.description}`)
   }
   lines.push('', 'Skills')
@@ -116,7 +140,11 @@ export function slideHeight(current: number, target: number): number {
   return current + (delta > 0 ? move : -move)
 }
 
-export function resolveSlash(text: string, skills: readonly SlashSkill[]): SlashRun {
+export function resolveSlash(
+  text: string,
+  skills: readonly SlashSkill[],
+  sessionsEnabled = true,
+): SlashRun {
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return { kind: 'prompt' }
   const rest = trimmed.slice(1).trim()
@@ -124,7 +152,7 @@ export function resolveSlash(text: string, skills: readonly SlashSkill[]): Slash
   const space = rest.indexOf(' ')
   const id = (space < 0 ? rest : rest.slice(0, space)).toLowerCase()
   const args = space < 0 ? '' : rest.slice(space + 1).trim()
-  const command = COMMANDS.find((item) => item.id === id)
+  const command = commands(sessionsEnabled).find((item) => item.id === id)
   if (command) {
     if (command.kind === 'skill') return { kind: 'unknown' }
     if (command.kind === 'compact') return { kind: 'compact', instructions: args }

@@ -38,7 +38,9 @@ test('the filter keeps commands and matching skills', () => {
     'new',
     'compact',
     'fork',
+    'clone',
     'branch',
+    'tree',
     'debug',
     'dev-process',
   ])
@@ -78,7 +80,9 @@ test('enter runs a command or a skill', () => {
     instructions: 'keep the plan',
   })
   expect(resolveSlash('/fork', [])).toEqual({ kind: 'fork' })
+  expect(resolveSlash('/clone', [])).toEqual({ kind: 'fork' })
   expect(resolveSlash('/branch', [])).toEqual({ kind: 'branch' })
+  expect(resolveSlash('/tree', [])).toEqual({ kind: 'tree' })
   expect(resolveSlash('/help extra', [])).toEqual({ kind: 'help' })
   expect(resolveSlash('/', [])).toEqual({ kind: 'empty' })
   expect(resolveSlash('hello', [])).toEqual({ kind: 'prompt' })
@@ -93,6 +97,17 @@ test('enter runs a command or a skill', () => {
 test('help lists commands and an empty skill catalog', () => {
   expect(helpText([])).toContain('/config')
   expect(helpText([])).toContain('No skills')
+})
+
+test('session commands stay hidden when the plugin is disabled', () => {
+  const ids = slashItems([], '', false).map((item) => item.id)
+  expect(ids).not.toContain('new')
+  expect(ids).not.toContain('compact')
+  expect(ids).not.toContain('fork')
+  expect(ids).not.toContain('branch')
+  expect(ids).not.toContain('clone')
+  expect(ids).not.toContain('tree')
+  expect(resolveSlash('/new', [], false)).toEqual({ kind: 'unknown' })
 })
 
 test('a user skill overrides a built-in id and a bad file is dropped', () => {

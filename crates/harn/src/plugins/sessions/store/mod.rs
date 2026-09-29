@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 pub(crate) use format::{Body, Entry, MAX_SESSION_BYTES, encode_cwd};
-pub(crate) use tree::{ProjectedMessage, ProjectedRole};
+pub(crate) use tree::{ProjectedMessage, ProjectedRole, Projection};
 
 use format::{Header, JsonLine, SESSION_VERSION, entry_from_line, header_from_line, non_empty};
 
@@ -240,19 +240,30 @@ impl Session {
         )
     }
 
-    /// Move the leaf to `entry_id` and append a branch summary.
+    /// Move to a session entry and persist the navigation.
     ///
-    /// A failed append leaves the leaf where it was.
-    pub(crate) fn branch(&mut self, entry_id: &str, summary: &str) -> Result<(), SessionError> {
-        if !self.index.contains_key(entry_id) {
-            return Err(SessionError::NotFound);
-        }
+    /// A user entry selects its parent so the user can edit it before resubmitting.
+    pub(crate) fn branch_to(
+        &mut self,
+        entry_id: &str,
+        summary: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let target = self
+            .index
+            .get(entry_id)
+            .and_then(|index| self.entries.get(*index))
+            .ok_or(SessionError::NotFound)?
+            .clone();
+        let target_id = match &target.body {
+            Body::User { .. } => target.parent_id.clone(),
+            _ => Some(target.id.clone()),
+        };
         let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".to_string());
         let old = self.leaf_id.clone();
-        self.leaf_id = Some(entry_id.to_string());
+        self.leaf_id = target_id;
         if let Err(err) = self.push(Body::Branch {
             from_id,
-            summary: summary.to_string(),
+            summary: summary.unwrap_or_default().to_string(),
         }) {
             self.leaf_id = old;
             return Err(err);

@@ -4,17 +4,17 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use harn_protocol::v1::{CommandAck, ServerInfo, SessionSnapshot, UiCommand};
-use harn_protocol::{FrameDecoder, hello_command, submit_command};
+use harn_protocol::{FrameDecoder, hello_command, new_session_command, submit_command};
 use http_body_util::BodyExt;
 use prost::Message;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::client::{consume_event, fetch_info, post_hello, post_ping, post_send};
+use crate::plugins::sessions::Sessions;
 use crate::server::ServeError;
 use crate::server::routes::router;
 use crate::server::state::{boot_state, boot_with};
-use crate::session::Session;
 use crate::turns::{Completer, CompleterError, ModelReply, PieceLane, StreamPiece};
 
 fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
@@ -357,10 +357,9 @@ async fn submit_lands_in_the_session_snapshot() {
     ));
     let state = match boot_with(
         Arc::new(Echo),
-        Vec::new(),
+        vec![Arc::new(Sessions::memory("test"))],
         Arc::clone(&model),
         thinking,
-        Session::memory("test"),
     )
     .await
     {
@@ -407,4 +406,26 @@ async fn submit_lands_in_the_session_snapshot() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn disabled_sessions_have_no_route_and_reject_commands() {
+    let app = app().await;
+    let (status, _) = call(&app, get("/v1/session")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let command = new_session_command("new-1", "cli");
+    let (status, body) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            command.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ack = must(CommandAck::decode(body.as_slice()), "ack");
+    assert!(!ack.accepted);
+    assert_eq!(ack.error, "sessions plugin is disabled");
 }

@@ -7,12 +7,14 @@ import { theme } from './theme'
 
 export function BranchPicker({
   choices,
+  title = 'Branch',
   onClose,
   onSelect,
 }: {
   choices: readonly BranchChoice[]
+  title?: string
   onClose: () => void
-  onSelect: (id: string) => void
+  onSelect: (choice: BranchChoice) => void
 }) {
   const dimensions = useTerminalDimensions()
   const [selected, setSelected] = useState(0)
@@ -45,7 +47,7 @@ export function BranchPicker({
     if (key.name === 'return' || key.name === 'enter' || key.name === 'linefeed') {
       key.preventDefault()
       const choice = choices[active]
-      if (choice) onSelect(choice.id)
+      if (choice) onSelect(choice)
     }
   })
 
@@ -74,7 +76,7 @@ export function BranchPicker({
           width,
         }}
       >
-        <text fg={theme.text}>Branch</text>
+        <text fg={theme.text}>{title}</text>
         {shown.map((choice, index) => {
           const row = start + index
           const marked = row === active

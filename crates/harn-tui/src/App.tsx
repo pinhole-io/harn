@@ -1,6 +1,8 @@
 import { useKeyboard, useRenderer } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
+import { BranchingModal } from './BranchingModal'
 import { BranchPicker } from './BranchPicker'
+import { BranchSummaryPicker } from './BranchSummaryPicker'
 import { Composer } from './Composer'
 import {
   applyView,
@@ -15,6 +17,7 @@ import {
   promptProblem,
   type Session,
   sessionFromSnapshot,
+  treeChoices,
   viewEvent,
 } from './chat'
 import {
@@ -89,6 +92,7 @@ function Fps() {
 export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [session, setSession] = useState<Session>(emptySession)
   const [link, setLink] = useState<'connected' | 'offline'>('offline')
+  const [sessionsEnabled, setSessionsEnabled] = useState(false)
   const [modelName, setModelName] = useState('')
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
@@ -117,11 +121,20 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const openGen = useRef(0)
   const [workspace, setWorkspace] = useState('')
   const [branch, setBranch] = useState<BranchChoice[] | null>(null)
+  const [tree, setTree] = useState<BranchChoice[] | null>(null)
+  const [pendingBranch, setPendingBranch] = useState<BranchChoice | null>(null)
+  const [branching, setBranching] = useState(false)
+  const [summarizingBranch, setSummarizingBranch] = useState(false)
+  const [branchDraft, setBranchDraft] = useState<string | null>(null)
   const snapshotRef = useRef<Awaited<ReturnType<typeof fetchSession>> | null>(null)
+  const sessionsEnabledRef = useRef(false)
+  sessionsEnabledRef.current = sessionsEnabled
   const pendingReload = useRef(false)
   const slash = useSlash({
     busy: session.busy,
-    pickerOpen: picker !== null || branch !== null,
+    pickerOpen:
+      picker !== null || branch !== null || tree !== null || pendingBranch !== null || branching,
+    sessionsEnabled,
     onHelp: (text) => setSession((current) => localNotice(current, text)),
     onConfig: openCommands,
     onNew: () => {
@@ -136,6 +149,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     onBranch: () => {
       void openBranch()
     },
+    onTree: () => {
+      void openTree()
+    },
     onError: (message) => setSession((current) => failTurn(current, message)),
     onSkill: (display, submitted) => {
       if (busyRef.current) return
@@ -144,11 +160,18 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     },
   })
   const mention = useMention(
-    session.busy || picker !== null || branch !== null || slash.open,
+    session.busy ||
+      picker !== null ||
+      branch !== null ||
+      tree !== null ||
+      pendingBranch !== null ||
+      branching ||
+      slash.open,
     workspace,
   )
 
   async function loadSnapshot(): Promise<void> {
+    if (!sessionsEnabledRef.current) return
     const snapshot = await fetchSession(url)
     snapshotRef.current = snapshot
     if (busyRef.current) {
@@ -162,7 +185,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     kind: 'new' | 'compact' | 'fork',
     instructions = '',
   ): Promise<void> {
-    if (busyRef.current) return
+    if (busyRef.current || !sessionsEnabledRef.current) return
     try {
       const ack =
         kind === 'new'
@@ -183,7 +206,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   }
 
   async function openBranch(): Promise<void> {
-    if (busyRef.current) return
+    if (busyRef.current || !sessionsEnabledRef.current) return
     try {
       if (!snapshotRef.current) await loadSnapshot()
       const snapshot = snapshotRef.current
@@ -200,19 +223,61 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   }
 
-  async function chooseBranch(id: string): Promise<void> {
+  async function openTree(): Promise<void> {
+    if (busyRef.current || !sessionsEnabledRef.current) return
+    try {
+      if (!snapshotRef.current) await loadSnapshot()
+      const snapshot = snapshotRef.current
+      if (!snapshot) return
+      const choices = treeChoices(snapshot)
+      if (choices.length === 0) {
+        setSession((current) => localNotice(current, 'No messages in the session tree'))
+        return
+      }
+      setTree(choices)
+    } catch (err) {
+      const message = err instanceof ClientError ? err.message : 'server unavailable'
+      setSession((current) => failTurn(current, message))
+    }
+  }
+
+  function chooseBranch(choice: BranchChoice): void {
     setBranch(null)
     if (busyRef.current) return
+    setPendingBranch(choice)
+  }
+
+  function chooseTree(choice: BranchChoice): void {
+    setTree(null)
+    if (busyRef.current) return
+    setPendingBranch(choice)
+  }
+
+  async function applyBranch(summarize: boolean): Promise<void> {
+    const choice = pendingBranch
+    setPendingBranch(null)
+    if (!choice || busyRef.current) return
+    const selected = snapshotRef.current?.entries.find((entry) => entry.id === choice.id)
+    if (!selected) {
+      setSession((current) => failTurn(current, 'branch message not found'))
+      return
+    }
+    setBranching(true)
+    setSummarizingBranch(summarize)
     try {
-      const ack = await branchSession(url, id)
+      const ack = await branchSession(url, choice.id, summarize)
       if (!ack.accepted) {
         setSession((current) => failTurn(current, plain(ack.error || 'rejected')))
         return
       }
       await loadSnapshot()
+      setBranchDraft(selected.body.case === 'user' ? selected.body.value.text : null)
     } catch (err) {
       const message = err instanceof ClientError ? err.message : 'server unavailable'
       setSession((current) => failTurn(current, message))
+    } finally {
+      setBranching(false)
+      setSummarizingBranch(false)
     }
   }
 
@@ -223,11 +288,18 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       .then(async (server) => {
         if (!alive) return
         setLink('connected')
+        setSessionsEnabled(server.sessionsEnabled)
+        sessionsEnabledRef.current = server.sessionsEnabled
         if (server.workspace.trim()) setWorkspace(server.workspace)
-        try {
-          await loadSnapshot()
-        } catch {
-          if (alive) setSession((current) => failTurn(current, 'session not loaded'))
+        if (server.sessionsEnabled) {
+          try {
+            await loadSnapshot()
+          } catch {
+            if (alive) setSession((current) => failTurn(current, 'session not loaded'))
+          }
+        } else {
+          snapshotRef.current = null
+          setSession(emptySession())
         }
         if (!alive) return
         if (picked.current) {
@@ -275,7 +347,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   }, [url])
 
   useEffect(() => {
-    if (link !== 'connected') return
+    if (link !== 'connected' || !sessionsEnabled) return
     let alive = true
     const stop = new AbortController()
     let stream: EventStream | null = null
@@ -304,13 +376,15 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       stop.abort()
       void stream?.close()
     }
-  }, [link, url])
+  }, [link, sessionsEnabled, url])
 
   useEffect(() => {
     if (!session.busy) return
     openGen.current += 1
     setPicker(null)
     setBranch(null)
+    setTree(null)
+    setPendingBranch(null)
   }, [session.busy])
 
   function closePicker(): void {
@@ -455,6 +529,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       return
     }
     if (key.ctrl && key.name === '.') {
+      if (branch !== null || tree !== null || pendingBranch !== null || branching) return
       key.preventDefault()
       slash.hold()
       mention.hold()
@@ -462,7 +537,16 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       else openCommands()
       return
     }
-    if (pickerRef.current || slash.openRef.current || mention.openRef.current) return
+    if (
+      pickerRef.current ||
+      branch !== null ||
+      tree !== null ||
+      pendingBranch !== null ||
+      branching ||
+      slash.openRef.current ||
+      mention.openRef.current
+    )
+      return
     if (key.name === 'tab' && !key.ctrl && !key.shift) {
       key.preventDefault()
       openModels(false)
@@ -481,6 +565,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       setSession((current) => failTurn(current, problem))
       return
     }
+    setBranchDraft(null)
     busyRef.current = true
     void runTurn(text)
   }
@@ -660,20 +745,43 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       ) : null}
       {branch ? (
         <BranchPicker
+          title="Branch"
           choices={branch}
           onClose={() => setBranch(null)}
-          onSelect={(id) => {
-            void chooseBranch(id)
+          onSelect={(choice) => {
+            chooseBranch(choice)
           }}
         />
       ) : null}
+      {tree ? (
+        <BranchPicker
+          title="Session tree"
+          choices={tree}
+          onClose={() => setTree(null)}
+          onSelect={(choice) => {
+            chooseTree(choice)
+          }}
+        />
+      ) : null}
+      {pendingBranch ? (
+        <BranchSummaryPicker
+          onClose={() => setPendingBranch(null)}
+          onSelect={(summarize) => {
+            void applyBranch(summarize)
+          }}
+        />
+      ) : null}
+      {branching ? <BranchingModal summarize={summarizingBranch} /> : null}
       <Composer
         busy={session.busy}
-        blocked={picker !== null || branch !== null}
+        blocked={
+          picker !== null || branch !== null || tree !== null || pendingBranch !== null || branching
+        }
         model={modelName}
         thinking={thinking}
         status={link}
         usage={session.usage}
+        prefill={branchDraft}
         slash={slash.open}
         mention={mention.open}
         onDraft={(text, cursor) => {

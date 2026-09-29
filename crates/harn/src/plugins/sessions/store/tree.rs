@@ -117,19 +117,20 @@ impl Session {
         })
     }
 
-    /// Text on the current leaf path after `entry_id`.
+    /// Text on the abandoned path after its common ancestor with `entry_id`.
     ///
-    /// When `entry_id` is off that path, the whole path is the abandoned text.
+    /// The caller uses this text only when the user requests a branch summary.
     pub(crate) fn abandoned_text(&self, entry_id: &str) -> Result<String, SessionError> {
         if !self.index.contains_key(entry_id) {
             return Err(SessionError::NotFound);
         }
         let path = self.walk(self.leaf_id.as_deref());
-        let start = path
+        let target_path = self.walk(Some(entry_id));
+        let common_index = target_path
             .iter()
-            .position(|entry| entry.id == entry_id)
-            .map(|index| index + 1)
-            .unwrap_or(0);
+            .rev()
+            .find_map(|target| path.iter().position(|entry| entry.id == target.id));
+        let start = common_index.map_or(0, |index| index + 1);
         let mut parts = Vec::new();
         for entry in path.iter().skip(start) {
             if let Some(text) = entry_text(entry) {

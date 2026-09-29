@@ -115,6 +115,7 @@ mod tests {
             workspace: String::new(),
             session_id: String::new(),
             leaf_id: String::new(),
+            sessions_enabled: false,
         }
     }
 

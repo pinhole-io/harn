@@ -99,9 +99,13 @@ export async function forkSession(baseUrl: string, signal?: AbortSignal): Promis
 export async function branchSession(
   baseUrl: string,
   entryId: string,
+  summarize: boolean,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'branch', value: { entryId } })
+  return post(baseUrl, newCommandId(), signal, {
+    case: 'branch',
+    value: { entryId, summarize },
+  })
 }
 
 export class EventStream {
@@ -167,7 +171,7 @@ async function post(
     | { case: 'newSession'; value: Record<string, never> }
     | { case: 'compact'; value: { instructions: string } }
     | { case: 'fork'; value: { entryId: string } }
-    | { case: 'branch'; value: { entryId: string } },
+    | { case: 'branch'; value: { entryId: string; summarize: boolean } },
 ): Promise<CommandAck> {
   const body = toBinary(
     UiCommandSchema,

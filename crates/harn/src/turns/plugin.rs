@@ -8,8 +8,37 @@
 //! enables ids in that order. The server starts with an empty list.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+
+use axum::Router;
+
+use crate::plugins::sessions::Session;
+use crate::server::state::AppState;
+
+/// Shared handle for the session owned by the sessions plugin.
+pub(crate) type SessionHandle = Arc<std::sync::Mutex<Session>>;
+
+/// Routes contributed by one enabled plugin.
+pub(crate) type PluginRouter = Router<AppState>;
+
+/// Server-owned inputs used while constructing built-in plugins.
+pub(crate) struct PluginContext {
+    pub(crate) workspace: String,
+    pub(crate) session_root: PathBuf,
+}
+
+impl PluginContext {
+    pub(crate) fn from_environment() -> Self {
+        Self {
+            workspace: crate::rules::workspace_root()
+                .to_string_lossy()
+                .into_owned(),
+            session_root: crate::plugins::sessions::session_root(),
+        }
+    }
+}
 
 /// One chat message the model will see.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +148,16 @@ pub(crate) trait TurnPlugin: Send + Sync {
     /// Boot wraps each tool so [`Hook::BeforeTool`] runs before the tool.
     fn tools(&self) -> Vec<std::sync::Arc<dyn superglue::tools::Tool>> {
         Vec::new()
+    }
+
+    /// Return the session owned by this plugin, if it provides one.
+    fn session(&self) -> Option<SessionHandle> {
+        None
+    }
+
+    /// Add HTTP routes owned by this plugin.
+    fn routes(&self) -> PluginRouter {
+        Router::new()
     }
 
     /// Handle `hook`. The default ignores every hook.
@@ -247,15 +286,26 @@ impl PluginRegistry {
 
 /// Built-in plugins. Push a plugin onto [`builtins`] so config and `harn plugins` can see it.
 pub(crate) fn catalog() -> Result<PluginRegistry, PluginError> {
+    catalog_with(&PluginContext::from_environment())
+}
+
+/// Build the built-in catalog with explicit server context.
+pub(crate) fn catalog_with(context: &PluginContext) -> Result<PluginRegistry, PluginError> {
     let mut registry = PluginRegistry::new();
-    for plugin in builtins() {
+    for plugin in builtins(context) {
         registry.register(plugin)?;
     }
     Ok(registry)
 }
 
-fn builtins() -> Vec<Arc<dyn TurnPlugin>> {
-    vec![Arc::new(crate::tools_core::ToolsCore::from_env())]
+fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
+    vec![
+        Arc::new(crate::tools_core::ToolsCore::from_env()),
+        Arc::new(crate::plugins::sessions::Sessions::new(
+            context.session_root.clone(),
+            context.workspace.clone(),
+        )),
+    ]
 }
 
 /// Compare `enabled` with [`catalog`].
@@ -389,15 +439,17 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 1);
+        assert_eq!(report.known.len(), 2);
         assert_eq!(report.known[0].id, "tools-core");
         assert!(!report.known[0].enabled);
+        assert_eq!(report.known[1].id, "sessions");
+        assert!(!report.known[1].enabled);
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
             Err(err) => panic!("catalog: {}", err.message),
         };
-        assert_eq!(ids, ["tools-core"]);
+        assert_eq!(ids, ["tools-core", "sessions"]);
     }
 
     #[test]
@@ -418,6 +470,12 @@ mod tests {
         };
         assert_eq!(enabled.len(), 1);
         assert_eq!(enabled[0].tools().len(), 7);
+        let sessions = match catalog.enable(&["sessions".to_string()]) {
+            Ok(plugins) => plugins,
+            Err(err) => panic!("enable sessions: {}", err.message),
+        };
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].session().is_some());
     }
 
     #[tokio::test]

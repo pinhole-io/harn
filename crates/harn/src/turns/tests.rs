@@ -192,8 +192,9 @@ fn script(chunks: &[&str]) -> (Arc<Script>, Arc<AtomicUsize>, Arc<Mutex<String>>
 
 async fn hub(
     completer: Arc<dyn Completer>,
-    plugins: Vec<Arc<dyn TurnPlugin>>,
+    mut plugins: Vec<Arc<dyn TurnPlugin>>,
 ) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
+    plugins.push(Arc::new(crate::plugins::sessions::Sessions::memory("test")));
     let mut log = EventLog::new();
     match log.record_ready("srv", "0.1.0") {
         Ok(_) => {}
@@ -220,7 +221,6 @@ async fn hub(
                 crate::config::DEFAULT_THINKING.to_string(),
             )),
         },
-        crate::session::Session::memory("test"),
     ));
     (hub, live)
 }

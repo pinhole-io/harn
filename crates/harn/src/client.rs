@@ -138,7 +138,7 @@ pub async fn fetch_session(base_url: &str) -> Result<String, ClientError> {
         .map_err(request_error)?;
     let (status, bytes) = read_limited(
         response,
-        usize::try_from(crate::session::MAX_SESSION_BYTES).unwrap_or(usize::MAX),
+        usize::try_from(crate::plugins::sessions::MAX_SESSION_BYTES).unwrap_or(usize::MAX),
     )
     .await?;
     if !status.is_success() {
@@ -463,10 +463,11 @@ fn new_command_id() -> String {
 
 fn format_info(info: &ServerInfo) -> String {
     format!(
-        "server_id={} version={} last_event_seq={} session_id={} leaf_id={}",
+        "server_id={} version={} last_event_seq={} sessions_enabled={} session_id={} leaf_id={}",
         one_line(&info.server_id),
         one_line(&info.version),
         info.last_event_seq,
+        info.sessions_enabled,
         one_line(&info.session_id),
         one_line(&info.leaf_id)
     )
@@ -620,10 +621,11 @@ mod tests {
             workspace: String::new(),
             session_id: "s1".to_string(),
             leaf_id: String::new(),
+            sessions_enabled: true,
         });
         assert_eq!(
             info,
-            "server_id=srv version=0.1.0 last_event_seq=1 session_id=s1 leaf_id="
+            "server_id=srv version=0.1.0 last_event_seq=1 sessions_enabled=true session_id=s1 leaf_id="
         );
 
         let ack = format_ack(&CommandAck {

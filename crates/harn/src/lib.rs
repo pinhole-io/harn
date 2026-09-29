@@ -1,6 +1,6 @@
 //! Harn server.
 //!
-//! The server keeps one event log and one active session.
+//! The server keeps one event log and optional plugin-owned state.
 //! Clients attach to the server.
 
 mod chat;
@@ -8,9 +8,9 @@ mod client;
 mod config;
 mod fault;
 mod observe;
+mod plugins;
 mod rules;
 mod server;
-mod session;
 mod turns;
 
 #[path = "plugins/tools-core/mod.rs"]

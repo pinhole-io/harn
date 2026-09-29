@@ -19,6 +19,8 @@ message ServerInfo {
   string session_id = 7;
   // Current leaf entry. Empty when the session has no entries.
   string leaf_id = 8;
+  // True when the optional sessions plugin is enabled.
+  bool sessions_enabled = 9;
 }
 
 message CommandAck {
@@ -60,8 +62,10 @@ message SetThinking {
 message NewSession {}
 
 message Branch {
-  // Entry the next append should follow.
+  // Session entry to revisit. A user entry selects its parent.
   string entry_id = 1;
+  // Ask the server to summarize the abandoned path before switching.
+  bool summarize = 2;
 }
 
 message Fork {

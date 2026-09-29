@@ -20,18 +20,21 @@ mod gate;
 mod model;
 mod plugin;
 
+use crate::plugins::sessions::{
+    AssistantDraft, ProjectedMessage, ProjectedRole, Projection, Session, SessionError, ToolDraft,
+};
 use crate::server::log::{
     CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
     valid_token,
-};
-use crate::session::{
-    AssistantDraft, ProjectedMessage, ProjectedRole, Session, SessionError, ToolDraft,
 };
 use plugin::{Hook, ToolPoint, TurnDone, TurnPrep, TurnRole, run_hook};
 
 pub(crate) use gate::{ToolBus, registry_from};
 pub(crate) use model::SuperGlueCompleter;
-pub(crate) use plugin::{MAX_PLUGINS, TurnMessage, TurnPlugin, catalog, valid_plugin_id};
+pub(crate) use plugin::{
+    MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnMessage, TurnPlugin, catalog_with,
+    valid_plugin_id,
+};
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
@@ -52,6 +55,7 @@ const ENCODE_FAILED: &str = "failed to encode event";
 const COMPACT_FAILED: &str = "compaction failed";
 const CONTEXT_TOO_LARGE: &str = "context too large";
 const NOTHING_TO_COMPACT: &str = "nothing to compact";
+const SESSIONS_DISABLED: &str = "sessions plugin is disabled";
 
 pub(crate) fn read_slot(slot: &std::sync::Mutex<String>) -> String {
     match slot.lock() {
@@ -177,7 +181,7 @@ struct ActiveTurn {
 }
 
 struct TurnInner {
-    session: Session,
+    session: Option<SessionHandle>,
     active: Option<ActiveTurn>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
 }
@@ -252,13 +256,22 @@ impl TurnHub {
         tools: superglue::tools::ToolRegistry,
         bus: Arc<ToolBus>,
         slots: ModelSlots,
-        session: Session,
     ) -> Self {
         let model = slots.model;
         let thinking = slots.thinking;
         let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
-        apply_slots(&model, &thinking, &boot_model, &boot_thinking, &session);
+        let session = plugins.iter().find_map(|plugin| plugin.session());
+        if let Some(session) = session.as_ref() {
+            let session = lock_session(session);
+            apply_slots(
+                &model,
+                &thinking,
+                &boot_model,
+                &boot_thinking,
+                Some(&session),
+            );
+        }
         Self {
             log,
             inner: Mutex::new(TurnInner {
@@ -297,21 +310,25 @@ impl TurnHub {
     /// User and assistant messages on the active path.
     #[cfg(test)]
     pub(crate) async fn history_len(&self) -> usize {
-        self.inner.lock().await.session.projection().messages.len()
+        let inner = self.inner.lock().await;
+        inner
+            .session
+            .as_ref()
+            .map(|session| lock_session(session).projection().messages.len())
+            .unwrap_or(0)
     }
 
     /// Active session id and leaf id. The leaf is empty when there are no entries.
     pub(crate) async fn session_ids(&self) -> (String, String) {
         let inner = self.inner.lock().await;
+        let Some(session) = inner.session.as_ref() else {
+            return (String::new(), String::new());
+        };
+        let session = lock_session(session);
         (
-            inner.session.id().to_string(),
-            inner.session.leaf_id().unwrap_or("").to_string(),
+            session.id().to_string(),
+            session.leaf_id().unwrap_or("").to_string(),
         )
-    }
-
-    /// Full session tree for `GET /v1/session`.
-    pub(crate) async fn snapshot(&self) -> harn_protocol::v1::SessionSnapshot {
-        self.inner.lock().await.session.snapshot()
     }
 
     /// Dispatch submit and cancel. Other commands stay on [`EventLog::apply`].
@@ -356,7 +373,9 @@ impl TurnHub {
             if inner.active.is_some() {
                 return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
             }
-            if let Err(err) = inner.session.append_user(&prompt) {
+            if let Some(session) = inner.session.as_ref()
+                && let Err(err) = lock_session(session).append_user(&prompt)
+            {
                 return CommandOutcome::Ack(
                     log.rejection(&command.command_id, err.client_reason()),
                 );
@@ -407,7 +426,7 @@ impl TurnHub {
         if !crate::config::valid_model(&model) {
             return self.reject_stored(&command.command_id, INVALID_MODEL).await;
         }
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
             return CommandOutcome::Ack(ack);
@@ -418,7 +437,9 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Err(err) = inner.session.append_model(&model) {
+        if let Some(session) = inner.session.as_ref()
+            && let Err(err) = lock_session(session).append_model(&model)
+        {
             return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
         }
         write_slot(&self.model, &model);
@@ -449,7 +470,7 @@ impl TurnHub {
                 .reject_stored(&command.command_id, INVALID_THINKING)
                 .await;
         };
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
             return CommandOutcome::Ack(ack);
@@ -460,7 +481,9 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Err(err) = inner.session.append_thinking(&level) {
+        if let Some(session) = inner.session.as_ref()
+            && let Err(err) = lock_session(session).append_thinking(&level)
+        {
             return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
         }
         write_slot(&self.thinking, &level);
@@ -528,7 +551,11 @@ impl TurnHub {
         }
         let (plugins, projection) = {
             let inner = self.inner.lock().await;
-            let projection = inner.session.projection();
+            let projection = inner
+                .session
+                .as_ref()
+                .map(|session| lock_session(session).projection())
+                .unwrap_or_else(empty_projection);
             (inner.plugins.clone(), projection)
         };
         let mut system_prompt = crate::rules::with_rules(SYSTEM_PROMPT, &job.prompt);
@@ -740,7 +767,7 @@ impl TurnHub {
     async fn commit(&self, command_id: &str, finished: &Finished) {
         let reply = &finished.reply;
         {
-            let mut inner = self.inner.lock().await;
+            let inner = self.inner.lock().await;
             let draft = AssistantDraft {
                 text: reply.text.clone(),
                 model: self.current_model(),
@@ -749,7 +776,9 @@ impl TurnHub {
                 prompt_tokens: reply.usage.as_ref().map(|usage| usage.prompt_tokens),
                 cached_tokens: reply.usage.as_ref().map(|usage| usage.cached_tokens),
             };
-            if let Err(err) = inner.session.append_assistant(draft) {
+            if let Some(session) = inner.session.as_ref()
+                && let Err(err) = lock_session(session).append_assistant(draft)
+            {
                 tracing::warn!(reason = err.client_reason(), "session append failed");
             }
         }
@@ -787,9 +816,11 @@ impl TurnHub {
     }
 
     async fn store_tool(&self, piece: &ToolPiece) -> Result<(), &'static str> {
-        let mut inner = self.inner.lock().await;
-        inner
-            .session
+        let inner = self.inner.lock().await;
+        let Some(session) = inner.session.as_ref() else {
+            return Ok(());
+        };
+        lock_session(session)
             .append_tool(ToolDraft {
                 name: piece.name.clone(),
                 phase: phase_name(piece.point).to_string(),
@@ -805,10 +836,14 @@ impl TurnHub {
         for _ in 0..COMPACT_PASSES {
             let cut = {
                 let inner = self.inner.lock().await;
-                if !inner.session.over_budget() {
+                let Some(session) = inner.session.as_ref() else {
+                    return Ok(());
+                };
+                let session = lock_session(session);
+                if !session.over_budget() {
                     return Ok(());
                 }
-                match inner.session.plan_cut() {
+                match session.plan_cut() {
                     Ok(cut) => cut,
                     Err(SessionError::NothingToCompact) => {
                         return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
@@ -820,8 +855,11 @@ impl TurnHub {
                 return Err(TurnStop::Static(TURN_CANCELLED));
             }
             let summary = self.summarize(&cut.older_text, "", cancel).await?;
-            let mut inner = self.inner.lock().await;
-            if let Err(err) = inner.session.append_compaction(
+            let inner = self.inner.lock().await;
+            let Some(session) = inner.session.as_ref() else {
+                return Ok(());
+            };
+            if let Err(err) = lock_session(session).append_compaction(
                 &summary,
                 cut.first_kept_id.as_deref(),
                 cut.tokens_before,
@@ -830,7 +868,11 @@ impl TurnHub {
             }
         }
         let inner = self.inner.lock().await;
-        if inner.session.over_budget() {
+        if inner
+            .session
+            .as_ref()
+            .is_some_and(|session| lock_session(session).over_budget())
+        {
             return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
         }
         Ok(())
@@ -878,71 +920,98 @@ impl TurnHub {
     }
 
     async fn handle_new_session(&self, command: UiCommand) -> CommandOutcome {
+        if !self.sessions_enabled().await {
+            return self
+                .reject_stored(&command.command_id, SESSIONS_DISABLED)
+                .await;
+        }
         if let Err(outcome) = self.claim(&command).await {
             return outcome;
         }
         {
-            let mut inner = self.inner.lock().await;
-            inner.session.start_new();
-            apply_slots(
-                &self.model,
-                &self.thinking,
-                &self.boot_model,
-                &self.boot_thinking,
-                &inner.session,
-            );
+            let inner = self.inner.lock().await;
+            if let Some(session) = inner.session.as_ref() {
+                let mut session = lock_session(session);
+                session.start_new();
+                apply_slots(
+                    &self.model,
+                    &self.thinking,
+                    &self.boot_model,
+                    &self.boot_thinking,
+                    Some(&session),
+                );
+            }
         }
         self.finish_ok(&command.command_id, "new").await
     }
 
     async fn handle_branch(&self, command: UiCommand) -> CommandOutcome {
-        let entry_id = match &command.command {
-            Some(v1::ui_command::Command::Branch(branch)) => branch.entry_id.clone(),
+        let (entry_id, summarize) = match &command.command {
+            Some(v1::ui_command::Command::Branch(branch)) => {
+                (branch.entry_id.clone(), branch.summarize)
+            }
             _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         };
         if !valid_token(&entry_id) {
             return self.reject_stored(&command.command_id, INVALID_FIELD).await;
         }
+        if !self.sessions_enabled().await {
+            return self
+                .reject_stored(&command.command_id, SESSIONS_DISABLED)
+                .await;
+        }
         let cancel = match self.claim(&command).await {
             Ok(cancel) => cancel,
             Err(outcome) => return outcome,
         };
-        let abandoned = {
-            let inner = self.inner.lock().await;
-            match inner.session.abandoned_text(&entry_id) {
-                Ok(text) => text,
-                Err(err) => {
-                    let reason = err.client_reason();
-                    drop(inner);
-                    return self.fail_claim(&command.command_id, reason).await;
-                }
-            }
-        };
-        let summary = if abandoned.is_empty() {
-            "No later messages.".to_string()
-        } else {
-            match self.summarize(&abandoned, "", &cancel).await {
-                Ok(summary) => summary,
-                Err(stop) => {
-                    return self
-                        .fail_claim(&command.command_id, stop.static_reason())
-                        .await;
-                }
-            }
-        };
         {
-            let mut inner = self.inner.lock().await;
-            if let Err(err) = inner.session.branch(&entry_id, &summary) {
+            let session = self.inner.lock().await.session.clone();
+            let Some(session) = session else {
+                return self
+                    .fail_claim(&command.command_id, SESSIONS_DISABLED)
+                    .await;
+            };
+            let summary = if summarize {
+                let abandoned = {
+                    let result = { lock_session(&session).abandoned_text(&entry_id) };
+                    match result {
+                        Ok(text) => text,
+                        Err(err) => {
+                            let reason = err.client_reason();
+                            return self.fail_claim(&command.command_id, reason).await;
+                        }
+                    }
+                };
+                if abandoned.is_empty() {
+                    None
+                } else {
+                    match self.summarize(&abandoned, "", &cancel).await {
+                        Ok(summary) => Some(summary),
+                        Err(stop) => {
+                            return self
+                                .fail_claim(&command.command_id, stop.static_reason())
+                                .await;
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let result = {
+                let mut session = lock_session(&session);
+                session.branch_to(&entry_id, summary.as_deref())
+            };
+            if let Err(err) = result {
                 let reason = err.client_reason();
-                drop(inner);
                 return self.fail_claim(&command.command_id, reason).await;
             }
+            let session = lock_session(&session);
             apply_slots(
                 &self.model,
                 &self.thinking,
                 &self.boot_model,
                 &self.boot_thinking,
-                &inner.session,
+                Some(&session),
             );
         }
         self.finish_ok(&command.command_id, "branch").await
@@ -956,27 +1025,41 @@ impl TurnHub {
         if !entry_id.is_empty() && !valid_token(&entry_id) {
             return self.reject_stored(&command.command_id, INVALID_FIELD).await;
         }
+        if !self.sessions_enabled().await {
+            return self
+                .reject_stored(&command.command_id, SESSIONS_DISABLED)
+                .await;
+        }
         if let Err(outcome) = self.claim(&command).await {
             return outcome;
         }
         {
-            let mut inner = self.inner.lock().await;
             let target = if entry_id.is_empty() {
                 None
             } else {
                 Some(entry_id.as_str())
             };
-            if let Err(err) = inner.session.fork(target) {
+            let session = self.inner.lock().await.session.clone();
+            let Some(session) = session else {
+                return self
+                    .fail_claim(&command.command_id, SESSIONS_DISABLED)
+                    .await;
+            };
+            let result = {
+                let mut session = lock_session(&session);
+                session.fork(target)
+            };
+            if let Err(err) = result {
                 let reason = err.client_reason();
-                drop(inner);
                 return self.fail_claim(&command.command_id, reason).await;
             }
+            let session = lock_session(&session);
             apply_slots(
                 &self.model,
                 &self.thinking,
                 &self.boot_model,
                 &self.boot_thinking,
-                &inner.session,
+                Some(&session),
             );
         }
         self.finish_ok(&command.command_id, "fork").await
@@ -990,23 +1073,32 @@ impl TurnHub {
         if instructions.len() > MAX_PROMPT_BYTES || instructions.as_bytes().contains(&0) {
             return self.reject_stored(&command.command_id, INVALID_FIELD).await;
         }
+        if !self.sessions_enabled().await {
+            return self
+                .reject_stored(&command.command_id, SESSIONS_DISABLED)
+                .await;
+        }
         let cancel = match self.claim(&command).await {
             Ok(cancel) => cancel,
             Err(outcome) => return outcome,
         };
         let cut = {
-            let inner = self.inner.lock().await;
-            match inner.session.plan_cut() {
+            let session = self.inner.lock().await.session.clone();
+            let Some(session) = session else {
+                return self
+                    .fail_claim(&command.command_id, SESSIONS_DISABLED)
+                    .await;
+            };
+            let result = { lock_session(&session).plan_cut() };
+            match result {
                 Ok(cut) => cut,
                 Err(SessionError::NothingToCompact) => {
-                    drop(inner);
                     return self
                         .fail_claim(&command.command_id, NOTHING_TO_COMPACT)
                         .await;
                 }
                 Err(err) => {
                     let reason = err.client_reason();
-                    drop(inner);
                     return self.fail_claim(&command.command_id, reason).await;
                 }
             }
@@ -1023,14 +1115,21 @@ impl TurnHub {
             }
         };
         {
-            let mut inner = self.inner.lock().await;
-            if let Err(err) = inner.session.append_compaction(
-                &summary,
-                cut.first_kept_id.as_deref(),
-                cut.tokens_before,
-            ) {
+            let session = self.inner.lock().await.session.clone();
+            let Some(session) = session else {
+                return self
+                    .fail_claim(&command.command_id, SESSIONS_DISABLED)
+                    .await;
+            };
+            let result = {
+                lock_session(&session).append_compaction(
+                    &summary,
+                    cut.first_kept_id.as_deref(),
+                    cut.tokens_before,
+                )
+            };
+            if let Err(err) = result {
                 let reason = err.client_reason();
-                drop(inner);
                 return self.fail_claim(&command.command_id, reason).await;
             }
         }
@@ -1067,6 +1166,10 @@ impl TurnHub {
         Ok(cancel)
     }
 
+    pub(crate) async fn sessions_enabled(&self) -> bool {
+        self.inner.lock().await.session.is_some()
+    }
+
     async fn fail_claim(&self, command_id: &str, reason: &'static str) -> CommandOutcome {
         let mut inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
@@ -1089,7 +1192,11 @@ impl TurnHub {
     async fn finish_ok(&self, command_id: &str, reason: &str) -> CommandOutcome {
         let mut inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
-        let session_id = inner.session.id().to_string();
+        let session_id = inner
+            .session
+            .as_ref()
+            .map(|session| lock_session(session).id().to_string())
+            .unwrap_or_default();
         if log
             .append_stored(SOURCE_SERVER, session_changed_event(&session_id, reason))
             .is_err()
@@ -1131,9 +1238,11 @@ fn apply_slots(
     thinking_slot: &std::sync::Mutex<String>,
     boot_model: &str,
     boot_thinking: &str,
-    session: &Session,
+    session: Option<&Session>,
 ) {
-    let projection = session.projection();
+    let projection = session
+        .map(Session::projection)
+        .unwrap_or_else(empty_projection);
     match projection.model {
         Some(model) if crate::config::valid_model(&model) => write_slot(model_slot, &model),
         Some(_) => {}
@@ -1146,6 +1255,22 @@ fn apply_slots(
             }
         }
         None => write_slot(thinking_slot, boot_thinking),
+    }
+}
+
+fn empty_projection() -> Projection {
+    Projection {
+        messages: Vec::new(),
+        system_note: String::new(),
+        model: None,
+        thinking: None,
+    }
+}
+
+fn lock_session(session: &SessionHandle) -> std::sync::MutexGuard<'_, Session> {
+    match session.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
