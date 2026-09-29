@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::log::EventLog;
 use super::serve::ServeError;
+use crate::plugins::user_input::InputBroker;
 use crate::turns::{Completer, SuperGlueCompleter, TurnHub, TurnPlugin};
 
 /// Shared server state. One event log and the enabled plugins.
@@ -55,15 +56,40 @@ pub(crate) async fn boot_with_model(
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?
         .enable(plugin_ids)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    boot_with(Arc::new(completer), plugins, model_slot, thinking_slot).await
+    boot_with_shared(
+        Arc::new(completer),
+        plugins,
+        model_slot,
+        thinking_slot,
+        context.input,
+    )
+    .await
 }
 
 /// Boot with a caller-supplied completer and plugin list.
+#[cfg(test)]
 pub(crate) async fn boot_with(
     completer: Arc<dyn Completer>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
     model: Arc<std::sync::Mutex<String>>,
     thinking: Arc<std::sync::Mutex<String>>,
+) -> Result<AppState, ServeError> {
+    boot_with_shared(
+        completer,
+        plugins,
+        model,
+        thinking,
+        Arc::new(InputBroker::new()),
+    )
+    .await
+}
+
+async fn boot_with_shared(
+    completer: Arc<dyn Completer>,
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+    model: Arc<std::sync::Mutex<String>>,
+    thinking: Arc<std::sync::Mutex<String>>,
+    input: Arc<InputBroker>,
 ) -> Result<AppState, ServeError> {
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -82,6 +108,7 @@ pub(crate) async fn boot_with(
         plugins,
         tools,
         bus,
+        input,
         crate::turns::ModelSlots { model, thinking },
     ));
     Ok(AppState {

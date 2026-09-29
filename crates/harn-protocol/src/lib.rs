@@ -6,11 +6,13 @@ mod seq;
 
 pub use frame::{FrameDecoder, MAX_FRAME_LEN, ProtocolError, decode_message, encode_frame};
 pub use messages::{
-    EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, assistant_event, assistant_with_usage,
-    branch_command, cancel_command, compact_command, delta_event, envelope, error_event,
-    fork_command, hello_command, hello_event, new_session_command, ping_command, pong_event,
-    reasoning_event, send_command, server_ready, session_changed_event, set_model_command,
-    set_thinking_command, submit_command, tool_event, user_event, user_prompt_event,
+    EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, answer_boolean_command,
+    answer_cancelled_command, answer_select_command, answer_text_command, assistant_event,
+    assistant_with_usage, branch_command, cancel_command, compact_command, delta_event, envelope,
+    error_event, fork_command, hello_command, hello_event, input_request_event,
+    new_session_command, ping_command, pong_event, reasoning_event, send_command, server_ready,
+    session_changed_event, set_model_command, set_thinking_command, submit_command, tool_event,
+    user_event, user_prompt_event,
 };
 pub use seq::SeqCounter;
 

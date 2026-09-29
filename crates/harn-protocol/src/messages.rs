@@ -208,6 +208,69 @@ pub fn compact_command(command_id: &str, instructions: &str, source: &str) -> Ui
     }
 }
 
+/// Build a text answer command.
+pub fn answer_text_command(
+    command_id: &str,
+    request_id: &str,
+    value: &str,
+    source: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
+            request_id: request_id.to_string(),
+            answer: Some(v1::answer_input::Answer::Text(value.to_string())),
+        })),
+    }
+}
+
+/// Build a boolean answer command.
+pub fn answer_boolean_command(
+    command_id: &str,
+    request_id: &str,
+    value: bool,
+    source: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
+            request_id: request_id.to_string(),
+            answer: Some(v1::answer_input::Answer::Boolean(value)),
+        })),
+    }
+}
+
+/// Build a select answer command.
+pub fn answer_select_command(
+    command_id: &str,
+    request_id: &str,
+    value: &str,
+    source: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
+            request_id: request_id.to_string(),
+            answer: Some(v1::answer_input::Answer::Select(value.to_string())),
+        })),
+    }
+}
+
+/// Build a cancelled answer command.
+pub fn answer_cancelled_command(command_id: &str, request_id: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
+            request_id: request_id.to_string(),
+            answer: Some(v1::answer_input::Answer::Cancelled(true)),
+        })),
+    }
+}
+
 /// Build a command that cancels the active turn.
 pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
     UiCommand {
@@ -302,6 +365,13 @@ pub fn session_changed_event(session_id: &str, reason: &str) -> AgentEvent {
             session_id: session_id.to_string(),
             reason: reason.to_string(),
         })),
+    }
+}
+
+/// Build a pending user-input event.
+pub fn input_request_event(request: v1::InputRequest) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::InputRequest(request)),
     }
 }
 

@@ -23,6 +23,7 @@ mod plugin;
 use crate::plugins::sessions::{
     AssistantDraft, ProjectedMessage, ProjectedRole, Projection, Session, SessionError, ToolDraft,
 };
+use crate::plugins::user_input::InputBroker;
 use crate::server::log::{
     CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
     valid_token,
@@ -94,6 +95,8 @@ pub(crate) enum StreamPiece {
     Reasoning(String),
     /// A tool call, result, or block. `drive` stores this after the text ahead of it.
     Tool(ToolPiece),
+    /// A question waiting for an attached client.
+    Input(InputPiece),
 }
 
 /// One tool notice waiting on the turn lane.
@@ -109,6 +112,12 @@ pub(crate) struct ToolPiece {
     pub(crate) error: String,
     /// JSON arguments the model passed.
     pub(crate) arguments: String,
+}
+
+/// One user-input request waiting on the turn lane.
+pub(crate) struct InputPiece {
+    /// Typed request sent to the attached client.
+    pub(crate) request: harn_protocol::v1::InputRequest,
 }
 
 /// Ordered pieces for one turn. The turn loop is the only publisher.
@@ -231,6 +240,7 @@ pub(crate) struct TurnHub {
     completer: Arc<dyn Completer>,
     tools: superglue::tools::ToolRegistry,
     bus: Arc<ToolBus>,
+    input: Arc<InputBroker>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
     model: Arc<std::sync::Mutex<String>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
@@ -255,6 +265,7 @@ impl TurnHub {
         plugins: Vec<Arc<dyn TurnPlugin>>,
         tools: superglue::tools::ToolRegistry,
         bus: Arc<ToolBus>,
+        input: Arc<InputBroker>,
         slots: ModelSlots,
     ) -> Self {
         let model = slots.model;
@@ -282,6 +293,7 @@ impl TurnHub {
             completer,
             tools,
             bus,
+            input,
             model,
             thinking,
             boot_model,
@@ -336,6 +348,7 @@ impl TurnHub {
         match &command.command {
             Some(v1::ui_command::Command::Submit(_)) => self.handle_submit(command).await,
             Some(v1::ui_command::Command::Cancel(_)) => self.handle_cancel(command).await,
+            Some(v1::ui_command::Command::AnswerInput(_)) => self.handle_answer(command).await,
             Some(v1::ui_command::Command::SetModel(_)) => self.handle_set_model(command).await,
             Some(v1::ui_command::Command::SetThinking(_)) => {
                 self.handle_set_thinking(command).await
@@ -346,6 +359,72 @@ impl TurnHub {
             Some(v1::ui_command::Command::Compact(_)) => self.handle_compact(command).await,
             _ => CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         }
+    }
+
+    async fn handle_answer(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let (request_id, answer) = match &command.command {
+            Some(v1::ui_command::Command::AnswerInput(answer)) => {
+                (answer.request_id.clone(), answer.answer.clone())
+            }
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if !valid_token(&request_id) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        {
+            let log = self.log.lock().await;
+            if let Some(ack) = log.stored_ack(&command.command_id) {
+                return CommandOutcome::Ack(ack);
+            }
+            if !log.has_ack_room() {
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, "too many commands"),
+                );
+            }
+        }
+        let result: Result<(), crate::plugins::user_input::InputAnswerError> = self
+            .input
+            .answer(
+                self.active_command_id().await.as_deref().unwrap_or(""),
+                &request_id,
+                answer,
+            )
+            .await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        let ack = match result {
+            Ok(()) => harn_protocol::v1::CommandAck {
+                command_id: command.command_id.clone(),
+                accepted: true,
+                event_seq: log.last_seq(),
+                error: String::new(),
+            },
+            Err(err) => harn_protocol::v1::CommandAck {
+                command_id: command.command_id.clone(),
+                accepted: false,
+                event_seq: log.last_seq(),
+                error: err.message().to_string(),
+            },
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
+    async fn active_command_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .map(|active| active.command_id.clone())
     }
 
     async fn handle_submit(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
@@ -540,6 +619,9 @@ impl TurnHub {
 
     async fn run_turn(&self, job: Job) {
         self.bus.set_command(&job.command_id).await;
+        self.input
+            .begin_turn(&job.command_id, job.cancel.clone())
+            .await;
         self.run_turn_inner(job).await;
         self.bus.clear_command().await;
     }
@@ -601,8 +683,10 @@ impl TurnHub {
     async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
+        self.input.install_lane(Arc::clone(&lane)).await;
         let outcome = self.read_lane(job, prep, Arc::clone(&lane)).await;
         self.bus.clear_lane().await;
+        self.input.clear_lane().await;
         outcome
     }
 
@@ -728,6 +812,11 @@ impl TurnHub {
                 self.store_tool(&piece).await?;
                 self.bus.record_tool(piece).await;
             }
+            StreamPiece::Input(piece) => {
+                self.flush_reasoning(reason, command_id).await?;
+                self.flush_text(text, command_id).await?;
+                self.store_input(&piece.request).await?;
+            }
         }
         Ok(())
     }
@@ -829,6 +918,19 @@ impl TurnHub {
                 arguments: piece.arguments.clone(),
             })
             .map_err(|err| err.client_reason())?;
+        Ok(())
+    }
+
+    async fn store_input(
+        &self,
+        request: &harn_protocol::v1::InputRequest,
+    ) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.append_stored(
+            SOURCE_SERVER,
+            harn_protocol::input_request_event(request.clone()),
+        )
+        .map_err(|_| ENCODE_FAILED)?;
         Ok(())
     }
 
@@ -1222,6 +1324,7 @@ impl TurnHub {
 
     async fn clear_active(&self, command_id: &str) {
         self.bus.clear_command().await;
+        self.input.end_turn().await;
         let mut inner = self.inner.lock().await;
         if inner
             .active

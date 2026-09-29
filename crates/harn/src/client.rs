@@ -541,6 +541,12 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             one_line(&event.error),
             one_line(&event.arguments)
         ),
+        Some(v1::agent_event::Event::InputRequest(event)) => format!(
+            "input request_id={} command_id={} prompt={}",
+            one_line(&event.request_id),
+            one_line(&event.command_id),
+            one_line(&event.prompt)
+        ),
         Some(v1::agent_event::Event::SessionChanged(event)) => format!(
             "session id={} reason={}",
             one_line(&event.session_id),

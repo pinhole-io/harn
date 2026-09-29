@@ -11,6 +11,7 @@ import {
   branchChoices,
   emptySession,
   failTurn,
+  type InputQuestion,
   localNotice,
   noteCommand,
   plain,
@@ -21,6 +22,7 @@ import {
   viewEvent,
 } from './chat'
 import {
+  answerQuestion,
   branchSession,
   ClientError,
   cancel,
@@ -41,6 +43,7 @@ import { EMPTY_PROMPT, fpsLabel } from './labels'
 import { debug, debugEnabled, info, warn } from './log'
 import { ModelPicker } from './ModelPicker'
 import { availableModels, toggleEnabled } from './models'
+import { QuestionPrompt } from './QuestionPrompt'
 import { reasoningForModel } from './reasoning'
 import { SlashPanel } from './SlashPanel'
 import { choiceToSend, keptModel, readSelection, writeSelection } from './selection'
@@ -53,6 +56,36 @@ function paint(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 0)
   })
+}
+
+function reconnectDelay(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, 250)
+    signal.addEventListener('abort', done, { once: true })
+
+    function done(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+  })
+}
+
+async function reconnectEventStream(
+  baseUrl: string,
+  after: bigint,
+  signal: AbortSignal,
+): Promise<EventStream> {
+  while (!signal.aborted) {
+    try {
+      return await EventStream.open(baseUrl, after, signal)
+    } catch (err) {
+      if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
+      await reconnectDelay(signal)
+    }
+  }
+  throw new DOMException('aborted', 'AbortError')
 }
 
 const FPS_POLL_MS = 1000
@@ -126,14 +159,24 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [branching, setBranching] = useState(false)
   const [summarizingBranch, setSummarizingBranch] = useState(false)
   const [branchDraft, setBranchDraft] = useState<string | null>(null)
+  const [question, setQuestion] = useState<InputQuestion | null>(null)
   const snapshotRef = useRef<Awaited<ReturnType<typeof fetchSession>> | null>(null)
   const sessionsEnabledRef = useRef(false)
   sessionsEnabledRef.current = sessionsEnabled
   const pendingReload = useRef(false)
+  const questionRef = useRef<InputQuestion | null>(null)
+  questionRef.current = question
+  const answeredQuestions = useRef(new Set<string>())
+  const answeringQuestion = useRef<string | null>(null)
   const slash = useSlash({
     busy: session.busy,
     pickerOpen:
-      picker !== null || branch !== null || tree !== null || pendingBranch !== null || branching,
+      picker !== null ||
+      branch !== null ||
+      tree !== null ||
+      pendingBranch !== null ||
+      branching ||
+      question !== null,
     sessionsEnabled,
     onHelp: (text) => setSession((current) => localNotice(current, text)),
     onConfig: openCommands,
@@ -166,6 +209,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       tree !== null ||
       pendingBranch !== null ||
       branching ||
+      question !== null ||
       slash.open,
     workspace,
   )
@@ -385,6 +429,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     setBranch(null)
     setTree(null)
     setPendingBranch(null)
+    setQuestion(null)
+    answeringQuestion.current = null
   }, [session.busy])
 
   function closePicker(): void {
@@ -521,6 +567,28 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   }
 
+  function answerPendingQuestion(answer: Parameters<typeof answerQuestion>[2]): void {
+    const current = questionRef.current
+    if (!current || answeringQuestion.current === current.requestId) return
+    answeringQuestion.current = current.requestId
+    void answerQuestion(url, current.requestId, answer)
+      .then((ack) => {
+        if (ack.accepted) {
+          answeredQuestions.current.add(current.requestId)
+          setQuestion((visible) => (visible?.requestId === current.requestId ? null : visible))
+          return
+        }
+        setSession((session) => failTurn(session, plain(ack.error || 'answer rejected')))
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof ClientError ? err.message : 'answer rejected'
+        setSession((session) => failTurn(session, message))
+      })
+      .finally(() => {
+        answeringQuestion.current = null
+      })
+  }
+
   useKeyboard((key) => {
     if (key.eventType === 'release') return
     if (key.ctrl && key.name === 'c') {
@@ -529,7 +597,14 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       return
     }
     if (key.ctrl && key.name === '.') {
-      if (branch !== null || tree !== null || pendingBranch !== null || branching) return
+      if (
+        branch !== null ||
+        tree !== null ||
+        pendingBranch !== null ||
+        branching ||
+        question !== null
+      )
+        return
       key.preventDefault()
       slash.hold()
       mention.hold()
@@ -543,6 +618,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       tree !== null ||
       pendingBranch !== null ||
       branching ||
+      question !== null ||
       slash.openRef.current ||
       mention.openRef.current
     )
@@ -573,6 +649,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   async function runTurn(display: string, submitted = display): Promise<void> {
     const turn = turnRef.current + 1
     turnRef.current = turn
+    answeredQuestions.current.clear()
+    setQuestion(null)
     setSession((current) => beginTurn(current, display))
     const stop = new AbortController()
     cancelRef.current = () => {
@@ -611,6 +689,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         setThinkingName(send.thinking)
       }
       stream = await EventStream.open(url, server.lastEventSeq, stop.signal)
+      let after = server.lastEventSeq
       const ack = await submit(url, submitted, stop.signal)
       if (turn !== turnRef.current) return
       if (!ack.accepted) {
@@ -623,14 +702,36 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       setSession((current) => noteCommand(current, ack.commandId))
       let finished = false
       while (!stop.signal.aborted) {
-        const batch = await stream.nextBatch()
-        if (batch === null) break
+        let batch: Awaited<ReturnType<EventStream['nextBatch']>>
+        try {
+          batch = await stream.nextBatch()
+        } catch (err) {
+          if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
+          await stream.close()
+          stream = await reconnectEventStream(url, after, stop.signal)
+          continue
+        }
+        if (batch === null) {
+          await stream.close()
+          stream = await reconnectEventStream(url, after, stop.signal)
+          continue
+        }
         for (const envelope of batch) {
+          if (envelope.eventSeq > after) after = envelope.eventSeq
           const view = viewEvent(envelope, ack.commandId)
           if (view.kind === 'ignore') continue
           if (view.kind === 'delta' || view.kind === 'reasoning') {
             debug('event', { kind: view.kind, commandId: ack.commandId })
           } else info('event', { kind: view.kind, commandId: ack.commandId })
+          if (view.kind === 'question') {
+            if (
+              !answeredQuestions.current.has(view.question.requestId) &&
+              answeringQuestion.current !== view.question.requestId
+            ) {
+              setQuestion(view.question)
+            }
+            continue
+          }
           setSession((current) => applyView(current, view).session)
           if (view.kind === 'assistant' || view.kind === 'error') {
             finished = true
@@ -665,6 +766,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       if (turn === turnRef.current) {
         busyRef.current = false
         cancelRef.current = null
+        setQuestion(null)
+        answeredQuestions.current.clear()
+        answeringQuestion.current = null
         if (pendingReload.current) {
           pendingReload.current = false
           try {
@@ -772,10 +876,23 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         />
       ) : null}
       {branching ? <BranchingModal summarize={summarizingBranch} /> : null}
+      {question ? (
+        <QuestionPrompt
+          key={question.requestId}
+          question={question}
+          onAnswer={answerPendingQuestion}
+          onCancel={() => answerPendingQuestion({ case: 'cancelled', value: true })}
+        />
+      ) : null}
       <Composer
         busy={session.busy}
         blocked={
-          picker !== null || branch !== null || tree !== null || pendingBranch !== null || branching
+          picker !== null ||
+          branch !== null ||
+          tree !== null ||
+          pendingBranch !== null ||
+          branching ||
+          question !== null
         }
         model={modelName}
         thinking={thinking}

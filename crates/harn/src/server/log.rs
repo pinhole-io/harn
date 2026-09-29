@@ -268,7 +268,8 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
             | v1::ui_command::Command::NewSession(_)
             | v1::ui_command::Command::Branch(_)
             | v1::ui_command::Command::Fork(_)
-            | v1::ui_command::Command::Compact(_),
+            | v1::ui_command::Command::Compact(_)
+            | v1::ui_command::Command::AnswerInput(_),
         ) => Err(UNKNOWN_COMMAND),
     }
 }

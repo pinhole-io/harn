@@ -1,3 +1,5 @@
 //! Built-in server plugins.
 
 pub(crate) mod sessions;
+#[path = "user-input/mod.rs"]
+pub(crate) mod user_input;

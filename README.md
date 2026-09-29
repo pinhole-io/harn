@@ -162,7 +162,7 @@ The file is at most 64 KiB. Unknown keys are rejected.
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "sessions"]
+plugins = ["tools-core", "sessions", "user-input"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -171,7 +171,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "sessions"]` | Ids in call order. `[]` enables none |
+| `plugins` | `["tools-core", "sessions", "user-input"]` | Ids in call order. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -193,6 +193,16 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 | `SUPERGLUE_GATEWAY_KEY` | Key for `GET /v1/models` |
 
 `GET /v1/models` calls `https://gateway.myharn.sh/v1/models`. Chat uses the provider key. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
+
+## User input
+
+The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
+
+```toml
+plugins = ["tools-core", "sessions", "user-input"]
+```
+
+The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
 
 ## Rules
 
@@ -222,7 +232,7 @@ Use `Result` for expected failures.
 
 ## Tools
 
-The built-in plugin id is `tools-core`. Each tool runs in bubblewrap. A relative path starts at the workspace root.
+The built-in file plugin id is `tools-core`. Each file tool runs in bubblewrap. A relative path starts at the workspace root.
 
 | Tool | Effect |
 | --- | --- |

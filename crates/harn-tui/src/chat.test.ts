@@ -89,6 +89,91 @@ describe('view', () => {
     expect(viewEvent(tool, 'c1')).toEqual({ kind: 'ignore' })
   })
 
+  test('a pending input request becomes a typed question', () => {
+    const request = create(AgentEventEnvelopeSchema, {
+      eventSeq: 2n,
+      source: 'server',
+      event: create(AgentEventSchema, {
+        event: {
+          case: 'inputRequest',
+          value: {
+            commandId: 'c1',
+            requestId: 'r1',
+            prompt: 'Pick a color',
+            question: {
+              case: 'select',
+              value: {
+                options: [
+                  { value: 'red', label: 'Red' },
+                  { value: 'blue', label: 'Blue' },
+                ],
+              },
+            },
+          },
+        },
+      }),
+    })
+    expect(viewEvent(request, 'c1')).toEqual({
+      kind: 'question',
+      question: {
+        requestId: 'r1',
+        prompt: 'Pick a color',
+        kind: 'select',
+        options: [
+          { value: 'red', label: 'Red' },
+          { value: 'blue', label: 'Blue' },
+        ],
+      },
+    })
+    expect(viewEvent(request, 'other')).toEqual({ kind: 'ignore' })
+    expect(applyView(beginTurn(emptySession(), 'choose'), viewEvent(request, 'c1'))).toEqual({
+      session: beginTurn(emptySession(), 'choose'),
+      done: false,
+    })
+  })
+
+  test('text and boolean requests keep their typed answers', () => {
+    const text = create(AgentEventEnvelopeSchema, {
+      event: create(AgentEventSchema, {
+        event: {
+          case: 'inputRequest',
+          value: {
+            commandId: 'c1',
+            requestId: 'text-1',
+            prompt: 'Explain',
+            question: { case: 'text', value: {} },
+          },
+        },
+      }),
+    })
+    const boolean = create(AgentEventEnvelopeSchema, {
+      event: create(AgentEventSchema, {
+        event: {
+          case: 'inputRequest',
+          value: {
+            commandId: 'c1',
+            requestId: 'bool-1',
+            prompt: 'Continue?',
+            question: { case: 'boolean', value: { defaultValue: true } },
+          },
+        },
+      }),
+    })
+    expect(viewEvent(text, 'c1')).toEqual({
+      kind: 'question',
+      question: { requestId: 'text-1', prompt: 'Explain', kind: 'text' },
+    })
+    expect(viewEvent(boolean, 'c1')).toEqual({
+      kind: 'question',
+      question: {
+        requestId: 'bool-1',
+        prompt: 'Continue?',
+        kind: 'boolean',
+        defaultValue: true,
+      },
+    })
+  })
+
   test('a tool call sits between the messages', () => {
     const call = viewEvent(toolEnvelope(ToolPhase.CALL, true, '', '{"command":"git status"}'), 'c1')
     expect(call).toEqual({ kind: 'tool', name: 'shell', detail: 'git status', state: 'run' })

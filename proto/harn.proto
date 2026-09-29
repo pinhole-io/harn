@@ -78,6 +78,42 @@ message Compact {
   string instructions = 1;
 }
 
+message InputOption {
+  string value = 1;
+  string label = 2;
+}
+
+message TextQuestion {}
+
+message BooleanQuestion {
+  bool default_value = 1;
+}
+
+message SelectQuestion {
+  repeated InputOption options = 1;
+}
+
+message InputRequest {
+  string command_id = 1;
+  string request_id = 2;
+  string prompt = 3;
+  oneof question {
+    TextQuestion text = 4;
+    BooleanQuestion boolean = 5;
+    SelectQuestion select = 6;
+  }
+}
+
+message AnswerInput {
+  string request_id = 1;
+  oneof answer {
+    string text = 2;
+    bool boolean = 3;
+    string select = 4;
+    bool cancelled = 5;
+  }
+}
+
 message ModelList {
   repeated string models = 1;
 }
@@ -98,6 +134,7 @@ message UiCommand {
     Branch branch = 11;
     Fork fork = 12;
     Compact compact = 13;
+    AnswerInput answer_input = 14;
   }
 }
 
@@ -186,6 +223,7 @@ message AgentEvent {
     ToolEvent tool = 9;
     Reasoning reasoning = 10;
     SessionChanged session_changed = 11;
+    InputRequest input_request = 12;
   }
 }
 

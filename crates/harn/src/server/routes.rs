@@ -142,7 +142,8 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
             | v1::ui_command::Command::NewSession(_)
             | v1::ui_command::Command::Branch(_)
             | v1::ui_command::Command::Fork(_)
-            | v1::ui_command::Command::Compact(_),
+            | v1::ui_command::Command::Compact(_)
+            | v1::ui_command::Command::AnswerInput(_),
         ) => state.hub.handle(command).await,
         _ => state.log.lock().await.apply(command),
     };
@@ -176,6 +177,7 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Branch(_)) => "branch",
         Some(v1::ui_command::Command::Fork(_)) => "fork",
         Some(v1::ui_command::Command::Compact(_)) => "compact",
+        Some(v1::ui_command::Command::AnswerInput(_)) => "answer_input",
         None => "unknown",
     }
 }

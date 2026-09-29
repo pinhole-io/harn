@@ -1,5 +1,6 @@
 import {
   type AgentEventEnvelope,
+  type InputRequest,
   type SessionEntry,
   type SessionSnapshot,
   ToolPhase,
@@ -14,10 +15,21 @@ export type View =
   | { kind: 'assistant'; text: string; usage?: UsageCounts }
   | { kind: 'error'; text: string }
   | { kind: 'tool'; name: string; detail: string; state: ToolState }
+  | { kind: 'question'; question: InputQuestion }
 
 export type Role = 'user' | 'assistant' | 'reasoning' | 'error' | 'tool'
 
 export type ToolState = 'run' | 'ok' | 'fail'
+
+export type InputQuestion =
+  | { requestId: string; prompt: string; kind: 'text' }
+  | { requestId: string; prompt: string; kind: 'boolean'; defaultValue: boolean }
+  | {
+      requestId: string
+      prompt: string
+      kind: 'select'
+      options: { value: string; label: string }[]
+    }
 
 export type Line = {
   role: Role
@@ -171,6 +183,9 @@ export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View
       return { kind: 'error', text: body.value.message }
     case 'tool':
       return body.value.commandId === commandId ? toolView(body.value) : { kind: 'ignore' }
+    case 'inputRequest':
+      if (body.value.commandId !== commandId) return { kind: 'ignore' }
+      return inputQuestionView(body.value)
     default:
       return { kind: 'ignore' }
   }
@@ -270,6 +285,7 @@ export function applyView(
     lines.push(toolLine(view.name, view.detail, view.state, '', now))
     return { session: { ...session, lines }, done: false }
   }
+  if (view.kind === 'question') return { session, done: false }
   if (view.kind === 'assistant') {
     const lines: Line[] = session.sawDelta
       ? session.lines
@@ -384,10 +400,55 @@ function assistantView(text: string, usage: UsageCounts | undefined): View {
   return usage ? { kind: 'assistant', text, usage } : { kind: 'assistant', text }
 }
 
+function inputQuestionView(value: InputRequest): View {
+  const prompt = questionText(value.prompt)
+  if (!value.requestId || !prompt) return { kind: 'ignore' }
+  if (value.question.case === 'text') {
+    return { kind: 'question', question: { requestId: value.requestId, prompt, kind: 'text' } }
+  }
+  if (value.question.case === 'boolean') {
+    return {
+      kind: 'question',
+      question: {
+        requestId: value.requestId,
+        prompt,
+        kind: 'boolean',
+        defaultValue: value.question.value.defaultValue,
+      },
+    }
+  }
+  if (value.question.case === 'select') {
+    const options = value.question.value.options
+      .map((option) => ({
+        value: questionValue(option.value),
+        label: questionText(option.label),
+      }))
+      .filter((option) => option.value && option.label)
+    if (options.length === 0) return { kind: 'ignore' }
+    return {
+      kind: 'question',
+      question: { requestId: value.requestId, prompt, kind: 'select', options },
+    }
+  }
+  return { kind: 'ignore' }
+}
+
 function readUsage(value: {
   promptTokens?: number
   cachedTokens?: number
 }): UsageCounts | undefined {
   if (value.promptTokens === undefined && value.cachedTokens === undefined) return undefined
   return { prompt: value.promptTokens ?? 0, cached: value.cachedTokens ?? 0 }
+}
+
+function questionText(value: string): string {
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length <= 512 ? cleaned : `${cleaned.slice(0, 512)}…`
+}
+
+function questionValue(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ')
 }

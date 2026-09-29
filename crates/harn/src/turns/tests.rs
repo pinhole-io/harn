@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use harn_protocol::v1::AgentEventEnvelope;
 use harn_protocol::{
-    FrameDecoder, cancel_command, decode_message, set_model_command, set_thinking_command,
-    submit_command,
+    FrameDecoder, answer_text_command, cancel_command, decode_message, set_model_command,
+    set_thinking_command, submit_command,
 };
 use tokio::sync::{Mutex, Notify, broadcast};
 
@@ -137,6 +137,39 @@ impl Completer for Steps {
     }
 }
 
+struct AskInput;
+
+impl Completer for AskInput {
+    fn complete<'a>(
+        &'a self,
+        _system_prompt: &'a str,
+        _messages: &'a [TurnMessage],
+        tools: &'a ToolRegistry,
+        _cancel: CancellationToken,
+        lane: Arc<PieceLane>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            let answer = tools
+                .invoke(
+                    "ask_user",
+                    serde_json::json!({
+                        "prompt": "What is your name?",
+                        "kind": "text"
+                    }),
+                )
+                .await
+                .map_err(|err| CompleterError::Failed(crate::fault::safe_error(&err)))?;
+            let text = answer
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| CompleterError::Failed("missing input value".to_string()))?
+                .to_string();
+            lane.push(StreamPiece::Text(text.clone()));
+            Ok(ModelReply { text, usage: None })
+        })
+    }
+}
+
 struct Suffix;
 
 impl TurnPlugin for Suffix {
@@ -192,7 +225,20 @@ fn script(chunks: &[&str]) -> (Arc<Script>, Arc<AtomicUsize>, Arc<Mutex<String>>
 
 async fn hub(
     completer: Arc<dyn Completer>,
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
+    hub_with_input(
+        completer,
+        plugins,
+        Arc::new(crate::plugins::user_input::InputBroker::new()),
+    )
+    .await
+}
+
+async fn hub_with_input(
+    completer: Arc<dyn Completer>,
     mut plugins: Vec<Arc<dyn TurnPlugin>>,
+    input: Arc<crate::plugins::user_input::InputBroker>,
 ) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
     plugins.push(Arc::new(crate::plugins::sessions::Sessions::memory("test")));
     let mut log = EventLog::new();
@@ -213,6 +259,7 @@ async fn hub(
         plugins,
         tools,
         bus,
+        input,
         ModelSlots {
             model: Arc::new(std::sync::Mutex::new(
                 crate::config::DEFAULT_MODEL.to_string(),
@@ -266,6 +313,7 @@ fn event_kind(envelope: &AgentEventEnvelope) -> &'static str {
         Some(v1::agent_event::Event::Delta(_)) => "delta",
         Some(v1::agent_event::Event::Assistant(_)) => "assistant",
         Some(v1::agent_event::Event::Error(_)) => "error",
+        Some(v1::agent_event::Event::InputRequest(_)) => "input",
         _ => "other",
     }
 }
@@ -288,6 +336,9 @@ fn turn_label(envelope: &AgentEventEnvelope) -> Option<String> {
                 _ => "other",
             };
             Some(format!("tool:{phase}:{}", tool.name))
+        }
+        Some(v1::agent_event::Event::InputRequest(request)) => {
+            Some(format!("input:{}", request.request_id))
         }
         Some(v1::agent_event::Event::Assistant(reply)) => Some(format!("assistant:{}", reply.text)),
         _ => None,
@@ -384,6 +435,44 @@ async fn second_submit_is_busy_until_the_turn_ends() {
     release.notify_one();
     let _ = wait_kind(&mut live, "assistant").await;
     assert_eq!(hub.history_len().await, 2);
+}
+
+#[tokio::test]
+async fn user_input_pauses_and_resumes_the_turn() {
+    let input = Arc::new(crate::plugins::user_input::InputBroker::new());
+    let (hub, mut live) = hub_with_input(
+        Arc::new(AskInput),
+        vec![Arc::new(crate::plugins::user_input::UserInput::new(
+            Arc::clone(&input),
+        ))],
+        input,
+    )
+    .await;
+    let first = ack_of(hub.handle(submit_command("c1", "ask", "cli")).await);
+    assert!(first.accepted);
+    let request = wait_kind(&mut live, "input").await;
+    let request_id = match request.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::InputRequest(request)) => request.request_id,
+        _ => panic!("expected input request"),
+    };
+    let busy = ack_of(hub.handle(submit_command("c2", "other", "cli")).await);
+    assert!(!busy.accepted);
+    assert_eq!(busy.error, TURN_IN_PROGRESS);
+    let answer = ack_of(
+        hub.handle(answer_text_command("a1", &request_id, "Ada", "tui"))
+            .await,
+    );
+    assert!(answer.accepted);
+    let duplicate = ack_of(
+        hub.handle(answer_text_command("a1", &request_id, "Ada", "tui"))
+            .await,
+    );
+    assert_eq!(duplicate, answer);
+    let assistant = wait_kind(&mut live, "assistant").await;
+    match assistant.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Assistant(reply)) => assert_eq!(reply.text, "Ada"),
+        _ => panic!("expected assistant"),
+    }
 }
 
 #[tokio::test]

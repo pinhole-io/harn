@@ -15,6 +15,7 @@ use std::sync::Arc;
 use axum::Router;
 
 use crate::plugins::sessions::Session;
+use crate::plugins::user_input::InputBroker;
 use crate::server::state::AppState;
 
 /// Shared handle for the session owned by the sessions plugin.
@@ -27,6 +28,7 @@ pub(crate) type PluginRouter = Router<AppState>;
 pub(crate) struct PluginContext {
     pub(crate) workspace: String,
     pub(crate) session_root: PathBuf,
+    pub(crate) input: Arc<InputBroker>,
 }
 
 impl PluginContext {
@@ -36,6 +38,7 @@ impl PluginContext {
                 .to_string_lossy()
                 .into_owned(),
             session_root: crate::plugins::sessions::session_root(),
+            input: Arc::new(InputBroker::new()),
         }
     }
 }
@@ -305,6 +308,9 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
             context.session_root.clone(),
             context.workspace.clone(),
         )),
+        Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
+            &context.input,
+        ))),
     ]
 }
 
@@ -439,17 +445,19 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 2);
+        assert_eq!(report.known.len(), 3);
         assert_eq!(report.known[0].id, "tools-core");
         assert!(!report.known[0].enabled);
         assert_eq!(report.known[1].id, "sessions");
         assert!(!report.known[1].enabled);
+        assert_eq!(report.known[2].id, "user-input");
+        assert!(!report.known[2].enabled);
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
             Err(err) => panic!("catalog: {}", err.message),
         };
-        assert_eq!(ids, ["tools-core", "sessions"]);
+        assert_eq!(ids, ["tools-core", "sessions", "user-input"]);
     }
 
     #[test]

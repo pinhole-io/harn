@@ -72,6 +72,24 @@ export async function cancel(baseUrl: string): Promise<CommandAck> {
   return post(baseUrl, newCommandId(), undefined, { case: 'cancel', value: {} })
 }
 
+export type QuestionAnswer =
+  | { case: 'text'; value: string }
+  | { case: 'boolean'; value: boolean }
+  | { case: 'select'; value: string }
+  | { case: 'cancelled'; value: boolean }
+
+export async function answerQuestion(
+  baseUrl: string,
+  requestId: string,
+  answer: QuestionAnswer,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, {
+    case: 'answerInput',
+    value: { requestId, answer },
+  })
+}
+
 export async function fetchSession(
   baseUrl: string,
   signal?: AbortSignal,
@@ -171,7 +189,14 @@ async function post(
     | { case: 'newSession'; value: Record<string, never> }
     | { case: 'compact'; value: { instructions: string } }
     | { case: 'fork'; value: { entryId: string } }
-    | { case: 'branch'; value: { entryId: string; summarize: boolean } },
+    | { case: 'branch'; value: { entryId: string; summarize: boolean } }
+    | {
+        case: 'answerInput'
+        value: {
+          requestId: string
+          answer: QuestionAnswer
+        }
+      },
 ): Promise<CommandAck> {
   const body = toBinary(
     UiCommandSchema,
