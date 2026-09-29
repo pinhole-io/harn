@@ -1,0 +1,248 @@
+# harn
+
+Harn is a coding agent. The server listens on loopback. Clients attach to that server.
+
+One server keeps one event log. Every client reads that log. The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../sandy) bubblewrap.
+
+## Warning
+
+The server accepts a loopback address only. A public bind fails before the socket opens.
+
+File tools use bubblewrap. A missing `bwrap` returns an error and leaves the file unchanged. Network stays off inside the sandbox.
+
+Keep provider keys in the environment. Leave them out of `config.toml`, logs, and commits.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| [`crates/harn`](crates/harn) | Server, turn loop, and `harn` CLI |
+| [`crates/harn-protocol`](crates/harn-protocol) | Protobuf codec and event frames |
+| [`crates/harn-sandbox`](crates/harn-sandbox) | Bubblewrap file and shell operations |
+| [`crates/harn-tui`](crates/harn-tui) | OpenTUI client (Bun) |
+| [`proto/harn.proto`](proto/harn.proto) | Wire schema, package `harn.v1` |
+
+The Rust workspace members are `harn`, `harn-protocol`, and `harn-sandbox`. The TUI is a separate Bun package.
+
+## Requirements
+
+- Rust `1.94` (`rust-toolchain.toml` pins the channel)
+- This repo at `projects/harnv2`, next to `projects/superglue` and `projects/sandy`
+- `bwrap` on the host (file tools fail closed without it)
+- A provider key for the selected model (the default model needs `OPENAI_API_KEY`)
+- Bun, when you run the TUI
+
+`crates/harn` depends on `../../../superglue`. `crates/harn-sandbox` depends on `../../../sandy`. Place this repo at `projects/harnv2` so those paths resolve.
+
+## Start the server
+
+1. Export the provider key for the model you will use.
+2. From this directory, run:
+
+```bash
+cargo run -p harn -- server
+```
+
+The process prints `listening 127.0.0.1:4097`. Press Ctrl-C to stop it.
+
+`bacon` restarts that same command when sources change. `bacon check`, `bacon clippy`, and `bacon test` stay available.
+
+Useful flags:
+
+```bash
+cargo run -p harn -- server --host 127.0.0.1 --port 4097 --model openai:gpt-6-luna
+cargo run -p harn -- --debug server
+```
+
+`RUST_LOG` overrides `--debug`.
+
+Set `HARN_WORKSPACE` to the directory tools and project rules use. An empty value uses the directory that started the server.
+
+## Start the TUI
+
+1. Start the server.
+2. Install and run the client:
+
+```bash
+cd crates/harn-tui
+bun install
+bun run dev
+```
+
+The client connects to `http://127.0.0.1:4097`. Pass another base URL with `--url`:
+
+```bash
+bun run dev -- --url http://127.0.0.1:4097
+```
+
+`bun run start` runs the client once. `bun run dev` watches files and regenerates protobuf first.
+
+Slash commands in the composer:
+
+| Command | Effect |
+| --- | --- |
+| `/help` | List commands and skills |
+| `/config` | Open the command palette |
+| `/new` | Clear the chat on this client |
+
+A skill is a directory `~/.harn/skills/<id>/SKILL.md`. The id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt. `HARN_HOME` replaces `~/.harn`.
+
+The TUI log is `~/.harn/logs/tui.log`. Set `HARN_TUI_LOG` to `error`, `warn`, `info`, or `debug`. The default level is `info`.
+
+## Talk from the CLI
+
+Run these against a live server. `--url` defaults to the listen address in config.
+
+| Command | Effect |
+| --- | --- |
+| `harn plugins` | Print known plugin ids and whether config enables them |
+| `harn info` | Print server info |
+| `harn chat` | Read prompts and print replies |
+| `harn submit "text"` | Start one turn |
+| `harn cancel` | Cancel the active turn |
+| `harn events` | Print the log, then follow new frames |
+| `harn consume` | Print one event after `--after`, then exit |
+| `harn hello` | Send hello |
+| `harn ping` | Send ping |
+| `harn send NAME` | Send one named event |
+
+`--source` names the event origin. The CLI default is `cli`. The TUI sends `tui`. The server writes `server` on events it creates.
+
+In `harn chat`, the prompt is on stderr and the reply is on stdout. Type `/quit`, close stdin, or press Ctrl-C to leave. Ctrl-C also cancels the active turn.
+
+Repeat `--meta KEY=VALUE` on `harn send`. At most 16 pairs. Keys and values are short tokens.
+
+## Configuration
+
+Load order, lowest first:
+
+1. Built-in defaults
+2. `config.toml`
+3. Environment variables
+4. CLI flags (`--host`, `--port`, `--model`)
+
+A missing default file is fine. `HARN_CONFIG` must name a file that exists.
+
+Search order for the file:
+
+1. `HARN_CONFIG`
+2. `$XDG_CONFIG_HOME/harn/config.toml`
+3. `~/.config/harn/config.toml`
+
+The file is at most 64 KiB. Unknown keys are rejected.
+
+```toml
+listen = "127.0.0.1:4097"
+model = "openai:gpt-6-luna"
+plugins = ["tools-core"]
+thinking = "none"
+max_tool_rounds = 10000
+```
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:4097` | Loopback socket only |
+| `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
+| `plugins` | `["tools-core"]` | Ids in call order. `[]` enables none |
+| `thinking` | `none` | Sent as `reasoning_effort` |
+| `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
+
+Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+
+| Variable | Overrides |
+| --- | --- |
+| `HARN_LISTEN` | `listen` |
+| `HARN_MODEL` | `model` |
+| `HARN_PLUGINS` | `plugins`, comma-separated |
+| `HARN_THINKING` | `thinking` |
+| `HARN_MAX_TOOL_ROUNDS` | `max_tool_rounds` |
+| `HARN_WORKSPACE` | Tool root and project rules directory |
+| `HARN_HOME` | User directory, default `~/.harn` |
+| `HARN_RULES_DIR` | User rules directory |
+| `OPENAI_API_KEY` | OpenAI key (other providers use the SuperGlue env name) |
+| `OPENAI_BASE_URL` | OpenAI base URL |
+| `SUPERGLUE_GATEWAY_KEY` | Key for `GET /v1/models` |
+
+`GET /v1/models` calls `https://gateway.myharn.sh/v1/models`. Chat uses the provider key. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
+
+## Rules
+
+Markdown rules join the system prompt.
+
+| Directory | Role |
+| --- | --- |
+| `$HARN_RULES_DIR`, or `$HARN_HOME/rules`, or `~/.harn/rules` | User rules |
+| `<workspace>/.harn/rules` | Project rules |
+
+A project file with the same id replaces the user file. Extensions are `.md`, `.mdc`, and `.txt`.
+
+A file with `alwaysApply: true` is always attached. A `paths` glob is attached when the user text contains `@path` and that path matches. A rule needs one of those to join the prompt.
+
+```markdown
+---
+id: rust-craft
+category: craft
+alwaysApply: false
+paths: ["**/*.rs"]
+---
+
+Use `Result` for expected failures.
+```
+
+`id` defaults to the file stem. `category` defaults to `general`.
+
+## Tools
+
+The built-in plugin id is `tools-core`. Each tool runs in bubblewrap. A relative path starts at the workspace root.
+
+| Tool | Effect |
+| --- | --- |
+| `read` | Read one text file, at most 256 KiB |
+| `ls` | List names under a directory |
+| `write` | Create or replace one text file |
+| `create` | Create one text file that does not exist |
+| `edit` | Replace one exact text match |
+| `delete` | Delete one file |
+| `shell` | Run one command in the workspace root |
+
+A command that wipes `/` or the workspace is refused and does not start. Stdout and stderr each stop at 256 KiB. A tool error is a short JSON value and does not include file contents.
+
+## HTTP API
+
+All routes are on the loopback listener.
+
+| Method | Path | Body |
+| --- | --- | --- |
+| `GET` | `/health` | JSON `{"ok":true}` |
+| `GET` | `/v1/info` | Protobuf `ServerInfo` |
+| `GET` | `/v1/models` | Protobuf `ModelList` |
+| `GET` | `/v1/events?after=N` | Length-prefixed event stream |
+| `POST` | `/v1/command` | Protobuf `UiCommand`, response `CommandAck` |
+
+Command and info bodies use `Content-Type: application/x-protobuf`. The event stream requires `Accept: application/x-harn-events`.
+
+Each event frame is 4 little-endian length bytes plus one `AgentEventEnvelope`. The payload cap is 1 MiB. `after` asks for frames with a sequence greater than that value.
+
+`UiCommand` carries `hello`, `ping`, `send`, `submit`, `cancel`, `set_model`, or `set_thinking`. One turn may be in flight. A second `submit` is rejected until that turn ends.
+
+## Develop
+
+```bash
+cargo fmt
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+TUI checks, from `crates/harn-tui`:
+
+```bash
+bun test
+bun run typecheck
+bun run lint
+```
+
+`bun run proto:generate` writes the TypeScript messages from `proto/harn.proto`. The `dev`, `start`, and `test` scripts run that step first.
+
+## License
+
+The workspace license is MIT.
