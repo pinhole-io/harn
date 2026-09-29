@@ -61,7 +61,15 @@ Set `HARN_WORKSPACE` to the directory tools and project rules use. An empty valu
 ## Start the TUI
 
 1. Start the server.
-2. Install and run the client:
+2. Run `harn` with no command.
+
+`harn` and `harn tui` open the terminal client. `bun` must be on `PATH`. The client uses the listen address from config. Pass another base URL with `--url`:
+
+```bash
+harn tui --url http://127.0.0.1:4097
+```
+
+You can also start the client from the package:
 
 ```bash
 cd crates/harn-tui
@@ -69,7 +77,7 @@ bun install
 bun run dev
 ```
 
-The client connects to `http://127.0.0.1:4097`. Pass another base URL with `--url`:
+The package default is `http://127.0.0.1:4097`. Pass another base URL with `--url`:
 
 ```bash
 bun run dev -- --url http://127.0.0.1:4097
@@ -95,6 +103,8 @@ Run these against a live server. `--url` defaults to the listen address in confi
 
 | Command | Effect |
 | --- | --- |
+| `harn` | Open the terminal client |
+| `harn tui` | Open the terminal client |
 | `harn plugins` | Print known plugin ids and whether config enables them |
 | `harn info` | Print server info |
 | `harn chat` | Read prompts and print replies |

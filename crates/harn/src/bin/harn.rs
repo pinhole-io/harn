@@ -1,3 +1,8 @@
+use std::io::ErrorKind;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+
 use clap::{Parser, Subcommand};
 
 use harn::{
@@ -7,17 +12,27 @@ use harn::{
 };
 
 #[derive(Parser)]
-#[command(name = "harn", about = "Harn server and client")]
+#[command(
+    name = "harn",
+    about = "Harn server and client",
+    after_help = "With no command, harn opens the terminal client."
+)]
 struct Cli {
     /// Write debug logs to stderr.
     #[arg(long, global = true)]
     debug: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 enum Command {
+    /// Open the terminal client.
+    Tui {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+    },
     /// List built-in plugins and whether config enables them.
     Plugins,
     /// Listen on a loopback address.
@@ -124,13 +139,20 @@ enum CliError {
     Client(#[from] ClientError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error("tui client is missing: {0}")]
+    TuiMissing(PathBuf),
+    #[error("bun is not on PATH")]
+    BunMissing,
+    #[error("failed to start the tui: {0}")]
+    TuiSpawn(#[source] std::io::Error),
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
     init_tracing(cli.debug);
-    if let Err(err) = dispatch(cli.command).await {
+    let command = cli.command.unwrap_or(Command::Tui { url: None });
+    if let Err(err) = dispatch(command, cli.debug).await {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
@@ -143,8 +165,38 @@ fn resolve_url(url: Option<String>) -> Result<String, CliError> {
     Ok(Config::load(CliOverrides::default())?.url())
 }
 
-async fn dispatch(command: Command) -> Result<(), CliError> {
+fn tui_package_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../harn-tui")
+}
+
+/// Replace this process with the terminal client.
+///
+/// The script path is the sibling `harn-tui` package. `url` is one argv
+/// element. This function does not use a shell.
+fn launch_tui(url: &str, debug: bool) -> Result<(), CliError> {
+    launch_tui_at(&tui_package_dir(), url, debug)
+}
+
+fn launch_tui_at(dir: &Path, url: &str, debug: bool) -> Result<(), CliError> {
+    let entry = dir.join("src/index.tsx");
+    if !entry.is_file() {
+        return Err(CliError::TuiMissing(entry));
+    }
+    let mut command = Process::new("bun");
+    command.arg("run").arg(&entry).arg("--url").arg(url);
+    if debug && std::env::var_os("HARN_TUI_LOG").is_none() {
+        command.env("HARN_TUI_LOG", "debug");
+    }
+    let err = command.exec();
+    if err.kind() == ErrorKind::NotFound {
+        return Err(CliError::BunMissing);
+    }
+    Err(CliError::TuiSpawn(err))
+}
+
+async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
     match command {
+        Command::Tui { url } => launch_tui(&resolve_url(url)?, debug),
         Command::Server { host, port, model } => {
             let config = Config::load(CliOverrides {
                 host: host.as_deref(),
@@ -222,6 +274,78 @@ async fn dispatch(command: Command) -> Result<(), CliError> {
         Command::Events { url, after } => {
             follow_events(&resolve_url(url)?, after).await?;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, CliError, Command, launch_tui_at};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        match Cli::try_parse_from(args) {
+            Ok(cli) => cli,
+            Err(err) => panic!("parse: {err}"),
+        }
+    }
+
+    #[test]
+    fn no_args_means_tui() {
+        let cli = parse(&["harn"]);
+        assert!(cli.command.is_none());
+        assert!(!cli.debug);
+    }
+
+    #[test]
+    fn debug_flag_without_command_means_tui() {
+        let cli = parse(&["harn", "--debug"]);
+        assert!(cli.command.is_none());
+        assert!(cli.debug);
+    }
+
+    #[test]
+    fn tui_command_accepts_url() {
+        let cli = parse(&["harn", "tui", "--url", "http://127.0.0.1:4097"]);
+        match cli.command {
+            Some(Command::Tui { url }) => assert_eq!(url.as_deref(), Some("http://127.0.0.1:4097")),
+            Some(_) => panic!("expected tui"),
+            None => panic!("expected tui"),
+        }
+    }
+
+    #[test]
+    fn server_command_still_parses() {
+        let cli = parse(&["harn", "server", "--port", "4097"]);
+        match cli.command {
+            Some(Command::Server { host, port, model }) => {
+                assert!(host.is_none());
+                assert_eq!(port, Some(4097));
+                assert!(model.is_none());
+            }
+            Some(_) => panic!("expected server"),
+            None => panic!("expected server"),
+        }
+    }
+
+    #[test]
+    fn tui_entry_exists() {
+        let entry = super::tui_package_dir().join("src/index.tsx");
+        assert!(entry.is_file(), "missing {}", entry.display());
+    }
+
+    #[test]
+    fn missing_tui_entry_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("harn-tui-missing-{}", std::process::id()));
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            panic!("temp dir: {err}");
+        }
+        let result = launch_tui_at(&dir, "http://127.0.0.1:4097", false);
+        let _ = std::fs::remove_dir_all(&dir);
+        match result {
+            Err(CliError::TuiMissing(_)) => {}
+            Ok(()) => panic!("expected missing tui"),
+            Err(err) => panic!("expected missing tui: {err}"),
         }
     }
 }
