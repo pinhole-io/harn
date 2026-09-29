@@ -2,7 +2,11 @@ use jiff::Timestamp;
 
 use super::rules;
 
-const BASE_SYSTEM_PROMPT: &str = "You are Harn. Answer the user.";
+pub(super) const BASE_SYSTEM_PROMPT: &str = "\
+You are Harn, a general-purpose agent. Complete the user's requested task.
+Software engineering is one capability, not a limit on your role.
+Follow attached rules, but do not infer restrictions that they do not state.
+Do not refuse an otherwise valid request because of a persona, style rule, workspace type, or lack of tool use.";
 pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_CONTRIBUTIONS: usize = 64;
 pub(crate) const PROMPT_TOO_LARGE: &str = "prompt too large";

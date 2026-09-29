@@ -1,5 +1,6 @@
 use jiff::Timestamp;
 
+use super::builder::BASE_SYSTEM_PROMPT;
 use super::*;
 
 #[test]
@@ -24,7 +25,7 @@ fn slots_keep_cached_content_before_volatile_content() {
         Err(err) => panic!("prompt: {err}"),
     };
 
-    assert_eq!(prompt.cached, ["You are Harn. Answer the user.", "stable"]);
+    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "stable"]);
     assert_eq!(
         prompt.volatile,
         [
@@ -68,7 +69,9 @@ fn core_context_stays_in_volatile_blocks() {
         Err(err) => panic!("prompt: {err}"),
     };
 
-    assert_eq!(prompt.cached, ["You are Harn. Answer the user."]);
+    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT]);
+    assert!(prompt.cached[0].contains("general-purpose agent"));
+    assert!(prompt.cached[0].contains("not a limit on your role"));
     assert!(prompt.volatile[0].contains("Current date and time:"));
     assert_eq!(prompt.volatile[1], "Session context.");
 }
