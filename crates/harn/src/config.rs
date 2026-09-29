@@ -117,6 +117,7 @@ impl Default for Config {
             model: DEFAULT_MODEL.to_string(),
             plugins: vec![
                 crate::tools_core::ID.to_string(),
+                crate::plugins::fetch::ID.to_string(),
                 "sessions".to_string(),
                 "user-input".to_string(),
             ],
@@ -445,7 +446,10 @@ mod tests {
             Err(err) => panic!("defaults: {err}"),
         };
         assert_eq!(config, Config::default());
-        assert_eq!(config.plugins, ["tools-core", "sessions", "user-input"]);
+        assert_eq!(
+            config.plugins,
+            ["tools-core", "fetch", "sessions", "user-input"]
+        );
         assert_eq!(config.thinking, "none");
         assert_eq!(config.max_tool_rounds, 10000);
         assert_eq!(config.url(), "http://127.0.0.1:4097");

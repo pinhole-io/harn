@@ -205,7 +205,7 @@ impl GatedTool {
                 point,
                 ok,
                 error: error.to_string(),
-                arguments: argument_json(arguments),
+                arguments: argument_json(name, arguments),
             })
             .await;
         let notice = ToolNotice {
@@ -222,13 +222,44 @@ impl GatedTool {
 
 const MAX_ARG_BYTES: usize = 512 * 1024;
 
-fn argument_json(arguments: &serde_json::Value) -> String {
-    let text = arguments.to_string();
+fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
+    let text = logged_arguments(name, arguments).to_string();
     if text.len() <= MAX_ARG_BYTES {
         text
     } else {
         r#"{"error":"arguments too large"}"#.to_string()
     }
+}
+
+fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+    if name != "fetch" {
+        return arguments.clone();
+    }
+    let Some(object) = arguments.as_object() else {
+        return serde_json::json!({"url": "[REDACTED]"});
+    };
+    let Some(raw_url) = object.get("url").and_then(serde_json::Value::as_str) else {
+        return arguments.clone();
+    };
+    let mut logged = arguments.clone();
+    let Some(logged_object) = logged.as_object_mut() else {
+        return serde_json::json!({"url": "[REDACTED]"});
+    };
+    logged_object.insert(
+        "url".to_string(),
+        serde_json::Value::String(redact_fetch_url(raw_url)),
+    );
+    logged
+}
+
+fn redact_fetch_url(raw_url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw_url) else {
+        return "[REDACTED]".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.to_string()
 }
 
 fn tool_failure(value: &serde_json::Value) -> Option<String> {
@@ -435,6 +466,22 @@ mod tests {
         assert!(tool_failure(&ok).is_none());
         let bare = serde_json::json!({"ok": false});
         assert_eq!(tool_failure(&bare).as_deref(), Some("unknown error"));
+    }
+
+    #[test]
+    fn fetch_arguments_redact_url_credentials_and_query() {
+        let arguments =
+            serde_json::json!({"url": "https://user:password@example.com/path?token=secret"});
+        assert_eq!(
+            argument_json("fetch", &arguments),
+            r#"{"url":"https://example.com/path"}"#
+        );
+    }
+
+    #[test]
+    fn other_tool_arguments_are_unchanged() {
+        let arguments = serde_json::json!({"path": "note.txt"});
+        assert_eq!(argument_json("read", &arguments), r#"{"path":"note.txt"}"#);
     }
 
     #[tokio::test]

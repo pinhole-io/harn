@@ -304,6 +304,7 @@ pub(crate) fn catalog_with(context: &PluginContext) -> Result<PluginRegistry, Pl
 fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     vec![
         Arc::new(crate::tools_core::ToolsCore::from_env()),
+        Arc::new(crate::plugins::fetch::Fetch::new()),
         Arc::new(crate::plugins::sessions::Sessions::new(
             context.session_root.clone(),
             context.workspace.clone(),
@@ -445,19 +446,21 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 3);
+        assert_eq!(report.known.len(), 4);
         assert_eq!(report.known[0].id, "tools-core");
         assert!(!report.known[0].enabled);
-        assert_eq!(report.known[1].id, "sessions");
+        assert_eq!(report.known[1].id, "fetch");
         assert!(!report.known[1].enabled);
-        assert_eq!(report.known[2].id, "user-input");
+        assert_eq!(report.known[2].id, "sessions");
         assert!(!report.known[2].enabled);
+        assert_eq!(report.known[3].id, "user-input");
+        assert!(!report.known[3].enabled);
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
             Err(err) => panic!("catalog: {}", err.message),
         };
-        assert_eq!(ids, ["tools-core", "sessions", "user-input"]);
+        assert_eq!(ids, ["tools-core", "fetch", "sessions", "user-input"]);
     }
 
     #[test]
