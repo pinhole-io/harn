@@ -1,0 +1,323 @@
+use std::collections::HashMap;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+
+use super::error::SessionError;
+use super::format::{Body, Entry, Header, SESSION_VERSION, non_empty};
+use super::persistence::{entries_len, fresh_id, line_len, timestamp_now};
+
+#[derive(Clone)]
+pub(super) enum Persist {
+    Memory,
+    Disk { root: PathBuf },
+}
+
+/// One conversation tree.
+pub(crate) struct Session {
+    pub(super) header: Header,
+    pub(super) entries: Vec<Entry>,
+    pub(super) index: HashMap<String, usize>,
+    pub(super) leaf_id: Option<String>,
+    pub(super) file: Option<PathBuf>,
+    pub(super) bytes: u64,
+    pub(super) sealed: bool,
+    pub(super) persist: Persist,
+}
+
+/// Assistant fields stored on one reply entry.
+pub(crate) struct AssistantDraft {
+    pub(crate) text: String,
+    pub(crate) model: String,
+    pub(crate) thinking: String,
+    pub(crate) reasoning: String,
+    pub(crate) prompt_tokens: Option<u32>,
+    pub(crate) cached_tokens: Option<u32>,
+}
+
+/// Tool fields stored on one tool entry.
+pub(crate) struct ToolDraft {
+    pub(crate) name: String,
+    pub(crate) phase: String,
+    pub(crate) ok: bool,
+    pub(crate) error: String,
+    pub(crate) arguments: String,
+}
+
+impl Session {
+    /// An in-memory session. Tests use this so they do not write `~/.harn`.
+    #[cfg(test)]
+    pub(crate) fn memory(cwd: &str) -> Self {
+        Self::fresh(cwd, Persist::Memory)
+    }
+
+    /// A disk session that stays in memory until the first user message.
+    #[cfg(test)]
+    pub(crate) fn disk(root: &Path, cwd: &str) -> Self {
+        Self::fresh(
+            cwd,
+            Persist::Disk {
+                root: root.to_path_buf(),
+            },
+        )
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.header.id
+    }
+
+    pub(crate) fn leaf_id(&self) -> Option<&str> {
+        self.leaf_id.as_deref()
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        &self.header.cwd
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parent_session(&self) -> Option<&str> {
+        self.header.parent_session.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub(crate) fn append_user(&mut self, text: &str) -> Result<String, SessionError> {
+        self.push(Body::User {
+            text: text.to_string(),
+        })
+    }
+
+    pub(crate) fn append_assistant(
+        &mut self,
+        draft: AssistantDraft,
+    ) -> Result<String, SessionError> {
+        self.push(Body::Assistant {
+            text: draft.text,
+            model: non_empty(&draft.model),
+            thinking: non_empty(&draft.thinking),
+            reasoning: non_empty(&draft.reasoning),
+            prompt_tokens: draft.prompt_tokens,
+            cached_tokens: draft.cached_tokens,
+        })
+    }
+
+    pub(crate) fn append_tool(&mut self, draft: ToolDraft) -> Result<String, SessionError> {
+        self.push(Body::Tool {
+            name: draft.name,
+            phase: draft.phase,
+            ok: draft.ok,
+            error: draft.error,
+            arguments: draft.arguments,
+        })
+    }
+
+    pub(crate) fn append_model(&mut self, model: &str) -> Result<String, SessionError> {
+        self.push(Body::Model {
+            model: model.to_string(),
+        })
+    }
+
+    pub(crate) fn append_thinking(&mut self, level: &str) -> Result<String, SessionError> {
+        self.push(Body::Thinking {
+            level: level.to_string(),
+        })
+    }
+
+    /// Append a compaction entry.
+    ///
+    /// `first_kept` `None` stores this entry's own id, so no older entry is kept.
+    pub(crate) fn append_compaction(
+        &mut self,
+        summary: &str,
+        first_kept: Option<&str>,
+        tokens_before: u32,
+    ) -> Result<String, SessionError> {
+        let id = fresh_id(&self.index);
+        let kept = first_kept.unwrap_or(&id).to_string();
+        self.push_with_id(
+            id,
+            Body::Compaction {
+                summary: summary.to_string(),
+                first_kept_id: kept,
+                tokens_before,
+            },
+        )
+    }
+
+    /// Move to a session entry and persist the navigation.
+    ///
+    /// A user entry selects its parent so the user can edit it before resubmitting.
+    pub(crate) fn branch_to(
+        &mut self,
+        entry_id: &str,
+        summary: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let target = self
+            .index
+            .get(entry_id)
+            .and_then(|index| self.entries.get(*index))
+            .ok_or(SessionError::NotFound)?
+            .clone();
+        let target_id = match &target.body {
+            Body::User { .. } => target.parent_id.clone(),
+            _ => Some(target.id.clone()),
+        };
+        let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".to_string());
+        let old = self.leaf_id.clone();
+        self.leaf_id = target_id;
+        if let Err(err) = self.push(Body::Branch {
+            from_id,
+            summary: summary.unwrap_or_default().to_string(),
+        }) {
+            self.leaf_id = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Write the path to `entry_id` into a new file and make it active.
+    ///
+    /// An empty id uses the current leaf. The header records the source path.
+    pub(crate) fn fork(&mut self, entry_id: Option<&str>) -> Result<(), SessionError> {
+        let leaf = match entry_id {
+            Some(id) if !id.is_empty() => {
+                if !self.index.contains_key(id) {
+                    return Err(SessionError::NotFound);
+                }
+                id.to_string()
+            }
+            _ => self.leaf_id.clone().ok_or(SessionError::NotFound)?,
+        };
+        let path = self.walk(Some(leaf.as_str()));
+        if path.is_empty() {
+            return Err(SessionError::NotFound);
+        }
+        let parent_session = self
+            .file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .or_else(|| Some(self.header.id.clone()));
+        let mut relinked = Vec::with_capacity(path.len());
+        let mut parent = None;
+        for entry in path {
+            let mut copy = entry.clone();
+            copy.parent_id = parent.clone();
+            parent = Some(copy.id.clone());
+            relinked.push(copy);
+        }
+        let header = Header {
+            version: SESSION_VERSION,
+            id: fresh_id(&HashMap::new()),
+            timestamp: timestamp_now(),
+            cwd: self.header.cwd.clone(),
+            parent_session,
+        };
+        let bytes = line_len(&header.to_line())?.saturating_add(entries_len(&relinked)?);
+        if bytes > super::format::MAX_SESSION_BYTES {
+            return Err(SessionError::TooLarge);
+        }
+        let mut next = Self {
+            header,
+            entries: relinked,
+            index: HashMap::new(),
+            leaf_id: None,
+            file: None,
+            bytes,
+            sealed: false,
+            persist: self.persist.clone(),
+        };
+        next.reindex();
+        if matches!(next.persist, Persist::Disk { .. }) {
+            next.write_all()?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Close this file and start an empty in-memory session in the same place.
+    pub(crate) fn start_new(&mut self) {
+        let cwd = self.header.cwd.clone();
+        let persist = self.persist.clone();
+        *self = Self::fresh(&cwd, persist);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing_set_bytes(&mut self, bytes: u64) {
+        self.bytes = bytes;
+    }
+
+    pub(super) fn fresh(cwd: &str, persist: Persist) -> Self {
+        let header = Header {
+            version: SESSION_VERSION,
+            id: fresh_id(&HashMap::new()),
+            timestamp: timestamp_now(),
+            cwd: cwd.to_string(),
+            parent_session: None,
+        };
+        let bytes = line_len(&header.to_line()).unwrap_or(0);
+        Self {
+            header,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            leaf_id: None,
+            file: None,
+            bytes,
+            sealed: false,
+            persist,
+        }
+    }
+
+    fn push(&mut self, body: Body) -> Result<String, SessionError> {
+        let id = fresh_id(&self.index);
+        self.push_with_id(id, body)
+    }
+
+    fn push_with_id(&mut self, id: String, body: Body) -> Result<String, SessionError> {
+        if self.sealed {
+            return Err(SessionError::Corrupt);
+        }
+        let parent = self.leaf_id.clone();
+        let entry = Entry {
+            id,
+            parent_id: parent.clone(),
+            timestamp: timestamp_now(),
+            body,
+        };
+        let line = super::persistence::json_line(&entry.to_line())?;
+        let extra = (line.len() as u64).saturating_add(1);
+        if self.bytes.saturating_add(extra) > super::format::MAX_SESSION_BYTES {
+            return Err(SessionError::TooLarge);
+        }
+        let flush = self.file.is_none() && super::persistence::flushes(&entry.body);
+        let id = entry.id.clone();
+        self.index.insert(id.clone(), self.entries.len());
+        self.entries.push(entry);
+        self.leaf_id = Some(id.clone());
+        self.bytes = self.bytes.saturating_add(extra);
+        if let Err(err) = self.sync(flush, &line) {
+            self.entries.pop();
+            self.index.remove(&id);
+            self.leaf_id = parent;
+            self.bytes = self.bytes.saturating_sub(extra);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn reindex(&mut self) {
+        self.index.clear();
+        self.leaf_id = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.index.insert(entry.id.clone(), index);
+            self.leaf_id = Some(entry.id.clone());
+        }
+    }
+}

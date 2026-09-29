@@ -243,6 +243,10 @@ mod tests {
         }
     }
 
+    fn bubblewrap_available() -> bool {
+        harn_sandbox::SandboxType::Bubblewrap.is_available()
+    }
+
     async fn call(root: &std::path::Path, arguments: serde_json::Value) -> serde_json::Value {
         let tools = ToolsCore::new(root.to_path_buf()).tools();
         let tool = match tools.iter().find(|tool| tool.spec().name == "ls") {
@@ -271,6 +275,9 @@ mod tests {
 
     #[tokio::test]
     async fn lists_children_and_skips_junk_dirs() {
+        if !bubblewrap_available() {
+            return;
+        }
         let dir = temp_dir();
         write_fixture(&dir.0.join("src/main.rs"), "fn main() {}");
         write_fixture(&dir.0.join("target/debug/harn"), "bin");
@@ -295,6 +302,9 @@ mod tests {
 
     #[tokio::test]
     async fn lists_several_paths_and_follows_a_symlink() {
+        if !bubblewrap_available() {
+            return;
+        }
         let dir = temp_dir();
         let outside = temp_dir();
         write_fixture(&dir.0.join("a.txt"), "a");

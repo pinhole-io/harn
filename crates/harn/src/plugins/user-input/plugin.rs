@@ -1,0 +1,108 @@
+use std::sync::Arc;
+
+use super::broker::{InputBroker, InputWaitError};
+use super::question::{InputAnswer, parse_question};
+use crate::turns::TurnPlugin;
+use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
+
+const ID: &str = "user-input";
+const INPUT_CANCELLED: &str = "input cancelled";
+const INPUT_UNAVAILABLE: &str = "input unavailable";
+
+pub(crate) struct UserInput {
+    broker: Arc<InputBroker>,
+}
+
+impl UserInput {
+    /// Build the plugin with the broker owned by the active server.
+    pub(crate) fn new(broker: Arc<InputBroker>) -> Self {
+        Self { broker }
+    }
+}
+
+impl TurnPlugin for UserInput {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(AskUser {
+            broker: Arc::clone(&self.broker),
+        })]
+    }
+}
+struct AskUser {
+    broker: Arc<InputBroker>,
+}
+
+#[async_trait::async_trait]
+impl Tool for AskUser {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "ask_user",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["text", "boolean", "select"]
+                    },
+                    "default": {"type": "boolean"},
+                    "options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "string"},
+                                "label": {"type": "string"}
+                            },
+                            "required": ["value", "label"]
+                        }
+                    }
+                },
+                "required": ["prompt", "kind"]
+            }),
+        )
+        .with_description(
+            "Ask the user one bounded text, boolean, or single-choice question and wait for the answer.",
+        )
+    }
+
+    fn context_policy(&self) -> ToolContextPolicy {
+        ToolContextPolicy::Inline
+    }
+
+    async fn call(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolInvokeError> {
+        let question = parse_question(&arguments)
+            .map_err(|message| ToolInvokeError::handler(message, Some("plugin".to_string())))?;
+        match self.broker.request(question).await {
+            Ok(InputAnswer::Text(value)) => Ok(serde_json::json!({
+                "ok": true,
+                "kind": "text",
+                "value": value
+            })),
+            Ok(InputAnswer::Boolean(value)) => Ok(serde_json::json!({
+                "ok": true,
+                "kind": "boolean",
+                "value": value
+            })),
+            Ok(InputAnswer::Select(value)) => Ok(serde_json::json!({
+                "ok": true,
+                "kind": "select",
+                "value": value
+            })),
+            Err(InputWaitError::Cancelled) => Err(ToolInvokeError::handler(
+                INPUT_CANCELLED,
+                Some("plugin".to_string()),
+            )),
+            Err(InputWaitError::Unavailable) => Err(ToolInvokeError::handler(
+                INPUT_UNAVAILABLE,
+                Some("plugin".to_string()),
+            )),
+        }
+    }
+}

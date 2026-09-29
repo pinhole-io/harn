@@ -1,16 +1,21 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use harn_protocol::v1::AgentEventEnvelope;
+use harn_protocol::v1::{self, AgentEventEnvelope};
 use harn_protocol::{
     FrameDecoder, answer_text_command, cancel_command, decode_message, set_model_command,
     set_thinking_command, submit_command,
 };
 use tokio::sync::{Mutex, Notify, broadcast};
+use tokio_util::sync::CancellationToken;
 
-use super::plugin::TurnError;
+use super::limits::{INVALID_MODEL, INVALID_THINKING, TURN_CANCELLED, TURN_IN_PROGRESS};
+use super::plugin::{Hook, TurnError};
 use super::*;
-use crate::prompting::PromptSlot;
-use crate::server::log::LiveEvent;
+use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
+use crate::server::log::{CommandOutcome, EventLog, LiveEvent};
 use superglue::tools::ToolRegistry;
 
 struct Script {

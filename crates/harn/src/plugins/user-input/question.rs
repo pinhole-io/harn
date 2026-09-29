@@ -1,0 +1,176 @@
+use harn_protocol::v1;
+
+const MAX_PROMPT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_ANSWER_BYTES: usize = 16 * 1024;
+const MAX_OPTION_COUNT: usize = 64;
+const MAX_OPTION_BYTES: usize = 128;
+const INVALID_INPUT: &str = "invalid input";
+
+pub(crate) enum InputQuestion {
+    Text {
+        prompt: String,
+    },
+    Boolean {
+        prompt: String,
+        default: bool,
+    },
+    Select {
+        prompt: String,
+        options: Vec<InputOption>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InputOption {
+    pub(super) value: String,
+    pub(super) label: String,
+}
+
+impl InputQuestion {
+    pub(super) fn request(&self, command_id: &str, request_id: &str) -> v1::InputRequest {
+        let question = match self {
+            Self::Text { .. } => v1::input_request::Question::Text(v1::TextQuestion {}),
+            Self::Boolean { default, .. } => {
+                v1::input_request::Question::Boolean(v1::BooleanQuestion {
+                    default_value: *default,
+                })
+            }
+            Self::Select { options, .. } => {
+                v1::input_request::Question::Select(v1::SelectQuestion {
+                    options: options
+                        .iter()
+                        .map(|option| v1::InputOption {
+                            value: option.value.clone(),
+                            label: option.label.clone(),
+                        })
+                        .collect(),
+                })
+            }
+        };
+        v1::InputRequest {
+            command_id: command_id.to_string(),
+            request_id: request_id.to_string(),
+            prompt: self.prompt().to_string(),
+            question: Some(question),
+        }
+    }
+
+    pub(super) fn prompt(&self) -> &str {
+        match self {
+            Self::Text { prompt } | Self::Boolean { prompt, .. } | Self::Select { prompt, .. } => {
+                prompt
+            }
+        }
+    }
+
+    pub(super) fn answer_kind(&self) -> InputKind {
+        match self {
+            Self::Text { .. } => InputKind::Text,
+            Self::Boolean { .. } => InputKind::Boolean,
+            Self::Select { .. } => InputKind::Select,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputKind {
+    Text,
+    Boolean,
+    Select,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputAnswer {
+    Text(String),
+    Boolean(bool),
+    Select(String),
+}
+
+pub(crate) fn parse_question(arguments: &serde_json::Value) -> Result<InputQuestion, &'static str> {
+    let object = arguments.as_object().ok_or(INVALID_INPUT)?;
+    let prompt = object
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(INVALID_INPUT)?;
+    valid_text(prompt, MAX_PROMPT_BYTES)?;
+    let kind = object
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(INVALID_INPUT)?;
+    match kind {
+        "text" => Ok(InputQuestion::Text {
+            prompt: prompt.to_string(),
+        }),
+        "boolean" => Ok(InputQuestion::Boolean {
+            prompt: prompt.to_string(),
+            default: object
+                .get("default")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "select" => Ok(InputQuestion::Select {
+            prompt: prompt.to_string(),
+            options: parse_options(object.get("options"))?,
+        }),
+        _ => Err(INVALID_INPUT),
+    }
+}
+
+fn parse_options(value: Option<&serde_json::Value>) -> Result<Vec<InputOption>, &'static str> {
+    let values = value
+        .and_then(serde_json::Value::as_array)
+        .ok_or(INVALID_INPUT)?;
+    if values.is_empty() || values.len() > MAX_OPTION_COUNT {
+        return Err(INVALID_INPUT);
+    }
+    let mut seen = Vec::with_capacity(values.len());
+    let mut options = Vec::with_capacity(values.len());
+    for item in values {
+        let object = item.as_object().ok_or(INVALID_INPUT)?;
+        let value = object
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(INVALID_INPUT)?;
+        let label = object
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(INVALID_INPUT)?;
+        valid_text(value, MAX_OPTION_BYTES)?;
+        valid_text(label, MAX_OPTION_BYTES)?;
+        if seen.iter().any(|item| item == value) {
+            return Err(INVALID_INPUT);
+        }
+        seen.push(value.to_string());
+        options.push(InputOption {
+            value: value.to_string(),
+            label: label.to_string(),
+        });
+    }
+    Ok(options)
+}
+
+fn valid_text(value: &str, max_bytes: usize) -> Result<(), &'static str> {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || value.as_bytes().contains(&0)
+        || value.chars().any(char::is_control)
+    {
+        return Err(INVALID_INPUT);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_answer(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ANSWER_BYTES
+        && !value.as_bytes().contains(&0)
+        && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.chars().any(|character| {
+            character.is_whitespace() || character.is_control() || character == '/'
+        })
+}

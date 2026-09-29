@@ -224,7 +224,7 @@ pub struct PluginStatus {
 pub struct PluginReport {
     /// Built-in plugins in catalog order.
     pub known: Vec<PluginStatus>,
-    /// Config ids that [`catalog`] does not contain.
+    /// Config ids that the built-in catalog does not contain.
     pub unknown: Vec<String>,
 }
 
@@ -323,7 +323,7 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     ]
 }
 
-/// Compare `enabled` with [`catalog`].
+/// Compare `enabled` with the built-in catalog.
 pub fn plugin_report(enabled: &[String]) -> PluginReport {
     let Ok(catalog) = catalog() else {
         return PluginReport {

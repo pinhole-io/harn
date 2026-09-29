@@ -25,7 +25,7 @@ pub(super) async fn run(
     arguments: &serde_json::Value,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
-    let command = super::required_str(arguments, "command")?;
+    let command = super::file::required_str(arguments, "command")?;
     if command.is_empty() || command.contains('\0') {
         return Err("invalid command".to_string());
     }

@@ -33,6 +33,16 @@ pub enum SandboxType {
     Bubblewrap,
 }
 
+impl SandboxType {
+    /// Return whether this sandbox mode can run on the current host.
+    pub fn is_available(self) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Bubblewrap => BubblewrapSandbox.is_available(),
+        }
+    }
+}
+
 /// One directory entry from [`list`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct DirEntry {

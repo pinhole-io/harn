@@ -1,0 +1,112 @@
+use super::limits::{DELTA_CHARS, MAX_REPLY_BYTES};
+use super::plugin::ToolPoint;
+
+pub(crate) enum StreamPiece {
+    /// Visible reply text.
+    Text(String),
+    /// Model reasoning. This is not part of the reply.
+    Reasoning(String),
+    /// A tool call, result, or block. `drive` stores this after the text ahead of it.
+    Tool(ToolPiece),
+    /// A question waiting for an attached client.
+    Input(InputPiece),
+}
+
+/// One tool notice waiting on the turn lane.
+#[derive(Clone)]
+pub(crate) struct ToolPiece {
+    /// Tool name.
+    pub(crate) name: String,
+    /// Call, result, or blocked.
+    pub(crate) point: ToolPoint,
+    /// `true` when `point` is a successful result.
+    pub(crate) ok: bool,
+    /// Short reason when the call is blocked or the result is not ok.
+    pub(crate) error: String,
+    /// JSON arguments the model passed.
+    pub(crate) arguments: String,
+}
+
+/// One user-input request waiting on the turn lane.
+pub(crate) struct InputPiece {
+    /// Typed request sent to the attached client.
+    pub(crate) request: harn_protocol::v1::InputRequest,
+}
+
+/// Ordered pieces for one turn. The turn loop is the only publisher.
+pub(crate) struct PieceLane {
+    pieces: std::sync::Mutex<Vec<StreamPiece>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PieceLane {
+    pub(crate) fn new() -> Self {
+        Self {
+            pieces: std::sync::Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Append `piece` and wake the turn loop.
+    pub(crate) fn push(&self, piece: StreamPiece) {
+        match self.pieces.lock() {
+            Ok(mut guard) => guard.push(piece),
+            Err(poisoned) => poisoned.into_inner().push(piece),
+        }
+        self.notify.notify_one();
+    }
+
+    /// Take every piece pushed since the last take.
+    pub(crate) fn take(&self) -> Vec<StreamPiece> {
+        match self.pieces.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeltaBuf {
+    pub(super) pending: String,
+    pub(super) total: usize,
+    pub(super) too_big: bool,
+}
+
+impl DeltaBuf {
+    pub(super) fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.total = self.total.saturating_add(chunk.len());
+        if self.total > MAX_REPLY_BYTES {
+            self.too_big = true;
+            return Vec::new();
+        }
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+        while self.pending.chars().count() >= DELTA_CHARS {
+            out.push(take_chars(&mut self.pending, DELTA_CHARS));
+        }
+        out
+    }
+
+    pub(super) fn flush(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+}
+
+fn take_chars(buf: &mut String, count: usize) -> String {
+    let mut end = buf.len();
+    for (seen, (idx, _)) in buf.char_indices().enumerate() {
+        if seen == count {
+            end = idx;
+            break;
+        }
+    }
+    buf.drain(..end).collect()
+}

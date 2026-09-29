@@ -1,0 +1,349 @@
+use std::sync::Arc;
+
+use harn_protocol::{assistant_with_usage, delta_event, error_event, reasoning_event};
+
+use super::completion::{CompleterError, PromptBlocks};
+use super::hub::{Finished, Job, TurnHub, TurnStop};
+use super::limits::{ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED};
+use super::plugin::{Hook, TurnDone, TurnPrep, run_hook, run_prompt};
+use super::session::{empty_projection, lock_session, phase_name, to_turn};
+use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
+use crate::plugins::sessions::{AssistantDraft, ToolDraft};
+use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
+use crate::server::log::SOURCE_SERVER;
+
+impl TurnHub {
+    pub(super) async fn run_turn(&self, job: Job) {
+        self.bus.set_command(&job.command_id).await;
+        self.input
+            .begin_turn(&job.command_id, job.cancel.clone())
+            .await;
+        self.run_turn_inner(job).await;
+        self.bus.clear_command().await;
+    }
+
+    async fn run_turn_inner(&self, job: Job) {
+        if let Err(reason) = self.maybe_compact(&job.cancel).await {
+            self.store_error(&job.command_id, reason.as_str()).await;
+            return;
+        }
+        let (plugins, projection) = {
+            let inner = self.inner.lock().await;
+            let projection = inner
+                .session
+                .as_ref()
+                .map(|session| lock_session(session).projection())
+                .unwrap_or_else(empty_projection);
+            (inner.plugins.clone(), projection)
+        };
+        let context = PromptContext {
+            user_text: &job.prompt,
+            system_note: &projection.system_note,
+            current_time: jiff::Timestamp::now(),
+        };
+        let mut prompt_slots = PromptSlots::new();
+        if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots) {
+            self.store_error(&job.command_id, err.message).await;
+            return;
+        }
+        let prompt = match PromptBuilder::new(context, prompt_slots).build() {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                self.store_error(&job.command_id, reason).await;
+                return;
+            }
+        };
+        let mut prep = TurnPrep {
+            messages: projection.messages.into_iter().map(to_turn).collect(),
+        };
+        if let Err(err) = run_hook(&plugins, Hook::BeforeModel(&mut prep)).await {
+            self.store_error(&job.command_id, err.message).await;
+            return;
+        }
+        if job.cancel.is_cancelled() {
+            self.store_error(&job.command_id, TURN_CANCELLED).await;
+            return;
+        }
+        let finished = match self.drive(&job, &prep, &prompt).await {
+            Ok(finished) => finished,
+            Err(reason) => {
+                self.store_error(&job.command_id, reason.as_str()).await;
+                return;
+            }
+        };
+        let done = TurnDone {
+            user_text: &job.prompt,
+            assistant_text: &finished.reply.text,
+        };
+        if let Err(err) = run_hook(&plugins, Hook::AfterModel(&done)).await {
+            self.store_error(&job.command_id, err.message).await;
+            return;
+        }
+        tracing::debug!(
+            user_bytes = done.user_text.len(),
+            assistant_bytes = done.assistant_text.len(),
+            "turn reply"
+        );
+        self.commit(&job.command_id, &finished).await;
+    }
+
+    async fn drive(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+    ) -> Result<Finished, TurnStop> {
+        let lane = Arc::new(PieceLane::new());
+        self.bus.install_lane(Arc::clone(&lane)).await;
+        self.input.install_lane(Arc::clone(&lane)).await;
+        let outcome = self.read_lane(job, prep, prompt, Arc::clone(&lane)).await;
+        self.bus.clear_lane().await;
+        self.input.clear_lane().await;
+        outcome
+    }
+
+    async fn read_lane(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        lane: Arc<PieceLane>,
+    ) -> Result<Finished, TurnStop> {
+        let run = self.completer.complete(
+            prompt,
+            &prep.messages,
+            &self.tools,
+            job.cancel.clone(),
+            Arc::clone(&lane),
+        );
+        tokio::pin!(run);
+        let mut text_buf = DeltaBuf::default();
+        let mut reason_buf = DeltaBuf::default();
+        let mut reasoning = String::new();
+        let mut result = None;
+        loop {
+            let notified = lane.notified();
+            tokio::pin!(notified);
+            let batch = lane.take();
+            if batch.is_empty() {
+                if result.is_some() {
+                    break;
+                }
+                tokio::select! {
+                    () = &mut notified => {}
+                    value = &mut run, if result.is_none() => {
+                        result = Some(value);
+                    }
+                }
+                if text_buf.too_big {
+                    job.cancel.cancel();
+                }
+                continue;
+            }
+            for piece in batch {
+                self.absorb_piece(
+                    &mut text_buf,
+                    &mut reason_buf,
+                    &mut reasoning,
+                    &job.command_id,
+                    piece,
+                )
+                .await?;
+                if text_buf.too_big {
+                    job.cancel.cancel();
+                }
+            }
+        }
+        for piece in lane.take() {
+            self.absorb_piece(
+                &mut text_buf,
+                &mut reason_buf,
+                &mut reasoning,
+                &job.command_id,
+                piece,
+            )
+            .await?;
+        }
+        self.flush_reasoning(&mut reason_buf, &job.command_id)
+            .await?;
+        self.flush_text(&mut text_buf, &job.command_id).await?;
+        if text_buf.too_big {
+            return Err(TurnStop::Static(REPLY_TOO_LARGE));
+        }
+        let value = match result {
+            Some(value) => value,
+            None => run.await,
+        };
+        match value {
+            Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
+                Err(TurnStop::Static(REPLY_TOO_LARGE))
+            }
+            Ok(reply) => Ok(Finished { reply, reasoning }),
+            Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
+            Err(
+                CompleterError::Credentials(message)
+                | CompleterError::Failed(message)
+                | CompleterError::Plugin(message),
+            ) => Err(TurnStop::Detail(message)),
+        }
+    }
+
+    async fn absorb_piece(
+        &self,
+        text: &mut DeltaBuf,
+        reason: &mut DeltaBuf,
+        reasoning: &mut String,
+        command_id: &str,
+        piece: StreamPiece,
+    ) -> Result<(), &'static str> {
+        match piece {
+            StreamPiece::Text(chunk) => {
+                // Thinking from this step stays ahead of the reply text.
+                self.flush_reasoning(reason, command_id).await?;
+                for piece in text.push(&chunk) {
+                    self.publish_delta(command_id, &piece).await?;
+                }
+            }
+            StreamPiece::Reasoning(chunk) => {
+                if reason.too_big {
+                    return Ok(());
+                }
+                reasoning.push_str(&chunk);
+                // Reply text already on the lane stays ahead of this thought.
+                self.flush_text(text, command_id).await?;
+                for piece in reason.push(&chunk) {
+                    self.publish_reasoning(command_id, &piece).await?;
+                }
+                if reason.too_big {
+                    tracing::warn!("reasoning truncated");
+                }
+            }
+            StreamPiece::Tool(piece) => {
+                // The tool follows the thinking and text that asked for it.
+                self.flush_reasoning(reason, command_id).await?;
+                self.flush_text(text, command_id).await?;
+                self.store_tool(&piece).await?;
+                self.bus.record_tool(piece).await;
+            }
+            StreamPiece::Input(piece) => {
+                self.flush_reasoning(reason, command_id).await?;
+                self.flush_text(text, command_id).await?;
+                self.store_input(&piece.request).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_reasoning(
+        &self,
+        reason: &mut DeltaBuf,
+        command_id: &str,
+    ) -> Result<(), &'static str> {
+        if let Some(piece) = reason.flush() {
+            self.publish_reasoning(command_id, &piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_text(&self, text: &mut DeltaBuf, command_id: &str) -> Result<(), &'static str> {
+        if let Some(piece) = text.flush() {
+            self.publish_delta(command_id, &piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_delta(&self, command_id: &str, text: &str) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.publish_live(SOURCE_SERVER, delta_event(text, command_id))
+            .map_err(|()| ENCODE_FAILED)?;
+        Ok(())
+    }
+
+    async fn publish_reasoning(&self, command_id: &str, text: &str) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.publish_live(SOURCE_SERVER, reasoning_event(text, command_id))
+            .map_err(|()| ENCODE_FAILED)?;
+        Ok(())
+    }
+
+    async fn commit(&self, command_id: &str, finished: &Finished) {
+        let reply = &finished.reply;
+        {
+            let inner = self.inner.lock().await;
+            let draft = AssistantDraft {
+                text: reply.text.clone(),
+                model: self.current_model(),
+                thinking: self.current_thinking(),
+                reasoning: finished.reasoning.clone(),
+                prompt_tokens: reply.usage.as_ref().map(|usage| usage.prompt_tokens),
+                cached_tokens: reply.usage.as_ref().map(|usage| usage.cached_tokens),
+            };
+            if let Some(session) = inner.session.as_ref()
+                && let Err(err) = lock_session(session).append_assistant(draft)
+            {
+                tracing::warn!(reason = err.client_reason(), "session append failed");
+            }
+        }
+        let prompt_tokens = reply.usage.as_ref().map(|usage| usage.prompt_tokens);
+        let cached_tokens = reply.usage.as_ref().map(|usage| usage.cached_tokens);
+        let event = assistant_with_usage(
+            &reply.text,
+            command_id,
+            prompt_tokens,
+            reply.usage.as_ref().map(|usage| usage.cached_tokens),
+        );
+        let mut log = self.log.lock().await;
+        if log.append_stored(SOURCE_SERVER, event).is_err() {
+            tracing::warn!("failed to encode event");
+        } else {
+            tracing::info!(
+                event_seq = log.last_seq(),
+                prompt_tokens,
+                cached_tokens,
+                "turn finished"
+            );
+        }
+    }
+
+    pub(super) async fn store_error(&self, command_id: &str, reason: &str) {
+        tracing::debug!(command_id, "turn failed");
+        tracing::warn!(reason, "turn failed");
+        let mut log = self.log.lock().await;
+        if log
+            .append_stored(SOURCE_SERVER, error_event(reason))
+            .is_err()
+        {
+            tracing::warn!("failed to encode event");
+        }
+    }
+
+    async fn store_tool(&self, piece: &ToolPiece) -> Result<(), &'static str> {
+        let inner = self.inner.lock().await;
+        let Some(session) = inner.session.as_ref() else {
+            return Ok(());
+        };
+        lock_session(session)
+            .append_tool(ToolDraft {
+                name: piece.name.clone(),
+                phase: phase_name(piece.point).to_string(),
+                ok: piece.ok,
+                error: piece.error.clone(),
+                arguments: piece.arguments.clone(),
+            })
+            .map_err(|err| err.client_reason())?;
+        Ok(())
+    }
+
+    async fn store_input(
+        &self,
+        request: &harn_protocol::v1::InputRequest,
+    ) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.append_stored(
+            SOURCE_SERVER,
+            harn_protocol::input_request_event(request.clone()),
+        )
+        .map_err(|_| ENCODE_FAILED)?;
+        Ok(())
+    }
+}
