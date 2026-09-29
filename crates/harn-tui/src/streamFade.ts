@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 
+import { FRAME_MS } from './frameRate'
 import { theme } from './theme'
 
 export const STREAM_FADE_MS = 480
-export const STREAM_FADE_TICK_MS = 16
+export const STREAM_FADE_TICK_MS = FRAME_MS
 export const STREAM_FADE_STAGGER_MS = 12
 
 export type StreamFadeChunk = {

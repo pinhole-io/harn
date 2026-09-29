@@ -1,7 +1,8 @@
 ---
-description: Tests as proof — every bug fix ships a regression test that failed first
-globs: **/*.rs,**/*.ts,**/*.tsx,**/*.py
+id: testing
+category: craft
 alwaysApply: false
+paths: ["**/*.rs", "**/*.ts", "**/*.tsx", "**/*.py"]
 ---
 
 # Tests Are Proof

@@ -1,5 +1,6 @@
 ---
-description: Engineering judgment — diagnose first, smallest healing change, no scope creep
+id: judgment
+category: core
 alwaysApply: true
 ---
 

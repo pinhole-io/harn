@@ -1,6 +1,8 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 
+import { harnHome } from './home'
+
 const LEVELS = ['error', 'warn', 'info', 'debug'] as const
 
 export type Level = (typeof LEVELS)[number]
@@ -53,6 +55,10 @@ export function debug(message: string, fields?: Fields): void {
   write('debug', message, fields)
 }
 
+export function debugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return parseLevel(env.HARN_TUI_LOG) === 'debug'
+}
+
 /** One log line. Unknown fields, including a prompt, are dropped. */
 export function formatLine(
   level: Level,
@@ -68,9 +74,7 @@ export function formatLine(
 }
 
 export function logFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  const home = env.HARN_HOME?.trim()
-  const root = home ? home : path.join(env.HOME?.trim() || '.', '.harn')
-  return path.join(root, 'logs', 'tui.log')
+  return path.join(harnHome(env), 'logs', 'tui.log')
 }
 
 function write(level: Level, message: string, fields?: Fields): void {

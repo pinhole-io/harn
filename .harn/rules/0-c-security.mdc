@@ -1,5 +1,6 @@
 ---
-description: Security non-negotiables — secrets, sandbox and path bounds, auth, new surface
+id: security
+category: core
 alwaysApply: true
 ---
 

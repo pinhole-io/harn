@@ -13,6 +13,12 @@ pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
 /// Default thinking level. Sent as `reasoning_effort`.
 pub(crate) const DEFAULT_THINKING: &str = "none";
 
+/// Default tool rounds. Matches the SuperGlue default.
+pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10000;
+
+/// Upper bound for `max_tool_rounds`. Zero is rejected.
+const MAX_TOOL_ROUNDS_LIMIT: u32 = 10000;
+
 const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const DEFAULT_LISTEN: SocketAddr =
@@ -32,6 +38,8 @@ pub struct Config {
     pub plugins: Vec<String>,
     /// Thinking level sent as `reasoning_effort`.
     pub thinking: String,
+    /// Maximum model calls in one turn, including tool follow-ups.
+    pub max_tool_rounds: u32,
 }
 
 /// Explicit CLI values. `None` means the flag was omitted.
@@ -75,6 +83,9 @@ pub enum ConfigError {
     /// The thinking level is not one of the known names.
     #[error("invalid thinking level")]
     InvalidThinking,
+    /// The tool-round limit is zero or above the cap.
+    #[error("invalid max tool rounds")]
+    InvalidToolRounds,
 }
 
 #[derive(serde::Deserialize)]
@@ -84,6 +95,7 @@ struct FileConfig {
     model: Option<String>,
     plugins: Option<Vec<String>>,
     thinking: Option<String>,
+    max_tool_rounds: Option<u64>,
 }
 
 struct Layers<'a> {
@@ -95,6 +107,7 @@ struct Layers<'a> {
     model: Option<&'a str>,
     plugins_env: Option<&'a str>,
     thinking_env: Option<&'a str>,
+    tool_rounds_env: Option<&'a str>,
 }
 
 impl Default for Config {
@@ -104,6 +117,7 @@ impl Default for Config {
             model: DEFAULT_MODEL.to_string(),
             plugins: vec![crate::tools_core::ID.to_string()],
             thinking: DEFAULT_THINKING.to_string(),
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
         }
     }
 }
@@ -129,6 +143,7 @@ impl Config {
         let model_env = env_nonempty("HARN_MODEL");
         let plugins_env = env_nonempty("HARN_PLUGINS");
         let thinking_env = env_nonempty("HARN_THINKING");
+        let tool_rounds_env = env_nonempty("HARN_MAX_TOOL_ROUNDS");
         from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
@@ -138,6 +153,7 @@ impl Config {
             model: overrides.model,
             plugins_env: plugins_env.as_deref(),
             thinking_env: thinking_env.as_deref(),
+            tool_rounds_env: tool_rounds_env.as_deref(),
         })
     }
 }
@@ -159,6 +175,9 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
     if let Some(value) = layers.thinking_env {
         apply_thinking(&mut config.thinking, value, true)?;
     }
+    if let Some(value) = layers.tool_rounds_env {
+        apply_tool_rounds(&mut config.max_tool_rounds, value, true)?;
+    }
     apply_cli(&mut config, layers.host, layers.port, layers.model)?;
     Ok(config)
 }
@@ -177,6 +196,9 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     }
     if let Some(value) = file.thinking {
         apply_thinking(&mut config.thinking, &value, false)?;
+    }
+    if let Some(value) = file.max_tool_rounds {
+        config.max_tool_rounds = valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
     }
     Ok(())
 }
@@ -252,12 +274,50 @@ fn apply_thinking(
         }
         return Err(ConfigError::InvalidThinking);
     }
-    let level = value.to_ascii_lowercase();
-    if !THINKING_LEVELS.contains(&level.as_str()) {
+    let Some(level) = valid_thinking(value) else {
         return Err(ConfigError::InvalidThinking);
-    }
+    };
     *slot = level;
     Ok(())
+}
+
+fn apply_tool_rounds(
+    slot: &mut u32,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidToolRounds);
+    }
+    let parsed: u64 = value.parse().map_err(|_| ConfigError::InvalidToolRounds)?;
+    *slot = valid_tool_rounds(parsed).ok_or(ConfigError::InvalidToolRounds)?;
+    Ok(())
+}
+
+fn valid_tool_rounds(value: u64) -> Option<u32> {
+    let rounds = u32::try_from(value).ok()?;
+    if rounds == 0 || rounds > MAX_TOOL_ROUNDS_LIMIT {
+        return None;
+    }
+    Some(rounds)
+}
+
+/// A known thinking level, stored in lowercase. A long value is rejected before it is copied.
+pub(crate) fn valid_thinking(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() > 16 {
+        return None;
+    }
+    let level = value.to_ascii_lowercase();
+    if THINKING_LEVELS.contains(&level.as_str()) {
+        Some(level)
+    } else {
+        None
+    }
 }
 
 fn apply_plugin_list(
@@ -294,7 +354,7 @@ fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError
     Ok(())
 }
 
-fn valid_model(value: &str) -> bool {
+pub(crate) fn valid_model(value: &str) -> bool {
     value.len() <= MAX_MODEL_LEN
         && value
             .chars()
@@ -370,6 +430,7 @@ mod tests {
             model: None,
             plugins_env: None,
             thinking_env: None,
+            tool_rounds_env: None,
         }
     }
 
@@ -382,6 +443,7 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(config.plugins, ["tools-core"]);
         assert_eq!(config.thinking, "none");
+        assert_eq!(config.max_tool_rounds, 10000);
         assert_eq!(config.url(), "http://127.0.0.1:4097");
     }
 
@@ -399,6 +461,45 @@ mod tests {
             Err(err) => panic!("thinking env: {err}"),
         };
         assert_eq!(config.thinking, "low");
+    }
+
+    #[test]
+    fn tool_rounds_file_then_env() {
+        let file_only = match from_layers(layers(Some("max_tool_rounds = 32\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("tool rounds file: {err}"),
+        };
+        assert_eq!(file_only.max_tool_rounds, 32);
+        let mut with_env = layers(Some("max_tool_rounds = 32\n"));
+        with_env.tool_rounds_env = Some("64");
+        let config = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("tool rounds env: {err}"),
+        };
+        assert_eq!(config.max_tool_rounds, 64);
+    }
+
+    #[test]
+    fn tool_rounds_outside_the_range_are_invalid() {
+        let zero = match from_layers(layers(Some("max_tool_rounds = 0\n"))) {
+            Ok(_) => panic!("zero tool rounds were accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(zero, ConfigError::InvalidToolRounds);
+        let high = match from_layers(layers(Some("max_tool_rounds = 10001\n"))) {
+            Ok(_) => panic!("high tool rounds were accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(high, ConfigError::InvalidToolRounds);
+    }
+
+    #[test]
+    fn tool_rounds_at_the_limit_are_valid() {
+        let config = match from_layers(layers(Some("max_tool_rounds = 10000\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("limit tool rounds: {err}"),
+        };
+        assert_eq!(config.max_tool_rounds, 10000);
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/info", get(info))
+        .route("/v1/models", get(models))
         .route("/v1/events", get(events))
         .route("/v1/command", post(command))
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
@@ -51,8 +52,24 @@ async fn info(State(state): State<AppState>) -> Response {
         server_id: state.server_id.clone(),
         version: state.version.to_string(),
         last_event_seq,
+        model: state.hub.current_model(),
+        thinking: state.hub.current_thinking(),
+        workspace: crate::rules::workspace_root().display().to_string(),
     };
     protobuf(body.encode_to_vec())
+}
+
+async fn models() -> Response {
+    match super::catalog::fetch_model_ids().await {
+        Ok(ids) => {
+            tracing::info!(count = ids.len(), "model catalog");
+            protobuf(harn_protocol::v1::ModelList { models: ids }.encode_to_vec())
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "model catalog failed");
+            text(StatusCode::BAD_GATEWAY, "model catalog failed")
+        }
+    }
 }
 
 async fn events(
@@ -106,9 +123,12 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     };
     let kind = command_kind(&command);
     let outcome = match &command.command {
-        Some(v1::ui_command::Command::Submit(_) | v1::ui_command::Command::Cancel(_)) => {
-            state.hub.handle(command).await
-        }
+        Some(
+            v1::ui_command::Command::Submit(_)
+            | v1::ui_command::Command::Cancel(_)
+            | v1::ui_command::Command::SetModel(_)
+            | v1::ui_command::Command::SetThinking(_),
+        ) => state.hub.handle(command).await,
         _ => state.log.lock().await.apply(command),
     };
     match outcome {
@@ -135,6 +155,8 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Send(_)) => "send",
         Some(v1::ui_command::Command::Submit(_)) => "submit",
         Some(v1::ui_command::Command::Cancel(_)) => "cancel",
+        Some(v1::ui_command::Command::SetModel(_)) => "set_model",
+        Some(v1::ui_command::Command::SetThinking(_)) => "set_thinking",
         None => "unknown",
     }
 }

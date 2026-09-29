@@ -12,7 +12,7 @@ use harn_protocol::v1::{self, UiCommand};
 use harn_protocol::{
     assistant_with_usage, delta_event, error_event, reasoning_event, user_prompt_event,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod gate;
@@ -23,7 +23,7 @@ use crate::server::log::{
     CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
     valid_token,
 };
-use plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook};
+use plugin::{Hook, ToolPoint, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook};
 
 pub(crate) use gate::{ToolBus, registry_from};
 pub(crate) use model::SuperGlueCompleter;
@@ -37,11 +37,27 @@ const DELTA_CHARS: usize = 32;
 const SYSTEM_PROMPT: &str = "You are Harn. Answer the user.";
 
 const TURN_IN_PROGRESS: &str = "turn in progress";
+const INVALID_MODEL: &str = "invalid model";
+const INVALID_THINKING: &str = "invalid thinking level";
 const NO_TURN: &str = "no turn";
 const TURN_CANCELLED: &str = "turn cancelled";
 const TURN_FAILED: &str = "turn failed";
 const REPLY_TOO_LARGE: &str = "reply too large";
 const ENCODE_FAILED: &str = "failed to encode event";
+
+pub(crate) fn read_slot(slot: &std::sync::Mutex<String>) -> String {
+    match slot.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+pub(crate) fn write_slot(slot: &std::sync::Mutex<String>, value: &str) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = value.to_string(),
+        Err(poisoned) => *poisoned.into_inner() = value.to_string(),
+    }
+}
 
 /// Failure from the model call.
 ///
@@ -58,12 +74,64 @@ pub(crate) enum CompleterError {
     Plugin(String),
 }
 
-/// One streamed piece from the model.
+/// One streamed piece from the model or a tool call.
 pub(crate) enum StreamPiece {
     /// Visible reply text.
     Text(String),
     /// Model reasoning. This is not part of the reply.
     Reasoning(String),
+    /// A tool call, result, or block. `drive` stores this after the text ahead of it.
+    Tool(ToolPiece),
+}
+
+/// One tool notice waiting on the turn lane.
+pub(crate) struct ToolPiece {
+    /// Tool name.
+    pub(crate) name: String,
+    /// Call, result, or blocked.
+    pub(crate) point: ToolPoint,
+    /// `true` when `point` is a successful result.
+    pub(crate) ok: bool,
+    /// Short reason when the call is blocked or the result is not ok.
+    pub(crate) error: String,
+    /// JSON arguments the model passed.
+    pub(crate) arguments: String,
+}
+
+/// Ordered pieces for one turn. The turn loop is the only publisher.
+pub(crate) struct PieceLane {
+    pieces: std::sync::Mutex<Vec<StreamPiece>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PieceLane {
+    pub(crate) fn new() -> Self {
+        Self {
+            pieces: std::sync::Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Append `piece` and wake the turn loop.
+    pub(crate) fn push(&self, piece: StreamPiece) {
+        match self.pieces.lock() {
+            Ok(mut guard) => guard.push(piece),
+            Err(poisoned) => poisoned.into_inner().push(piece),
+        }
+        self.notify.notify_one();
+    }
+
+    /// Take every piece pushed since the last take.
+    pub(crate) fn take(&self) -> Vec<StreamPiece> {
+        match self.pieces.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
 }
 
 /// Token counts from the latest model call. Absent fields mean the provider sent none.
@@ -80,7 +148,7 @@ pub(crate) struct ModelReply {
 
 /// Streams one reply. Tests supply a fake. Production uses SuperGlue.
 pub(crate) trait Completer: Send + Sync {
-    /// Send text chunks on `deltas`, then return the full reply.
+    /// Push pieces on `lane`, then return the full reply.
     ///
     /// An empty `tools` registry uses a completion with no tool round.
     /// `usage` is the latest call, not a sum across tool rounds.
@@ -90,7 +158,7 @@ pub(crate) trait Completer: Send + Sync {
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<StreamPiece>,
+        lane: Arc<PieceLane>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>>;
 }
 
@@ -138,6 +206,10 @@ pub(crate) struct TurnHub {
     completer: Arc<dyn Completer>,
     tools: superglue::tools::ToolRegistry,
     bus: Arc<ToolBus>,
+    /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
+    model: Arc<std::sync::Mutex<String>>,
+    /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
+    thinking: Arc<std::sync::Mutex<String>>,
 }
 
 impl TurnHub {
@@ -148,6 +220,8 @@ impl TurnHub {
         plugins: Vec<Arc<dyn TurnPlugin>>,
         tools: superglue::tools::ToolRegistry,
         bus: Arc<ToolBus>,
+        model: Arc<std::sync::Mutex<String>>,
+        thinking: Arc<std::sync::Mutex<String>>,
     ) -> Self {
         Self {
             log,
@@ -159,7 +233,19 @@ impl TurnHub {
             completer,
             tools,
             bus,
+            model,
+            thinking,
         }
+    }
+
+    /// Model name used for the next completion.
+    pub(crate) fn current_model(&self) -> String {
+        read_slot(&self.model)
+    }
+
+    /// Thinking level used for the next completion.
+    pub(crate) fn current_thinking(&self) -> String {
+        read_slot(&self.thinking)
     }
 
     /// Cancel the active model call. The turn task stores the error event.
@@ -181,6 +267,10 @@ impl TurnHub {
         match &command.command {
             Some(v1::ui_command::Command::Submit(_)) => self.handle_submit(command).await,
             Some(v1::ui_command::Command::Cancel(_)) => self.handle_cancel(command).await,
+            Some(v1::ui_command::Command::SetModel(_)) => self.handle_set_model(command).await,
+            Some(v1::ui_command::Command::SetThinking(_)) => {
+                self.handle_set_thinking(command).await
+            }
             _ => CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         }
     }
@@ -239,6 +329,82 @@ impl TurnHub {
                 hub.store_error(&command_id, TURN_FAILED).await;
             }
         });
+        CommandOutcome::Ack(ack)
+    }
+
+    async fn handle_set_model(&self, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let model = match &command.command {
+            Some(v1::ui_command::Command::SetModel(set)) => set.model.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if !crate::config::valid_model(&model) {
+            return self.reject_stored(&command.command_id, INVALID_MODEL).await;
+        }
+        let inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, "too many commands"));
+        }
+        if inner.active.is_some() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+        }
+        write_slot(&self.model, &model);
+        tracing::info!(model = %model, "model set");
+        let ack = harn_protocol::v1::CommandAck {
+            command_id: command.command_id.clone(),
+            accepted: true,
+            event_seq: log.last_seq(),
+            error: String::new(),
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
+    async fn handle_set_thinking(&self, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let raw = match &command.command {
+            Some(v1::ui_command::Command::SetThinking(set)) => set.level.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        let Some(level) = crate::config::valid_thinking(&raw) else {
+            return self
+                .reject_stored(&command.command_id, INVALID_THINKING)
+                .await;
+        };
+        let inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, "too many commands"));
+        }
+        if inner.active.is_some() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+        }
+        write_slot(&self.thinking, &level);
+        tracing::info!(thinking = %level, "thinking set");
+        let ack = harn_protocol::v1::CommandAck {
+            command_id: command.command_id.clone(),
+            accepted: true,
+            event_seq: log.last_seq(),
+            error: String::new(),
+        };
+        log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
     }
 
@@ -333,47 +499,64 @@ impl TurnHub {
     }
 
     async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<ModelReply, TurnStop> {
-        let (tx, mut rx) = mpsc::channel(8);
+        let lane = Arc::new(PieceLane::new());
+        self.bus.install_lane(Arc::clone(&lane)).await;
+        let outcome = self.read_lane(job, prep, Arc::clone(&lane)).await;
+        self.bus.clear_lane().await;
+        outcome
+    }
+
+    async fn read_lane(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        lane: Arc<PieceLane>,
+    ) -> Result<ModelReply, TurnStop> {
         let run = self.completer.complete(
             &prep.system_prompt,
             &prep.messages,
             &self.tools,
             job.cancel.clone(),
-            tx,
+            Arc::clone(&lane),
         );
         tokio::pin!(run);
         let mut text_buf = DeltaBuf::default();
         let mut reason_buf = DeltaBuf::default();
         let mut result = None;
         loop {
-            tokio::select! {
-                chunk = rx.recv() => {
-                    match chunk {
-                        Some(chunk) => {
-                            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, chunk)
-                                .await?;
-                        }
-                        None => break,
+            let notified = lane.notified();
+            tokio::pin!(notified);
+            let batch = lane.take();
+            if batch.is_empty() {
+                if result.is_some() {
+                    break;
+                }
+                tokio::select! {
+                    () = &mut notified => {}
+                    value = &mut run, if result.is_none() => {
+                        result = Some(value);
                     }
                 }
-                value = &mut run, if result.is_none() => {
-                    result = Some(value);
+                if text_buf.too_big {
+                    job.cancel.cancel();
+                }
+                continue;
+            }
+            for piece in batch {
+                self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, piece)
+                    .await?;
+                if text_buf.too_big {
+                    job.cancel.cancel();
                 }
             }
-            if text_buf.too_big {
-                job.cancel.cancel();
-            }
         }
-        while let Ok(chunk) = rx.try_recv() {
-            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, chunk)
+        for piece in lane.take() {
+            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, piece)
                 .await?;
         }
-        if let Some(piece) = text_buf.flush() {
-            self.publish_delta(&job.command_id, &piece).await?;
-        }
-        if let Some(piece) = reason_buf.flush() {
-            self.publish_reasoning(&job.command_id, &piece).await?;
-        }
+        self.flush_reasoning(&mut reason_buf, &job.command_id)
+            .await?;
+        self.flush_text(&mut text_buf, &job.command_id).await?;
         if text_buf.too_big {
             return Err(TurnStop::Static(REPLY_TOO_LARGE));
         }
@@ -404,6 +587,8 @@ impl TurnHub {
     ) -> Result<(), &'static str> {
         match piece {
             StreamPiece::Text(chunk) => {
+                // Thinking from this step stays ahead of the reply text.
+                self.flush_reasoning(reason, command_id).await?;
                 for piece in text.push(&chunk) {
                     self.publish_delta(command_id, &piece).await?;
                 }
@@ -412,6 +597,8 @@ impl TurnHub {
                 if reason.too_big {
                     return Ok(());
                 }
+                // Reply text already on the lane stays ahead of this thought.
+                self.flush_text(text, command_id).await?;
                 for piece in reason.push(&chunk) {
                     self.publish_reasoning(command_id, &piece).await?;
                 }
@@ -419,6 +606,30 @@ impl TurnHub {
                     tracing::warn!("reasoning truncated");
                 }
             }
+            StreamPiece::Tool(piece) => {
+                // The tool follows the thinking and text that asked for it.
+                self.flush_reasoning(reason, command_id).await?;
+                self.flush_text(text, command_id).await?;
+                self.bus.record_tool(piece).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_reasoning(
+        &self,
+        reason: &mut DeltaBuf,
+        command_id: &str,
+    ) -> Result<(), &'static str> {
+        if let Some(piece) = reason.flush() {
+            self.publish_reasoning(command_id, &piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_text(&self, text: &mut DeltaBuf, command_id: &str) -> Result<(), &'static str> {
+        if let Some(piece) = text.flush() {
+            self.publish_delta(command_id, &piece).await?;
         }
         Ok(())
     }

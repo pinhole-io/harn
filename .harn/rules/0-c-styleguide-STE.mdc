@@ -1,5 +1,6 @@
 ---
-description: All agent output is Markdown in ASD-STE100 Simplified Technical English
+id: ste
+category: core
 alwaysApply: true
 ---
 

@@ -156,6 +156,7 @@ async fn dispatch(command: Command) -> Result<(), CliError> {
                 &config.model,
                 &config.plugins,
                 &config.thinking,
+                config.max_tool_rounds,
             )
             .await?;
             Ok(())

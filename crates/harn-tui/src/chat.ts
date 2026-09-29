@@ -1,4 +1,4 @@
-import type { AgentEventEnvelope } from './gen/harn_pb'
+import { type AgentEventEnvelope, ToolPhase } from './gen/harn_pb'
 
 export const MAX_PROMPT_BYTES = 16 * 1024
 
@@ -8,12 +8,19 @@ export type View =
   | { kind: 'reasoning'; text: string }
   | { kind: 'assistant'; text: string; usage?: UsageCounts }
   | { kind: 'error'; text: string }
+  | { kind: 'tool'; name: string; detail: string; state: ToolState }
 
-export type Role = 'user' | 'assistant' | 'reasoning' | 'error'
+export type Role = 'user' | 'assistant' | 'reasoning' | 'error' | 'tool'
+
+export type ToolState = 'run' | 'ok' | 'fail'
 
 export type Line = {
   role: Role
   text: string
+  toolName?: string
+  toolState?: ToolState
+  toolStarted?: number
+  toolMs?: number
 }
 
 export type UsageCounts = {
@@ -50,9 +57,38 @@ export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View
       return assistantView(body.value.text, readUsage(body.value))
     case 'error':
       return { kind: 'error', text: body.value.message }
+    case 'tool':
+      return body.value.commandId === commandId ? toolView(body.value) : { kind: 'ignore' }
     default:
       return { kind: 'ignore' }
   }
+}
+
+const MAX_TOOL_DETAIL = 120
+const TOOL_KEYS = ['command', 'path', 'query', 'pattern', 'url'] as const
+
+/** A short label for a tool call. File bodies stay out of the line. */
+export function toolDetail(argumentsJson: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(argumentsJson)
+  } catch {
+    return ''
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return ''
+  const record = parsed as Record<string, unknown>
+  for (const key of TOOL_KEYS) {
+    const value = record[key]
+    if (typeof value === 'string' && value.trim() !== '') return clip(value)
+  }
+  const paths = record.paths
+  if (Array.isArray(paths)) {
+    const names = paths.filter(
+      (item): item is string => typeof item === 'string' && item.trim() !== '',
+    )
+    if (names.length > 0) return clip(names.join(' '))
+  }
+  return ''
 }
 
 export function beginTurn(session: Session, text: string): Session {
@@ -69,13 +105,18 @@ export function noteCommand(session: Session, commandId: string): Session {
   return { ...session, commandId }
 }
 
-export function applyView(session: Session, view: View): { session: Session; done: boolean } {
+export function applyView(
+  session: Session,
+  view: View,
+  now = Date.now(),
+): { session: Session; done: boolean } {
   if (view.kind === 'ignore') return { session, done: false }
   if (view.kind === 'delta') {
     const lines = [...session.lines]
-    const last = lines[lines.length - 1]
-    if (session.sawDelta && last?.role === 'assistant') {
-      lines[lines.length - 1] = { role: 'assistant', text: last.text + view.text }
+    const index = openLine(lines, 'assistant')
+    if (index >= 0) {
+      const line = lines[index]
+      lines[index] = { role: 'assistant', text: `${line?.text ?? ''}${view.text}` }
     } else {
       lines.push({ role: 'assistant', text: view.text })
     }
@@ -83,12 +124,38 @@ export function applyView(session: Session, view: View): { session: Session; don
   }
   if (view.kind === 'reasoning') {
     const lines = [...session.lines]
-    const last = lines[lines.length - 1]
-    if (last?.role === 'reasoning') {
-      lines[lines.length - 1] = { role: 'reasoning', text: last.text + view.text }
+    const index = openLine(lines, 'reasoning')
+    if (index >= 0) {
+      const line = lines[index]
+      lines[index] = { role: 'reasoning', text: `${line?.text ?? ''}${view.text}` }
     } else {
       lines.push({ role: 'reasoning', text: view.text })
     }
+    return { session: { ...session, lines }, done: false }
+  }
+  if (view.kind === 'tool') {
+    const lines = [...session.lines]
+    if (view.state !== 'run') {
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index]
+        if (!line) break
+        if (line.role === 'user') break
+        if (line.role === 'tool' && line.toolState === 'run' && line.toolName === view.name) {
+          const elapsed =
+            line.toolStarted === undefined ? undefined : Math.max(0, now - line.toolStarted)
+          lines[index] = toolLine(
+            view.name,
+            line.text,
+            view.state,
+            view.detail,
+            line.toolStarted,
+            elapsed,
+          )
+          return { session: { ...session, lines }, done: false }
+        }
+      }
+    }
+    lines.push(toolLine(view.name, view.detail, view.state, '', now))
     return { session: { ...session, lines }, done: false }
   }
   if (view.kind === 'assistant') {
@@ -103,8 +170,21 @@ export function applyView(session: Session, view: View): { session: Session; don
   }
 }
 
+/** Elapsed tool time for the transcript. */
+export function formatToolTime(ms: number): string {
+  const elapsed = Math.max(0, Math.round(ms))
+  if (elapsed < 1000) return `${elapsed}ms`
+  if (elapsed < 10_000) return `${(elapsed / 1000).toFixed(1)}s`
+  return `${Math.round(elapsed / 1000)}s`
+}
+
 export function failTurn(session: Session, message: string): Session {
   return applyView(session, { kind: 'error', text: message }).session
+}
+
+/** A local transcript line. It does not start a model turn. */
+export function localNotice(session: Session, text: string): Session {
+  return { ...session, lines: [...session.lines, { role: 'assistant', text }] }
 }
 
 export function promptProblem(text: string): string | null {
@@ -119,6 +199,13 @@ export function plain(value: string): string {
   return cleaned.length > 512 ? cleaned.slice(0, 512) : cleaned
 }
 
+/** The last line when it already has `role`. A tool or another role starts a new line. */
+function openLine(lines: readonly Line[], role: Role): number {
+  const index = lines.length - 1
+  if (index >= 0 && lines[index]?.role === role) return index
+  return -1
+}
+
 function idle(session: Session, lines: Line[], usage?: UsageCounts): Session {
   return {
     lines,
@@ -127,6 +214,58 @@ function idle(session: Session, lines: Line[], usage?: UsageCounts): Session {
     sawDelta: false,
     usage: usage ?? session.usage,
   }
+}
+
+function toolView(value: {
+  name: string
+  phase: ToolPhase
+  ok: boolean
+  error: string
+  arguments: string
+}): View {
+  const name = value.name.trim() || 'tool'
+  const detail = value.phase === ToolPhase.CALL ? toolDetail(value.arguments) : clip(value.error)
+  if (value.phase === ToolPhase.CALL) return { kind: 'tool', name, detail, state: 'run' }
+  if (value.phase === ToolPhase.RESULT && value.ok)
+    return { kind: 'tool', name, detail: '', state: 'ok' }
+  if (value.phase === ToolPhase.RESULT || value.phase === ToolPhase.BLOCKED) {
+    return { kind: 'tool', name, detail, state: 'fail' }
+  }
+  return { kind: 'ignore' }
+}
+
+function toolLine(
+  name: string,
+  detail: string,
+  state: ToolState,
+  reason: string,
+  started?: number,
+  elapsed?: number,
+): Line {
+  const text = state === 'fail' && reason ? joinDetail(detail, reason) : detail
+  return {
+    role: 'tool',
+    text,
+    toolName: name,
+    toolState: state,
+    toolStarted: started,
+    toolMs: elapsed,
+  }
+}
+
+function joinDetail(detail: string, reason: string): string {
+  if (!detail) return reason
+  if (!reason || detail === reason) return detail
+  return clip(`${detail} · ${reason}`)
+}
+
+function clip(value: string): string {
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned.length <= MAX_TOOL_DETAIL) return cleaned
+  return `${cleaned.slice(0, MAX_TOOL_DETAIL)}…`
 }
 
 function assistantView(text: string, usage: UsageCounts | undefined): View {

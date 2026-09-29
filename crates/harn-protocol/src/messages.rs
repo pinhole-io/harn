@@ -131,6 +131,28 @@ pub fn submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
     }
 }
 
+/// Build a command that selects the thinking level for the next turn.
+pub fn set_thinking_command(command_id: &str, level: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::SetThinking(v1::SetThinking {
+            level: level.to_string(),
+        })),
+    }
+}
+
+/// Build a command that selects the model for the next turn.
+pub fn set_model_command(command_id: &str, model: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::SetModel(v1::SetModel {
+            model: model.to_string(),
+        })),
+    }
+}
+
 /// Build a command that cancels the active turn.
 pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
     UiCommand {

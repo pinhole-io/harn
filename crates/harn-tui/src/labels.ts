@@ -1,6 +1,16 @@
 export const EMPTY_PROMPT = 'Ask harn anything'
-export const MODEL_LABEL = 'model · Ctrl+.'
 export const TOKEN_LABEL = '0 tokens'
+
+export function fpsLabel(fps: number): string {
+  const rate = Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0
+  return `${rate} fps`
+}
+
+export function modelTitle(model: string, thinking = 'none'): string {
+  const name = model.trim() === '' ? 'model' : model.trim()
+  const level = thinking.trim() || 'none'
+  return `${name} · ${level} · Tab`
+}
 
 export function formatTokenCount(tokens: number): string {
   if (tokens >= 1_000_000) {
@@ -48,6 +58,10 @@ export function composerPlaceholder(busy: boolean): string {
 
 export function composerHint(busy: boolean): string {
   return busy ? 'Ctrl-C exit' : 'Enter send · Shift+Enter newline'
+}
+
+export function composerStatus(status: string): string {
+  return `Ctrl+. open config  ${status}`
 }
 
 const MAX_CONTENT_LINES = 3

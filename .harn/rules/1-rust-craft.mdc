@@ -1,7 +1,8 @@
 ---
-description: Rust craft — naming, errors, ownership, async, traits, tooling gates
-globs: **/*.rs
+id: rust-craft
+category: craft
 alwaysApply: false
+paths: ["**/*.rs"]
 ---
 
 # Rust Craft

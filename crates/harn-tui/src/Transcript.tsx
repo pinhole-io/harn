@@ -1,11 +1,31 @@
+import {
+  BoxRenderable,
+  CodeRenderable,
+  getTreeSitterClient,
+  type MarkdownOptions,
+} from '@opentui/core'
 import { type ReactNode, useEffect, useState } from 'react'
 
-import type { Line, Role } from './chat'
+import { formatToolTime, type Line, type Role } from './chat'
+import { prepareMarkdown } from './markdown'
+import { reasoningStyle, replyStyle } from './markdownStyle'
 import { useStreamFade } from './streamFade'
 import { theme } from './theme'
 import { thinkingFrame } from './thinking'
 
 const THINKING_MS = 400
+
+const tableOptions = {
+  borders: true,
+  borderColor: theme.textFaint,
+  borderStyle: 'rounded',
+  cellPaddingX: 1,
+  cellPaddingY: 0,
+  outerBorder: true,
+  style: 'grid',
+  widthMode: 'full',
+  wrapMode: 'word',
+} as const
 
 export function Transcript({
   lines,
@@ -26,7 +46,13 @@ export function Transcript({
       style={{ flexGrow: 1, minHeight: 0, width: '100%' }}
     >
       {lines.map((line, index) => (
-        <Message key={`${index}-${line.role}`} line={line} streaming={index === live} dots={dots} />
+        <box
+          key={`${index}-${line.role}`}
+          style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}
+        >
+          {stepBreak(lines[index - 1]?.role, line.role) ? <text> </text> : null}
+          <Message line={line} streaming={index === live} dots={dots} />
+        </box>
       ))}
       {thinking ? (
         <text fg={theme.textFaint} wrapMode="word">
@@ -37,7 +63,25 @@ export function Transcript({
   )
 }
 
+/** A tool stays with the step above it. A thought or a reply starts a new step. */
+function stepBreak(prev: Role | undefined, role: Role): boolean {
+  if (!prev || role === 'tool') return false
+  return prev !== role
+}
+
 function Message({ line, streaming, dots }: { line: Line; streaming: boolean; dots: string }) {
+  if (line.role === 'tool') {
+    const failed = line.toolState === 'fail'
+    const ink = failed ? theme.error : theme.textFaint
+    return (
+      <text fg={ink} wrapMode="word">
+        {'  · '}
+        <span fg={failed ? theme.error : theme.textMuted}>{line.toolName ?? 'tool'}</span>
+        {line.text ? `  ${line.text}` : ''}
+        {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
+      </text>
+    )
+  }
   if (line.role === 'reasoning') {
     return (
       <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
@@ -45,7 +89,7 @@ function Message({ line, streaming, dots }: { line: Line; streaming: boolean; do
           <span fg={theme.reasoning}>💭</span> thinking{streaming ? dots : ''}
         </text>
         <Indent>
-          <Body text={line.text} streaming={streaming} fg={theme.reasoning} />
+          <Markdown text={line.text} streaming={streaming} fg={theme.textFaint} kind="reasoning" />
         </Indent>
       </box>
     )
@@ -60,9 +104,71 @@ function Message({ line, streaming, dots }: { line: Line; streaming: boolean; do
     >
       <text fg={roleColor(line.role)}>● {roleName(line.role)}</text>
       <Indent>
-        <Body text={line.text} streaming={streaming && line.role === 'assistant'} fg={theme.text} />
+        {line.role === 'assistant' ? (
+          <Markdown text={line.text} streaming={streaming} fg={theme.text} kind="reply" />
+        ) : (
+          <Body text={line.text} streaming={false} fg={theme.text} />
+        )}
       </Indent>
     </box>
+  )
+}
+
+function paintCode(
+  token: Parameters<NonNullable<MarkdownOptions['renderNode']>>[0],
+  context: Parameters<NonNullable<MarkdownOptions['renderNode']>>[1],
+) {
+  const renderable = context.defaultRender()
+  if (token.type !== 'code' || !(renderable instanceof CodeRenderable)) return renderable
+  renderable.marginTop = 0
+  renderable.marginBottom = 0
+  renderable.bg = theme.codeSurface
+  const panel = new BoxRenderable(renderable.ctx, {
+    width: '100%',
+    flexShrink: 0,
+    backgroundColor: theme.codeSurface,
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: theme.textFaint,
+    paddingLeft: 1,
+    paddingRight: 1,
+    title: fenceLang(token.lang),
+    titleColor: theme.textMuted,
+  })
+  panel.add(renderable)
+  return panel
+}
+
+function fenceLang(lang: string | undefined): string | undefined {
+  const name = lang?.trim().split(/\s+/, 1)[0]
+  return name ? name : undefined
+}
+
+function Markdown({
+  text,
+  streaming,
+  fg,
+  kind,
+}: {
+  text: string
+  streaming: boolean
+  fg: string
+  kind: 'reply' | 'reasoning'
+}) {
+  return (
+    <markdown
+      content={prepareMarkdown(visible(text))}
+      fg={fg}
+      syntaxStyle={kind === 'reasoning' ? reasoningStyle() : replyStyle()}
+      streaming={streaming}
+      conceal
+      concealCode={false}
+      internalBlockMode="top-level"
+      tableOptions={tableOptions}
+      treeSitterClient={getTreeSitterClient()}
+      renderNode={paintCode}
+      width="100%"
+    />
   )
 }
 

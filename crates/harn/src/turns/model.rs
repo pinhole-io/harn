@@ -4,31 +4,44 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::plugin::TurnMessage;
-use super::{Completer, CompleterError, ModelReply, StreamPiece, TokenCounts};
+use super::{Completer, CompleterError, ModelReply, PieceLane, StreamPiece, TokenCounts};
 use crate::server::ServeError;
 
 /// Production completer. Credentials come from [`superglue::providers::ProviderCredentials::from_env`].
 pub(crate) struct SuperGlueCompleter {
     http: superglue::http::HttpClient,
-    model: String,
-    thinking: String,
+    model: Arc<std::sync::Mutex<String>>,
+    thinking: Arc<std::sync::Mutex<String>>,
+    max_tool_rounds: u32,
 }
 
 impl SuperGlueCompleter {
-    /// Build the HTTP client for `model`. `thinking` is the `reasoning_effort` value.
-    pub(crate) fn new(model: &str, thinking: &str) -> Result<Self, ServeError> {
+    /// Build the HTTP client. Both slots are shared with the hub.
+    pub(crate) fn new(
+        model: Arc<std::sync::Mutex<String>>,
+        thinking: Arc<std::sync::Mutex<String>>,
+        max_tool_rounds: u32,
+    ) -> Result<Self, ServeError> {
         let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
             .map_err(|err| ServeError::Model(crate::fault::safe_error(&err)))?;
-        tracing::debug!(model = %model, thinking, "model selected");
+        let name = super::read_slot(&model);
+        let level = super::read_slot(&thinking);
+        tracing::debug!(model = %name, thinking = %level, max_tool_rounds, "model selected");
         Ok(Self {
             http,
-            model: model.to_string(),
-            thinking: thinking.to_string(),
+            model,
+            thinking,
+            max_tool_rounds,
         })
+    }
+
+    /// Name copied at the start of the next completion.
+    #[cfg(test)]
+    pub(crate) fn model(&self) -> String {
+        super::read_slot(&self.model)
     }
 }
 
@@ -39,9 +52,11 @@ impl Completer for SuperGlueCompleter {
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<StreamPiece>,
+        lane: Arc<PieceLane>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
+            let model = super::read_slot(&self.model);
+            let thinking = super::read_slot(&self.thinking);
             let messages = messages
                 .iter()
                 .map(|message| {
@@ -52,7 +67,7 @@ impl Completer for SuperGlueCompleter {
                 })
                 .collect();
             let mut options =
-                superglue::chat::ChatOptions::new("https://api.openai.com", "", self.model.clone());
+                superglue::chat::ChatOptions::new("https://api.openai.com", "", model);
             options.provider_credentials = Some(Arc::new(
                 superglue::providers::ProviderCredentials::from_env(),
             ));
@@ -61,98 +76,58 @@ impl Completer for SuperGlueCompleter {
             // SuperGlue drops `reasoning_effort` for models outside its effort table.
             // gpt-6-luna then applies its own effort and rejects function tools.
             // `extra_json` keeps the configured level on the chat body.
-            options.reasoning_effort = Some(self.thinking.clone());
+            options.max_tool_rounds = self.max_tool_rounds;
+            options.reasoning_effort = Some(thinking.clone());
             options.extra_json = Some(serde_json::json!({
-                "reasoning_effort": self.thinking,
+                "reasoning_effort": thinking,
             }));
             let last_usage = Arc::new(std::sync::Mutex::new(None));
-            let (chunks, notify) = forward_state();
-            watch_model(
-                &mut options,
-                Arc::clone(&last_usage),
-                Arc::clone(&chunks),
-                Arc::clone(&notify),
-            )
-            .await;
+            // The tool stream calls `on_reasoning` and also emits the same text.
+            // Forward the event only when there is no callback.
+            let use_tools = !tools.list_specs().await.is_empty();
+            watch_model(&mut options, Arc::clone(&last_usage), &lane, !use_tools).await;
             let hooks = superglue::hooks::HookRegistry::new();
             let guardrails = superglue::guardrails::GuardrailRegistry::new();
-            let chunks_cb = Arc::clone(&chunks);
-            let notify_cb = Arc::clone(&notify);
-            let use_tools = !tools.list_specs().await.is_empty();
-            let outcome = async move {
-                let reason_chunks = Arc::clone(&chunks_cb);
-                let reason_notify = Arc::clone(&notify_cb);
-                let on_delta = move |chunk: String| {
-                    push_piece(&chunks_cb, &notify_cb, StreamPiece::Text(chunk));
-                };
-                let on_reasoning = move |chunk: String| {
-                    push_piece(
-                        &reason_chunks,
-                        &reason_notify,
-                        StreamPiece::Reasoning(chunk),
-                    );
-                };
-                if use_tools {
-                    superglue::chat::stream_complete_with_tools(
-                        &self.http,
-                        tools,
-                        &hooks,
-                        &guardrails,
-                        messages,
-                        &options,
-                        on_delta,
-                        on_reasoning,
-                    )
-                    .await
-                    .map(|item| (item.content, item.usage))
-                } else {
-                    superglue::chat::stream_complete(
-                        &self.http,
-                        &hooks,
-                        &guardrails,
-                        messages,
-                        &options,
-                        on_delta,
-                    )
-                    .await
-                    .map(|item| (item.content, item.usage))
-                }
+            let text_lane = Arc::clone(&lane);
+            let reason_lane = Arc::clone(&lane);
+            let on_delta = move |chunk: String| {
+                text_lane.push(StreamPiece::Text(chunk));
             };
-            tokio::pin!(outcome);
-            let mut done = None;
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                let batch = take_chunks(&chunks);
-                if batch.is_empty() {
-                    if done.is_some() {
-                        break;
-                    }
-                    tokio::select! {
-                        () = &mut notified => {}
-                        value = &mut outcome, if done.is_none() => {
-                            done = Some(value);
-                            notify.notify_one();
-                        }
-                    }
-                    continue;
-                }
-                for chunk in batch {
-                    if deltas.send(chunk).await.is_err() {
-                        return Err(CompleterError::Failed("delta channel closed".to_string()));
-                    }
-                }
-            }
-            match done {
-                Some(Ok((text, reported))) => {
+            let on_reasoning = move |chunk: String| {
+                reason_lane.push(StreamPiece::Reasoning(chunk));
+            };
+            let outcome = if use_tools {
+                superglue::chat::stream_complete_with_tools(
+                    &self.http,
+                    tools,
+                    &hooks,
+                    &guardrails,
+                    messages,
+                    &options,
+                    on_delta,
+                    on_reasoning,
+                )
+                .await
+                .map(|item| (item.content, item.usage))
+            } else {
+                superglue::chat::stream_complete(
+                    &self.http,
+                    &hooks,
+                    &guardrails,
+                    messages,
+                    &options,
+                    on_delta,
+                )
+                .await
+                .map(|item| (item.content, item.usage))
+            };
+            match outcome {
+                Ok((text, reported)) => {
                     let usage =
                         take_usage(&last_usage).or_else(|| reported.as_ref().and_then(counts_from));
                     Ok(ModelReply { text, usage })
                 }
-                Some(Err(err)) => Err(map_chat_error(&err)),
-                None => Err(CompleterError::Failed(
-                    "model call returned no result".to_string(),
-                )),
+                Err(err) => Err(map_chat_error(&err)),
             }
         })
     }
@@ -161,22 +136,25 @@ impl Completer for SuperGlueCompleter {
 async fn watch_model(
     options: &mut superglue::chat::ChatOptions,
     usage_slot: Arc<std::sync::Mutex<Option<TokenCounts>>>,
-    chunks: Arc<std::sync::Mutex<Vec<StreamPiece>>>,
-    notify: Arc<tokio::sync::Notify>,
+    lane: &Arc<PieceLane>,
+    forward_reasoning: bool,
 ) {
     let emitter = Arc::new(superglue::events::StatusEmitter::new());
     options.status_emitter = Some(Arc::clone(&emitter));
+    let lane = Arc::clone(lane);
     emitter
         .subscribe(Arc::new(superglue::events::FnSubscriber(
             move |event: superglue::events::ProcessEvent| {
-                if event.kind == superglue::events::ProcessEventKind::ReasoningDelta {
+                if forward_reasoning
+                    && event.kind == superglue::events::ProcessEventKind::ReasoningDelta
+                {
                     let Some(text) = event.metadata.get("delta") else {
                         return;
                     };
                     if text.is_empty() {
                         return;
                     }
-                    push_piece(&chunks, &notify, StreamPiece::Reasoning(text.clone()));
+                    lane.push(StreamPiece::Reasoning(text.clone()));
                     return;
                 }
                 if event.kind != superglue::events::ProcessEventKind::LlmCallEnd {
@@ -197,18 +175,6 @@ async fn watch_model(
         .await;
 }
 
-fn push_piece(
-    chunks: &std::sync::Mutex<Vec<StreamPiece>>,
-    notify: &tokio::sync::Notify,
-    piece: StreamPiece,
-) {
-    match chunks.lock() {
-        Ok(mut guard) => guard.push(piece),
-        Err(poisoned) => poisoned.into_inner().push(piece),
-    }
-    notify.notify_one();
-}
-
 fn take_usage(slot: &std::sync::Mutex<Option<TokenCounts>>) -> Option<TokenCounts> {
     match slot.lock() {
         Ok(mut guard) => guard.take(),
@@ -227,23 +193,6 @@ fn counts_from(usage: &superglue::proto::Usage) -> Option<TokenCounts> {
     })
 }
 
-fn forward_state() -> (
-    Arc<std::sync::Mutex<Vec<StreamPiece>>>,
-    Arc<tokio::sync::Notify>,
-) {
-    (
-        Arc::new(std::sync::Mutex::new(Vec::new())),
-        Arc::new(tokio::sync::Notify::new()),
-    )
-}
-
-fn take_chunks(chunks: &std::sync::Mutex<Vec<StreamPiece>>) -> Vec<StreamPiece> {
-    match chunks.lock() {
-        Ok(mut guard) => std::mem::take(&mut *guard),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-    }
-}
-
 fn map_chat_error(err: &superglue::chat::ChatError) -> CompleterError {
     match err {
         superglue::chat::ChatError::Cancelled => CompleterError::Cancelled,
@@ -258,5 +207,26 @@ fn map_chat_error(err: &superglue::chat::ChatError) -> CompleterError {
             CompleterError::Plugin(crate::fault::sanitize(message))
         }
         other => CompleterError::Failed(crate::fault::safe_error(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::SuperGlueCompleter;
+    use crate::turns::{read_slot, write_slot};
+
+    #[test]
+    fn the_completer_reads_the_shared_slot() {
+        let slot = Arc::new(std::sync::Mutex::new("openai:gpt-6-luna".to_string()));
+        let thinking = Arc::new(std::sync::Mutex::new("none".to_string()));
+        let completer = match SuperGlueCompleter::new(Arc::clone(&slot), thinking, 16) {
+            Ok(completer) => completer,
+            Err(err) => panic!("client: {err}"),
+        };
+        assert_eq!(completer.model(), "openai:gpt-6-luna");
+        write_slot(&slot, "anthropic:claude");
+        assert_eq!(read_slot(&slot), completer.model());
     }
 }

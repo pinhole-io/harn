@@ -8,6 +8,12 @@ message ServerInfo {
   string server_id = 1;
   string version = 2;
   uint64 last_event_seq = 3;
+  string model = 4;
+  // Thinking level sent as `reasoning_effort`. Empty means the default.
+  string thinking = 5;
+  // Directory relative paths start from.
+  // This is the directory that started the server, unless `HARN_WORKSPACE` is set.
+  string workspace = 6;
 }
 
 message CommandAck {
@@ -38,6 +44,18 @@ message Submit {
 
 message Cancel {}
 
+message SetModel {
+  string model = 1;
+}
+
+message SetThinking {
+  string level = 1;
+}
+
+message ModelList {
+  repeated string models = 1;
+}
+
 message UiCommand {
   string command_id = 1;
   // Caller name copied onto the event. The CLI sends `cli` unless overridden.
@@ -48,6 +66,8 @@ message UiCommand {
     SendEvent send = 4;
     Submit submit = 6;
     Cancel cancel = 7;
+    SetModel set_model = 8;
+    SetThinking set_thinking = 9;
   }
 }
 

@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use harn_protocol::v1::AgentEventEnvelope;
-use harn_protocol::{FrameDecoder, cancel_command, decode_message, submit_command};
+use harn_protocol::{
+    FrameDecoder, cancel_command, decode_message, set_model_command, set_thinking_command,
+    submit_command,
+};
 use tokio::sync::{Mutex, Notify, broadcast};
 
 use super::plugin::TurnError;
@@ -22,7 +25,7 @@ impl Completer for Script {
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         _cancel: CancellationToken,
-        deltas: mpsc::Sender<StreamPiece>,
+        lane: Arc<PieceLane>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
@@ -37,7 +40,7 @@ impl Completer for Script {
             let mut full = String::new();
             for chunk in chunks {
                 full.push_str(&chunk);
-                let _ = deltas.send(StreamPiece::Text(chunk)).await;
+                lane.push(StreamPiece::Text(chunk));
             }
             Ok(ModelReply {
                 text: full,
@@ -59,7 +62,7 @@ impl Completer for Gate {
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         cancel: CancellationToken,
-        deltas: mpsc::Sender<StreamPiece>,
+        lane: Arc<PieceLane>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
@@ -68,13 +71,68 @@ impl Completer for Gate {
             tokio::select! {
                 () = cancel.cancelled() => Err(CompleterError::Cancelled),
                 () = release.notified() => {
-                    let _ = deltas.send(StreamPiece::Text("ok".to_string())).await;
+                    lane.push(StreamPiece::Text("ok".to_string()));
                     Ok(ModelReply {
                         text: "ok".to_string(),
                         usage: None,
                     })
                 }
             }
+        })
+    }
+}
+
+struct Ping;
+
+#[async_trait::async_trait]
+impl superglue::tools::Tool for Ping {
+    fn spec(&self) -> superglue::tools::ToolSpec {
+        superglue::tools::ToolSpec::new("ping", serde_json::json!({"type": "object"}))
+    }
+
+    async fn call(
+        &self,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+struct PingPlugin;
+
+impl TurnPlugin for PingPlugin {
+    fn id(&self) -> &'static str {
+        "ping"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {
+        vec![Arc::new(Ping)]
+    }
+}
+
+struct Steps;
+
+impl Completer for Steps {
+    fn complete<'a>(
+        &'a self,
+        _system_prompt: &'a str,
+        _messages: &'a [TurnMessage],
+        tools: &'a ToolRegistry,
+        _cancel: CancellationToken,
+        lane: Arc<PieceLane>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            lane.push(StreamPiece::Reasoning("Think".to_string()));
+            lane.push(StreamPiece::Text("I will look".to_string()));
+            if let Err(err) = tools.invoke("ping", serde_json::json!({})).await {
+                return Err(CompleterError::Failed(crate::fault::safe_error(&err)));
+            }
+            lane.push(StreamPiece::Reasoning("Next".to_string()));
+            lane.push(StreamPiece::Text("Done".to_string()));
+            Ok(ModelReply {
+                text: "Done".to_string(),
+                usage: None,
+            })
         })
     }
 }
@@ -144,12 +202,22 @@ async fn hub(
     let log = Arc::new(Mutex::new(log));
     let live = log.lock().await.subscribe(0).live;
     let bus = Arc::new(super::ToolBus::new(Arc::clone(&log)));
+    let tools = match super::registry_from(&plugins, Arc::clone(&bus)).await {
+        Ok(tools) => tools,
+        Err(err) => panic!("registry: {}", err.message),
+    };
     let hub = Arc::new(TurnHub::new(
         log,
         completer,
         plugins,
-        ToolRegistry::new(),
+        tools,
         bus,
+        Arc::new(std::sync::Mutex::new(
+            crate::config::DEFAULT_MODEL.to_string(),
+        )),
+        Arc::new(std::sync::Mutex::new(
+            crate::config::DEFAULT_THINKING.to_string(),
+        )),
     ));
     (hub, live)
 }
@@ -199,6 +267,51 @@ fn event_kind(envelope: &AgentEventEnvelope) -> &'static str {
     }
 }
 
+fn turn_label(envelope: &AgentEventEnvelope) -> Option<String> {
+    match envelope
+        .event
+        .as_ref()
+        .and_then(|event| event.event.as_ref())
+    {
+        Some(v1::agent_event::Event::Delta(delta)) => Some(format!("delta:{}", delta.text)),
+        Some(v1::agent_event::Event::Reasoning(reasoning)) => {
+            Some(format!("reasoning:{}", reasoning.text))
+        }
+        Some(v1::agent_event::Event::Tool(tool)) => {
+            let phase = match v1::ToolPhase::try_from(tool.phase) {
+                Ok(v1::ToolPhase::Call) => "call",
+                Ok(v1::ToolPhase::Result) => "result",
+                Ok(v1::ToolPhase::Blocked) => "blocked",
+                _ => "other",
+            };
+            Some(format!("tool:{phase}:{}", tool.name))
+        }
+        Some(v1::agent_event::Event::Assistant(reply)) => Some(format!("assistant:{}", reply.text)),
+        _ => None,
+    }
+}
+
+async fn turn_labels(rx: &mut broadcast::Receiver<LiveEvent>) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut labels = Vec::new();
+    loop {
+        let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => event,
+            Ok(Err(err)) => panic!("live: {err}"),
+            Err(_) => panic!("timed out waiting for assistant, saw {labels:?}"),
+        };
+        let envelope = decode_live(&event);
+        let Some(label) = turn_label(&envelope) else {
+            continue;
+        };
+        let done = label.starts_with("assistant:");
+        labels.push(label);
+        if done {
+            return labels;
+        }
+    }
+}
+
 fn ack_of(outcome: CommandOutcome) -> harn_protocol::v1::CommandAck {
     match outcome {
         CommandOutcome::Ack(ack) => ack,
@@ -231,6 +344,25 @@ async fn submit_streams_deltas_and_stores_the_reply() {
 }
 
 #[tokio::test]
+async fn short_thoughts_stay_ahead_of_the_tool() {
+    let (hub, mut live) = hub(Arc::new(Steps), vec![Arc::new(PingPlugin)]).await;
+    let ack = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    assert!(ack.accepted);
+    assert_eq!(
+        turn_labels(&mut live).await,
+        vec![
+            "reasoning:Think",
+            "delta:I will look",
+            "tool:call:ping",
+            "tool:result:ping",
+            "reasoning:Next",
+            "delta:Done",
+            "assistant:Done",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn second_submit_is_busy_until_the_turn_ends() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -249,6 +381,62 @@ async fn second_submit_is_busy_until_the_turn_ends() {
     release.notify_one();
     let _ = wait_kind(&mut live, "assistant").await;
     assert_eq!(hub.history_len().await, 2);
+}
+
+#[tokio::test]
+async fn set_model_rejects_a_change_during_a_turn() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completer = Arc::new(Gate {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let first = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    assert!(first.accepted);
+    entered.notified().await;
+    let busy = ack_of(
+        hub.handle(set_model_command("m1", "openai:other", "cli"))
+            .await,
+    );
+    assert!(!busy.accepted);
+    assert_eq!(busy.error, TURN_IN_PROGRESS);
+    assert_eq!(hub.current_model(), crate::config::DEFAULT_MODEL);
+    release.notify_one();
+    let _ = wait_kind(&mut live, "assistant").await;
+    let changed = ack_of(
+        hub.handle(set_model_command("m2", "openai:other", "cli"))
+            .await,
+    );
+    assert!(changed.accepted);
+    assert_eq!(hub.current_model(), "openai:other");
+}
+
+#[tokio::test]
+async fn set_model_rejects_a_bad_name() {
+    let (completer, _, _) = script(&["a"]);
+    let (hub, _) = hub(completer, Vec::new()).await;
+    let bad = ack_of(
+        hub.handle(set_model_command("m1", "has space", "cli"))
+            .await,
+    );
+    assert!(!bad.accepted);
+    assert_eq!(bad.error, INVALID_MODEL);
+    assert_eq!(hub.current_model(), crate::config::DEFAULT_MODEL);
+}
+
+#[tokio::test]
+async fn set_thinking_changes_the_level_for_the_next_turn() {
+    let (completer, _, _) = script(&["a"]);
+    let (hub, _) = hub(completer, Vec::new()).await;
+    assert_eq!(hub.current_thinking(), "none");
+    let changed = ack_of(hub.handle(set_thinking_command("t1", "HIGH", "cli")).await);
+    assert!(changed.accepted);
+    assert_eq!(hub.current_thinking(), "high");
+    let bad = ack_of(hub.handle(set_thinking_command("t2", "maxed", "cli")).await);
+    assert!(!bad.accepted);
+    assert_eq!(bad.error, INVALID_THINKING);
+    assert_eq!(hub.current_thinking(), "high");
 }
 
 #[tokio::test]

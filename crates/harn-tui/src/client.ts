@@ -5,6 +5,8 @@ import {
   AgentEventEnvelopeSchema,
   type CommandAck,
   CommandAckSchema,
+  type ModelList,
+  ModelListSchema,
   type ServerInfo,
   ServerInfoSchema,
   UiCommandSchema,
@@ -32,6 +34,27 @@ export function newCommandId(): string {
 export async function fetchInfo(baseUrl: string, signal?: AbortSignal): Promise<ServerInfo> {
   const bytes = await request(baseUrl, '/v1/info', { method: 'GET', signal })
   return fromBinary(ServerInfoSchema, bytes)
+}
+
+export async function listModels(baseUrl: string, signal?: AbortSignal): Promise<ModelList> {
+  const bytes = await request(baseUrl, '/v1/models', { method: 'GET', signal })
+  return fromBinary(ModelListSchema, bytes)
+}
+
+export async function setModel(
+  baseUrl: string,
+  model: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'setModel', value: { model } })
+}
+
+export async function setThinking(
+  baseUrl: string,
+  level: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'setThinking', value: { level } })
 }
 
 export async function submit(
@@ -103,7 +126,9 @@ async function post(
   signal: AbortSignal | undefined,
   command:
     | { case: 'submit'; value: { text: string } }
-    | { case: 'cancel'; value: Record<string, never> },
+    | { case: 'cancel'; value: Record<string, never> }
+    | { case: 'setModel'; value: { model: string } }
+    | { case: 'setThinking'; value: { level: string } },
 ): Promise<CommandAck> {
   const body = toBinary(
     UiCommandSchema,

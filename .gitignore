@@ -12,8 +12,6 @@
 
 .workdir/
 
-.harn/
-
 # Pasted screenshots (removed from tracking; kept local)
 .harn-pasted/
 /harn-pasted/

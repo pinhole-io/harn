@@ -4,13 +4,23 @@ import {
   composerHint,
   composerPlaceholder,
   composerSize,
-  MODEL_LABEL,
+  composerStatus,
+  fpsLabel,
   meterLabel,
+  modelTitle,
   TOKEN_LABEL,
 } from './labels'
 
+test('the frame rate label rounds to a whole number', () => {
+  expect(fpsLabel(0)).toBe('0 fps')
+  expect(fpsLabel(59.6)).toBe('60 fps')
+  expect(fpsLabel(-4)).toBe('0 fps')
+  expect(fpsLabel(Number.NaN)).toBe('0 fps')
+})
+
 test('the composer labels stay static', () => {
-  expect(MODEL_LABEL).toBe('model · Ctrl+.')
+  expect(modelTitle('')).toBe('model · none · Tab')
+  expect(modelTitle('openai:gpt-6-luna', 'high')).toBe('openai:gpt-6-luna · high · Tab')
   expect(TOKEN_LABEL).toBe('0 tokens')
   expect(meterLabel(undefined, undefined)).toBe('0 tokens')
   expect(meterLabel(12_400, 8_200)).toBe('12k tokens 66%')
@@ -19,6 +29,7 @@ test('the composer labels stay static', () => {
   expect(composerPlaceholder(true)).toBe('Working...')
   expect(composerHint(false)).toBe('Enter send · Shift+Enter newline')
   expect(composerHint(true)).toBe('Ctrl-C exit')
+  expect(composerStatus('connected')).toBe('Ctrl+. open config  connected')
 })
 
 test('the composer starts at one line and stops at three', () => {

@@ -1,0 +1,27 @@
+#:schema https://dystroy.org/bacon/.bacon.schema.json
+
+# Restart the loopback server when sources change.
+# `bacon check`, `bacon clippy`, and `bacon test` stay available.
+
+default_job = "run"
+
+[jobs.run]
+command = ["cargo", "run", "-p", "harn", "--", "server"]
+need_stdout = true
+allow_warnings = true
+background = false
+on_change_strategy = "kill_then_restart"
+# SIGINT hits the `harn` child so `ctrl_c` can release the port.
+kill = ["pkill", "-INT", "-P"]
+scroll_anchor = "auto"
+watch = ["proto"]
+
+[jobs.run-long]
+command = ["cargo", "run", "-p", "harn", "--", "server"]
+need_stdout = true
+allow_warnings = true
+background = false
+on_change_strategy = "kill_then_restart"
+kill = ["pkill", "-INT", "-P"]
+scroll_anchor = "auto"
+watch = ["proto"]

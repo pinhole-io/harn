@@ -1,5 +1,6 @@
 ---
-description: Code principles — heal the root cause, optimize for the reader, let types prove it
+id: styleguide
+category: core
 alwaysApply: true
 ---
 

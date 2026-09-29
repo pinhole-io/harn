@@ -1,18 +1,46 @@
 import type { TextareaRenderable } from '@opentui/core'
 import { useRef, useState } from 'react'
 
-import { composerHint, composerPlaceholder, composerSize, MODEL_LABEL, meterLabel } from './labels'
+import {
+  composerHint,
+  composerPlaceholder,
+  composerSize,
+  composerStatus,
+  meterLabel,
+  modelTitle,
+} from './labels'
+import { slashPending } from './slash'
 import { theme } from './theme'
 
 export function Composer({
   busy,
+  blocked,
+  model,
+  thinking,
   status,
   usage,
+  slash = false,
+  mention = false,
+  onDraft,
+  onSlashKey,
+  onSlashEnter,
+  onMentionKey,
+  onMentionEnter,
   onSubmit,
 }: {
   busy: boolean
+  blocked: boolean
+  model: string
+  thinking: string
   status: 'connected' | 'offline'
   usage: { prompt: number; cached: number } | null
+  slash?: boolean
+  mention?: boolean
+  onDraft?: (text: string, cursor: number) => void
+  onSlashKey?: (key: 'up' | 'down' | 'esc') => void
+  onSlashEnter?: () => string | false
+  onMentionKey?: (key: 'up' | 'down' | 'esc') => void
+  onMentionEnter?: () => { text: string; cursor: number } | false
   onSubmit: (text: string) => void
 }) {
   const area = useRef<TextareaRenderable | null>(null)
@@ -21,16 +49,45 @@ export function Composer({
   const size = composerSize(draft)
 
   function remember(): void {
-    setDraft(area.current?.plainText ?? '')
+    const text = area.current?.plainText ?? ''
+    const cursor = area.current?.cursorOffset ?? text.length
+    setDraft(text)
+    onDraft?.(text, cursor)
+  }
+
+  function clearDraft(): void {
+    setDraft('')
+    onDraft?.('', 0)
+    setDraftKey((key) => key + 1)
+  }
+
+  function stage(text: string, cursor = text.length): void {
+    const input = area.current
+    if (!input) return
+    input.setText(text)
+    input.cursorOffset = cursor
+    setDraft(text)
+    onDraft?.(text, cursor)
   }
 
   function submit(): void {
     if (busy) return
+    if (slash) {
+      const next = onSlashEnter?.() ?? false
+      if (!next) return
+      stage(next)
+      return
+    }
+    if (mention) {
+      const next = onMentionEnter?.() ?? false
+      if (!next) return
+      stage(next.text, next.cursor)
+      return
+    }
     const text = (area.current?.plainText ?? '').trim()
     if (text === '') return
     onSubmit(text)
-    setDraft('')
-    setDraftKey((key) => key + 1)
+    clearDraft()
   }
 
   return (
@@ -38,9 +95,9 @@ export function Composer({
       border
       borderColor={theme.border}
       focusedBorderColor={theme.accent}
-      title={MODEL_LABEL}
+      title={modelTitle(model, thinking)}
       titleColor={theme.accent}
-      bottomTitle={composerHint(busy)}
+      bottomTitle={slashPending(draft) && !busy ? 'Enter run' : composerHint(busy)}
       bottomTitleAlignment="left"
       style={{
         backgroundColor: theme.canvas,
@@ -48,6 +105,7 @@ export function Composer({
         flexShrink: 0,
         height: size.box,
         width: '100%',
+        zIndex: 2,
       }}
     >
       <box
@@ -70,12 +128,12 @@ export function Composer({
           bottom: -1,
         }}
       >
-        <text fg={theme.textFaint}>{status}</text>
+        <text fg={theme.textFaint}>{composerStatus(status)}</text>
       </box>
       <textarea
         key={draftKey}
         ref={area}
-        focused
+        focused={!blocked}
         placeholder={composerPlaceholder(busy)}
         placeholderColor={theme.textFaint}
         textColor={theme.text}
@@ -94,8 +152,19 @@ export function Composer({
           { name: 'linefeed', shift: true, action: 'newline' },
         ]}
         onContentChange={remember}
+        onCursorChange={remember}
         onKeyDown={(key) => {
-          if (key.ctrl && key.name === '.') key.preventDefault()
+          if (blocked || key.name === 'tab' || (key.ctrl && key.name === '.')) key.preventDefault()
+          const pickerKey = slash ? onSlashKey : mention ? onMentionKey : undefined
+          if (!pickerKey) return
+          if (key.name === 'up' || key.name === 'down') {
+            key.preventDefault()
+            pickerKey(key.name)
+          }
+          if (key.name === 'escape' || key.name === 'esc') {
+            key.preventDefault()
+            pickerKey('esc')
+          }
         }}
         onSubmit={submit}
       />

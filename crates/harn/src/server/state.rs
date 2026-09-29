@@ -25,6 +25,7 @@ pub(crate) async fn boot_state() -> Result<AppState, ServeError> {
         crate::config::DEFAULT_MODEL,
         &[],
         crate::config::DEFAULT_THINKING,
+        crate::config::DEFAULT_MAX_TOOL_ROUNDS,
     )
     .await
 }
@@ -34,19 +35,28 @@ pub(crate) async fn boot_with_model(
     model: &str,
     plugin_ids: &[String],
     thinking: &str,
+    max_tool_rounds: u32,
 ) -> Result<AppState, ServeError> {
-    let completer = SuperGlueCompleter::new(model, thinking)?;
+    let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
+    let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
+    let completer = SuperGlueCompleter::new(
+        Arc::clone(&model_slot),
+        Arc::clone(&thinking_slot),
+        max_tool_rounds,
+    )?;
     let plugins = crate::turns::catalog()
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?
         .enable(plugin_ids)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    boot_with(Arc::new(completer), plugins).await
+    boot_with(Arc::new(completer), plugins, model_slot, thinking_slot).await
 }
 
 /// Boot with a caller-supplied completer and plugin list.
 pub(crate) async fn boot_with(
     completer: Arc<dyn Completer>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
+    model: Arc<std::sync::Mutex<String>>,
+    thinking: Arc<std::sync::Mutex<String>>,
 ) -> Result<AppState, ServeError> {
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -64,6 +74,8 @@ pub(crate) async fn boot_with(
         plugins,
         tools,
         bus,
+        model,
+        thinking,
     ));
     Ok(AppState {
         server_id,

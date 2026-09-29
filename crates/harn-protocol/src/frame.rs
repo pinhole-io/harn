@@ -110,6 +110,9 @@ mod tests {
             server_id: "srv".to_string(),
             version: "0.1.0".to_string(),
             last_event_seq: 7,
+            model: "openai:gpt-6-luna".to_string(),
+            thinking: "none".to_string(),
+            workspace: String::new(),
         }
     }
 

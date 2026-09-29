@@ -81,7 +81,10 @@ fn project_rules_dir() -> PathBuf {
     workspace_root().join(".harn").join("rules")
 }
 
-fn workspace_root() -> PathBuf {
+/// Directory relative tool paths start from.
+/// `HARN_WORKSPACE` when that variable is set.
+/// Otherwise the directory that started this process.
+pub(crate) fn workspace_root() -> PathBuf {
     match std::env::var("HARN_WORKSPACE") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),

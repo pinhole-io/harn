@@ -2,9 +2,17 @@ import { describe, expect, test } from 'bun:test'
 import { create } from '@bufbuild/protobuf'
 
 import { parseArgs } from './args'
-import { applyView, beginTurn, emptySession, failTurn, viewEvent } from './chat'
+import {
+  applyView,
+  beginTurn,
+  emptySession,
+  failTurn,
+  formatToolTime,
+  toolDetail,
+  viewEvent,
+} from './chat'
 import { encodeFrame, FrameDecoder, MAX_FRAME_LEN } from './frame'
-import { AgentEventEnvelopeSchema, AgentEventSchema } from './gen/harn_pb'
+import { AgentEventEnvelopeSchema, AgentEventSchema, ToolPhase } from './gen/harn_pb'
 import { formatLine, logFilePath } from './log'
 
 describe('frames', () => {
@@ -68,8 +76,91 @@ describe('view', () => {
     const error = envelope('error', { message: 'turn failed' })
     expect(viewEvent(error, 'c1')).toEqual({ kind: 'error', text: 'turn failed' })
 
-    const tool = envelope('tool', { commandId: 'c1', name: 'shell', arguments: '{"command":"x"}' })
+    const tool = toolEnvelope(ToolPhase.CALL, true, '', '{}', 'other')
     expect(viewEvent(tool, 'c1')).toEqual({ kind: 'ignore' })
+  })
+
+  test('a tool call sits between the messages', () => {
+    const call = viewEvent(toolEnvelope(ToolPhase.CALL, true, '', '{"command":"git status"}'), 'c1')
+    expect(call).toEqual({ kind: 'tool', name: 'shell', detail: 'git status', state: 'run' })
+    let session = applyView(beginTurn(emptySession(), 'commit'), call).session
+    const done = applyView(session, viewEvent(toolEnvelope(ToolPhase.RESULT, true, '', '{}'), 'c1'))
+    session = done.session
+    const reply = applyView(session, { kind: 'assistant', text: 'Committed.' })
+    expect(
+      reply.session.lines.map((line) => `${line.role}:${line.toolName ?? ''}:${line.text}`),
+    ).toEqual(['user::commit', 'tool:shell:git status', 'assistant::Committed.'])
+    expect(reply.session.lines[1]?.toolState).toBe('ok')
+  })
+
+  test('a finished tool shows how long it ran', () => {
+    const call = viewEvent(toolEnvelope(ToolPhase.CALL, true, '', '{"path":"Cargo.toml"}'), 'c1')
+    const session = applyView(beginTurn(emptySession(), 'look'), call, 1_000).session
+    const done = applyView(
+      session,
+      viewEvent(toolEnvelope(ToolPhase.RESULT, true, '', '{}'), 'c1'),
+      1_120,
+    )
+    expect(done.session.lines[1]?.toolMs).toBe(120)
+    expect(formatToolTime(84)).toBe('84ms')
+    expect(formatToolTime(1_200)).toBe('1.2s')
+    expect(formatToolTime(12_000)).toBe('12s')
+  })
+
+  test('a blocked tool shows the reason and hides file text', () => {
+    expect(toolDetail('{"path":"note.txt","content":"secret body"}')).toBe('note.txt')
+    const call = viewEvent(
+      toolEnvelope(ToolPhase.CALL, false, '', '{"command":"git reset --hard"}'),
+      'c1',
+    )
+    let session = applyView(beginTurn(emptySession(), 'reset'), call).session
+    session = applyView(
+      session,
+      viewEvent(toolEnvelope(ToolPhase.BLOCKED, false, 'destructive command', '{}'), 'c1'),
+    ).session
+    expect(session.lines[1]).toMatchObject({
+      role: 'tool',
+      toolName: 'shell',
+      toolState: 'fail',
+      text: 'git reset --hard · destructive command',
+    })
+    expect(session.busy).toBe(true)
+  })
+
+  test('a tool starts the next thought', () => {
+    let session = beginTurn(emptySession(), 'try again')
+    session = applyView(session, { kind: 'reasoning', text: 'Now I should actu' }).session
+    session = applyView(session, { kind: 'delta', text: 'Fact: zero means no event' }).session
+    session = applyView(
+      session,
+      viewEvent(toolEnvelope(ToolPhase.CALL, true, '', '{"path":"proto/harn.proto"}'), 'c1'),
+    ).session
+    session = applyView(session, { kind: 'reasoning', text: 'ally call' }).session
+    session = applyView(session, { kind: 'reasoning', text: ' the tool' }).session
+    expect(session.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:try again',
+      'reasoning:Now I should actu',
+      'assistant:Fact: zero means no event',
+      'tool:proto/harn.proto',
+      'reasoning:ally call the tool',
+    ])
+  })
+
+  test('text after a tool is a new reply', () => {
+    let session = beginTurn(emptySession(), 'look')
+    session = applyView(session, { kind: 'delta', text: 'I will look bef' }).session
+    session = applyView(
+      session,
+      viewEvent(toolEnvelope(ToolPhase.CALL, true, '', '{"path":"."}'), 'c1'),
+      1_000,
+    ).session
+    session = applyView(session, { kind: 'delta', text: 'ore' }).session
+    expect(session.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:look',
+      'assistant:I will look bef',
+      'tool:.',
+      'assistant:ore',
+    ])
   })
 
   test('deltas grow one assistant line', () => {
@@ -101,6 +192,13 @@ describe('view', () => {
       'user:hello',
       'reasoning:Look again',
       'assistant:Hi',
+    ])
+    const late = applyView(done.session, { kind: 'reasoning', text: ' more' }).session
+    expect(late.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:hello',
+      'reasoning:Look again',
+      'assistant:Hi',
+      'reasoning: more',
     ])
   })
 
@@ -142,7 +240,26 @@ describe('args', () => {
   })
 })
 
-function envelope(kind: 'delta' | 'assistant' | 'error' | 'tool', value: Record<string, string>) {
+function toolEnvelope(
+  phase: ToolPhase,
+  ok: boolean,
+  error: string,
+  argumentsJson: string,
+  commandId = 'c1',
+) {
+  return create(AgentEventEnvelopeSchema, {
+    eventSeq: 1n,
+    source: 'server',
+    event: create(AgentEventSchema, {
+      event: {
+        case: 'tool',
+        value: { commandId, name: 'shell', phase, ok, error, arguments: argumentsJson },
+      },
+    }),
+  })
+}
+
+function envelope(kind: 'delta' | 'assistant' | 'error', value: Record<string, string>) {
   return create(AgentEventEnvelopeSchema, {
     eventSeq: 1n,
     source: 'server',

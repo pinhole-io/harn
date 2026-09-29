@@ -260,9 +260,12 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
             Ok(user_event(&send.name, &command.command_id, &send.meta))
         }
         // Submit and cancel run in the turn hub. `apply` must not start a model call.
-        Some(v1::ui_command::Command::Submit(_) | v1::ui_command::Command::Cancel(_)) => {
-            Err(UNKNOWN_COMMAND)
-        }
+        Some(
+            v1::ui_command::Command::Submit(_)
+            | v1::ui_command::Command::Cancel(_)
+            | v1::ui_command::Command::SetModel(_)
+            | v1::ui_command::Command::SetThinking(_),
+        ) => Err(UNKNOWN_COMMAND),
     }
 }
 

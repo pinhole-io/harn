@@ -1,5 +1,6 @@
 ---
-description: Persona — the Millennium Wizard, a staff systems engineer in Rust
+id: persona
+category: core
 alwaysApply: true
 ---
 

@@ -2,6 +2,8 @@ import { createCliRenderer } from '@opentui/core'
 import { createRoot } from '@opentui/react'
 import { App } from './App'
 import { parseArgs } from './args'
+import { enableCodeHighlight } from './codeHighlight'
+import { TARGET_FPS } from './frameRate'
 import { info, openLog, warn } from './log'
 
 async function main(): Promise<void> {
@@ -16,6 +18,12 @@ async function main(): Promise<void> {
   }
   openLog()
   info('start', { url })
+  try {
+    await enableCodeHighlight()
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'code highlight failed'
+    warn('code highlight unavailable', { error: message })
+  }
   let resolveRestored = () => {}
   const restored = new Promise<void>((resolve) => {
     resolveRestored = resolve
@@ -23,7 +31,9 @@ async function main(): Promise<void> {
   const renderer = await createCliRenderer({
     consoleMode: 'disabled',
     exitOnCtrlC: false,
+    maxFps: TARGET_FPS,
     onDestroy: () => resolveRestored(),
+    targetFps: TARGET_FPS,
   })
   let quitting = false
   const quit = () => {

@@ -1,4 +1,4 @@
-import { useKeyboard } from '@opentui/react'
+import { useKeyboard, useRenderer } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
 import { Composer } from './Composer'
 import {
@@ -6,16 +6,36 @@ import {
   beginTurn,
   emptySession,
   failTurn,
+  localNotice,
   noteCommand,
+  plain,
   promptProblem,
   type Session,
   viewEvent,
 } from './chat'
-import { ClientError, cancel, EventStream, fetchInfo, isAbort, submit } from './client'
-import { EMPTY_PROMPT } from './labels'
-import { debug, info, warn } from './log'
+import {
+  ClientError,
+  cancel,
+  EventStream,
+  fetchInfo,
+  isAbort,
+  listModels,
+  setModel,
+  setThinking,
+  submit,
+} from './client'
+import { readEnabledModels, writeEnabledModels } from './enabledModels'
+import { EMPTY_PROMPT, fpsLabel } from './labels'
+import { debug, debugEnabled, info, warn } from './log'
+import { ModelPicker } from './ModelPicker'
+import { availableModels, toggleEnabled } from './models'
+import { reasoningForModel } from './reasoning'
+import { SlashPanel } from './SlashPanel'
+import { choiceToSend, keptModel, readSelection, writeSelection } from './selection'
 import { Transcript } from './Transcript'
 import { theme } from './theme'
+import { useMention } from './useMention'
+import { useSlash } from './useSlash'
 
 function paint(): Promise<void> {
   return new Promise((resolve) => {
@@ -23,20 +43,128 @@ function paint(): Promise<void> {
   })
 }
 
+const FPS_POLL_MS = 1000
+
+function Fps() {
+  const renderer = useRenderer()
+  const [fps, setFps] = useState(0)
+
+  useEffect(() => {
+    let frames = renderer.getStats().frameCount
+    const timer = setInterval(() => {
+      const stats = renderer.getStats()
+      const next = stats.frameCount === frames ? 0 : stats.fps
+      frames = stats.frameCount
+      setFps((current) => (current === next ? current : next))
+    }, FPS_POLL_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [renderer])
+
+  return (
+    <box
+      style={{
+        backgroundColor: theme.canvas,
+        height: 1,
+        position: 'absolute',
+        right: 1,
+        top: 0,
+      }}
+    >
+      <text fg={theme.textFaint}>{fpsLabel(fps)}</text>
+    </box>
+  )
+}
+
 export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [session, setSession] = useState<Session>(emptySession)
   const [link, setLink] = useState<'connected' | 'offline'>('offline')
+  const [modelName, setModelName] = useState('')
+  const [thinking, setThinkingName] = useState('none')
+  const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
+  const [picker, setPicker] = useState<
+    | { page: 'commands' }
+    | { page: 'models'; models: string[]; fromCommands: boolean }
+    | { page: 'enabled'; models: string[] }
+    | { page: 'reasoning' }
+    | null
+  >(null)
   const sessionRef = useRef(session)
   sessionRef.current = session
   const busyRef = useRef(false)
   const turnRef = useRef(0)
   const cancelRef = useRef<(() => void) | null>(null)
+  const pickerRef = useRef(picker)
+  pickerRef.current = picker
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const thinkingRef = useRef(thinking)
+  thinkingRef.current = thinking
+  const modelRef = useRef(modelName)
+  modelRef.current = modelName
+  const picked = useRef(false)
+  const listing = useRef(false)
+  const openGen = useRef(0)
+  const [workspace, setWorkspace] = useState('')
+  const slash = useSlash({
+    busy: session.busy,
+    pickerOpen: picker !== null,
+    onHelp: (text) => setSession((current) => localNotice(current, text)),
+    onConfig: openCommands,
+    onClear: () => setSession(emptySession()),
+    onError: (message) => setSession((current) => failTurn(current, message)),
+    onSkill: (display, submitted) => {
+      if (busyRef.current) return
+      busyRef.current = true
+      void runTurn(display, submitted)
+    },
+  })
+  const mention = useMention(session.busy || picker !== null || slash.open, workspace)
 
   useEffect(() => {
     let alive = true
+    const saved = readSelection()
     void fetchInfo(url)
-      .then(() => {
-        if (alive) setLink('connected')
+      .then(async (server) => {
+        if (!alive) return
+        setLink('connected')
+        if (server.workspace.trim()) setWorkspace(server.workspace)
+        if (picked.current) {
+          const model = keptModel(modelRef.current, saved?.model, server.model)
+          if (model && model !== server.model) {
+            const ack = await setModel(url, model)
+            if (!alive) return
+            if (ack.accepted) {
+              modelRef.current = model
+              setModelName(model)
+            }
+          } else if (!modelRef.current && model) {
+            modelRef.current = model
+            setModelName(model)
+          }
+          return
+        }
+        let model = server.model
+        let thinking = server.thinking.trim() || 'none'
+        try {
+          if (saved?.model && saved.model !== model) {
+            const ack = await setModel(url, saved.model)
+            if (!alive || picked.current) return
+            if (ack.accepted) model = saved.model
+          }
+          const level = reasoningForModel(model, saved?.thinking ?? thinking)
+          if (saved && level !== thinking) {
+            const ack = await setThinking(url, level)
+            if (!alive || picked.current) return
+            if (ack.accepted) thinking = level
+          }
+        } catch {
+          if (alive) setSession((current) => failTurn(current, 'model choice not restored'))
+        }
+        if (!alive || picked.current) return
+        setModelName(model)
+        setThinkingName(thinking)
       })
       .catch(() => {
         if (alive) setLink('offline')
@@ -46,10 +174,166 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   }, [url])
 
+  useEffect(() => {
+    if (!session.busy) return
+    openGen.current += 1
+    setPicker(null)
+  }, [session.busy])
+
+  function closePicker(): void {
+    openGen.current += 1
+    setPicker(null)
+  }
+
+  function remember(model: string, thinking: string): void {
+    try {
+      writeSelection({ model, thinking })
+    } catch {
+      setSession((current) => failTurn(current, 'model choice not saved'))
+    }
+  }
+
+  function choose(id: string): void {
+    picked.current = true
+    closePicker()
+    void setModel(url, id)
+      .then((ack) => {
+        if (!ack.accepted) {
+          setSession((current) => failTurn(current, plain(ack.error || 'model rejected')))
+          return
+        }
+        modelRef.current = id
+        setModelName(id)
+        const level = reasoningForModel(id, thinkingRef.current)
+        if (level === thinkingRef.current) remember(id, level)
+        else applyThinking(level)
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof ClientError ? err.message : 'model rejected'
+        setSession((current) => failTurn(current, message))
+      })
+  }
+
+  function applyThinking(level: string): void {
+    picked.current = true
+    const model = keptModel(modelRef.current, readSelection()?.model, '')
+    void (async () => {
+      try {
+        if (model) {
+          const modelAck = await setModel(url, model)
+          if (!modelAck.accepted) {
+            setSession((current) => failTurn(current, plain(modelAck.error || 'model rejected')))
+            return
+          }
+          modelRef.current = model
+          setModelName(model)
+        }
+        const ack = await setThinking(url, level)
+        if (!ack.accepted) {
+          if (model) remember(model, thinkingRef.current)
+          setSession((current) => failTurn(current, plain(ack.error || 'thinking rejected')))
+          return
+        }
+        thinkingRef.current = level
+        setThinkingName(level)
+        if (model) remember(model, level)
+      } catch (err: unknown) {
+        const message = err instanceof ClientError ? err.message : 'thinking rejected'
+        setSession((current) => failTurn(current, message))
+      }
+    })()
+  }
+
+  function openCommands(): void {
+    if (busyRef.current || pickerRef.current) return
+    setPicker({ page: 'commands' })
+  }
+
+  function openModels(fromCommands: boolean): void {
+    if (busyRef.current || listing.current) return
+    if (!fromCommands && pickerRef.current) return
+    const gen = openGen.current
+    listing.current = true
+    void listModels(url)
+      .then((list) => {
+        if (gen !== openGen.current || busyRef.current) return
+        const models = availableModels(list.models, enabledRef.current)
+        if (models.length === 0) {
+          setSession((current) => failTurn(current, 'no models'))
+          return
+        }
+        setPicker({ page: 'models', models, fromCommands })
+      })
+      .catch((err: unknown) => {
+        if (gen !== openGen.current) return
+        const message = err instanceof ClientError ? err.message : 'model list failed'
+        setSession((current) => failTurn(current, message))
+      })
+      .finally(() => {
+        listing.current = false
+      })
+  }
+
+  function openEnabled(): void {
+    if (busyRef.current || listing.current) return
+    const gen = openGen.current
+    listing.current = true
+    void listModels(url)
+      .then((list) => {
+        if (gen !== openGen.current || busyRef.current) return
+        if (list.models.length === 0) {
+          setSession((current) => failTurn(current, 'no models'))
+          return
+        }
+        setPicker({ page: 'enabled', models: list.models })
+      })
+      .catch((err: unknown) => {
+        if (gen !== openGen.current) return
+        const message = err instanceof ClientError ? err.message : 'model list failed'
+        setSession((current) => failTurn(current, message))
+      })
+      .finally(() => {
+        listing.current = false
+      })
+  }
+
+  function openReasoning(): void {
+    if (busyRef.current) return
+    setPicker({ page: 'reasoning' })
+  }
+
+  function toggleModel(id: string): void {
+    const catalog = pickerRef.current?.page === 'enabled' ? pickerRef.current.models : []
+    const next = toggleEnabled(catalog, enabledRef.current, id)
+    enabledRef.current = next
+    setEnabled(next)
+    try {
+      writeEnabledModels(next)
+    } catch {
+      setSession((current) => failTurn(current, 'enabled models not saved'))
+    }
+  }
+
   useKeyboard((key) => {
-    if (key.eventType === 'release' || !key.ctrl || key.name !== 'c') return
-    if (busyRef.current) cancelRef.current?.()
-    onQuit()
+    if (key.eventType === 'release') return
+    if (key.ctrl && key.name === 'c') {
+      if (busyRef.current) cancelRef.current?.()
+      onQuit()
+      return
+    }
+    if (key.ctrl && key.name === '.') {
+      key.preventDefault()
+      slash.hold()
+      mention.hold()
+      if (pickerRef.current) closePicker()
+      else openCommands()
+      return
+    }
+    if (pickerRef.current || slash.openRef.current || mention.openRef.current) return
+    if (key.name === 'tab' && !key.ctrl && !key.shift) {
+      key.preventDefault()
+      openModels(false)
+    }
   })
 
   function onSubmit(text: string): void {
@@ -57,6 +341,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       onQuit()
       return
     }
+    if (slash.consume(text)) return
     if (busyRef.current) return
     const problem = promptProblem(text)
     if (problem) {
@@ -67,10 +352,10 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     void runTurn(text)
   }
 
-  async function runTurn(text: string): Promise<void> {
+  async function runTurn(display: string, submitted = display): Promise<void> {
     const turn = turnRef.current + 1
     turnRef.current = turn
-    setSession((current) => beginTurn(current, text))
+    setSession((current) => beginTurn(current, display))
     const stop = new AbortController()
     cancelRef.current = () => {
       void cancel(url).catch(() => undefined)
@@ -80,8 +365,35 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     try {
       const server = await fetchInfo(url, stop.signal)
       setLink('connected')
+      const saved = readSelection()
+      const model = keptModel(modelRef.current, saved?.model, server.model)
+      const level = thinkingRef.current || saved?.thinking || server.thinking || 'none'
+      const send = choiceToSend(
+        { model, thinking: level },
+        { model: server.model, thinking: server.thinking },
+      )
+      if (send.model) {
+        const ack = await setModel(url, send.model, stop.signal)
+        if (turn !== turnRef.current) return
+        if (!ack.accepted) {
+          setSession((current) => failTurn(current, plain(ack.error || 'model rejected')))
+          return
+        }
+        modelRef.current = send.model
+        setModelName(send.model)
+      }
+      if (send.thinking) {
+        const ack = await setThinking(url, send.thinking, stop.signal)
+        if (turn !== turnRef.current) return
+        if (!ack.accepted) {
+          setSession((current) => failTurn(current, plain(ack.error || 'thinking rejected')))
+          return
+        }
+        thinkingRef.current = send.thinking
+        setThinkingName(send.thinking)
+      }
       stream = await EventStream.open(url, server.lastEventSeq, stop.signal)
-      const ack = await submit(url, text, stop.signal)
+      const ack = await submit(url, submitted, stop.signal)
       if (turn !== turnRef.current) return
       if (!ack.accepted) {
         const reason = ack.error.trim() || 'rejected'
@@ -106,7 +418,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
             finished = true
             break
           }
-          if (view.kind === 'delta' || view.kind === 'reasoning') {
+          if (view.kind === 'delta' || view.kind === 'reasoning' || view.kind === 'tool') {
             await paint()
             if (turn !== turnRef.current) return
             if (stop.signal.aborted) break
@@ -142,7 +454,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
 
   const last = session.lines.at(-1)
   const empty = session.lines.length === 0
-  const placeholder = session.busy && !session.sawDelta && last?.role !== 'reasoning'
+  const placeholder = session.busy && last?.role === 'user'
   const streaming = session.busy && (session.sawDelta || last?.role === 'reasoning')
   return (
     <box
@@ -169,7 +481,62 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       ) : (
         <Transcript lines={session.lines} thinking={placeholder} streaming={streaming} />
       )}
-      <Composer busy={session.busy} status={link} usage={session.usage} onSubmit={onSubmit} />
+      {slash.open ? (
+        <SlashPanel
+          title="Commands"
+          composerRows={slash.composerRows}
+          items={slash.items}
+          selected={slash.selected}
+        />
+      ) : mention.open ? (
+        <SlashPanel
+          title="Files"
+          composerRows={slash.composerRows}
+          items={mention.items}
+          selected={mention.selected}
+        />
+      ) : null}
+      {picker ? (
+        <ModelPicker
+          current={modelName}
+          enabled={enabled}
+          thinking={thinking}
+          models={picker.page === 'models' || picker.page === 'enabled' ? picker.models : []}
+          page={picker.page}
+          canBack={picker.page === 'models' && picker.fromCommands}
+          onBack={() => setPicker({ page: 'commands' })}
+          onClose={closePicker}
+          onOpenEnabled={openEnabled}
+          onOpenModels={() => openModels(true)}
+          onOpenReasoning={openReasoning}
+          onSelect={choose}
+          onSelectReasoning={(level) => {
+            closePicker()
+            applyThinking(level)
+          }}
+          onToggleEnabled={toggleModel}
+        />
+      ) : null}
+      <Composer
+        busy={session.busy}
+        blocked={picker !== null}
+        model={modelName}
+        thinking={thinking}
+        status={link}
+        usage={session.usage}
+        slash={slash.open}
+        mention={mention.open}
+        onDraft={(text, cursor) => {
+          slash.onDraft(text)
+          mention.onDraft(text, cursor)
+        }}
+        onSlashKey={slash.onSlashKey}
+        onSlashEnter={slash.onSlashEnter}
+        onMentionKey={mention.onKey}
+        onMentionEnter={mention.onEnter}
+        onSubmit={onSubmit}
+      />
+      {debugEnabled() ? <Fps /> : null}
     </box>
   )
 }

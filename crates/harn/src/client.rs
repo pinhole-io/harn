@@ -519,6 +519,9 @@ mod tests {
             server_id: "srv".to_string(),
             version: "0.1.0".to_string(),
             last_event_seq: 1,
+            model: String::new(),
+            thinking: String::new(),
+            workspace: String::new(),
         });
         assert_eq!(info, "server_id=srv version=0.1.0 last_event_seq=1");
 

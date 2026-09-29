@@ -1,0 +1,126 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+
+import { promptProblem } from './chat'
+import { composerSize } from './labels'
+import { clampIndex } from './models'
+import {
+  helpText,
+  loadSkills,
+  resolveSlash,
+  type SlashItem,
+  type SlashRun,
+  type SlashSkill,
+  slashChoice,
+  slashItems,
+  slashQuery,
+} from './slash'
+
+type SlashHost = {
+  busy: boolean
+  pickerOpen: boolean
+  onHelp: (text: string) => void
+  onConfig: () => void
+  onClear: () => void
+  onError: (message: string) => void
+  onSkill: (display: string, submitted: string) => void
+}
+
+export function useSlash(host: SlashHost): {
+  open: boolean
+  openRef: { current: boolean }
+  composerRows: number
+  items: SlashItem[]
+  selected: number
+  onDraft: (text: string) => void
+  onSlashKey: (key: 'up' | 'down' | 'esc') => void
+  onSlashEnter: () => string | false
+  consume: (text: string) => boolean
+  hold: () => void
+} {
+  const [draft, setDraft] = useState('')
+  const [held, setHeld] = useState<string | null>(null)
+  const [skills, setSkills] = useState<SlashSkill[]>(() => loadSkills())
+  const [selected, setSelected] = useState(0)
+  const hostRef = useRef(host)
+  hostRef.current = host
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const skillsRef = useRef(skills)
+  skillsRef.current = skills
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  const query = slashQuery(draft)
+  const open = query !== null && held !== draft && !host.busy && !host.pickerOpen
+  const openRef = useRef(open)
+  openRef.current = open
+  const items = useMemo(() => (query === null ? [] : slashItems(skills, query)), [query, skills])
+
+  useEffect(() => {
+    setSelected(0)
+  }, [query])
+
+  useEffect(() => {
+    if (!open) return
+    setSkills(loadSkills())
+  }, [open])
+
+  function apply(action: SlashRun): void {
+    const current = hostRef.current
+    if (action.kind === 'prompt' || action.kind === 'empty') return
+    if (action.kind === 'unknown') {
+      current.onError('unknown command')
+      return
+    }
+    if (action.kind === 'help') {
+      current.onHelp(helpText(skillsRef.current))
+      return
+    }
+    if (action.kind === 'config') {
+      current.onConfig()
+      return
+    }
+    if (action.kind === 'new') {
+      current.onClear()
+      return
+    }
+    const problem = promptProblem(action.submitted)
+    if (problem) {
+      current.onError(problem)
+      return
+    }
+    current.onSkill(action.display, action.submitted)
+  }
+
+  return {
+    open,
+    openRef,
+    composerRows: composerSize(draft).box,
+    items,
+    selected,
+    onDraft: setDraft,
+    onSlashKey(key) {
+      if (key === 'esc') {
+        setHeld(draftRef.current)
+        return
+      }
+      setSelected((current) => (key === 'up' ? current - 1 : current + 1))
+    },
+    onSlashEnter() {
+      const currentQuery = slashQuery(draftRef.current)
+      if (currentQuery === null) return false
+      const rows = slashItems(skillsRef.current, currentQuery)
+      const item = rows[clampIndex(selectedRef.current, rows.length)]
+      if (!item) return false
+      return slashChoice(item)
+    },
+    consume(text) {
+      const action = resolveSlash(text, skillsRef.current)
+      if (action.kind === 'prompt') return false
+      apply(action)
+      return true
+    },
+    hold() {
+      setHeld(draftRef.current)
+    },
+  }
+}

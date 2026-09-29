@@ -1,8 +1,10 @@
 //! Wrap each plugin tool so `Hook::BeforeTool` can reject the call.
 //!
-//! Each call stores a tool event and notifies plugins. The event has the tool
-//! name, the arguments, and a short reason. The tracing line records the name
-//! and the reason only.
+//! Each call queues a tool event on the turn lane and notifies plugins. The
+//! turn loop stores that event after the thinking and text ahead of it. With
+//! no lane, the call stores the event itself. The event has the tool name,
+//! the arguments, and a short reason. The tracing line records the name and
+//! the reason only.
 
 use std::sync::Arc;
 
@@ -14,12 +16,14 @@ use tokio::sync::Mutex;
 use super::plugin::{
     Hook, PluginError, ToolNotice, ToolPoint, ToolRequest, TurnPlugin, notify_tool, run_hook,
 };
+use super::{PieceLane, StreamPiece, ToolPiece};
 use crate::server::log::{EventLog, SOURCE_SERVER};
 
 /// Shared turn id and event log for tool events.
 pub(crate) struct ToolBus {
     log: Arc<Mutex<EventLog>>,
     command_id: Mutex<Option<String>>,
+    lane: Mutex<Option<Arc<PieceLane>>>,
 }
 
 impl ToolBus {
@@ -27,7 +31,18 @@ impl ToolBus {
         Self {
             log,
             command_id: Mutex::new(None),
+            lane: Mutex::new(None),
         }
+    }
+
+    /// `drive` installs `lane` before the model call and clears it after.
+    pub(crate) async fn install_lane(&self, lane: Arc<PieceLane>) {
+        *self.lane.lock().await = Some(lane);
+    }
+
+    /// Drop the lane so a later call stores its event directly.
+    pub(crate) async fn clear_lane(&self) {
+        *self.lane.lock().await = None;
     }
 
     pub(crate) async fn set_command(&self, command_id: &str) {
@@ -40,6 +55,31 @@ impl ToolBus {
 
     async fn command(&self) -> Option<String> {
         self.command_id.lock().await.clone()
+    }
+
+    /// Queue `piece` on the turn lane. Store it now when no lane is installed.
+    pub(crate) async fn enqueue_tool(&self, piece: ToolPiece) {
+        if let Some(lane) = self.lane.lock().await.clone() {
+            lane.push(StreamPiece::Tool(piece));
+            return;
+        }
+        self.record_tool(piece).await;
+    }
+
+    /// Store a tool event. The turn loop calls this after flushing text.
+    pub(crate) async fn record_tool(&self, piece: ToolPiece) {
+        let Some(command_id) = self.command().await else {
+            return;
+        };
+        self.store(
+            &command_id,
+            &piece.name,
+            piece.point,
+            piece.ok,
+            &piece.error,
+            &piece.arguments,
+        )
+        .await;
     }
 
     async fn store(
@@ -159,18 +199,15 @@ impl GatedTool {
         error: &str,
     ) {
         let command_id = self.bus.command().await;
-        if let Some(command_id) = &command_id {
-            self.bus
-                .store(
-                    command_id,
-                    name,
-                    point,
-                    ok,
-                    error,
-                    &argument_json(arguments),
-                )
-                .await;
-        }
+        self.bus
+            .enqueue_tool(ToolPiece {
+                name: name.to_string(),
+                point,
+                ok,
+                error: error.to_string(),
+                arguments: argument_json(arguments),
+            })
+            .await;
         let notice = ToolNotice {
             command_id: command_id.as_deref().unwrap_or(""),
             name,
