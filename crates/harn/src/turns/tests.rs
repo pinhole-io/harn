@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use harn_protocol::v1::{self, AgentEventEnvelope};
 use harn_protocol::{
     FrameDecoder, answer_text_command, cancel_command, decode_message, set_model_command,
-    set_thinking_command, submit_command,
+    set_thinking_command, submit_command, unattended_submit_command,
 };
 use tokio::sync::{Mutex, Notify, broadcast};
 
@@ -251,14 +251,20 @@ async fn hub_with_input(
         Ok(tools) => tools,
         Err(err) => panic!("registry: {}", err.message),
     };
-    let hub = Arc::new(TurnHub::new(
+    let unattended_tools =
+        match super::registry_from_excluding(&plugins, Arc::clone(&bus), &["ask_user"]).await {
+            Ok(tools) => tools,
+            Err(err) => panic!("unattended registry: {}", err.message),
+        };
+    let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log,
         completer,
         plugins,
         tools,
+        unattended_tools,
         bus,
         input,
-        ModelSlots {
+        slots: ModelSlots {
             model: Arc::new(std::sync::Mutex::new(
                 crate::config::DEFAULT_MODEL.to_string(),
             )),
@@ -266,7 +272,8 @@ async fn hub_with_input(
                 crate::config::DEFAULT_THINKING.to_string(),
             )),
         },
-    ));
+        session: None,
+    }));
     (hub, live)
 }
 
@@ -472,6 +479,31 @@ async fn user_input_pauses_and_resumes_the_turn() {
     match assistant.event.and_then(|event| event.event) {
         Some(v1::agent_event::Event::Assistant(reply)) => assert_eq!(reply.text, "Ada"),
         _ => panic!("expected assistant"),
+    }
+}
+
+#[tokio::test]
+async fn unattended_submit_does_not_expose_user_input() {
+    let input = Arc::new(crate::plugins::user_input::InputBroker::new());
+    let (hub, mut live) = hub_with_input(
+        Arc::new(AskInput),
+        vec![Arc::new(crate::plugins::user_input::UserInput::new(
+            Arc::clone(&input),
+        ))],
+        input,
+    )
+    .await;
+    let ack = ack_of(
+        hub.handle(unattended_submit_command("c1", "ask", "cli"))
+            .await,
+    );
+    assert!(ack.accepted);
+    let error = wait_kind(&mut live, "error").await;
+    match error.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Error(error)) => {
+            assert!(error.message.contains("unknown tool"));
+        }
+        _ => panic!("expected error"),
     }
 }
 

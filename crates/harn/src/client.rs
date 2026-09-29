@@ -9,7 +9,7 @@ use harn_protocol::{
     EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError,
     answer_text_command, branch_command, cancel_command, compact_command, decode_message,
     fork_command, hello_command, new_session_command, ping_command, send_command,
-    set_model_command, set_thinking_command, submit_command,
+    set_model_command, set_thinking_command, submit_command, unattended_submit_command,
 };
 use prost::Message;
 
@@ -233,6 +233,18 @@ pub(crate) async fn submit_ack(
 ) -> Result<CommandAck, ClientError> {
     tracing::debug!(path = "/v1/command", "client request");
     let command = submit_command(new_command_id().as_str(), text, source);
+    post_ack(base_url, &command)
+        .await
+        .inspect_err(|err| log_client_failure("/v1/command", err))
+}
+
+pub(crate) async fn unattended_submit_ack(
+    base_url: &str,
+    text: &str,
+    source: &str,
+) -> Result<CommandAck, ClientError> {
+    tracing::debug!(path = "/v1/command", "client request");
+    let command = unattended_submit_command(new_command_id().as_str(), text, source);
     post_ack(base_url, &command)
         .await
         .inspect_err(|err| log_client_failure("/v1/command", err))

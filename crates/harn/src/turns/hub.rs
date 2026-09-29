@@ -72,6 +72,7 @@ impl From<&'static str> for TurnStop {
 pub(super) struct Job {
     pub(super) command_id: String,
     pub(super) prompt: String,
+    pub(super) unattended: bool,
     pub(super) cancel: CancellationToken,
 }
 
@@ -81,6 +82,7 @@ pub(crate) struct TurnHub {
     pub(super) inner: Mutex<TurnInner>,
     pub(super) completer: Arc<dyn Completer>,
     pub(super) tools: superglue::tools::ToolRegistry,
+    pub(super) unattended_tools: superglue::tools::ToolRegistry,
     pub(super) bus: Arc<ToolBus>,
     pub(super) input: Arc<InputBroker>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
@@ -105,6 +107,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) completer: Arc<dyn Completer>,
     pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
     pub(crate) tools: superglue::tools::ToolRegistry,
+    pub(crate) unattended_tools: superglue::tools::ToolRegistry,
     pub(crate) bus: Arc<ToolBus>,
     pub(crate) input: Arc<InputBroker>,
     pub(crate) slots: ModelSlots,
@@ -112,28 +115,6 @@ pub(crate) struct TurnHubConfig {
 }
 
 impl TurnHub {
-    /// Create a hub that shares `log` with the HTTP routes.
-    pub(crate) fn new(
-        log: Arc<Mutex<EventLog>>,
-        completer: Arc<dyn Completer>,
-        plugins: Vec<Arc<dyn TurnPlugin>>,
-        tools: superglue::tools::ToolRegistry,
-        bus: Arc<ToolBus>,
-        input: Arc<InputBroker>,
-        slots: ModelSlots,
-    ) -> Self {
-        Self::new_with_session(TurnHubConfig {
-            log,
-            completer,
-            plugins,
-            tools,
-            bus,
-            input,
-            slots,
-            session: None,
-        })
-    }
-
     /// Create a hub with an explicit conversation handle.
     pub(crate) fn new_with_session(config: TurnHubConfig) -> Self {
         let TurnHubConfig {
@@ -141,6 +122,7 @@ impl TurnHub {
             completer,
             plugins,
             tools,
+            unattended_tools,
             bus,
             input,
             slots,
@@ -171,6 +153,7 @@ impl TurnHub {
             }),
             completer,
             tools,
+            unattended_tools,
             bus,
             input,
             model,

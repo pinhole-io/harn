@@ -87,8 +87,10 @@ impl TurnHub {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
         }
-        let prompt = match &command.command {
-            Some(v1::ui_command::Command::Submit(submit)) => submit.text.clone(),
+        let (prompt, unattended) = match &command.command {
+            Some(v1::ui_command::Command::Submit(submit)) => {
+                (submit.text.clone(), submit.unattended)
+            }
             _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         };
         if !valid_token(&command.source) || !prompt_ok(&prompt) {
@@ -130,6 +132,7 @@ impl TurnHub {
                 Job {
                     command_id: command.command_id,
                     prompt,
+                    unattended,
                     cancel,
                 },
             )

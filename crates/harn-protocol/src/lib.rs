@@ -12,7 +12,8 @@ pub use messages::{
     delta_event, envelope, error_event, error_event_for_command, fork_command, hello_command,
     hello_event, input_request_event, new_session_command, ping_command, pong_event,
     reasoning_event, send_command, server_ready, session_changed_event, set_model_command,
-    set_thinking_command, submit_command, tool_event, user_event, user_prompt_event,
+    set_thinking_command, submit_command, tool_event, unattended_submit_command, user_event,
+    user_prompt_event,
 };
 pub use seq::SeqCounter;
 

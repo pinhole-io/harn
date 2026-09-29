@@ -152,12 +152,27 @@ pub fn user_event(name: &str, command_id: &str, meta: &HashMap<String, String>) 
 
 /// Build a command that starts one model turn.
 pub fn submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
+    submit_command_with_mode(command_id, text, source, false)
+}
+
+/// Build a command that starts one unattended model turn.
+pub fn unattended_submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
+    submit_command_with_mode(command_id, text, source, true)
+}
+
+fn submit_command_with_mode(
+    command_id: &str,
+    text: &str,
+    source: &str,
+    unattended: bool,
+) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
         conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Submit(v1::Submit {
             text: text.to_string(),
+            unattended,
         })),
     }
 }
@@ -421,4 +436,24 @@ fn meta_map(meta: &[(&str, &str)]) -> HashMap<String, String> {
     meta.iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{submit_command, unattended_submit_command};
+    use crate::v1::ui_command::Command;
+
+    #[test]
+    fn submit_mode_sets_unattended_marker() {
+        let normal = submit_command("normal", "query", "cli");
+        let unattended = unattended_submit_command("run", "query", "cli");
+        let Some(Command::Submit(normal)) = normal.command else {
+            panic!("normal submit missing");
+        };
+        let Some(Command::Submit(unattended)) = unattended.command else {
+            panic!("unattended submit missing");
+        };
+        assert!(!normal.unattended);
+        assert!(unattended.unattended);
+    }
 }

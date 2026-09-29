@@ -10,7 +10,9 @@ use harn_protocol::v1::{self, AgentEventEnvelope};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::{ClientError, EventStream, fetch_server_info, post_cancel, submit_ack};
+use crate::client::{
+    ClientError, EventStream, fetch_server_info, post_cancel, submit_ack, unattended_submit_ack,
+};
 
 /// Read prompts until `/quit`, end of input, or Ctrl-C. Print each reply.
 pub async fn chat(base_url: &str, source: &str) -> Result<(), ClientError> {
@@ -39,12 +41,25 @@ pub async fn chat(base_url: &str, source: &str) -> Result<(), ClientError> {
             Line::Quit => return Ok(()),
             Line::Empty => continue,
             Line::Text(text) => {
-                if play_turn(base_url, source, &text, &stop).await? == Step::Exit {
+                if play_turn(base_url, source, &text, &stop, false).await? == Step::Exit {
                     return Ok(());
                 }
             }
         }
     }
+}
+
+/// Run one query without interactive input and print its reply.
+pub async fn run_query(base_url: &str, source: &str, text: &str) -> Result<(), ClientError> {
+    let stop = CancellationToken::new();
+    let watch = stop.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            watch.cancel();
+        }
+    });
+    let _ = play_turn(base_url, source, text, &stop, true).await?;
+    Ok(())
 }
 
 fn stdin_lines() -> mpsc::UnboundedReceiver<Option<String>> {
@@ -119,6 +134,7 @@ async fn play_turn(
     source: &str,
     text: &str,
     stop: &CancellationToken,
+    unattended: bool,
 ) -> Result<Step, ClientError> {
     if stop.is_cancelled() {
         return Ok(Step::Exit);
@@ -133,7 +149,13 @@ async fn play_turn(
     };
     let ack = tokio::select! {
         () = stop.cancelled() => return Ok(Step::Exit),
-        ack = submit_ack(base_url, text, source) => ack?,
+        ack = async {
+            if unattended {
+                unattended_submit_ack(base_url, text, source).await
+            } else {
+                submit_ack(base_url, text, source).await
+            }
+        } => ack?,
     };
     if !ack.accepted {
         let reason = if ack.error.is_empty() {

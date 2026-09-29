@@ -7,9 +7,10 @@ use clap::{Parser, Subcommand};
 
 use harn::{
     CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, consume_event,
-    examples::chat::chat, fetch_info, fetch_session, follow_events, init_tracing, parse_meta,
-    plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
-    post_ping, post_send, post_submit, serve,
+    examples::chat::{chat, run_query},
+    fetch_info, fetch_session, follow_events, init_tracing, parse_meta, plugin_report, post_branch,
+    post_cancel, post_compact, post_fork, post_hello, post_new_session, post_ping, post_send,
+    post_submit, serve,
 };
 
 #[derive(Parser)]
@@ -94,6 +95,17 @@ enum Command {
         /// Name stored as the event origin.
         #[arg(long, default_value = DEFAULT_SOURCE)]
         source: String,
+    },
+    /// Run one query without interactive user input.
+    Run {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Name stored as the event origin.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+        /// Query text. Quote the text when it contains spaces.
+        query: String,
     },
     /// Start one model turn.
     Submit {
@@ -304,6 +316,10 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             chat(&resolve_url(url)?, &source).await?;
             Ok(())
         }
+        Command::Run { url, source, query } => {
+            run_query(&resolve_url(url)?, &source, &query).await?;
+            Ok(())
+        }
         Command::Submit { url, source, text } => {
             println!("{}", post_submit(&resolve_url(url)?, &text, &source).await?);
             Ok(())
@@ -362,7 +378,7 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliError, Command, launch_tui_at};
+    use super::{Cli, CliError, Command, DEFAULT_SOURCE, launch_tui_at};
     use clap::Parser;
 
     fn parse(args: &[&str]) -> Cli {
@@ -393,6 +409,20 @@ mod tests {
             Some(Command::Tui { url }) => assert_eq!(url.as_deref(), Some("http://127.0.0.1:4097")),
             Some(_) => panic!("expected tui"),
             None => panic!("expected tui"),
+        }
+    }
+
+    #[test]
+    fn run_command_accepts_a_query() {
+        let cli = parse(&["harn", "run", "inspect the repository"]);
+        match cli.command {
+            Some(Command::Run { url, source, query }) => {
+                assert!(url.is_none());
+                assert_eq!(source, DEFAULT_SOURCE);
+                assert_eq!(query, "inspect the repository");
+            }
+            Some(_) => panic!("expected run"),
+            None => panic!("expected run"),
         }
     }
 

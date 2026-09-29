@@ -111,9 +111,22 @@ pub(crate) async fn registry_from(
     plugins: &[Arc<dyn TurnPlugin>],
     bus: Arc<ToolBus>,
 ) -> Result<ToolRegistry, PluginError> {
+    registry_from_excluding(plugins, bus, &[]).await
+}
+
+/// Build a registry while omitting tools with the listed names.
+pub(crate) async fn registry_from_excluding(
+    plugins: &[Arc<dyn TurnPlugin>],
+    bus: Arc<ToolBus>,
+    excluded: &[&str],
+) -> Result<ToolRegistry, PluginError> {
     let registry = ToolRegistry::new();
     for plugin in plugins {
         for tool in plugin.tools() {
+            let name = tool.spec().name;
+            if excluded.iter().any(|excluded_name| *excluded_name == name) {
+                continue;
+            }
             let gated = Arc::new(GatedTool {
                 inner: tool,
                 plugins: plugins.to_vec(),
@@ -625,5 +638,34 @@ mod tests {
             Ok(_) => panic!("duplicate tool was accepted"),
             Err(err) => assert_eq!(err, PluginError::duplicate()),
         }
+    }
+
+    #[tokio::test]
+    async fn unattended_registry_omits_ask_user() {
+        let input = Arc::new(crate::plugins::user_input::InputBroker::new());
+        let plugins: Vec<Arc<dyn TurnPlugin>> =
+            vec![Arc::new(crate::plugins::user_input::UserInput::new(input))];
+        let normal = match registry_from(&plugins, test_bus()).await {
+            Ok(registry) => registry,
+            Err(err) => panic!("normal registry: {}", err.message),
+        };
+        assert!(
+            normal
+                .list_specs()
+                .await
+                .iter()
+                .any(|spec| spec.name == "ask_user")
+        );
+        let unattended = match registry_from_excluding(&plugins, test_bus(), &["ask_user"]).await {
+            Ok(registry) => registry,
+            Err(err) => panic!("unattended registry: {}", err.message),
+        };
+        assert!(
+            unattended
+                .list_specs()
+                .await
+                .iter()
+                .all(|spec| spec.name != "ask_user")
+        );
     }
 }

@@ -6,7 +6,10 @@ use tokio_util::sync::CancellationToken;
 use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
-use crate::turns::{Completer, ConversationManager, SuperGlueCompleter, TurnHub, TurnPlugin};
+use crate::turns::{
+    Completer, ConversationManager, SuperGlueCompleter, TurnHub, TurnHubConfig, TurnPlugin,
+    registry_from, registry_from_excluding,
+};
 
 /// Shared server state. One event log and the enabled plugins.
 #[derive(Clone)]
@@ -99,7 +102,10 @@ async fn boot_with_shared(
         .map_err(|_| ServeError::Ready)?;
     let log = Arc::new(Mutex::new(log));
     let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log)));
-    let tools = crate::turns::registry_from(&plugins, Arc::clone(&bus))
+    let tools = registry_from(&plugins, Arc::clone(&bus))
+        .await
+        .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    let unattended_tools = registry_from_excluding(&plugins, Arc::clone(&bus), &["ask_user"])
         .await
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     let enabled_plugins = plugins.clone();
@@ -118,15 +124,17 @@ async fn boot_with_shared(
         )
         .await?,
     );
-    let hub = Arc::new(TurnHub::new(
-        Arc::clone(&log),
+    let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
+        log: Arc::clone(&log),
         completer,
         plugins,
         tools,
+        unattended_tools,
         bus,
         input,
-        crate::turns::ModelSlots { model, thinking },
-    ));
+        slots: crate::turns::ModelSlots { model, thinking },
+        session: None,
+    }));
     Ok(AppState {
         server_id,
         version,

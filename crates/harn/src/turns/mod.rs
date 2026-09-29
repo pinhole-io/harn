@@ -17,10 +17,10 @@ mod stream;
 pub(crate) use completion::{
     Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
 };
-pub(crate) use gate::{ToolBus, registry_from};
+pub(crate) use gate::{ToolBus, registry_from, registry_from_excluding};
 #[cfg(test)]
 pub(super) use hub::write_slot;
-pub(crate) use hub::{ModelSlots, TurnHub, read_slot};
+pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
 pub(crate) use manager::{ConversationManager, ConversationManagerError, valid_conversation_id};
 pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::{

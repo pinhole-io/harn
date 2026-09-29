@@ -7,7 +7,7 @@ use std::sync::Arc;
 use harn_protocol::v1;
 use tokio::sync::Mutex;
 
-use super::gate::{ToolBus, registry_from};
+use super::gate::{ToolBus, registry_from, registry_from_excluding};
 use super::hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
 use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
 use crate::plugins::sessions::{Conversation, ConversationSummary, ConversationVisibility};
@@ -333,6 +333,9 @@ impl ConversationManager {
         let tools = registry_from(&plugins, Arc::clone(&bus))
             .await
             .map_err(|_| ConversationManagerError::Build)?;
+        let unattended_tools = registry_from_excluding(&plugins, Arc::clone(&bus), &["ask_user"])
+            .await
+            .map_err(|_| ConversationManagerError::Build)?;
         let model = Arc::new(std::sync::Mutex::new(self.boot_model.clone()));
         let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
         Ok(Arc::new(TurnHub::new_with_session(TurnHubConfig {
@@ -340,6 +343,7 @@ impl ConversationManager {
             completer: Arc::clone(&self.completer),
             plugins,
             tools,
+            unattended_tools,
             bus,
             input,
             slots: ModelSlots { model, thinking },

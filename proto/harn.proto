@@ -48,6 +48,8 @@ message SendEvent {
 
 message Submit {
   string text = 1;
+  // Run without interactive user-input tools.
+  bool unattended = 2;
 }
 
 message Cancel {}

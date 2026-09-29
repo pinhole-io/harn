@@ -27,14 +27,19 @@ impl TurnHub {
             self.store_error(&job.command_id, reason.as_str()).await;
             return;
         }
-        let (plugins, projection) = {
+        let (plugins, projection, tools) = {
             let inner = self.inner.lock().await;
             let projection = inner
                 .session
                 .as_ref()
                 .map(|session| lock_session(session).projection())
                 .unwrap_or_else(empty_projection);
-            (inner.plugins.clone(), projection)
+            let tools = if job.unattended {
+                &self.unattended_tools
+            } else {
+                &self.tools
+            };
+            (inner.plugins.clone(), projection, tools)
         };
         let context = PromptContext {
             user_text: &job.prompt,
@@ -64,7 +69,7 @@ impl TurnHub {
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
-        let finished = match self.drive(&job, &prep, &prompt).await {
+        let finished = match self.drive(&job, &prep, &prompt, tools).await {
             Ok(finished) => finished,
             Err(reason) => {
                 self.store_error(&job.command_id, reason.as_str()).await;
@@ -92,11 +97,14 @@ impl TurnHub {
         job: &Job,
         prep: &TurnPrep,
         prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
     ) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
         self.input.install_lane(Arc::clone(&lane)).await;
-        let outcome = self.read_lane(job, prep, prompt, Arc::clone(&lane)).await;
+        let outcome = self
+            .read_lane(job, prep, prompt, tools, Arc::clone(&lane))
+            .await;
         self.bus.clear_lane().await;
         self.input.clear_lane().await;
         outcome
@@ -107,6 +115,7 @@ impl TurnHub {
         job: &Job,
         prep: &TurnPrep,
         prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
         lane: Arc<PieceLane>,
     ) -> Result<Finished, TurnStop> {
         let model = self.current_model();
@@ -114,7 +123,7 @@ impl TurnHub {
         let run = self.completer.complete(CompletionRequest {
             prompt,
             messages: &prep.messages,
-            tools: &self.tools,
+            tools,
             model: &model,
             thinking: &thinking,
             cancel: job.cancel.clone(),
