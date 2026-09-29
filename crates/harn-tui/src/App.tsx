@@ -3,7 +3,9 @@ import { useEffect, useRef, useState } from 'react'
 import { BranchingModal } from './BranchingModal'
 import { BranchPicker } from './BranchPicker'
 import { BranchSummaryPicker } from './BranchSummaryPicker'
+import { ClearConversationsPrompt } from './ClearConversationsPrompt'
 import { Composer } from './Composer'
+import { ConversationPicker } from './ConversationPicker'
 import {
   applyView,
   type BranchChoice,
@@ -26,19 +28,22 @@ import {
   branchSession,
   ClientError,
   cancel,
+  clearConversations,
   compactSession,
+  createConversation,
   EventStream,
+  fetchConversation,
   fetchInfo,
-  fetchSession,
   forkSession,
   isAbort,
+  listConversations,
   listModels,
-  newSession,
   setModel,
   setThinking,
   submit,
 } from './client'
 import { readEnabledModels, writeEnabledModels } from './enabledModels'
+import { ConversationTurnState } from './gen/harn_pb'
 import { EMPTY_PROMPT, fpsLabel } from './labels'
 import { debug, debugEnabled, info, warn } from './log'
 import { ModelPicker } from './ModelPicker'
@@ -74,12 +79,13 @@ function reconnectDelay(signal: AbortSignal): Promise<void> {
 
 async function reconnectEventStream(
   baseUrl: string,
+  conversationId: string,
   after: bigint,
   signal: AbortSignal,
 ): Promise<EventStream> {
   while (!signal.aborted) {
     try {
-      return await EventStream.open(baseUrl, after, signal)
+      return await EventStream.open(baseUrl, conversationId, after, signal)
     } catch (err) {
       if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
       await reconnectDelay(signal)
@@ -89,6 +95,7 @@ async function reconnectEventStream(
 }
 
 const FPS_POLL_MS = 1000
+const MAX_CACHED_CONVERSATIONS = 32
 
 function Fps() {
   const renderer = useRenderer()
@@ -124,6 +131,13 @@ function Fps() {
 
 export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [session, setSession] = useState<Session>(emptySession)
+  const [conversationId, setConversationId] = useState('')
+  const [summaries, setSummaries] = useState<
+    Awaited<ReturnType<typeof listConversations>>['conversations']
+  >([])
+  const [conversationPicker, setConversationPicker] = useState(false)
+  const [clearPrompt, setClearPrompt] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [link, setLink] = useState<'connected' | 'offline'>('offline')
   const [sessionsEnabled, setSessionsEnabled] = useState(false)
   const [modelName, setModelName] = useState('')
@@ -136,10 +150,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     | { page: 'reasoning' }
     | null
   >(null)
-  const sessionRef = useRef(session)
-  sessionRef.current = session
   const busyRef = useRef(false)
-  const turnRef = useRef(0)
   const cancelRef = useRef<(() => void) | null>(null)
   const pickerRef = useRef(picker)
   pickerRef.current = picker
@@ -149,6 +160,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   thinkingRef.current = thinking
   const modelRef = useRef(modelName)
   modelRef.current = modelName
+  const serverDefaultsRef = useRef({ model: '', thinking: 'none' })
   const picked = useRef(false)
   const listing = useRef(false)
   const openGen = useRef(0)
@@ -160,18 +172,30 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [summarizingBranch, setSummarizingBranch] = useState(false)
   const [branchDraft, setBranchDraft] = useState<string | null>(null)
   const [question, setQuestion] = useState<InputQuestion | null>(null)
-  const snapshotRef = useRef<Awaited<ReturnType<typeof fetchSession>> | null>(null)
+  const snapshotRef = useRef<Awaited<ReturnType<typeof fetchConversation>> | null>(null)
+  const conversationIdRef = useRef('')
+  conversationIdRef.current = conversationId
+  const sessionsRef = useRef(new Map<string, Session>())
+  const snapshotsRef = useRef(new Map<string, Awaited<ReturnType<typeof fetchConversation>>>())
+  const runnersRef = useRef(new Map<string, AbortController>())
+  const questionsRef = useRef(new Map<string, InputQuestion>())
+  const answeredQuestionsRef = useRef(new Map<string, Set<string>>())
   const sessionsEnabledRef = useRef(false)
   sessionsEnabledRef.current = sessionsEnabled
   const pendingReload = useRef(false)
   const questionRef = useRef<InputQuestion | null>(null)
   questionRef.current = question
-  const answeredQuestions = useRef(new Set<string>())
   const answeringQuestion = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (conversationIdRef.current) cacheSession(conversationIdRef.current, session)
+  }, [session])
   const slash = useSlash({
-    busy: session.busy,
+    busy: false,
     pickerOpen:
       picker !== null ||
+      conversationPicker ||
+      clearPrompt ||
       branch !== null ||
       tree !== null ||
       pendingBranch !== null ||
@@ -180,6 +204,12 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     sessionsEnabled,
     onHelp: (text) => setSession((current) => localNotice(current, text)),
     onConfig: openCommands,
+    onConversations: () => {
+      void openConversationPicker()
+    },
+    onClear: () => {
+      setClearPrompt(true)
+    },
     onNew: () => {
       void runSessionCommand('new')
     },
@@ -205,6 +235,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const mention = useMention(
     session.busy ||
       picker !== null ||
+      conversationPicker ||
+      clearPrompt ||
       branch !== null ||
       tree !== null ||
       pendingBranch !== null ||
@@ -214,35 +246,179 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     workspace,
   )
 
-  async function loadSnapshot(): Promise<void> {
-    if (!sessionsEnabledRef.current) return
-    const snapshot = await fetchSession(url)
-    snapshotRef.current = snapshot
-    if (busyRef.current) {
-      pendingReload.current = true
+  function updateConversation(id: string, update: (current: Session) => Session): void {
+    const current = sessionsRef.current.get(id) ?? emptySession()
+    const next = update(current)
+    cacheSession(id, next)
+    if (id === conversationIdRef.current) setSession(next)
+  }
+
+  function cacheSession(id: string, value: Session): void {
+    sessionsRef.current.set(id, value)
+    while (sessionsRef.current.size > MAX_CACHED_CONVERSATIONS) {
+      const candidate = [...sessionsRef.current.keys()].find(
+        (key) => key !== conversationIdRef.current && !runnersRef.current.has(key),
+      )
+      if (!candidate) break
+      sessionsRef.current.delete(candidate)
+      snapshotsRef.current.delete(candidate)
+      questionsRef.current.delete(candidate)
+    }
+  }
+
+  async function loadSnapshot(id = conversationIdRef.current): Promise<void> {
+    if (!sessionsEnabledRef.current || !id) return
+    const snapshot = await fetchConversation(url, id)
+    snapshotsRef.current.set(id, snapshot)
+    if (id === conversationIdRef.current) snapshotRef.current = snapshot
+    const cached = sessionsRef.current.get(id)
+    if (cached?.busy) {
+      if (id === conversationIdRef.current) pendingReload.current = true
       return
     }
-    setSession(sessionFromSnapshot(snapshot))
+    updateConversation(id, (current) => {
+      if (current.busy) return current
+      return snapshot.transcript ? sessionFromSnapshot(snapshot.transcript) : current
+    })
+  }
+
+  async function refreshConversations(): Promise<void> {
+    const list = await listConversations(url)
+    setSummaries(list.conversations)
+  }
+
+  async function selectConversation(id: string): Promise<void> {
+    if (!id || id === conversationIdRef.current) {
+      setConversationPicker(false)
+      return
+    }
+    const cached = sessionsRef.current.get(id)
+    setConversationId(id)
+    conversationIdRef.current = id
+    setConversationPicker(false)
+    setBranch(null)
+    setTree(null)
+    setPendingBranch(null)
+    setBranchDraft(null)
+    const snapshot = snapshotsRef.current.get(id)
+    if (cached) {
+      setSession(cached)
+    } else if (snapshot) {
+      const loaded = snapshot.transcript ? sessionFromSnapshot(snapshot.transcript) : emptySession()
+      cacheSession(id, loaded)
+      setSession(loaded)
+    } else {
+      setSession(emptySession())
+      await loadSnapshot(id)
+    }
+    const selectedSnapshot = snapshotsRef.current.get(id)
+    snapshotRef.current = selectedSnapshot ?? null
+    setQuestion(questionsRef.current.get(id) ?? null)
+    const runner = runnersRef.current.get(id)
+    busyRef.current = Boolean(runner)
+    cancelRef.current = runner ? () => runner.abort() : null
+    const settings = selectedSnapshot ? snapshotSettings(selectedSnapshot) : null
+    const model = settings?.model ?? serverDefaultsRef.current.model
+    const level = settings?.thinking ?? serverDefaultsRef.current.thinking
+    modelRef.current = model
+    thinkingRef.current = level
+    setModelName(model)
+    setThinkingName(level)
+    if (
+      selectedSnapshot &&
+      selectedSnapshot.turnState !== ConversationTurnState.IDLE &&
+      selectedSnapshot.activeCommandId &&
+      !runnersRef.current.has(id)
+    ) {
+      void runTurn('', '', id, selectedSnapshot.activeCommandId)
+    }
+  }
+
+  function snapshotSettings(snapshot: Awaited<ReturnType<typeof fetchConversation>>): {
+    model?: string
+    thinking?: string
+  } {
+    const settings: { model?: string; thinking?: string } = {}
+    for (const entry of snapshot.transcript?.entries ?? []) {
+      if (entry.body.case === 'modelChange') settings.model = entry.body.value.model
+      if (entry.body.case === 'thinkingChange') {
+        settings.thinking = entry.body.value.thinkingLevel
+      }
+    }
+    return settings
+  }
+
+  async function openConversationPicker(): Promise<void> {
+    if (!sessionsEnabledRef.current) return
+    try {
+      await refreshConversations()
+      setConversationPicker(true)
+    } catch (err) {
+      const message = err instanceof ClientError ? err.message : 'conversation list failed'
+      setSession((current) => failTurn(current, message))
+    }
+  }
+
+  async function runClearConversations(): Promise<void> {
+    if (clearing || !sessionsEnabledRef.current) return
+    if (runnersRef.current.size > 0) {
+      setClearPrompt(false)
+      setSession((current) =>
+        localNotice(current, 'Wait for active conversation turns to finish before clearing'),
+      )
+      return
+    }
+    setClearPrompt(false)
+    setClearing(true)
+    try {
+      await clearConversations(url)
+      sessionsRef.current.clear()
+      snapshotsRef.current.clear()
+      questionsRef.current.clear()
+      answeredQuestionsRef.current.clear()
+      snapshotRef.current = null
+      setConversationId('')
+      conversationIdRef.current = ''
+      setSession(emptySession())
+      setQuestion(null)
+      const created = await createConversation(url)
+      await refreshConversations()
+      await selectConversation(created.id)
+    } catch (err) {
+      const message =
+        err instanceof ClientError ? err.message : 'conversation history was not cleared'
+      setSession((current) => failTurn(current, message))
+    } finally {
+      setClearing(false)
+    }
   }
 
   async function runSessionCommand(
     kind: 'new' | 'compact' | 'fork',
     instructions = '',
   ): Promise<void> {
-    if (busyRef.current || !sessionsEnabledRef.current) return
+    if (busyRef.current || !sessionsEnabledRef.current || !conversationIdRef.current) return
     try {
+      if (kind === 'new') {
+        const created = await createConversation(url)
+        await refreshConversations()
+        await selectConversation(created.id)
+        return
+      }
       const ack =
-        kind === 'new'
-          ? await newSession(url)
-          : kind === 'compact'
-            ? await compactSession(url, instructions)
-            : await forkSession(url)
+        kind === 'compact'
+          ? await compactSession(url, conversationIdRef.current, instructions)
+          : await forkSession(url, conversationIdRef.current)
       if (!ack.accepted) {
         setSession((current) => failTurn(current, plain(ack.error || 'rejected')))
         return
       }
-      if (kind === 'new') setSession(emptySession())
-      await loadSnapshot()
+      await refreshConversations()
+      if (kind === 'fork' && ack.conversationId) {
+        await selectConversation(ack.conversationId)
+      } else {
+        await loadSnapshot()
+      }
     } catch (err) {
       const message = err instanceof ClientError ? err.message : 'server unavailable'
       setSession((current) => failTurn(current, message))
@@ -255,7 +431,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       if (!snapshotRef.current) await loadSnapshot()
       const snapshot = snapshotRef.current
       if (!snapshot) return
-      const choices = branchChoices(snapshot)
+      const choices = snapshot.transcript ? branchChoices(snapshot.transcript) : []
       if (choices.length === 0) {
         setSession((current) => localNotice(current, 'No messages to branch from'))
         return
@@ -273,9 +449,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       if (!snapshotRef.current) await loadSnapshot()
       const snapshot = snapshotRef.current
       if (!snapshot) return
-      const choices = treeChoices(snapshot)
+      const choices = snapshot.transcript ? treeChoices(snapshot.transcript) : []
       if (choices.length === 0) {
-        setSession((current) => localNotice(current, 'No messages in the session tree'))
+        setSession((current) => localNotice(current, 'No messages in the conversation tree'))
         return
       }
       setTree(choices)
@@ -301,7 +477,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     const choice = pendingBranch
     setPendingBranch(null)
     if (!choice || busyRef.current) return
-    const selected = snapshotRef.current?.entries.find((entry) => entry.id === choice.id)
+    const selected = snapshotRef.current?.transcript?.entries.find(
+      (entry) => entry.id === choice.id,
+    )
     if (!selected) {
       setSession((current) => failTurn(current, 'branch message not found'))
       return
@@ -309,12 +487,13 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     setBranching(true)
     setSummarizingBranch(summarize)
     try {
-      const ack = await branchSession(url, choice.id, summarize)
+      const ack = await branchSession(url, conversationIdRef.current, choice.id, summarize)
       if (!ack.accepted) {
         setSession((current) => failTurn(current, plain(ack.error || 'rejected')))
         return
       }
       await loadSnapshot()
+      await refreshConversations()
       setBranchDraft(selected.body.case === 'user' ? selected.body.value.text : null)
     } catch (err) {
       const message = err instanceof ClientError ? err.message : 'server unavailable'
@@ -332,14 +511,26 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       .then(async (server) => {
         if (!alive) return
         setLink('connected')
+        serverDefaultsRef.current = {
+          model: server.model,
+          thinking: server.thinking.trim() || 'none',
+        }
         setSessionsEnabled(server.sessionsEnabled)
         sessionsEnabledRef.current = server.sessionsEnabled
         if (server.workspace.trim()) setWorkspace(server.workspace)
         if (server.sessionsEnabled) {
           try {
-            await loadSnapshot()
+            const list = await listConversations(url)
+            if (!alive) return
+            setSummaries(list.conversations)
+            let selected = list.conversations[0]?.id
+            if (!selected) {
+              selected = (await createConversation(url)).id
+              await refreshConversations()
+            }
+            await selectConversation(selected)
           } catch {
-            if (alive) setSession((current) => failTurn(current, 'session not loaded'))
+            if (alive) setSession((current) => failTurn(current, 'conversation not loaded'))
           }
         } else {
           snapshotRef.current = null
@@ -349,7 +540,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         if (picked.current) {
           const model = keptModel(modelRef.current, saved?.model, server.model)
           if (model && model !== server.model) {
-            const ack = await setModel(url, model)
+            const ack = await setModel(url, conversationIdRef.current, model)
             if (!alive) return
             if (ack.accepted) {
               modelRef.current = model
@@ -365,13 +556,13 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         let thinking = server.thinking.trim() || 'none'
         try {
           if (saved?.model && saved.model !== model) {
-            const ack = await setModel(url, saved.model)
+            const ack = await setModel(url, conversationIdRef.current, saved.model)
             if (!alive || picked.current) return
             if (ack.accepted) model = saved.model
           }
           const level = reasoningForModel(model, saved?.thinking ?? thinking)
           if (saved && level !== thinking) {
-            const ack = await setThinking(url, level)
+            const ack = await setThinking(url, conversationIdRef.current, level)
             if (!alive || picked.current) return
             if (ack.accepted) thinking = level
           }
@@ -391,21 +582,33 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   }, [url])
 
   useEffect(() => {
-    if (link !== 'connected' || !sessionsEnabled) return
+    return () => {
+      for (const runner of runnersRef.current.values()) runner.abort()
+      runnersRef.current.clear()
+    }
+  }, [url])
+
+  useEffect(() => {
+    if (link !== 'connected' || !sessionsEnabled || !conversationId) return
     let alive = true
     const stop = new AbortController()
     let stream: EventStream | null = null
     void (async () => {
       try {
-        const server = await fetchInfo(url, stop.signal)
-        stream = await EventStream.open(url, server.lastEventSeq, stop.signal)
+        const snapshot = snapshotsRef.current.get(conversationId)
+        stream = await EventStream.open(
+          url,
+          conversationId,
+          snapshot?.lastEventSeq ?? 0n,
+          stop.signal,
+        )
         while (alive) {
           const batch = await stream.nextBatch()
           if (batch === null || !alive) break
           for (const envelope of batch) {
             if (envelope.event?.event?.case !== 'sessionChanged') continue
             try {
-              await loadSnapshot()
+              await loadSnapshot(conversationId)
             } catch {
               // Keep the transcript already on screen.
             }
@@ -420,7 +623,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       stop.abort()
       void stream?.close()
     }
-  }, [link, sessionsEnabled, url])
+  }, [conversationId, link, sessionsEnabled, url])
 
   useEffect(() => {
     if (!session.busy) return
@@ -429,7 +632,6 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     setBranch(null)
     setTree(null)
     setPendingBranch(null)
-    setQuestion(null)
     answeringQuestion.current = null
   }, [session.busy])
 
@@ -449,7 +651,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   function choose(id: string): void {
     picked.current = true
     closePicker()
-    void setModel(url, id)
+    void setModel(url, conversationIdRef.current, id)
       .then((ack) => {
         if (!ack.accepted) {
           setSession((current) => failTurn(current, plain(ack.error || 'model rejected')))
@@ -473,7 +675,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     void (async () => {
       try {
         if (model) {
-          const modelAck = await setModel(url, model)
+          const modelAck = await setModel(url, conversationIdRef.current, model)
           if (!modelAck.accepted) {
             setSession((current) => failTurn(current, plain(modelAck.error || 'model rejected')))
             return
@@ -481,7 +683,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
           modelRef.current = model
           setModelName(model)
         }
-        const ack = await setThinking(url, level)
+        const ack = await setThinking(url, conversationIdRef.current, level)
         if (!ack.accepted) {
           if (model) remember(model, thinkingRef.current)
           setSession((current) => failTurn(current, plain(ack.error || 'thinking rejected')))
@@ -498,7 +700,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   }
 
   function openCommands(): void {
-    if (busyRef.current || pickerRef.current) return
+    if (pickerRef.current) return
     setPicker({ page: 'commands' })
   }
 
@@ -567,22 +769,29 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   }
 
-  function answerPendingQuestion(answer: Parameters<typeof answerQuestion>[2]): void {
+  function answerPendingQuestion(answer: Parameters<typeof answerQuestion>[3]): void {
     const current = questionRef.current
     if (!current || answeringQuestion.current === current.requestId) return
+    const id = conversationIdRef.current
     answeringQuestion.current = current.requestId
-    void answerQuestion(url, current.requestId, answer)
+    void answerQuestion(url, id, current.requestId, answer)
       .then((ack) => {
         if (ack.accepted) {
-          answeredQuestions.current.add(current.requestId)
-          setQuestion((visible) => (visible?.requestId === current.requestId ? null : visible))
+          const answered = answeredQuestionsRef.current.get(id) ?? new Set()
+          answered.add(current.requestId)
+          answeredQuestionsRef.current.set(id, answered)
+          if (conversationIdRef.current === id) {
+            setQuestion((visible) => (visible?.requestId === current.requestId ? null : visible))
+          }
           return
         }
-        setSession((session) => failTurn(session, plain(ack.error || 'answer rejected')))
+        updateConversation(id, (session) =>
+          failTurn(session, plain(ack.error || 'answer rejected')),
+        )
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'answer rejected'
-        setSession((session) => failTurn(session, message))
+        updateConversation(id, (session) => failTurn(session, message))
       })
       .finally(() => {
         answeringQuestion.current = null
@@ -598,6 +807,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
     if (key.ctrl && key.name === '.') {
       if (
+        conversationPicker ||
+        clearPrompt ||
+        clearing ||
         branch !== null ||
         tree !== null ||
         pendingBranch !== null ||
@@ -608,12 +820,16 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       key.preventDefault()
       slash.hold()
       mention.hold()
-      if (pickerRef.current) closePicker()
+      if (conversationPicker) setConversationPicker(false)
+      else if (pickerRef.current) closePicker()
       else openCommands()
       return
     }
     if (
       pickerRef.current ||
+      conversationPicker ||
+      clearPrompt ||
+      clearing ||
       branch !== null ||
       tree !== null ||
       pendingBranch !== null ||
@@ -646,60 +862,114 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     void runTurn(text)
   }
 
-  async function runTurn(display: string, submitted = display): Promise<void> {
-    const turn = turnRef.current + 1
-    turnRef.current = turn
-    answeredQuestions.current.clear()
-    setQuestion(null)
-    setSession((current) => beginTurn(current, display))
+  async function runTurn(
+    display: string,
+    submitted = display,
+    id = conversationIdRef.current,
+    resumeCommand?: string,
+  ): Promise<void> {
+    if (!id || runnersRef.current.has(id)) return
     const stop = new AbortController()
-    cancelRef.current = () => {
-      void cancel(url).catch(() => undefined)
-      stop.abort()
+    runnersRef.current.set(id, stop)
+    if (!resumeCommand) {
+      answeredQuestionsRef.current.set(id, new Set())
+      questionsRef.current.delete(id)
+    }
+    if (resumeCommand) {
+      const snapshot = snapshotsRef.current.get(id)
+      updateConversation(id, (current) => {
+        const restored = snapshot?.transcript ? sessionFromSnapshot(snapshot.transcript) : current
+        return { ...restored, busy: true, commandId: resumeCommand }
+      })
+    } else {
+      updateConversation(id, (current) => beginTurn(current, display))
+    }
+    if (id === conversationIdRef.current) {
+      busyRef.current = true
+      setQuestion(null)
+      cancelRef.current = () => {
+        void cancel(url, id).catch(() => undefined)
+        stop.abort()
+      }
     }
     let stream: EventStream | null = null
+    const cachedSnapshot = snapshotsRef.current.get(id)
+    const cachedSettings = cachedSnapshot ? snapshotSettings(cachedSnapshot) : null
+    const requestedModel =
+      id === conversationIdRef.current
+        ? modelRef.current
+        : (cachedSettings?.model ?? serverDefaultsRef.current.model)
+    const requestedThinking =
+      id === conversationIdRef.current
+        ? thinkingRef.current
+        : (cachedSettings?.thinking ?? serverDefaultsRef.current.thinking)
     try {
       const server = await fetchInfo(url, stop.signal)
       setLink('connected')
-      const saved = readSelection()
-      const model = keptModel(modelRef.current, saved?.model, server.model)
-      const level = thinkingRef.current || saved?.thinking || server.thinking || 'none'
-      const send = choiceToSend(
-        { model, thinking: level },
-        { model: server.model, thinking: server.thinking },
-      )
-      if (send.model) {
-        const ack = await setModel(url, send.model, stop.signal)
-        if (turn !== turnRef.current) return
+      serverDefaultsRef.current = {
+        model: server.model,
+        thinking: server.thinking.trim() || 'none',
+      }
+      if (!resumeCommand) {
+        const saved = readSelection()
+        const model = keptModel(
+          requestedModel,
+          id === conversationIdRef.current ? saved?.model : undefined,
+          server.model,
+        )
+        const level =
+          requestedThinking ||
+          (id === conversationIdRef.current ? saved?.thinking : undefined) ||
+          server.thinking ||
+          'none'
+        const send = choiceToSend(
+          { model, thinking: level },
+          { model: server.model, thinking: server.thinking },
+        )
+        if (send.model) {
+          const ack = await setModel(url, id, send.model, stop.signal)
+          if (!ack.accepted) {
+            updateConversation(id, (current) =>
+              failTurn(current, plain(ack.error || 'model rejected')),
+            )
+            return
+          }
+          if (id === conversationIdRef.current) {
+            modelRef.current = send.model
+            setModelName(send.model)
+          }
+        }
+        if (send.thinking) {
+          const ack = await setThinking(url, id, send.thinking, stop.signal)
+          if (!ack.accepted) {
+            updateConversation(id, (current) =>
+              failTurn(current, plain(ack.error || 'thinking rejected')),
+            )
+            return
+          }
+          if (id === conversationIdRef.current) {
+            thinkingRef.current = send.thinking
+            setThinkingName(send.thinking)
+          }
+        }
+      }
+      const snapshot = snapshotsRef.current.get(id)
+      let after = snapshot?.lastEventSeq ?? 0n
+      stream = await EventStream.open(url, id, after, stop.signal)
+      let commandId = resumeCommand
+      if (!resumeCommand) {
+        const ack = await submit(url, id, submitted, stop.signal)
         if (!ack.accepted) {
-          setSession((current) => failTurn(current, plain(ack.error || 'model rejected')))
+          const reason = ack.error.trim() || 'rejected'
+          warn('submit rejected', { commandId: ack.commandId, error: reason })
+          updateConversation(id, (current) => failTurn(current, reason))
           return
         }
-        modelRef.current = send.model
-        setModelName(send.model)
+        commandId = ack.commandId
+        info('submit', { commandId: ack.commandId })
+        updateConversation(id, (current) => noteCommand(current, ack.commandId))
       }
-      if (send.thinking) {
-        const ack = await setThinking(url, send.thinking, stop.signal)
-        if (turn !== turnRef.current) return
-        if (!ack.accepted) {
-          setSession((current) => failTurn(current, plain(ack.error || 'thinking rejected')))
-          return
-        }
-        thinkingRef.current = send.thinking
-        setThinkingName(send.thinking)
-      }
-      stream = await EventStream.open(url, server.lastEventSeq, stop.signal)
-      let after = server.lastEventSeq
-      const ack = await submit(url, submitted, stop.signal)
-      if (turn !== turnRef.current) return
-      if (!ack.accepted) {
-        const reason = ack.error.trim() || 'rejected'
-        warn('submit rejected', { commandId: ack.commandId, error: reason })
-        setSession((current) => failTurn(current, reason))
-        return
-      }
-      info('submit', { commandId: ack.commandId })
-      setSession((current) => noteCommand(current, ack.commandId))
+      if (!commandId) return
       let finished = false
       while (!stop.signal.aborted) {
         let batch: Awaited<ReturnType<EventStream['nextBatch']>>
@@ -708,77 +978,98 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         } catch (err) {
           if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
           await stream.close()
-          stream = await reconnectEventStream(url, after, stop.signal)
+          stream = await reconnectEventStream(url, id, after, stop.signal)
           continue
         }
         if (batch === null) {
           await stream.close()
-          stream = await reconnectEventStream(url, after, stop.signal)
+          stream = await reconnectEventStream(url, id, after, stop.signal)
           continue
         }
+        let resync = false
         for (const envelope of batch) {
           if (envelope.eventSeq > after) after = envelope.eventSeq
-          const view = viewEvent(envelope, ack.commandId)
+          if (envelope.event?.event?.case === 'error') {
+            const message = envelope.event.event.value.message
+            if (message === 'event log gap' || message === 'event stream lagged') {
+              await loadSnapshot(id)
+              after = snapshotsRef.current.get(id)?.lastEventSeq ?? after
+              resync = true
+              break
+            }
+          }
+          if (envelope.event?.event?.case === 'sessionChanged') {
+            await loadSnapshot(id)
+            continue
+          }
+          const view = viewEvent(envelope, commandId)
           if (view.kind === 'ignore') continue
           if (view.kind === 'delta' || view.kind === 'reasoning') {
-            debug('event', { kind: view.kind, commandId: ack.commandId })
-          } else info('event', { kind: view.kind, commandId: ack.commandId })
+            debug('event', { kind: view.kind, commandId })
+          } else info('event', { kind: view.kind, commandId })
           if (view.kind === 'question') {
-            if (
-              !answeredQuestions.current.has(view.question.requestId) &&
-              answeringQuestion.current !== view.question.requestId
-            ) {
-              setQuestion(view.question)
+            const answered = answeredQuestionsRef.current.get(id) ?? new Set()
+            if (!answered.has(view.question.requestId)) {
+              questionsRef.current.set(id, view.question)
+              if (id === conversationIdRef.current) setQuestion(view.question)
             }
             continue
           }
-          setSession((current) => applyView(current, view).session)
+          updateConversation(id, (current) => applyView(current, view).session)
           if (view.kind === 'assistant' || view.kind === 'error') {
             finished = true
             break
           }
           if (view.kind === 'delta' || view.kind === 'reasoning' || view.kind === 'tool') {
             await paint()
-            if (turn !== turnRef.current) return
             if (stop.signal.aborted) break
           }
+        }
+        if (resync) {
+          await stream.close()
+          stream = await reconnectEventStream(url, id, after, stop.signal)
+          continue
         }
         if (finished) return
       }
       if (!finished) {
-        setSession((current) =>
+        updateConversation(id, (current) =>
           current.busy
             ? failTurn(current, stop.signal.aborted ? 'turn cancelled' : 'server unavailable')
             : current,
         )
       }
     } catch (err) {
-      if (turn !== turnRef.current) return
       if (isAbort(err)) {
-        setSession((current) => (current.busy ? failTurn(current, 'turn cancelled') : current))
+        updateConversation(id, (current) =>
+          current.busy ? failTurn(current, 'turn cancelled') : current,
+        )
         return
       }
       const message = err instanceof ClientError ? err.message : 'server unavailable'
       if (message === 'server unavailable') setLink('offline')
       warn('request failed', { error: message })
-      setSession((current) => failTurn(current, message))
+      updateConversation(id, (current) => failTurn(current, message))
     } finally {
-      if (turn === turnRef.current) {
+      runnersRef.current.delete(id)
+      questionsRef.current.delete(id)
+      answeredQuestionsRef.current.delete(id)
+      if (id === conversationIdRef.current) {
         busyRef.current = false
         cancelRef.current = null
         setQuestion(null)
-        answeredQuestions.current.clear()
         answeringQuestion.current = null
         if (pendingReload.current) {
           pendingReload.current = false
           try {
-            await loadSnapshot()
+            await loadSnapshot(id)
           } catch {
             // Keep the lines from this turn.
           }
         }
       }
       await stream?.close()
+      await refreshConversations().catch(() => undefined)
     }
   }
 
@@ -839,12 +1130,27 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
           onOpenEnabled={openEnabled}
           onOpenModels={() => openModels(true)}
           onOpenReasoning={openReasoning}
+          onOpenConversations={() => {
+            closePicker()
+            void openConversationPicker()
+          }}
           onSelect={choose}
           onSelectReasoning={(level) => {
             closePicker()
             applyThinking(level)
           }}
           onToggleEnabled={toggleModel}
+        />
+      ) : null}
+      {conversationPicker ? (
+        <ConversationPicker
+          summaries={summaries}
+          currentId={conversationId}
+          runningIds={new Set(runnersRef.current.keys())}
+          onClose={() => setConversationPicker(false)}
+          onSelect={(id) => {
+            void selectConversation(id)
+          }}
         />
       ) : null}
       {branch ? (
@@ -859,7 +1165,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       ) : null}
       {tree ? (
         <BranchPicker
-          title="Session tree"
+          title="Conversation tree"
           choices={tree}
           onClose={() => setTree(null)}
           onSelect={(choice) => {
@@ -876,6 +1182,15 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         />
       ) : null}
       {branching ? <BranchingModal summarize={summarizingBranch} /> : null}
+      {clearPrompt || clearing ? (
+        <ClearConversationsPrompt
+          clearing={clearing}
+          onCancel={() => setClearPrompt(false)}
+          onConfirm={() => {
+            void runClearConversations()
+          }}
+        />
+      ) : null}
       {question ? (
         <QuestionPrompt
           key={question.requestId}
@@ -888,6 +1203,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         busy={session.busy}
         blocked={
           picker !== null ||
+          conversationPicker ||
+          clearPrompt ||
+          clearing ||
           branch !== null ||
           tree !== null ||
           pendingBranch !== null ||

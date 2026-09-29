@@ -25,12 +25,12 @@ test('the command page offers switch model', () => {
     label: 'Switch reasoning',
     description: 'high',
   })
-  expect(items[2]).toMatchObject({
+  expect(items[3]).toMatchObject({
     id: 'enabled-models',
     label: 'Enabled models',
     description: 'all',
   })
-  expect(commandItems('', ['openai:luna'], 'none')[2]?.description).toBe('1')
+  expect(commandItems('', ['openai:luna'], 'none')[3]?.description).toBe('1')
   expect(filterModels(items, 'switch model')).toHaveLength(1)
   expect(filterModels(items, 'missing')).toHaveLength(0)
 })

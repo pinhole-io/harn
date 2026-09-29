@@ -99,6 +99,18 @@ pub(crate) struct ModelSlots {
     pub(crate) thinking: Arc<std::sync::Mutex<String>>,
 }
 
+/// Components that make up one isolated conversation runtime.
+pub(crate) struct TurnHubConfig {
+    pub(crate) log: Arc<Mutex<EventLog>>,
+    pub(crate) completer: Arc<dyn Completer>,
+    pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(crate) tools: superglue::tools::ToolRegistry,
+    pub(crate) bus: Arc<ToolBus>,
+    pub(crate) input: Arc<InputBroker>,
+    pub(crate) slots: ModelSlots,
+    pub(crate) session: Option<SessionHandle>,
+}
+
 impl TurnHub {
     /// Create a hub that shares `log` with the HTTP routes.
     pub(crate) fn new(
@@ -110,11 +122,36 @@ impl TurnHub {
         input: Arc<InputBroker>,
         slots: ModelSlots,
     ) -> Self {
+        Self::new_with_session(TurnHubConfig {
+            log,
+            completer,
+            plugins,
+            tools,
+            bus,
+            input,
+            slots,
+            session: None,
+        })
+    }
+
+    /// Create a hub with an explicit conversation handle.
+    pub(crate) fn new_with_session(config: TurnHubConfig) -> Self {
+        let TurnHubConfig {
+            log,
+            completer,
+            plugins,
+            tools,
+            bus,
+            input,
+            slots,
+            session: explicit_session,
+        } = config;
         let model = slots.model;
         let thinking = slots.thinking;
         let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
-        let session = plugins.iter().find_map(|plugin| plugin.session());
+        let session =
+            explicit_session.or_else(|| plugins.iter().find_map(|plugin| plugin.session()));
         if let Some(session) = session.as_ref() {
             let session = lock_session(session);
             apply_slots(
@@ -141,6 +178,68 @@ impl TurnHub {
             boot_model,
             boot_thinking,
         }
+    }
+
+    /// Subscribe to this conversation's event log.
+    pub(crate) async fn subscribe(&self, after: u64) -> crate::server::log::Subscription {
+        self.log.lock().await.subscribe(after)
+    }
+
+    /// Apply a non-turn command to this conversation's event log.
+    pub(crate) async fn apply_event_command(
+        &self,
+        command: harn_protocol::v1::UiCommand,
+    ) -> crate::server::log::CommandOutcome {
+        self.log.lock().await.apply(command)
+    }
+
+    /// Read this conversation's snapshot.
+    pub(crate) async fn snapshot(&self) -> Option<harn_protocol::v1::SessionSnapshot> {
+        let inner = self.inner.lock().await;
+        inner
+            .session
+            .as_ref()
+            .map(|session| lock_session(session).snapshot())
+    }
+
+    pub(crate) async fn runtime_metadata(&self) -> (v1::ConversationTurnState, String, u64) {
+        let (state, command_id) = {
+            let inner = self.inner.lock().await;
+            match inner.active.as_ref() {
+                None => (v1::ConversationTurnState::Idle, String::new()),
+                Some(active) if active.cancel.is_cancelled() => (
+                    v1::ConversationTurnState::Cancelling,
+                    active.command_id.clone(),
+                ),
+                Some(active) => (
+                    v1::ConversationTurnState::Running,
+                    active.command_id.clone(),
+                ),
+            }
+        };
+        let state = if state == v1::ConversationTurnState::Running && self.input.is_waiting().await
+        {
+            v1::ConversationTurnState::WaitingForInput
+        } else {
+            state
+        };
+        let last_event_seq = self.log.lock().await.last_seq();
+        (state, command_id, last_event_seq)
+    }
+
+    /// Copy this runtime's conversation into a new durable conversation.
+    pub(crate) async fn fork_copy(
+        &self,
+        entry_id: Option<&str>,
+    ) -> Result<SessionHandle, &'static str> {
+        let inner = self.inner.lock().await;
+        let Some(session) = inner.session.as_ref() else {
+            return Err("sessions plugin is disabled");
+        };
+        let copy = lock_session(session)
+            .fork_copy(entry_id)
+            .map_err(|err| err.client_reason())?;
+        Ok(Arc::new(std::sync::Mutex::new(copy)))
     }
 
     /// Model name used for the next completion.

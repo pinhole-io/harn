@@ -5,12 +5,18 @@ import {
   AgentEventEnvelopeSchema,
   type CommandAck,
   CommandAckSchema,
+  type ConversationList,
+  ConversationListSchema,
+  type ConversationRef,
+  ConversationRefSchema,
+  type ConversationSnapshot,
+  ConversationSnapshotSchema,
+  ConversationVisibility,
+  CreateConversationSchema,
   type ModelList,
   ModelListSchema,
   type ServerInfo,
   ServerInfoSchema,
-  type SessionSnapshot,
-  SessionSnapshotSchema,
   UiCommandSchema,
 } from './gen/harn_pb'
 
@@ -46,30 +52,43 @@ export async function listModels(baseUrl: string, signal?: AbortSignal): Promise
 
 export async function setModel(
   baseUrl: string,
+  conversationId: string,
   model: string,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'setModel', value: { model } })
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'setModel',
+    value: { model },
+  })
 }
 
 export async function setThinking(
   baseUrl: string,
+  conversationId: string,
   level: string,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'setThinking', value: { level } })
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'setThinking',
+    value: { level },
+  })
 }
 
 export async function submit(
   baseUrl: string,
+  conversationId: string,
   text: string,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'submit', value: { text } })
+  return post(baseUrl, conversationId, newCommandId(), signal, { case: 'submit', value: { text } })
 }
 
-export async function cancel(baseUrl: string): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), undefined, { case: 'cancel', value: {} })
+export async function cancel(
+  baseUrl: string,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, { case: 'cancel', value: {} })
 }
 
 export type QuestionAnswer =
@@ -80,47 +99,91 @@ export type QuestionAnswer =
 
 export async function answerQuestion(
   baseUrl: string,
+  conversationId: string,
   requestId: string,
   answer: QuestionAnswer,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
     case: 'answerInput',
     value: { requestId, answer },
   })
 }
 
-export async function fetchSession(
+export async function listConversations(
   baseUrl: string,
   signal?: AbortSignal,
-): Promise<SessionSnapshot> {
-  const bytes = await request(baseUrl, '/v1/session', { method: 'GET', signal }, MAX_SESSION_BYTES)
-  return fromBinary(SessionSnapshotSchema, bytes)
+): Promise<ConversationList> {
+  const bytes = await request(baseUrl, '/v1/conversations', { method: 'GET', signal })
+  return fromBinary(ConversationListSchema, bytes)
 }
 
-export async function newSession(baseUrl: string, signal?: AbortSignal): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'newSession', value: {} })
+export async function createConversation(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<ConversationRef> {
+  const body = toBinary(
+    CreateConversationSchema,
+    create(CreateConversationSchema, { visibility: ConversationVisibility.USER }),
+  )
+  const bytes = await request(baseUrl, '/v1/conversations', {
+    method: 'POST',
+    headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
+    body,
+    signal,
+  })
+  return fromBinary(ConversationRefSchema, bytes)
+}
+
+export async function clearConversations(baseUrl: string, signal?: AbortSignal): Promise<void> {
+  await request(baseUrl, '/v1/conversations', { method: 'DELETE', signal })
+}
+
+export async function fetchConversation(
+  baseUrl: string,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<ConversationSnapshot> {
+  const bytes = await request(
+    baseUrl,
+    conversationPath(conversationId),
+    { method: 'GET', signal },
+    MAX_SESSION_BYTES,
+  )
+  return fromBinary(ConversationSnapshotSchema, bytes)
 }
 
 export async function compactSession(
   baseUrl: string,
+  conversationId: string,
   instructions: string,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'compact', value: { instructions } })
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'compact',
+    value: { instructions },
+  })
 }
 
-export async function forkSession(baseUrl: string, signal?: AbortSignal): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, { case: 'fork', value: { entryId: '' } })
+export async function forkSession(
+  baseUrl: string,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'fork',
+    value: { entryId: '' },
+  })
 }
 
 export async function branchSession(
   baseUrl: string,
+  conversationId: string,
   entryId: string,
   summarize: boolean,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, newCommandId(), signal, {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
     case: 'branch',
     value: { entryId, summarize },
   })
@@ -134,13 +197,21 @@ export class EventStream {
     this.reader = body.getReader()
   }
 
-  static async open(baseUrl: string, after: bigint, signal?: AbortSignal): Promise<EventStream> {
+  static async open(
+    baseUrl: string,
+    conversationId: string,
+    after: bigint,
+    signal?: AbortSignal,
+  ): Promise<EventStream> {
     let response: Response
     try {
-      response = await fetch(`${endpoint(baseUrl, '/v1/events')}?after=${after.toString()}`, {
-        headers: { accept: EVENT_STREAM_CONTENT_TYPE },
-        signal,
-      })
+      response = await fetch(
+        `${endpoint(baseUrl, conversationEventsPath(conversationId))}?after=${after.toString()}`,
+        {
+          headers: { accept: EVENT_STREAM_CONTENT_TYPE },
+          signal,
+        },
+      )
     } catch (err) {
       throw connectionError(err)
     }
@@ -179,6 +250,7 @@ export class EventStream {
 
 async function post(
   baseUrl: string,
+  conversationId: string,
   commandId: string,
   signal: AbortSignal | undefined,
   command:
@@ -186,7 +258,6 @@ async function post(
     | { case: 'cancel'; value: Record<string, never> }
     | { case: 'setModel'; value: { model: string } }
     | { case: 'setThinking'; value: { level: string } }
-    | { case: 'newSession'; value: Record<string, never> }
     | { case: 'compact'; value: { instructions: string } }
     | { case: 'fork'; value: { entryId: string } }
     | { case: 'branch'; value: { entryId: string; summarize: boolean } }
@@ -206,7 +277,7 @@ async function post(
       command,
     }),
   )
-  const bytes = await request(baseUrl, '/v1/command', {
+  const bytes = await request(baseUrl, conversationCommandPath(conversationId), {
     method: 'POST',
     headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
     body,
@@ -235,6 +306,18 @@ async function request(
 
 function endpoint(baseUrl: string, path: string): string {
   return new URL(path, `${baseUrl}/`).toString()
+}
+
+function conversationPath(conversationId: string): string {
+  return `/v1/conversations/${encodeURIComponent(conversationId)}`
+}
+
+function conversationEventsPath(conversationId: string): string {
+  return `${conversationPath(conversationId)}/events`
+}
+
+function conversationCommandPath(conversationId: string): string {
+  return `${conversationPath(conversationId)}/command`
 }
 
 function connectionError(err: unknown): ClientError {

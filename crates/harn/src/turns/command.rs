@@ -60,12 +60,14 @@ impl TurnHub {
                 accepted: true,
                 event_seq: log.last_seq(),
                 error: String::new(),
+                conversation_id: String::new(),
             },
             Err(err) => harn_protocol::v1::CommandAck {
                 command_id: command.command_id.clone(),
                 accepted: false,
                 event_seq: log.last_seq(),
                 error: err.message().to_string(),
+                conversation_id: String::new(),
             },
         };
         log.remember_ack(ack.clone());
@@ -182,6 +184,7 @@ impl TurnHub {
             accepted: true,
             event_seq: log.last_seq(),
             error: String::new(),
+            conversation_id: String::new(),
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -226,6 +229,7 @@ impl TurnHub {
             accepted: true,
             event_seq: log.last_seq(),
             error: String::new(),
+            conversation_id: String::new(),
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -255,6 +259,7 @@ impl TurnHub {
             accepted: true,
             event_seq: log.last_seq(),
             error: String::new(),
+            conversation_id: String::new(),
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -363,6 +368,7 @@ impl TurnHub {
             accepted: true,
             event_seq: log.last_seq(),
             error: String::new(),
+            conversation_id: String::new(),
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)

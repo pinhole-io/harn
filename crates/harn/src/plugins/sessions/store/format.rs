@@ -4,11 +4,34 @@
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) const SESSION_VERSION: u32 = 1;
+pub(crate) const SESSION_VERSION: u32 = 2;
 pub(crate) const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const CONTEXT_WINDOW_TOKENS: u32 = 128_000;
 pub(crate) const COMPACT_RESERVE_TOKENS: u32 = 16_384;
 pub(crate) const KEEP_RECENT_TOKENS: u32 = 20_000;
+
+/// Visibility controls whether a conversation appears in normal listings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConversationVisibility {
+    User,
+    Internal,
+}
+
+impl ConversationVisibility {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "internal" => Self::Internal,
+            _ => Self::User,
+        }
+    }
+}
 
 /// One stored conversation entry. The header is not an entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +85,7 @@ pub(super) struct Header {
     pub(super) timestamp: String,
     pub(super) cwd: String,
     pub(super) parent_session: Option<String>,
+    pub(super) visibility: ConversationVisibility,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +102,8 @@ pub(super) enum JsonLine {
             skip_serializing_if = "Option::is_none"
         )]
         parent_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visibility: Option<String>,
     },
     Message {
         id: String,
@@ -168,6 +194,7 @@ impl Header {
             timestamp: self.timestamp.clone(),
             cwd: self.cwd.clone(),
             parent_session: self.parent_session.clone(),
+            visibility: Some(self.visibility.as_str().to_string()),
         }
     }
 }
@@ -369,13 +396,20 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
             timestamp,
             cwd,
             parent_session,
-        } if version == SESSION_VERSION && !id.is_empty() && !cwd.is_empty() => Ok(Header {
-            version,
-            id,
-            timestamp,
-            cwd,
-            parent_session,
-        }),
+            visibility,
+        } if (version == 1 || version == SESSION_VERSION) && !id.is_empty() && !cwd.is_empty() => {
+            Ok(Header {
+                version: SESSION_VERSION,
+                id,
+                timestamp,
+                cwd,
+                parent_session,
+                visibility: visibility
+                    .as_deref()
+                    .map(ConversationVisibility::parse)
+                    .unwrap_or(ConversationVisibility::User),
+            })
+        }
         _ => Err(()),
     }
 }

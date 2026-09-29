@@ -26,6 +26,7 @@ export function ModelPicker({
   onOpenEnabled,
   onOpenModels,
   onOpenReasoning,
+  onOpenConversations,
   onSelect,
   onSelectReasoning,
   onToggleEnabled,
@@ -41,6 +42,7 @@ export function ModelPicker({
   onOpenEnabled: () => void
   onOpenModels: () => void
   onOpenReasoning: () => void
+  onOpenConversations: () => void
   onSelect: (id: string) => void
   onSelectReasoning: (level: string) => void
   onToggleEnabled: (id: string) => void
@@ -83,6 +85,7 @@ export function ModelPicker({
     if (pageRef.current === 'commands') {
       if (item.id === 'enabled-models') onOpenEnabled()
       else if (item.id === 'switch-reasoning') onOpenReasoning()
+      else if (item.id === 'switch-conversation') onOpenConversations()
       else onOpenModels()
       return
     }

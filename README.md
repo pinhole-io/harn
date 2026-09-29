@@ -2,7 +2,9 @@
 
 Harn is a coding agent. The server listens on loopback. Clients attach to that server.
 
-One server keeps one event log. Every client reads that log. The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../sandy) bubblewrap.
+One server hosts many isolated conversation runtimes. Each runtime owns its transcript,
+event cursor, active turn, model settings, tools, and user-input requests.
+The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../sandy) bubblewrap.
 
 ## Warning
 
@@ -91,7 +93,9 @@ Slash commands in the composer:
 | --- | --- |
 | `/help` | List commands and skills |
 | `/config` | Open the command palette |
+| `/conversations` | Switch conversations |
 | `/new` | Start a new session |
+| `/clear` | Delete all visible conversation history after confirmation |
 | `/compact` | Summarize older messages. Trailing text is the instruction |
 | `/fork` | Copy the current path into a new session |
 | `/branch` | Continue from an earlier user message |
@@ -100,11 +104,24 @@ Session commands are available when the `sessions` plugin is enabled.
 
 A skill is a directory `~/.harn/skills/<id>/SKILL.md`. The id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt. `HARN_HOME` replaces `~/.harn`.
 
-## Sessions
+## Conversations
 
-Enable `sessions` in `plugins` to store the chat in `$HARN_HOME/sessions/--<workspace>--/<timestamp>_<id>.jsonl`. `HARN_HOME` defaults to `~/.harn`. `HARN_SESSION_DIR` replaces the sessions root.
+Use `conversation` for one durable message tree.
+Use `turn` for one model request and response.
+Use `conversation runtime` for the live state that serves one conversation.
+Use `client connection` for a client attachment.
 
-On boot, the plugin opens the newest file for this workspace. `/new` leaves that file on disk and starts an empty session. The next user message creates the new file.
+The conversation API uses one event stream per conversation.
+The server does not keep a global selected conversation.
+
+Internal conversations support backend work, such as classification.
+They persist with `visibility=internal` and stay hidden from normal listings.
+
+Enable `sessions` in `plugins` to store conversations in `$HARN_HOME/sessions/--<workspace>--/<timestamp>_<id>.jsonl`. `HARN_HOME` defaults to `~/.harn`. `HARN_SESSION_DIR` replaces the conversation root.
+
+On boot, the plugin opens the newest file for this workspace.
+The compatibility `/new` command starts an empty conversation.
+The next user message creates the new file.
 
 `/compact` summarizes older messages and keeps the recent tail. `/fork` copies the current path into a new file. `/branch` continues from an earlier user message and writes a short summary of the path you left.
 
@@ -267,12 +284,19 @@ All routes are on the loopback listener.
 | `GET` | `/v1/models` | Protobuf `ModelList` |
 | `GET` | `/v1/events?after=N` | Length-prefixed event stream |
 | `POST` | `/v1/command` | Protobuf `UiCommand`, response `CommandAck` |
+| `GET` | `/v1/conversations` | Visible `ConversationList` |
+| `POST` | `/v1/conversations` | `CreateConversation`, response `ConversationRef` |
+| `GET` | `/v1/conversations/{id}` | `ConversationSnapshot` |
+| `GET` | `/v1/conversations/{id}/events?after=N` | Conversation event stream |
+| `POST` | `/v1/conversations/{id}/command` | Targeted `UiCommand`, response `CommandAck` |
 
 Command and info bodies use `Content-Type: application/x-protobuf`. The event stream requires `Accept: application/x-harn-events`.
 
 Each event frame is 4 little-endian length bytes plus one `AgentEventEnvelope`. The payload cap is 1 MiB. `after` asks for frames with a sequence greater than that value.
 
-`UiCommand` carries `hello`, `ping`, `send`, `submit`, `cancel`, `set_model`, or `set_thinking`. One turn may be in flight. A second `submit` is rejected until that turn ends.
+`UiCommand` carries `hello`, `ping`, `send`, `submit`, `cancel`, `set_model`, or `set_thinking`.
+One turn may be in flight per conversation.
+A second `submit` is rejected only within that conversation.
 
 ## Develop
 

@@ -1,6 +1,6 @@
 //! Harn server.
 //!
-//! The server keeps one event log and optional plugin-owned state.
+//! The server keeps isolated conversation runtimes and optional plugin-owned state.
 //! Clients attach to the server.
 
 mod client;
@@ -20,9 +20,12 @@ pub use config::{CliOverrides, Config, ConfigError};
 pub use turns::{PluginReport, PluginStatus, plugin_report};
 
 pub use client::{
-    ClientError, DEFAULT_SOURCE, consume_event, fetch_info, fetch_session, follow_events,
-    parse_meta, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
-    post_ping, post_send, post_submit,
+    ClientError, DEFAULT_SOURCE, consume_conversation_event, consume_event, create_conversation,
+    fetch_conversation, fetch_info, fetch_session, follow_events, list_conversations, parse_meta,
+    post_branch, post_cancel, post_compact, post_conversation_answer_text,
+    post_conversation_cancel, post_conversation_set_model, post_conversation_set_thinking,
+    post_conversation_submit, post_fork, post_hello, post_new_session, post_ping, post_send,
+    post_submit,
 };
 pub use server::{BindError, ServeError, parse_bind, serve};
 pub(crate) use utilities::fault;

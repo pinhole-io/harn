@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use harn_protocol::{assistant_with_usage, delta_event, error_event, reasoning_event};
+use harn_protocol::{assistant_with_usage, delta_event, error_event_for_command, reasoning_event};
 
-use super::completion::{CompleterError, PromptBlocks};
+use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::hub::{Finished, Job, TurnHub, TurnStop};
 use super::limits::{ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED};
 use super::plugin::{Hook, TurnDone, TurnPrep, run_hook, run_prompt};
@@ -109,13 +109,17 @@ impl TurnHub {
         prompt: &PromptBlocks,
         lane: Arc<PieceLane>,
     ) -> Result<Finished, TurnStop> {
-        let run = self.completer.complete(
+        let model = self.current_model();
+        let thinking = self.current_thinking();
+        let run = self.completer.complete(CompletionRequest {
             prompt,
-            &prep.messages,
-            &self.tools,
-            job.cancel.clone(),
-            Arc::clone(&lane),
-        );
+            messages: &prep.messages,
+            tools: &self.tools,
+            model: &model,
+            thinking: &thinking,
+            cancel: job.cancel.clone(),
+            lane: Arc::clone(&lane),
+        });
         tokio::pin!(run);
         let mut text_buf = DeltaBuf::default();
         let mut reason_buf = DeltaBuf::default();
@@ -310,7 +314,7 @@ impl TurnHub {
         tracing::warn!(reason, "turn failed");
         let mut log = self.log.lock().await;
         if log
-            .append_stored(SOURCE_SERVER, error_event(reason))
+            .append_stored(SOURCE_SERVER, error_event_for_command(reason, command_id))
             .is_err()
         {
             tracing::warn!("failed to encode event");

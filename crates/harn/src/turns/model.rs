@@ -4,19 +4,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio_util::sync::CancellationToken;
-
-use super::plugin::TurnMessage;
 use super::{
-    Completer, CompleterError, ModelReply, PieceLane, PromptBlocks, StreamPiece, TokenCounts,
+    Completer, CompleterError, CompletionRequest, ModelReply, PieceLane, PromptBlocks, StreamPiece,
+    TokenCounts,
 };
 use crate::server::ServeError;
 
 /// Production completer. Credentials come from [`superglue::providers::ProviderCredentials::from_env`].
 pub(crate) struct SuperGlueCompleter {
     http: superglue::http::HttpClient,
+    #[cfg(test)]
     model: Arc<std::sync::Mutex<String>>,
-    thinking: Arc<std::sync::Mutex<String>>,
     max_tool_rounds: u32,
 }
 
@@ -34,8 +32,8 @@ impl SuperGlueCompleter {
         tracing::debug!(model = %name, thinking = %level, max_tool_rounds, "model selected");
         Ok(Self {
             http,
+            #[cfg(test)]
             model,
-            thinking,
             max_tool_rounds,
         })
     }
@@ -50,15 +48,18 @@ impl SuperGlueCompleter {
 impl Completer for SuperGlueCompleter {
     fn complete<'a>(
         &'a self,
-        prompt: &'a PromptBlocks,
-        messages: &'a [TurnMessage],
-        tools: &'a superglue::tools::ToolRegistry,
-        cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
-            let model = super::read_slot(&self.model);
-            let thinking = super::read_slot(&self.thinking);
+            let CompletionRequest {
+                prompt,
+                messages,
+                tools,
+                model,
+                thinking,
+                cancel,
+                lane,
+            } = request;
             let messages = messages
                 .iter()
                 .map(|message| {
@@ -79,7 +80,7 @@ impl Completer for SuperGlueCompleter {
             // gpt-6-luna then applies its own effort and rejects function tools.
             // `extra_json` keeps the configured level on the chat body.
             options.max_tool_rounds = self.max_tool_rounds;
-            options.reasoning_effort = Some(thinking.clone());
+            options.reasoning_effort = Some(thinking.to_string());
             options.extra_json = Some(serde_json::json!({
                 "reasoning_effort": thinking,
             }));

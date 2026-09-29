@@ -2,10 +2,10 @@ use std::convert::Infallible;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, RawQuery, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_util::stream::{self, Stream};
 use harn_protocol::v1::{self, ServerInfo, UiCommand};
 use harn_protocol::{
@@ -17,7 +17,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::log::{
-    CommandOutcome, ENCODE_FAILED, EVENT_GAP, EVENT_LAGGED, LiveEvent, SOURCE_SERVER, Subscription,
+    CommandOutcome, ENCODE_FAILED, EVENT_GAP, EVENT_LAGGED, INVALID_FIELD, LiveEvent,
+    SOURCE_SERVER, Subscription,
 };
 use super::state::AppState;
 
@@ -40,6 +41,24 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/events", get(events))
         .route("/v1/command", post(command))
+        .route(
+            "/v1/conversations",
+            delete(clear_conversations)
+                .get(conversations)
+                .post(create_conversation),
+        )
+        .route(
+            "/v1/conversations/{conversation_id}",
+            get(conversation_view),
+        )
+        .route(
+            "/v1/conversations/{conversation_id}/events",
+            get(conversation_events),
+        )
+        .route(
+            "/v1/conversations/{conversation_id}/command",
+            post(conversation_command),
+        )
         .merge(plugin_routes)
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
         .with_state(state)
@@ -164,6 +183,174 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     }
 }
 
+async fn conversations(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    let include_internal = match parse_include_internal(query.as_deref()) {
+        Ok(value) => value,
+        Err(()) => return text(StatusCode::BAD_REQUEST, "invalid include_internal"),
+    };
+    match state.conversations.list(include_internal).await {
+        Ok(list) => protobuf(list.encode_to_vec()),
+        Err(err) => conversation_error(err),
+    }
+}
+
+async fn create_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let request = if body.is_empty() {
+        v1::CreateConversation {
+            visibility: v1::ConversationVisibility::User as i32,
+        }
+    } else {
+        match decode_message::<v1::CreateConversation>(&body) {
+            Ok(request) => request,
+            Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+        }
+    };
+    let visibility = match request.visibility {
+        value if value == v1::ConversationVisibility::Internal as i32 => {
+            crate::plugins::sessions::ConversationVisibility::Internal
+        }
+        value if value == v1::ConversationVisibility::User as i32 || value == 0 => {
+            crate::plugins::sessions::ConversationVisibility::User
+        }
+        _ => return text(StatusCode::BAD_REQUEST, "invalid visibility"),
+    };
+    let runtime = match state.conversations.create(visibility).await {
+        Ok(runtime) => runtime,
+        Err(err) => return conversation_error(err),
+    };
+    let Some(snapshot) = runtime.snapshot().await else {
+        return text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "conversation unavailable",
+        );
+    };
+    protobuf(
+        v1::ConversationRef {
+            id: snapshot.id,
+            visibility: match snapshot.visibility.as_str() {
+                "internal" => v1::ConversationVisibility::Internal as i32,
+                _ => v1::ConversationVisibility::User as i32,
+            },
+        }
+        .encode_to_vec(),
+    )
+}
+
+async fn clear_conversations(State(state): State<AppState>) -> Response {
+    match state.conversations.clear_user().await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => conversation_error(err),
+    }
+}
+
+async fn conversation_view(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> Response {
+    match state.conversations.snapshot(&conversation_id).await {
+        Ok(snapshot) => protobuf(snapshot.encode_to_vec()),
+        Err(err) => conversation_error(err),
+    }
+}
+
+async fn conversation_events(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !header_matches(&headers, header::ACCEPT, EVENT_STREAM_CONTENT_TYPE) {
+        return text(StatusCode::NOT_ACCEPTABLE, ACCEPT_REQUIRED);
+    }
+    let Ok(after) = parse_after(query.as_deref()) else {
+        return text(StatusCode::BAD_REQUEST, INVALID_AFTER);
+    };
+    let subscription = match state.conversations.subscribe(&conversation_id, after).await {
+        Ok(subscription) => subscription,
+        Err(err) => return conversation_error(err),
+    };
+    let gap = if subscription.gap {
+        match error_frame_for(EVENT_GAP, &conversation_id) {
+            Ok(frame) => Some(frame),
+            Err(()) => return text(StatusCode::INTERNAL_SERVER_ERROR, ENCODE_FAILED),
+        }
+    } else {
+        None
+    };
+    let body = Body::from_stream(event_stream(
+        subscription,
+        gap,
+        after,
+        state.shutdown.clone(),
+    ));
+    ([(header::CONTENT_TYPE, EVENT_STREAM_CONTENT_TYPE)], body).into_response()
+}
+
+async fn conversation_command(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let mut command = match decode_message::<UiCommand>(&body) {
+        Ok(command) => command,
+        Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+    };
+    if !crate::turns::valid_conversation_id(&conversation_id) {
+        return text(StatusCode::BAD_REQUEST, "invalid conversation id");
+    }
+    command.conversation_id = conversation_id.clone();
+    if let Some(v1::ui_command::Command::Fork(fork)) = &command.command {
+        if !crate::server::log::valid_command_id(&command.command_id)
+            || !crate::server::log::valid_token(&command.source)
+            || (!fork.entry_id.is_empty() && !crate::server::log::valid_token(&fork.entry_id))
+        {
+            return text(StatusCode::BAD_REQUEST, INVALID_FIELD);
+        }
+        if fork.entry_id.len() > 128 {
+            return text(StatusCode::BAD_REQUEST, "invalid entry id");
+        }
+        let target = (!fork.entry_id.is_empty()).then_some(fork.entry_id.as_str());
+        return match state
+            .conversations
+            .fork(&conversation_id, target, &command.command_id)
+            .await
+        {
+            Ok(ack) => protobuf(ack.encode_to_vec()),
+            Err(err) => conversation_error(err),
+        };
+    }
+    match state.conversations.handle(&conversation_id, command).await {
+        Ok(CommandOutcome::Ack(mut ack)) => {
+            ack.conversation_id = conversation_id;
+            protobuf(ack.encode_to_vec())
+        }
+        Ok(CommandOutcome::BadRequest(reason)) => text(StatusCode::BAD_REQUEST, reason),
+        Err(err) => conversation_error(err),
+    }
+}
+
+fn conversation_error(error: crate::turns::ConversationManagerError) -> Response {
+    let status = match error {
+        crate::turns::ConversationManagerError::Disabled => StatusCode::NOT_FOUND,
+        crate::turns::ConversationManagerError::NotFound => StatusCode::NOT_FOUND,
+        crate::turns::ConversationManagerError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
+        crate::turns::ConversationManagerError::Busy => StatusCode::CONFLICT,
+        crate::turns::ConversationManagerError::Build => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    text(status, error.message())
+}
+
 fn command_kind(command: &UiCommand) -> &'static str {
     match &command.command {
         Some(v1::ui_command::Command::Hello(_)) => "hello",
@@ -260,6 +447,17 @@ fn error_frame(message: &str) -> Result<Bytes, ()> {
     Ok(Bytes::from(frame))
 }
 
+fn error_frame_for(message: &str, conversation_id: &str) -> Result<Bytes, ()> {
+    let frame = encode_frame(&harn_protocol::conversation_envelope(
+        0,
+        SOURCE_SERVER,
+        conversation_id,
+        error_event(message),
+    ))
+    .map_err(|_| ())?;
+    Ok(Bytes::from(frame))
+}
+
 fn protobuf(bytes: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)], bytes).into_response()
 }
@@ -323,6 +521,36 @@ pub(crate) fn parse_after(query: Option<&str>) -> Result<u64, ()> {
         Some(value) => Ok(value),
         None => Ok(0),
     }
+}
+
+fn parse_include_internal(query: Option<&str>) -> Result<bool, ()> {
+    let Some(query) = query else {
+        return Ok(false);
+    };
+    if query.len() > 64 {
+        return Err(());
+    }
+    let mut result = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(());
+        };
+        if key != "include_internal" {
+            return Err(());
+        }
+        if result {
+            return Err(());
+        }
+        result = match value {
+            "true" => true,
+            "false" => false,
+            _ => return Err(()),
+        };
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

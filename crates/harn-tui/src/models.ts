@@ -51,6 +51,12 @@ export function commandItems(
       description: level,
     },
     {
+      id: 'switch-conversation',
+      category: 'Suggested',
+      label: 'Switch conversation',
+      description: 'choose a conversation',
+    },
+    {
       id: 'enabled-models',
       category: 'Suggested',
       label: 'Enabled models',

@@ -6,9 +6,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use harn_protocol::v1::{self, AgentEventEnvelope, CommandAck, ServerInfo};
 use harn_protocol::{
-    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, branch_command,
-    cancel_command, compact_command, decode_message, fork_command, hello_command,
-    new_session_command, ping_command, send_command, submit_command,
+    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError,
+    answer_text_command, branch_command, cancel_command, compact_command, decode_message,
+    fork_command, hello_command, new_session_command, ping_command, send_command,
+    set_model_command, set_thinking_command, submit_command,
 };
 use prost::Message;
 
@@ -89,6 +90,140 @@ pub(crate) async fn fetch_server_info(base_url: &str) -> Result<ServerInfo, Clie
         return Err(status_error(status.as_u16(), &bytes));
     }
     Ok(decode_message::<ServerInfo>(&bytes)?)
+}
+
+/// Create a durable conversation and return its id.
+pub async fn create_conversation(base_url: &str, internal: bool) -> Result<String, ClientError> {
+    let visibility = if internal {
+        v1::ConversationVisibility::Internal as i32
+    } else {
+        v1::ConversationVisibility::User as i32
+    };
+    let url = endpoint(base_url, "/v1/conversations")?;
+    let response = short_client()?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(v1::CreateConversation { visibility }.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message::<v1::ConversationRef>(&bytes)?.id)
+}
+
+/// List conversations visible to the caller.
+pub async fn list_conversations(
+    base_url: &str,
+    include_internal: bool,
+) -> Result<v1::ConversationList, ClientError> {
+    let suffix = if include_internal {
+        "/v1/conversations?include_internal=true"
+    } else {
+        "/v1/conversations"
+    };
+    let url = endpoint(base_url, suffix)?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message::<v1::ConversationList>(&bytes)?)
+}
+
+/// Fetch one conversation transcript.
+pub async fn fetch_conversation(
+    base_url: &str,
+    conversation_id: &str,
+) -> Result<v1::ConversationSnapshot, ClientError> {
+    let url = conversation_endpoint(base_url, conversation_id, "")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(
+        response,
+        usize::try_from(crate::plugins::sessions::MAX_SESSION_BYTES).unwrap_or(usize::MAX),
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message::<v1::ConversationSnapshot>(&bytes)?)
+}
+
+/// Submit a prompt to one explicit conversation.
+pub async fn post_conversation_submit(
+    base_url: &str,
+    conversation_id: &str,
+    text: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = submit_command(new_command_id().as_str(), text, source);
+    post_conversation_command(base_url, conversation_id, &command)
+        .await
+        .map(|ack| format_ack(&ack))
+}
+
+/// Cancel a turn in one explicit conversation.
+pub async fn post_conversation_cancel(
+    base_url: &str,
+    conversation_id: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = cancel_command(new_command_id().as_str(), source);
+    post_conversation_command(base_url, conversation_id, &command)
+        .await
+        .map(|ack| format_ack(&ack))
+}
+
+/// Set the model for one explicit conversation.
+pub async fn post_conversation_set_model(
+    base_url: &str,
+    conversation_id: &str,
+    model: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = set_model_command(new_command_id().as_str(), model, source);
+    post_conversation_command(base_url, conversation_id, &command)
+        .await
+        .map(|ack| format_ack(&ack))
+}
+
+/// Set the thinking level for one explicit conversation.
+pub async fn post_conversation_set_thinking(
+    base_url: &str,
+    conversation_id: &str,
+    thinking: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = set_thinking_command(new_command_id().as_str(), thinking, source);
+    post_conversation_command(base_url, conversation_id, &command)
+        .await
+        .map(|ack| format_ack(&ack))
+}
+
+/// Answer a user-input request in one explicit conversation.
+pub async fn post_conversation_answer_text(
+    base_url: &str,
+    conversation_id: &str,
+    request_id: &str,
+    value: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = answer_text_command(new_command_id().as_str(), request_id, value, source);
+    post_conversation_command(base_url, conversation_id, &command)
+        .await
+        .map(|ack| format_ack(&ack))
 }
 
 pub(crate) async fn submit_ack(
@@ -237,6 +372,19 @@ pub async fn consume_event(base_url: &str, after: u64) -> Result<Option<String>,
         .inspect_err(|err| log_client_failure("/v1/events", err))
 }
 
+/// Read one event from an explicit conversation stream.
+pub async fn consume_conversation_event(
+    base_url: &str,
+    conversation_id: &str,
+    after: u64,
+) -> Result<Option<String>, ClientError> {
+    let mut live = EventStream::open_conversation(base_url, conversation_id, after).await?;
+    let Some(events) = live.next_batch().await? else {
+        return Ok(None);
+    };
+    Ok(events.first().map(format_envelope))
+}
+
 /// Print events after `after`, then follow the live stream until Ctrl-C.
 pub async fn follow_events(base_url: &str, after: u64) -> Result<(), ClientError> {
     tracing::debug!(path = "/v1/events", after, "client request");
@@ -290,6 +438,21 @@ impl EventStream {
     /// Subscribe to events with a sequence greater than `after`.
     pub(crate) async fn open(base_url: &str, after: u64) -> Result<Self, ClientError> {
         let url = endpoint(base_url, &format!("/v1/events?after={after}"))?;
+        Self::open_url(url).await
+    }
+
+    /// Subscribe to one conversation's event stream.
+    pub(crate) async fn open_conversation(
+        base_url: &str,
+        conversation_id: &str,
+        after: u64,
+    ) -> Result<Self, ClientError> {
+        let url =
+            conversation_endpoint(base_url, conversation_id, &format!("/events?after={after}"))?;
+        Self::open_url(url).await
+    }
+
+    async fn open_url(url: String) -> Result<Self, ClientError> {
         let response = stream_client()?
             .get(url)
             .header("accept", EVENT_STREAM_CONTENT_TYPE)
@@ -372,6 +535,43 @@ async fn post_ack(
         return Err(status_error(status.as_u16(), &bytes));
     }
     Ok(decode_message::<CommandAck>(&bytes)?)
+}
+
+async fn post_conversation_command(
+    base_url: &str,
+    conversation_id: &str,
+    command: &harn_protocol::v1::UiCommand,
+) -> Result<CommandAck, ClientError> {
+    let url = conversation_endpoint(base_url, conversation_id, "/command")?;
+    let response = short_client()?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(command.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message::<CommandAck>(&bytes)?)
+}
+
+fn conversation_endpoint(
+    base_url: &str,
+    conversation_id: &str,
+    suffix: &str,
+) -> Result<String, ClientError> {
+    if conversation_id.is_empty()
+        || conversation_id.len() > 128
+        || conversation_id.chars().any(|ch| !ch.is_ascii_hexdigit())
+    {
+        return Err(ClientError::Url);
+    }
+    endpoint(
+        base_url,
+        &format!("/v1/conversations/{conversation_id}{suffix}"),
+    )
 }
 
 fn short_client() -> Result<reqwest::Client, ClientError> {
@@ -639,6 +839,7 @@ mod tests {
             accepted: false,
             event_seq: 1,
             error: "unknown command".to_string(),
+            conversation_id: String::new(),
         });
         assert_eq!(
             ack,

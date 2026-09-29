@@ -11,9 +11,12 @@ mod tree;
 mod wire;
 
 pub(crate) use error::SessionError;
-pub(crate) use format::MAX_SESSION_BYTES;
-pub(crate) use persistence::session_root;
+pub(crate) use format::{ConversationVisibility, MAX_SESSION_BYTES};
+pub(crate) use persistence::{ConversationSummary, session_root};
 pub(crate) use session::{AssistantDraft, Session, ToolDraft};
+
+/// New vocabulary for the durable message tree.
+pub(crate) type Conversation = Session;
 pub(crate) use tree::{ProjectedMessage, ProjectedRole, Projection};
 
 #[cfg(test)]

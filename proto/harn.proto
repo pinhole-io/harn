@@ -3,7 +3,7 @@ syntax = "proto3";
 package harn.v1;
 
 // One server. Clients attach to the server.
-// The server keeps one active session.
+// The server hosts many isolated conversation runtimes.
 
 message ServerInfo {
   string server_id = 1;
@@ -28,6 +28,7 @@ message CommandAck {
   bool accepted = 2;
   uint64 event_seq = 3;
   string error = 4;
+  string conversation_id = 5;
 }
 
 message ClientHello {
@@ -122,6 +123,8 @@ message UiCommand {
   string command_id = 1;
   // Caller name copied onto the event. The CLI sends `cli` unless overridden.
   string source = 5;
+  // Target conversation for conversation-scoped commands.
+  string conversation_id = 15;
   oneof command {
     ClientHello hello = 2;
     Ping ping = 3;
@@ -156,6 +159,7 @@ message Pong {
 
 message ErrorEvent {
   string message = 1;
+  string command_id = 2;
 }
 
 message UserEvent {
@@ -297,6 +301,11 @@ message SessionSnapshot {
   string parent_session = 4;
   string leaf_id = 5;
   repeated SessionEntry entries = 6;
+  // `user` or `internal`. Older files are treated as `user`.
+  string visibility = 7;
+  string created_at = 8;
+  string updated_at = 9;
+  string preview = 10;
 }
 
 message AgentEventEnvelope {
@@ -304,4 +313,51 @@ message AgentEventEnvelope {
   AgentEvent event = 2;
   // Who produced this event. `server` means the server wrote it.
   string source = 3;
+  // Conversation that owns this event.
+  string conversation_id = 4;
+}
+
+enum ConversationVisibility {
+  CONVERSATION_VISIBILITY_UNSPECIFIED = 0;
+  CONVERSATION_VISIBILITY_USER = 1;
+  CONVERSATION_VISIBILITY_INTERNAL = 2;
+}
+
+message CreateConversation {
+  ConversationVisibility visibility = 1;
+}
+
+message ConversationRef {
+  string id = 1;
+  ConversationVisibility visibility = 2;
+}
+
+message ConversationSummary {
+  string id = 1;
+  string cwd = 2;
+  string created_at = 3;
+  string leaf_id = 4;
+  uint32 entry_count = 5;
+  ConversationVisibility visibility = 6;
+  string updated_at = 7;
+  string preview = 8;
+}
+
+message ConversationList {
+  repeated ConversationSummary conversations = 1;
+}
+
+message ConversationSnapshot {
+  ConversationSummary summary = 1;
+  SessionSnapshot transcript = 2;
+  ConversationTurnState turn_state = 3;
+  string active_command_id = 4;
+  uint64 last_event_seq = 5;
+}
+
+enum ConversationTurnState {
+  CONVERSATION_TURN_STATE_IDLE = 0;
+  CONVERSATION_TURN_STATE_RUNNING = 1;
+  CONVERSATION_TURN_STATE_WAITING_FOR_INPUT = 2;
+  CONVERSATION_TURN_STATE_CANCELLING = 3;
 }

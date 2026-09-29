@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
-use crate::turns::{Completer, SuperGlueCompleter, TurnHub, TurnPlugin};
+use crate::turns::{Completer, ConversationManager, SuperGlueCompleter, TurnHub, TurnPlugin};
 
 /// Shared server state. One event log and the enabled plugins.
 #[derive(Clone)]
@@ -15,6 +15,7 @@ pub(crate) struct AppState {
     pub(crate) version: &'static str,
     pub(crate) log: Arc<Mutex<EventLog>>,
     pub(crate) hub: Arc<TurnHub>,
+    pub(crate) conversations: Arc<ConversationManager>,
     pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
@@ -102,6 +103,21 @@ async fn boot_with_shared(
         .await
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     let enabled_plugins = plugins.clone();
+    let initial = plugins.iter().find_map(|plugin| plugin.session());
+    let conversations = Arc::new(
+        ConversationManager::new(
+            crate::plugins::sessions::session_root(),
+            crate::prompting::workspace_root()
+                .to_string_lossy()
+                .into_owned(),
+            Arc::clone(&completer),
+            enabled_plugins.clone(),
+            Arc::clone(&model),
+            Arc::clone(&thinking),
+            initial,
+        )
+        .await?,
+    );
     let hub = Arc::new(TurnHub::new(
         Arc::clone(&log),
         completer,
@@ -116,6 +132,7 @@ async fn boot_with_shared(
         version,
         log,
         hub,
+        conversations,
         plugins: enabled_plugins,
         shutdown: CancellationToken::new(),
     })

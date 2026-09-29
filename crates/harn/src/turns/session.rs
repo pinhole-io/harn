@@ -3,7 +3,7 @@ use std::sync::Arc;
 use harn_protocol::v1::{self, UiCommand};
 use tokio_util::sync::CancellationToken;
 
-use super::completion::{CompleterError, PromptBlocks};
+use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::hub::write_slot;
 use super::hub::{TurnHub, TurnStop};
 use super::limits::{
@@ -85,9 +85,19 @@ impl TurnHub {
         let prompt = PromptBlocks::cached_only(SUMMARY_SYSTEM);
         let tools = superglue::tools::ToolRegistry::new();
         let lane = Arc::new(PieceLane::new());
+        let model = self.current_model();
+        let thinking = self.current_thinking();
         let reply = self
             .completer
-            .complete(&prompt, &messages, &tools, cancel.clone(), lane)
+            .complete(CompletionRequest {
+                prompt: &prompt,
+                messages: &messages,
+                tools: &tools,
+                model: &model,
+                thinking: &thinking,
+                cancel: cancel.clone(),
+                lane,
+            })
             .await;
         match reply {
             Ok(reply) if reply.text.is_empty() => Err(TurnStop::Static(COMPACT_FAILED)),

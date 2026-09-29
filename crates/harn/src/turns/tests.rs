@@ -9,14 +9,12 @@ use harn_protocol::{
     set_thinking_command, submit_command,
 };
 use tokio::sync::{Mutex, Notify, broadcast};
-use tokio_util::sync::CancellationToken;
 
 use super::limits::{INVALID_MODEL, INVALID_THINKING, TURN_CANCELLED, TURN_IN_PROGRESS};
 use super::plugin::{Hook, TurnError};
 use super::*;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::log::{CommandOutcome, EventLog, LiveEvent};
-use superglue::tools::ToolRegistry;
 
 struct Script {
     chunks: Vec<String>,
@@ -27,12 +25,9 @@ struct Script {
 impl Completer for Script {
     fn complete<'a>(
         &'a self,
-        prompt: &'a PromptBlocks,
-        _messages: &'a [TurnMessage],
-        _tools: &'a ToolRegistry,
-        _cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        let CompletionRequest { prompt, lane, .. } = request;
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
         let system = Arc::clone(&self.system);
@@ -64,12 +59,9 @@ struct Gate {
 impl Completer for Gate {
     fn complete<'a>(
         &'a self,
-        _prompt: &'a PromptBlocks,
-        _messages: &'a [TurnMessage],
-        _tools: &'a ToolRegistry,
-        cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        let CompletionRequest { cancel, lane, .. } = request;
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
         Box::pin(async move {
@@ -121,12 +113,9 @@ struct Steps;
 impl Completer for Steps {
     fn complete<'a>(
         &'a self,
-        _prompt: &'a PromptBlocks,
-        _messages: &'a [TurnMessage],
-        tools: &'a ToolRegistry,
-        _cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        let CompletionRequest { tools, lane, .. } = request;
         Box::pin(async move {
             lane.push(StreamPiece::Reasoning("Think".to_string()));
             lane.push(StreamPiece::Text("I will look".to_string()));
@@ -148,12 +137,9 @@ struct AskInput;
 impl Completer for AskInput {
     fn complete<'a>(
         &'a self,
-        _prompt: &'a PromptBlocks,
-        _messages: &'a [TurnMessage],
-        tools: &'a ToolRegistry,
-        _cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        let CompletionRequest { tools, lane, .. } = request;
         Box::pin(async move {
             let answer = tools
                 .invoke(

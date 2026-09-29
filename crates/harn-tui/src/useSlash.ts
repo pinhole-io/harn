@@ -21,6 +21,8 @@ type SlashHost = {
   sessionsEnabled: boolean
   onHelp: (text: string) => void
   onConfig: () => void
+  onConversations: () => void
+  onClear: () => void
   onNew: () => void
   onCompact: (instructions: string) => void
   onFork: () => void
@@ -85,6 +87,14 @@ export function useSlash(host: SlashHost): {
     }
     if (action.kind === 'config') {
       current.onConfig()
+      return
+    }
+    if (action.kind === 'conversations') {
+      current.onConversations()
+      return
+    }
+    if (action.kind === 'clear') {
+      current.onClear()
       return
     }
     if (action.kind === 'new') {

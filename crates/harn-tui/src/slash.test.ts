@@ -35,6 +35,8 @@ test('the filter keeps commands and matching skills', () => {
   expect(slashItems(skills, '').map((item) => item.id)).toEqual([
     'help',
     'config',
+    'conversations',
+    'clear',
     'new',
     'compact',
     'fork',
@@ -75,6 +77,8 @@ test('a chosen row waits in the composer', () => {
 
 test('enter runs a command or a skill', () => {
   expect(resolveSlash('/config', [])).toEqual({ kind: 'config' })
+  expect(resolveSlash('/conversations', [])).toEqual({ kind: 'conversations' })
+  expect(resolveSlash('/clear', [])).toEqual({ kind: 'clear' })
   expect(resolveSlash('/compact keep the plan', [])).toEqual({
     kind: 'compact',
     instructions: 'keep the plan',
@@ -102,6 +106,8 @@ test('help lists commands and an empty skill catalog', () => {
 test('session commands stay hidden when the plugin is disabled', () => {
   const ids = slashItems([], '', false).map((item) => item.id)
   expect(ids).not.toContain('new')
+  expect(ids).not.toContain('conversations')
+  expect(ids).not.toContain('clear')
   expect(ids).not.toContain('compact')
   expect(ids).not.toContain('fork')
   expect(ids).not.toContain('branch')

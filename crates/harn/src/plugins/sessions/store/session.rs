@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
+#[cfg(not(test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::error::SessionError;
-use super::format::{Body, Entry, Header, SESSION_VERSION, non_empty};
+use super::format::{Body, ConversationVisibility, Entry, Header, SESSION_VERSION, non_empty};
 use super::persistence::{entries_len, fresh_id, line_len, timestamp_now};
 
 #[derive(Clone)]
@@ -48,22 +50,75 @@ impl Session {
     /// An in-memory session. Tests use this so they do not write `~/.harn`.
     #[cfg(test)]
     pub(crate) fn memory(cwd: &str) -> Self {
-        Self::fresh(cwd, Persist::Memory)
+        Self::memory_with_visibility(cwd, ConversationVisibility::User)
+    }
+
+    /// Build an in-memory conversation with explicit visibility.
+    pub(crate) fn memory_with_visibility(cwd: &str, visibility: ConversationVisibility) -> Self {
+        Self::fresh_with_visibility(cwd, Persist::Memory, visibility)
     }
 
     /// A disk session that stays in memory until the first user message.
     #[cfg(test)]
     pub(crate) fn disk(root: &Path, cwd: &str) -> Self {
-        Self::fresh(
+        Self::disk_with_visibility(root, cwd, ConversationVisibility::User)
+    }
+
+    /// Build a durable conversation that creates its file on first content.
+    pub(crate) fn disk_with_visibility(
+        root: &Path,
+        cwd: &str,
+        visibility: ConversationVisibility,
+    ) -> Self {
+        Self::fresh_with_visibility(
             cwd,
             Persist::Disk {
                 root: root.to_path_buf(),
             },
+            visibility,
         )
     }
 
     pub(crate) fn id(&self) -> &str {
         &self.header.id
+    }
+
+    /// Visibility stored in the conversation header.
+    pub(crate) fn visibility(&self) -> ConversationVisibility {
+        self.header.visibility
+    }
+
+    pub(crate) fn created_at(&self) -> &str {
+        &self.header.timestamp
+    }
+
+    pub(crate) fn updated_at(&self) -> &str {
+        self.entries
+            .last()
+            .map(|entry| entry.timestamp.as_str())
+            .unwrap_or(self.created_at())
+    }
+
+    pub(crate) fn preview(&self) -> String {
+        self.entries
+            .iter()
+            .find_map(|entry| match &entry.body {
+                Body::User { text } => Some(preview_text(text)),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_durable(&self) -> bool {
+        matches!(self.persist, Persist::Disk { .. })
+    }
+
+    /// Persist an empty header so a newly created conversation survives restart.
+    pub(crate) fn persist_header(&mut self) -> Result<(), SessionError> {
+        if self.file.is_none() {
+            self.write_all()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn leaf_id(&self) -> Option<&str> {
@@ -187,6 +242,13 @@ impl Session {
     ///
     /// An empty id uses the current leaf. The header records the source path.
     pub(crate) fn fork(&mut self, entry_id: Option<&str>) -> Result<(), SessionError> {
+        let next = self.fork_copy(entry_id)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Copy a path into a new independent conversation.
+    pub(crate) fn fork_copy(&self, entry_id: Option<&str>) -> Result<Self, SessionError> {
         let leaf = match entry_id {
             Some(id) if !id.is_empty() => {
                 if !self.index.contains_key(id) {
@@ -219,6 +281,7 @@ impl Session {
             timestamp: timestamp_now(),
             cwd: self.header.cwd.clone(),
             parent_session,
+            visibility: self.header.visibility,
         };
         let bytes = line_len(&header.to_line())?.saturating_add(entries_len(&relinked)?);
         if bytes > super::format::MAX_SESSION_BYTES {
@@ -238,8 +301,7 @@ impl Session {
         if matches!(next.persist, Persist::Disk { .. }) {
             next.write_all()?;
         }
-        *self = next;
-        Ok(())
+        Ok(next)
     }
 
     /// Close this file and start an empty in-memory session in the same place.
@@ -255,12 +317,21 @@ impl Session {
     }
 
     pub(super) fn fresh(cwd: &str, persist: Persist) -> Self {
+        Self::fresh_with_visibility(cwd, persist, ConversationVisibility::User)
+    }
+
+    pub(super) fn fresh_with_visibility(
+        cwd: &str,
+        persist: Persist,
+        visibility: ConversationVisibility,
+    ) -> Self {
         let header = Header {
             version: SESSION_VERSION,
             id: fresh_id(&HashMap::new()),
             timestamp: timestamp_now(),
             cwd: cwd.to_string(),
             parent_session: None,
+            visibility,
         };
         let bytes = line_len(&header.to_line()).unwrap_or(0);
         Self {
@@ -320,4 +391,18 @@ impl Session {
             self.leaf_id = Some(entry.id.clone());
         }
     }
+}
+
+fn preview_text(text: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 160;
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= MAX_PREVIEW_CHARS {
+        return normalized;
+    }
+    let mut preview = normalized
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
 }

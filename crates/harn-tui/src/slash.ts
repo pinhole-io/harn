@@ -17,7 +17,17 @@ export type SlashItem = {
   id: string
   group: 'Commands' | 'Skills'
   description: string
-  kind: 'help' | 'config' | 'new' | 'compact' | 'fork' | 'branch' | 'tree' | 'skill'
+  kind:
+    | 'help'
+    | 'config'
+    | 'conversations'
+    | 'clear'
+    | 'new'
+    | 'compact'
+    | 'fork'
+    | 'branch'
+    | 'tree'
+    | 'skill'
 }
 
 export type SlashRun =
@@ -25,6 +35,8 @@ export type SlashRun =
   | { kind: 'empty' }
   | { kind: 'help' }
   | { kind: 'config' }
+  | { kind: 'conversations' }
+  | { kind: 'clear' }
   | { kind: 'new' }
   | { kind: 'compact'; instructions: string }
   | { kind: 'fork' }
@@ -36,10 +48,32 @@ export type SlashRun =
 const COMMANDS: readonly SlashItem[] = [
   { id: 'help', group: 'Commands', description: 'list commands and skills', kind: 'help' },
   { id: 'config', group: 'Commands', description: 'open the command palette', kind: 'config' },
-  { id: 'new', group: 'Commands', description: 'start a new session', kind: 'new' },
+  {
+    id: 'conversations',
+    group: 'Commands',
+    description: 'switch conversation',
+    kind: 'conversations',
+  },
+  {
+    id: 'clear',
+    group: 'Commands',
+    description: 'delete all visible conversations',
+    kind: 'clear',
+  },
+  { id: 'new', group: 'Commands', description: 'start a new conversation', kind: 'new' },
   { id: 'compact', group: 'Commands', description: 'summarize older messages', kind: 'compact' },
-  { id: 'fork', group: 'Commands', description: 'copy this path to a new session', kind: 'fork' },
-  { id: 'clone', group: 'Commands', description: 'clone this path to a new session', kind: 'fork' },
+  {
+    id: 'fork',
+    group: 'Commands',
+    description: 'copy this path to a new conversation',
+    kind: 'fork',
+  },
+  {
+    id: 'clone',
+    group: 'Commands',
+    description: 'clone this path to a new conversation',
+    kind: 'fork',
+  },
   {
     id: 'branch',
     group: 'Commands',
@@ -49,7 +83,7 @@ const COMMANDS: readonly SlashItem[] = [
   {
     id: 'tree',
     group: 'Commands',
-    description: 'navigate the session tree',
+    description: 'navigate the conversation tree',
     kind: 'tree',
   },
 ]
@@ -75,6 +109,8 @@ function commands(sessionsEnabled: boolean): readonly SlashItem[] {
   if (sessionsEnabled) return COMMANDS
   return COMMANDS.filter(
     (item) =>
+      item.kind !== 'conversations' &&
+      item.kind !== 'clear' &&
       item.kind !== 'new' &&
       item.kind !== 'compact' &&
       item.kind !== 'fork' &&

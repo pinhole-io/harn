@@ -22,6 +22,9 @@ use crate::server::state::AppState;
 /// Shared handle for the session owned by the sessions plugin.
 pub(crate) type SessionHandle = Arc<std::sync::Mutex<Session>>;
 
+/// Handle to one durable conversation.
+pub(crate) type ConversationHandle = SessionHandle;
+
 /// Routes contributed by one enabled plugin.
 pub(crate) type PluginRouter = Router<AppState>;
 
@@ -30,6 +33,28 @@ pub(crate) struct PluginContext {
     pub(crate) workspace: String,
     pub(crate) session_root: PathBuf,
     pub(crate) input: Arc<InputBroker>,
+}
+
+/// Build plugin state that is safe to share with one conversation runtime.
+///
+/// The sessions plugin is replaced by the runtime-owned conversation handle.
+/// The user-input plugin gets a fresh broker so requests cannot cross runtimes.
+pub(crate) fn plugins_for_runtime(
+    plugins: &[Arc<dyn TurnPlugin>],
+    input: Arc<InputBroker>,
+) -> Vec<Arc<dyn TurnPlugin>> {
+    plugins
+        .iter()
+        .filter_map(|plugin| match plugin.id() {
+            "sessions" => None,
+            "user-input" => Some(
+                Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
+                    &input,
+                ))) as Arc<dyn TurnPlugin>,
+            ),
+            _ => Some(Arc::clone(plugin)),
+        })
+        .collect()
 }
 
 impl PluginContext {

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 
-use super::store::Session;
+use super::store::{Conversation, Session};
 use crate::server::state::AppState;
 use crate::turns::{PluginRouter, SessionHandle, TurnPlugin};
 
@@ -23,7 +23,7 @@ impl Sessions {
         Self::from_session(Session::memory(cwd))
     }
 
-    fn from_session(session: Session) -> Self {
+    fn from_session(session: Conversation) -> Self {
         Self {
             session: Arc::new(Mutex::new(session)),
         }

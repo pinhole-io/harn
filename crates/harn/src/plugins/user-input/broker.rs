@@ -78,6 +78,10 @@ impl InputBroker {
         state.lane = None;
     }
 
+    pub(crate) async fn is_waiting(&self) -> bool {
+        self.state.lock().await.active.is_some()
+    }
+
     pub(crate) async fn request(
         &self,
         question: InputQuestion,

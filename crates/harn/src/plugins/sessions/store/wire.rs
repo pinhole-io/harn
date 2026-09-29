@@ -15,6 +15,10 @@ impl Session {
             parent_session: self.header.parent_session.clone().unwrap_or_default(),
             leaf_id: self.leaf_id.clone().unwrap_or_default(),
             entries: self.entries.iter().map(entry_proto).collect(),
+            visibility: self.visibility().as_str().to_string(),
+            created_at: self.header.timestamp.clone(),
+            updated_at: self.updated_at().to_string(),
+            preview: self.preview(),
         }
     }
 }

@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::format::{Body, encode_cwd};
-use super::{AssistantDraft, MAX_SESSION_BYTES, Session, SessionError};
+use super::{AssistantDraft, ConversationVisibility, MAX_SESSION_BYTES, Session, SessionError};
 
 fn temp_root(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -78,7 +78,7 @@ fn round_trip_writes_a_private_file_and_continues_the_newest() {
     let mut lines = text.lines();
     let header = some(lines.next(), "header");
     assert!(header.contains("\"type\":\"session\""));
-    assert!(header.contains("\"version\":1"));
+    assert!(header.contains("\"version\":2"));
     assert!(header.contains("\"cwd\":\"/work\""));
     let message = some(lines.next(), "message");
     assert!(message.contains("\"parentId\":null"));
@@ -99,6 +99,49 @@ fn round_trip_writes_a_private_file_and_continues_the_newest() {
     assert_eq!(projection.messages[0].text, "new");
     assert!(loaded.entries().iter().any(|entry| entry.id == user));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn old_headers_load_as_user_conversations() {
+    let root = temp_root("migration");
+    let dir = root.join(encode_cwd("/work"));
+    must(fs::create_dir_all(&dir), "dir");
+    let path = dir.join("2000-01-01T00-00-00-000Z_old.jsonl");
+    let mut file = must(File::create(&path), "file");
+    must(
+        file.write_all(
+            br#"{"type":"session","version":1,"id":"old","timestamp":"2000-01-01T00:00:00.000Z","cwd":"/work"}
+"#,
+        ),
+        "header",
+    );
+    let loaded = Session::load_by_id(&root, "/work", "old");
+    let loaded = some(loaded, "old conversation");
+    assert_eq!(loaded.visibility(), ConversationVisibility::User);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn internal_conversations_are_marked_in_the_snapshot() {
+    let root = temp_root("internal");
+    let session = Session::disk_with_visibility(&root, "/work", ConversationVisibility::Internal);
+    assert_eq!(session.visibility(), ConversationVisibility::Internal);
+    assert_eq!(session.snapshot().visibility, "internal");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn conversation_summary_has_normalized_bounded_preview_and_activity() {
+    let mut session = Session::memory("/work");
+    let empty = session.snapshot();
+    assert_eq!(empty.updated_at, empty.created_at);
+    thread::sleep(Duration::from_millis(2));
+    let text = format!("  first\n\n{}  ", "word ".repeat(200));
+    must(session.append_user(&text), "user");
+    let snapshot = session.snapshot();
+    assert!(snapshot.preview.starts_with("first word word"));
+    assert!(snapshot.preview.chars().count() <= 160);
+    assert_ne!(snapshot.updated_at, snapshot.created_at);
 }
 
 #[test]

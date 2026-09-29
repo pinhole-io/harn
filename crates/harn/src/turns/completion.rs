@@ -31,6 +31,17 @@ pub(crate) struct ModelReply {
     pub usage: Option<TokenCounts>,
 }
 
+/// Inputs for one provider completion.
+pub(crate) struct CompletionRequest<'a> {
+    pub(crate) prompt: &'a PromptBlocks,
+    pub(crate) messages: &'a [TurnMessage],
+    pub(crate) tools: &'a superglue::tools::ToolRegistry,
+    pub(crate) model: &'a str,
+    pub(crate) thinking: &'a str,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) lane: Arc<PieceLane>,
+}
+
 /// Streams one reply. Tests supply a fake. Production uses SuperGlue.
 pub(crate) trait Completer: Send + Sync {
     /// Push pieces on `lane`, then return the full reply.
@@ -39,10 +50,6 @@ pub(crate) trait Completer: Send + Sync {
     /// `usage` is the latest call, not a sum across tool rounds.
     fn complete<'a>(
         &'a self,
-        prompt: &'a PromptBlocks,
-        messages: &'a [TurnMessage],
-        tools: &'a superglue::tools::ToolRegistry,
-        cancel: CancellationToken,
-        lane: Arc<PieceLane>,
+        request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>>;
 }

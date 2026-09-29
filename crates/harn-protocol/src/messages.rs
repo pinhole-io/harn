@@ -46,6 +46,7 @@ pub fn error_event(message: &str) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
             message: message.to_string(),
+            command_id: String::new(),
         })),
     }
 }
@@ -58,7 +59,33 @@ pub fn envelope(event_seq: u64, source: &str, event: AgentEvent) -> AgentEventEn
     AgentEventEnvelope {
         event_seq,
         source: source.to_string(),
+        conversation_id: String::new(),
         event: Some(event),
+    }
+}
+
+/// Wrap an event with its owning conversation.
+pub fn conversation_envelope(
+    event_seq: u64,
+    source: &str,
+    conversation_id: &str,
+    event: AgentEvent,
+) -> AgentEventEnvelope {
+    AgentEventEnvelope {
+        event_seq,
+        source: source.to_string(),
+        conversation_id: conversation_id.to_string(),
+        event: Some(event),
+    }
+}
+
+/// Build an error event for one command.
+pub fn error_event_for_command(message: &str, command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
+            message: message.to_string(),
+            command_id: command_id.to_string(),
+        })),
     }
 }
 
@@ -72,6 +99,7 @@ pub fn hello_command(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Hello(v1::ClientHello {
             client_name: client_name.to_string(),
             client_version: client_version.to_string(),
@@ -84,6 +112,7 @@ pub fn ping_command(command_id: &str, nonce: &str, source: &str) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Ping(v1::Ping {
             nonce: nonce.to_string(),
         })),
@@ -102,6 +131,7 @@ pub fn send_command(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Send(v1::SendEvent {
             name: name.to_string(),
             meta: meta_map(meta),
@@ -125,6 +155,7 @@ pub fn submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Submit(v1::Submit {
             text: text.to_string(),
         })),
@@ -136,6 +167,7 @@ pub fn set_thinking_command(command_id: &str, level: &str, source: &str) -> UiCo
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::SetThinking(v1::SetThinking {
             level: level.to_string(),
         })),
@@ -147,6 +179,7 @@ pub fn set_model_command(command_id: &str, model: &str, source: &str) -> UiComma
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::SetModel(v1::SetModel {
             model: model.to_string(),
         })),
@@ -158,6 +191,7 @@ pub fn new_session_command(command_id: &str, source: &str) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::NewSession(v1::NewSession {})),
     }
 }
@@ -177,6 +211,7 @@ pub fn branch_command_with_summary(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Branch(v1::Branch {
             entry_id: entry_id.to_string(),
             summarize,
@@ -191,6 +226,7 @@ pub fn fork_command(command_id: &str, entry_id: &str, source: &str) -> UiCommand
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Fork(v1::Fork {
             entry_id: entry_id.to_string(),
         })),
@@ -202,6 +238,7 @@ pub fn compact_command(command_id: &str, instructions: &str, source: &str) -> Ui
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Compact(v1::Compact {
             instructions: instructions.to_string(),
         })),
@@ -218,6 +255,7 @@ pub fn answer_text_command(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Text(value.to_string())),
@@ -235,6 +273,7 @@ pub fn answer_boolean_command(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Boolean(value)),
@@ -252,6 +291,7 @@ pub fn answer_select_command(
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Select(value.to_string())),
@@ -264,6 +304,7 @@ pub fn answer_cancelled_command(command_id: &str, request_id: &str, source: &str
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Cancelled(true)),
@@ -276,6 +317,7 @@ pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
     UiCommand {
         command_id: command_id.to_string(),
         source: source.to_string(),
+        conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Cancel(v1::Cancel {})),
     }
 }

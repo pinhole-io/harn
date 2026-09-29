@@ -9,9 +9,23 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use super::error::SessionError;
 use super::format::{
-    Body, Entry, JsonLine, MAX_SESSION_BYTES, encode_cwd, entry_from_line, header_from_line,
+    Body, ConversationVisibility, Entry, JsonLine, MAX_SESSION_BYTES, encode_cwd, entry_from_line,
+    header_from_line,
 };
 use super::session::{Persist, Session};
+
+/// Metadata used to list conversations without exposing their entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConversationSummary {
+    pub(crate) id: String,
+    pub(crate) timestamp: String,
+    pub(crate) updated_at: String,
+    pub(crate) preview: String,
+    pub(crate) cwd: String,
+    pub(crate) leaf_id: Option<String>,
+    pub(crate) entry_count: usize,
+    pub(crate) visibility: ConversationVisibility,
+}
 
 impl Session {
     /// Open the newest session for `cwd`, or start an empty one.
@@ -53,6 +67,98 @@ impl Session {
                 )
             }
         }
+    }
+
+    /// Load one conversation by its durable id.
+    pub(crate) fn load_by_id(root: &Path, cwd: &str, id: &str) -> Option<Self> {
+        if id.is_empty() {
+            return None;
+        }
+        let dir = root.join(encode_cwd(cwd));
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(mut session) = load_file(&path) else {
+                continue;
+            };
+            if session.id() != id {
+                continue;
+            }
+            session.persist = Persist::Disk {
+                root: root.to_path_buf(),
+            };
+            return Some(session);
+        }
+        None
+    }
+
+    /// Delete one durable conversation by id.
+    pub(crate) fn delete_by_id(root: &Path, cwd: &str, id: &str) -> Result<bool, SessionError> {
+        let dir = root.join(encode_cwd(cwd));
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Ok(false);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(session) = load_file(&path) else {
+                continue;
+            };
+            if session.id() != id {
+                continue;
+            }
+            fs::remove_file(path).map_err(store_io)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// List durable conversations for one workspace.
+    pub(crate) fn list_summaries(
+        root: &Path,
+        cwd: &str,
+        include_internal: bool,
+    ) -> Vec<ConversationSummary> {
+        let dir = root.join(encode_cwd(cwd));
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut summaries = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(session) = load_file(&path) else {
+                continue;
+            };
+            if !include_internal && session.visibility() == ConversationVisibility::Internal {
+                continue;
+            }
+            summaries.push(ConversationSummary {
+                id: session.id().to_string(),
+                timestamp: session.created_at().to_string(),
+                updated_at: session.updated_at().to_string(),
+                preview: session.preview(),
+                cwd: session.cwd().to_string(),
+                leaf_id: session.leaf_id().map(str::to_string),
+                entry_count: session.entries.len(),
+                visibility: session.visibility(),
+            });
+        }
+        summaries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        summaries
     }
 
     pub(super) fn sync(&mut self, flush_all: bool, line: &str) -> Result<(), SessionError> {

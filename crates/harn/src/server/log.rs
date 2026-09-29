@@ -3,7 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use axum::body::Bytes;
 use harn_protocol::v1::{self, AgentEvent, CommandAck, UiCommand};
 use harn_protocol::{
-    SeqCounter, encode_frame, envelope, hello_event, pong_event, server_ready, user_event,
+    SeqCounter, conversation_envelope, encode_frame, envelope, hello_event, pong_event,
+    server_ready, user_event,
 };
 use tokio::sync::broadcast;
 
@@ -59,12 +60,20 @@ pub(crate) struct EventLog {
     seqs: SeqCounter,
     live: broadcast::Sender<LiveEvent>,
     acks: HashMap<String, CommandAck>,
+    conversation_id: Option<String>,
 }
 
 impl EventLog {
     /// Create an empty log with the production bounds.
     pub(crate) fn new() -> Self {
         Self::with_capacity(EVENT_CAPACITY, ACK_CAPACITY)
+    }
+
+    /// Create a log whose envelopes identify one conversation.
+    pub(crate) fn new_for(conversation_id: &str) -> Self {
+        let mut log = Self::with_capacity(EVENT_CAPACITY, ACK_CAPACITY);
+        log.conversation_id = Some(conversation_id.to_string());
+        log
     }
 
     fn with_capacity(event_capacity: usize, ack_capacity: usize) -> Self {
@@ -80,6 +89,7 @@ impl EventLog {
             seqs: SeqCounter::new(),
             live,
             acks: HashMap::new(),
+            conversation_id: None,
         }
     }
 
@@ -217,7 +227,11 @@ impl EventLog {
 
     fn issue_frame(&mut self, source: &str, event: AgentEvent, store: bool) -> Result<u64, ()> {
         let seq = self.seqs.peek();
-        let frame = encode_frame(&envelope(seq, source, event)).map_err(|_| ())?;
+        let envelope = match self.conversation_id.as_deref() {
+            Some(conversation_id) => conversation_envelope(seq, source, conversation_id, event),
+            None => envelope(seq, source, event),
+        };
+        let frame = encode_frame(&envelope).map_err(|_| ())?;
         let seq = self.seqs.issue();
         let live = LiveEvent {
             seq,
@@ -307,6 +321,7 @@ fn accepted(command_id: &str, event_seq: u64) -> CommandAck {
         accepted: true,
         event_seq,
         error: String::new(),
+        conversation_id: String::new(),
     }
 }
 
@@ -316,6 +331,7 @@ fn rejected(command_id: &str, event_seq: u64, error: &str) -> CommandAck {
         accepted: false,
         event_seq,
         error: error.to_string(),
+        conversation_id: String::new(),
     }
 }
 
@@ -383,6 +399,7 @@ mod tests {
             UiCommand {
                 command_id: "c6".to_string(),
                 source: "cli".to_string(),
+                conversation_id: String::new(),
                 command: Some(harn_protocol::v1::ui_command::Command::Send(
                     harn_protocol::v1::SendEvent {
                         name: "note".to_string(),
@@ -423,6 +440,7 @@ mod tests {
         let command = UiCommand {
             command_id: "u1".to_string(),
             source: String::new(),
+            conversation_id: String::new(),
             command: None,
         };
         let ack = ack_of(&mut log, command.clone());

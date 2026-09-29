@@ -8,19 +8,21 @@ mod execution;
 mod gate;
 mod hub;
 mod limits;
+mod manager;
 mod model;
 mod plugin;
 mod session;
 mod stream;
 
-pub(crate) use completion::{Completer, CompleterError, ModelReply, PromptBlocks, TokenCounts};
+pub(crate) use completion::{
+    Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
+};
 pub(crate) use gate::{ToolBus, registry_from};
 #[cfg(test)]
 pub(super) use hub::write_slot;
 pub(crate) use hub::{ModelSlots, TurnHub, read_slot};
+pub(crate) use manager::{ConversationManager, ConversationManagerError, valid_conversation_id};
 pub(crate) use model::SuperGlueCompleter;
-#[cfg(test)]
-pub(super) use plugin::TurnMessage;
 pub(crate) use plugin::{
     MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnPlugin, catalog_with,
     valid_plugin_id,
