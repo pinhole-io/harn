@@ -156,7 +156,7 @@ Run these against a live server. `--url` defaults to the listen address in confi
 
 In `harn chat`, the prompt is on stderr and the reply is on stdout. Type `/quit`, close stdin, or press Ctrl-C to leave. Ctrl-C also cancels the active turn.
 
-`harn run "query"` waits for the final reply and prints it to stdout. It omits the `ask_user` tool for that turn.
+`harn run "query"` creates an internal conversation, waits for the final reply, and prints it to stdout. It omits the `ask_user` tool for that turn.
 
 Repeat `--meta KEY=VALUE` on `harn send`. At most 16 pairs. Keys and values are short tokens.
 

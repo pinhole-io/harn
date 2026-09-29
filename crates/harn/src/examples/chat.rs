@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{
-    ClientError, EventStream, fetch_server_info, post_cancel, submit_ack, unattended_submit_ack,
+    ClientError, EventStream, create_conversation, fetch_server_info, post_cancel,
+    post_conversation_cancel, submit_ack, unattended_submit_conversation_ack,
 };
 
 /// Read prompts until `/quit`, end of input, or Ctrl-C. Print each reply.
@@ -41,7 +42,7 @@ pub async fn chat(base_url: &str, source: &str) -> Result<(), ClientError> {
             Line::Quit => return Ok(()),
             Line::Empty => continue,
             Line::Text(text) => {
-                if play_turn(base_url, source, &text, &stop, false).await? == Step::Exit {
+                if play_turn(base_url, source, &text, &stop, Target::Root).await? == Step::Exit {
                     return Ok(());
                 }
             }
@@ -58,7 +59,15 @@ pub async fn run_query(base_url: &str, source: &str, text: &str) -> Result<(), C
             watch.cancel();
         }
     });
-    let _ = play_turn(base_url, source, text, &stop, true).await?;
+    let conversation_id = create_conversation(base_url, true).await?;
+    let _ = play_turn(
+        base_url,
+        source,
+        text,
+        &stop,
+        Target::Internal(&conversation_id),
+    )
+    .await?;
     Ok(())
 }
 
@@ -129,33 +138,29 @@ enum Step {
     Exit,
 }
 
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Root,
+    Internal(&'a str),
+}
+
 async fn play_turn(
     base_url: &str,
     source: &str,
     text: &str,
     stop: &CancellationToken,
-    unattended: bool,
+    target: Target<'_>,
 ) -> Result<Step, ClientError> {
     if stop.is_cancelled() {
         return Ok(Step::Exit);
     }
-    let info = tokio::select! {
-        () = stop.cancelled() => return Ok(Step::Exit),
-        info = fetch_server_info(base_url) => info?,
-    };
     let mut live = tokio::select! {
         () = stop.cancelled() => return Ok(Step::Exit),
-        live = EventStream::open(base_url, info.last_event_seq) => live?,
+        live = open_target_stream(base_url, target) => live?,
     };
     let ack = tokio::select! {
         () = stop.cancelled() => return Ok(Step::Exit),
-        ack = async {
-            if unattended {
-                unattended_submit_ack(base_url, text, source).await
-            } else {
-                submit_ack(base_url, text, source).await
-            }
-        } => ack?,
+        ack = submit_target(base_url, target, text, source) => ack?,
     };
     if !ack.accepted {
         let reason = if ack.error.is_empty() {
@@ -171,7 +176,7 @@ async fn play_turn(
         let batch = tokio::select! {
             biased;
             () = stop.cancelled() => {
-                cancel_turn(base_url, source).await;
+                cancel_turn(base_url, source, target).await;
                 if wrote {
                     end_line()?;
                 }
@@ -217,10 +222,50 @@ async fn play_turn(
     }
 }
 
-async fn cancel_turn(base_url: &str, source: &str) {
+async fn open_target_stream(
+    base_url: &str,
+    target: Target<'_>,
+) -> Result<EventStream, ClientError> {
+    match target {
+        Target::Root => {
+            let info = fetch_server_info(base_url).await?;
+            EventStream::open(base_url, info.last_event_seq).await
+        }
+        Target::Internal(conversation_id) => {
+            EventStream::open_conversation(base_url, conversation_id, 0).await
+        }
+    }
+}
+
+async fn submit_target(
+    base_url: &str,
+    target: Target<'_>,
+    text: &str,
+    source: &str,
+) -> Result<harn_protocol::v1::CommandAck, ClientError> {
+    match target {
+        Target::Root => submit_ack(base_url, text, source).await,
+        Target::Internal(conversation_id) => {
+            unattended_submit_conversation_ack(base_url, conversation_id, text, source).await
+        }
+    }
+}
+
+async fn cancel_turn(base_url: &str, source: &str, target: Target<'_>) {
     tokio::select! {
-        _ = post_cancel(base_url, source) => {}
+        _ = cancel_target(base_url, source, target) => {}
         () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+}
+
+async fn cancel_target(base_url: &str, source: &str, target: Target<'_>) {
+    match target {
+        Target::Root => {
+            let _ = post_cancel(base_url, source).await;
+        }
+        Target::Internal(conversation_id) => {
+            let _ = post_conversation_cancel(base_url, conversation_id, source).await;
+        }
     }
 }
 

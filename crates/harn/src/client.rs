@@ -238,16 +238,20 @@ pub(crate) async fn submit_ack(
         .inspect_err(|err| log_client_failure("/v1/command", err))
 }
 
-pub(crate) async fn unattended_submit_ack(
+pub(crate) async fn unattended_submit_conversation_ack(
     base_url: &str,
+    conversation_id: &str,
     text: &str,
     source: &str,
 ) -> Result<CommandAck, ClientError> {
-    tracing::debug!(path = "/v1/command", "client request");
+    tracing::debug!(
+        path = "/v1/conversations/{conversation_id}/command",
+        "client request"
+    );
     let command = unattended_submit_command(new_command_id().as_str(), text, source);
-    post_ack(base_url, &command)
+    post_conversation_command(base_url, conversation_id, &command)
         .await
-        .inspect_err(|err| log_client_failure("/v1/command", err))
+        .inspect_err(|err| log_client_failure("/v1/conversations/{conversation_id}/command", err))
 }
 
 /// Send hello and return one display line.
