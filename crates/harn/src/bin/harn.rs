@@ -6,8 +6,8 @@ use std::process::Command as Process;
 use clap::{Parser, Subcommand};
 
 use harn::{
-    CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, chat,
-    consume_event, fetch_info, fetch_session, follow_events, init_tracing, parse_meta,
+    CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, consume_event,
+    examples::chat, fetch_info, fetch_session, follow_events, init_tracing, parse_meta,
     plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
     post_ping, post_send, post_submit, serve,
 };

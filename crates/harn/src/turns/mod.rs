@@ -24,12 +24,14 @@ use crate::plugins::sessions::{
     AssistantDraft, ProjectedMessage, ProjectedRole, Projection, Session, SessionError, ToolDraft,
 };
 use crate::plugins::user_input::InputBroker;
+use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
 use crate::server::log::{
     CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
     valid_token,
 };
-use plugin::{Hook, ToolPoint, TurnDone, TurnPrep, TurnRole, run_hook};
+use plugin::{Hook, ToolPoint, TurnDone, TurnPrep, TurnRole, run_hook, run_prompt};
 
+pub(crate) use crate::prompting::PromptBlocks;
 pub(crate) use gate::{ToolBus, registry_from};
 pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::{
@@ -42,7 +44,6 @@ const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 const DELTA_CHARS: usize = 32;
 const COMPACT_PASSES: usize = 4;
-const SYSTEM_PROMPT: &str = "You are Harn. Answer the user.";
 const SUMMARY_SYSTEM: &str = "Summarize the earlier conversation. Keep decisions, names, and open work. Reply with the summary only.";
 
 const TURN_IN_PROGRESS: &str = "turn in progress";
@@ -176,7 +177,7 @@ pub(crate) trait Completer: Send + Sync {
     /// `usage` is the latest call, not a sum across tool rounds.
     fn complete<'a>(
         &'a self,
-        system_prompt: &'a str,
+        prompt: &'a PromptBlocks,
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
@@ -640,14 +641,25 @@ impl TurnHub {
                 .unwrap_or_else(empty_projection);
             (inner.plugins.clone(), projection)
         };
-        let mut system_prompt = crate::rules::with_rules(SYSTEM_PROMPT, &job.prompt);
-        if !projection.system_note.is_empty() {
-            system_prompt.push_str("\n\n");
-            system_prompt.push_str(&projection.system_note);
+        let context = PromptContext {
+            user_text: &job.prompt,
+            system_note: &projection.system_note,
+            current_time: jiff::Timestamp::now(),
+        };
+        let mut prompt_slots = PromptSlots::new();
+        if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots) {
+            self.store_error(&job.command_id, err.message).await;
+            return;
         }
+        let prompt = match PromptBuilder::new(context, prompt_slots).build() {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                self.store_error(&job.command_id, reason).await;
+                return;
+            }
+        };
         let mut prep = TurnPrep {
             messages: projection.messages.into_iter().map(to_turn).collect(),
-            system_prompt,
         };
         if let Err(err) = run_hook(&plugins, Hook::BeforeModel(&mut prep)).await {
             self.store_error(&job.command_id, err.message).await;
@@ -657,7 +669,7 @@ impl TurnHub {
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
-        let finished = match self.drive(&job, &prep).await {
+        let finished = match self.drive(&job, &prep, &prompt).await {
             Ok(finished) => finished,
             Err(reason) => {
                 self.store_error(&job.command_id, reason.as_str()).await;
@@ -680,11 +692,16 @@ impl TurnHub {
         self.commit(&job.command_id, &finished).await;
     }
 
-    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<Finished, TurnStop> {
+    async fn drive(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+    ) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
         self.input.install_lane(Arc::clone(&lane)).await;
-        let outcome = self.read_lane(job, prep, Arc::clone(&lane)).await;
+        let outcome = self.read_lane(job, prep, prompt, Arc::clone(&lane)).await;
         self.bus.clear_lane().await;
         self.input.clear_lane().await;
         outcome
@@ -694,10 +711,11 @@ impl TurnHub {
         &self,
         job: &Job,
         prep: &TurnPrep,
+        prompt: &PromptBlocks,
         lane: Arc<PieceLane>,
     ) -> Result<Finished, TurnStop> {
         let run = self.completer.complete(
-            &prep.system_prompt,
+            prompt,
             &prep.messages,
             &self.tools,
             job.cancel.clone(),
@@ -997,11 +1015,12 @@ impl TurnHub {
             role: TurnRole::User,
             text,
         }];
+        let prompt = PromptBlocks::cached_only(SUMMARY_SYSTEM);
         let tools = superglue::tools::ToolRegistry::new();
         let lane = Arc::new(PieceLane::new());
         let reply = self
             .completer
-            .complete(SUMMARY_SYSTEM, &messages, &tools, cancel.clone(), lane)
+            .complete(&prompt, &messages, &tools, cancel.clone(), lane)
             .await;
         match reply {
             Ok(reply) if reply.text.is_empty() => Err(TurnStop::Static(COMPACT_FAILED)),

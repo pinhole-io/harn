@@ -329,7 +329,7 @@ struct Echo;
 impl Completer for Echo {
     fn complete<'a>(
         &'a self,
-        _system_prompt: &'a str,
+        _prompt: &'a crate::turns::PromptBlocks,
         _messages: &'a [crate::turns::TurnMessage],
         _tools: &'a superglue::tools::ToolRegistry,
         _cancel: tokio_util::sync::CancellationToken,

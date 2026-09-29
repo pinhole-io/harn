@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, Notify, broadcast};
 
 use super::plugin::TurnError;
 use super::*;
+use crate::prompting::PromptSlot;
 use crate::server::log::LiveEvent;
 use superglue::tools::ToolRegistry;
 
@@ -21,7 +22,7 @@ struct Script {
 impl Completer for Script {
     fn complete<'a>(
         &'a self,
-        system_prompt: &'a str,
+        prompt: &'a PromptBlocks,
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         _cancel: CancellationToken,
@@ -30,7 +31,7 @@ impl Completer for Script {
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
         let system = Arc::clone(&self.system);
-        let system_prompt = system_prompt.to_string();
+        let system_prompt = prompt.joined();
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
             {
@@ -58,7 +59,7 @@ struct Gate {
 impl Completer for Gate {
     fn complete<'a>(
         &'a self,
-        _system_prompt: &'a str,
+        _prompt: &'a PromptBlocks,
         _messages: &'a [TurnMessage],
         _tools: &'a ToolRegistry,
         cancel: CancellationToken,
@@ -115,7 +116,7 @@ struct Steps;
 impl Completer for Steps {
     fn complete<'a>(
         &'a self,
-        _system_prompt: &'a str,
+        _prompt: &'a PromptBlocks,
         _messages: &'a [TurnMessage],
         tools: &'a ToolRegistry,
         _cancel: CancellationToken,
@@ -142,7 +143,7 @@ struct AskInput;
 impl Completer for AskInput {
     fn complete<'a>(
         &'a self,
-        _system_prompt: &'a str,
+        _prompt: &'a PromptBlocks,
         _messages: &'a [TurnMessage],
         tools: &'a ToolRegistry,
         _cancel: CancellationToken,
@@ -177,14 +178,20 @@ impl TurnPlugin for Suffix {
         "suffix"
     }
 
+    fn contribute_prompt(
+        &self,
+        _context: &PromptContext<'_>,
+        slots: &mut PromptSlots,
+    ) -> Result<(), &'static str> {
+        slots.add(PromptSlot::StablePlugin, "RULE")
+    }
+
     fn on<'a>(
         &'a self,
         hook: Hook<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
         Box::pin(async move {
-            if let Hook::BeforeModel(prep) = hook {
-                prep.system_prompt.push_str(" RULE");
-            }
+            let _ = hook;
             Ok(())
         })
     }
@@ -393,7 +400,9 @@ async fn submit_streams_deltas_and_stores_the_reply() {
     assert!(assistant.event_seq > 3);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let seen = system.lock().await.clone();
-    assert!(seen.ends_with(" RULE"), "{seen}");
+    assert!(seen.starts_with("You are Harn. Answer the user."));
+    assert!(seen.contains("Current date and time: "));
+    assert!(seen.contains("RULE"), "{seen}");
     assert_eq!(hub.history_len().await, 2);
 }
 

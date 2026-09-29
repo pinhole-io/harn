@@ -16,6 +16,7 @@ use axum::Router;
 
 use crate::plugins::sessions::Session;
 use crate::plugins::user_input::InputBroker;
+use crate::prompting::{PromptContext, PromptSlots};
 use crate::server::state::AppState;
 
 /// Shared handle for the session owned by the sessions plugin.
@@ -34,7 +35,7 @@ pub(crate) struct PluginContext {
 impl PluginContext {
     pub(crate) fn from_environment() -> Self {
         Self {
-            workspace: crate::rules::workspace_root()
+            workspace: crate::prompting::workspace_root()
                 .to_string_lossy()
                 .into_owned(),
             session_root: crate::plugins::sessions::session_root(),
@@ -74,8 +75,6 @@ impl TurnRole {
 pub(crate) struct TurnPrep {
     /// Prior transcript plus the new user message. A plugin may edit this list.
     pub(crate) messages: Vec<TurnMessage>,
-    /// System text. A plugin may append to it.
-    pub(crate) system_prompt: String,
 }
 
 /// Read-only view of a finished reply.
@@ -161,6 +160,15 @@ pub(crate) trait TurnPlugin: Send + Sync {
     /// Add HTTP routes owned by this plugin.
     fn routes(&self) -> PluginRouter {
         Router::new()
+    }
+
+    /// Add content to the ordered prompt slots.
+    fn contribute_prompt(
+        &self,
+        _context: &PromptContext<'_>,
+        _slots: &mut PromptSlots,
+    ) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Handle `hook`. The default ignores every hook.
@@ -368,6 +376,25 @@ pub(crate) async fn run_hook(
     Ok(())
 }
 
+/// Ask every plugin to contribute to the prompt slots in plugin order.
+pub(crate) fn run_prompt(
+    plugins: &[Arc<dyn TurnPlugin>],
+    context: &PromptContext<'_>,
+    slots: &mut PromptSlots,
+) -> Result<(), TurnError> {
+    for plugin in plugins {
+        if let Err(message) = plugin.contribute_prompt(context, slots) {
+            tracing::warn!(
+                plugin = plugin.id(),
+                error = message,
+                "plugin prompt failed"
+            );
+            return Err(TurnError { message });
+        }
+    }
+    Ok(())
+}
+
 /// Tell every plugin about one tool notice. One plugin error does not stop the rest.
 pub(crate) async fn notify_tool(plugins: &[Arc<dyn TurnPlugin>], notice: &ToolNotice<'_>) {
     let _ = (
@@ -390,15 +417,32 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Hook, PluginError, PluginRegistry, TurnDone, TurnPlugin, TurnPrep, catalog, plugin_report,
-        run_hook,
+        Hook, PluginError, PluginRegistry, PromptContext, PromptSlots, TurnDone, TurnPlugin,
+        TurnPrep, catalog, plugin_report, run_hook, run_prompt,
     };
+    use crate::prompting::{PromptBuilder, PromptSlot};
 
     struct Named(&'static str);
 
     impl TurnPlugin for Named {
         fn id(&self) -> &'static str {
             self.0
+        }
+    }
+
+    struct PromptNamed(&'static str);
+
+    impl TurnPlugin for PromptNamed {
+        fn id(&self) -> &'static str {
+            "prompt"
+        }
+
+        fn contribute_prompt(
+            &self,
+            _context: &PromptContext<'_>,
+            slots: &mut PromptSlots,
+        ) -> Result<(), &'static str> {
+            slots.add(PromptSlot::DynamicPlugin, self.0)
         }
     }
 
@@ -411,6 +455,26 @@ mod tests {
             }
         }
         registry
+    }
+
+    #[test]
+    fn prompt_contributions_follow_plugin_order() {
+        let current_time = jiff::Timestamp::now();
+        let context = PromptContext {
+            user_text: "hello",
+            system_note: "",
+            current_time,
+        };
+        let plugins: Vec<Arc<dyn TurnPlugin>> =
+            vec![Arc::new(PromptNamed("one")), Arc::new(PromptNamed("two"))];
+        let mut slots = PromptSlots::new();
+        assert!(run_prompt(&plugins, &context, &mut slots).is_ok());
+        let prompt = match PromptBuilder::new(context, slots).build() {
+            Ok(prompt) => prompt,
+            Err(err) => panic!("prompt: {err}"),
+        };
+
+        assert_eq!(&prompt.volatile[..2], ["one", "two"]);
     }
 
     #[test]
@@ -494,7 +558,6 @@ mod tests {
         let plugin = Named("one");
         let mut prep = TurnPrep {
             messages: Vec::new(),
-            system_prompt: String::new(),
         };
         match plugin.on(Hook::BeforeModel(&mut prep)).await {
             Ok(()) => {}

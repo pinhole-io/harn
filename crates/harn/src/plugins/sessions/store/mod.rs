@@ -466,7 +466,7 @@ pub(crate) fn session_root() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    crate::rules::harn_home().join("sessions")
+    crate::prompting::harn_home().join("sessions")
 }
 
 fn flushes(body: &Body) -> bool {

@@ -28,20 +28,28 @@ struct Catalog {
     body_bytes: usize,
 }
 
-/// Append attached rule bodies to `base`.
-pub(crate) fn with_rules(base: &str, user_text: &str) -> String {
-    render(base, user_text, &user_rules_dir(), &project_rules_dir())
+/// Render the rules that apply to one user turn.
+pub(crate) fn active_rules(user_text: &str) -> Option<String> {
+    let catalog = load(&user_rules_dir(), &project_rules_dir());
+    render_rules(&catalog, user_text)
 }
 
+#[cfg(test)]
 fn render(base: &str, user_text: &str, user_dir: &Path, project_dir: &Path) -> String {
     let catalog = load(user_dir, project_dir);
+    let Some(rules) = render_rules(&catalog, user_text) else {
+        return base.to_string();
+    };
+    format!("{base}\n\n{rules}")
+}
+
+fn render_rules(catalog: &Catalog, user_text: &str) -> Option<String> {
     let chosen = catalog.choose(user_text);
     if chosen.is_empty() {
-        return base.to_string();
+        return None;
     }
     tracing::debug!(rules = chosen.len(), "prompt rules");
-    let mut prompt = String::from(base);
-    prompt.push_str("\n\n## Active rules\n");
+    let mut prompt = String::from("## Active rules\n");
     for rule in chosen {
         prompt.push_str("\n### ");
         prompt.push_str(&rule.id);
@@ -51,7 +59,7 @@ fn render(base: &str, user_text: &str, user_dir: &Path, project_dir: &Path) -> S
         prompt.push_str(rule.body.trim());
         prompt.push('\n');
     }
-    prompt
+    Some(prompt)
 }
 
 fn user_rules_dir() -> PathBuf {

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::plugin::TurnMessage;
-use super::{Completer, CompleterError, ModelReply, PieceLane, StreamPiece, TokenCounts};
+use super::{
+    Completer, CompleterError, ModelReply, PieceLane, PromptBlocks, StreamPiece, TokenCounts,
+};
 use crate::server::ServeError;
 
 /// Production completer. Credentials come from [`superglue::providers::ProviderCredentials::from_env`].
@@ -48,7 +50,7 @@ impl SuperGlueCompleter {
 impl Completer for SuperGlueCompleter {
     fn complete<'a>(
         &'a self,
-        system_prompt: &'a str,
+        prompt: &'a PromptBlocks,
         messages: &'a [TurnMessage],
         tools: &'a superglue::tools::ToolRegistry,
         cancel: CancellationToken,
@@ -71,7 +73,7 @@ impl Completer for SuperGlueCompleter {
             options.provider_credentials = Some(Arc::new(
                 superglue::providers::ProviderCredentials::from_env(),
             ));
-            options.system_prompt = Some(system_prompt.to_string());
+            apply_prompt_blocks(&mut options, prompt);
             options.cancel = Some(cancel);
             // SuperGlue drops `reasoning_effort` for models outside its effort table.
             // gpt-6-luna then applies its own effort and rejects function tools.
@@ -130,6 +132,25 @@ impl Completer for SuperGlueCompleter {
                 Err(err) => Err(map_chat_error(&err)),
             }
         })
+    }
+}
+
+fn apply_prompt_blocks(options: &mut superglue::chat::ChatOptions, prompt: &PromptBlocks) {
+    options.system_prompt_blocks = Some(
+        prompt
+            .cached
+            .iter()
+            .map(|text| superglue::chat::SystemPromptBlock::cached(text.clone()))
+            .collect(),
+    );
+    if !prompt.volatile.is_empty() {
+        options.volatile_suffix_blocks = Some(
+            prompt
+                .volatile
+                .iter()
+                .map(|text| superglue::chat::SystemPromptBlock::uncached(text.clone()))
+                .collect(),
+        );
     }
 }
 
@@ -215,7 +236,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::SuperGlueCompleter;
-    use crate::turns::{read_slot, write_slot};
+    use crate::turns::{PromptBlocks, read_slot, write_slot};
 
     #[test]
     fn the_completer_reads_the_shared_slot() {
@@ -228,5 +249,30 @@ mod tests {
         assert_eq!(completer.model(), "openai:gpt-6-luna");
         write_slot(&slot, "anthropic:claude");
         assert_eq!(read_slot(&slot), completer.model());
+    }
+
+    #[test]
+    fn prompt_blocks_map_to_cached_prefix_and_volatile_suffix() {
+        let prompt = PromptBlocks {
+            cached: vec!["core".to_string(), "stable plugin".to_string()],
+            volatile: vec!["current time".to_string(), "session".to_string()],
+        };
+        let mut options = superglue::chat::ChatOptions::new("https://api.openai.com", "", "model");
+
+        super::apply_prompt_blocks(&mut options, &prompt);
+
+        assert!(options.system_prompt.is_none());
+        let Some(cached) = options.system_prompt_blocks else {
+            panic!("cached prompt blocks missing");
+        };
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached[0].text, "core");
+        assert!(cached[0].cache);
+        let Some(volatile) = options.volatile_suffix_blocks else {
+            panic!("volatile prompt blocks missing");
+        };
+        assert_eq!(volatile.len(), 2);
+        assert_eq!(volatile[0].text, "current time");
+        assert!(!volatile[0].cache);
     }
 }

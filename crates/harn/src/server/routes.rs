@@ -62,7 +62,7 @@ async fn info(State(state): State<AppState>) -> Response {
         last_event_seq,
         model: state.hub.current_model(),
         thinking: state.hub.current_thinking(),
-        workspace: crate::rules::workspace_root().display().to_string(),
+        workspace: crate::prompting::workspace_root().display().to_string(),
         session_id,
         leaf_id,
         sessions_enabled: state.hub.sessions_enabled().await,
