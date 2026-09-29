@@ -329,7 +329,8 @@ impl ConversationManager {
         let log = Arc::new(Mutex::new(EventLog::new_for(&id)));
         let bus = Arc::new(ToolBus::new(Arc::clone(&log)));
         let input = Arc::new(InputBroker::new());
-        let plugins = plugins_for_runtime(&self.plugins, Arc::clone(&input));
+        let plugins =
+            plugins_for_runtime(&self.plugins, Arc::clone(&input), PathBuf::from(&self.cwd));
         let tools = registry_from(&plugins, Arc::clone(&bus))
             .await
             .map_err(|_| ConversationManagerError::Build)?;

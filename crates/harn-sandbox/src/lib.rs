@@ -24,6 +24,14 @@ use std::time::Duration;
 
 use sandy::{BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult, SandboxError};
 
+pub use sandy::{ProcessSnapshot, ProcessStatus, SupervisedProcess};
+
+/// A process that remains owned by its caller until it exits or is stopped.
+pub type BackgroundProcess = SupervisedProcess;
+
+/// The maximum output retained for each background process stream.
+pub const MAX_BACKGROUND_OUTPUT: usize = 256 * 1024;
+
 /// How one tool runs its file operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxType {
@@ -154,6 +162,34 @@ pub async fn shell(cwd: &Path, command: &str) -> Result<ShellOutput, String> {
     shell_when(BubblewrapSandbox.is_available(), cwd, command).await
 }
 
+/// Start one long-running shell command inside a fail-closed Bubblewrap sandbox.
+///
+/// The process has no network, only `cwd` is writable, and the process
+/// namespace is required so stopping the handle also stops its descendants.
+pub async fn start_background(cwd: &Path, command: &str) -> Result<BackgroundProcess, String> {
+    if command.is_empty() || command.contains('\0') {
+        return Err("invalid command".to_string());
+    }
+    let cwd = cwd.canonicalize().map_err(|_| "invalid path".to_string())?;
+    if !cwd.is_dir() {
+        return Err("invalid path".to_string());
+    }
+    check_command(&cwd, command)?;
+    let policy = ExecPolicy {
+        cwd: cwd.clone(),
+        writable_roots: vec![cwd],
+        allow_network: false,
+        env: EnvPolicy::Clean {
+            allowlist: Vec::new(),
+        },
+        max_output_bytes: MAX_BACKGROUND_OUTPUT,
+    };
+    BubblewrapSandbox
+        .start_shell_process(&policy, command)
+        .await
+        .map_err(background_error)
+}
+
 async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellOutput, String> {
     if command.is_empty() || command.contains('\0') {
         return Err("invalid command".to_string());
@@ -245,6 +281,16 @@ fn gate(available: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err("sandbox unavailable".to_string())
+    }
+}
+
+fn background_error(error: SandboxError) -> String {
+    match error {
+        SandboxError::InvalidPolicy(_) => "invalid process".to_string(),
+        SandboxError::Unavailable(_) => "sandbox unavailable".to_string(),
+        SandboxError::SpawnFailed(_) | SandboxError::Io(_) => "process failed".to_string(),
+        SandboxError::TimedOut(_) => "process timed out".to_string(),
+        SandboxError::OutputLimitExceeded(_) => "process output too large".to_string(),
     }
 }
 

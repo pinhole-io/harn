@@ -120,6 +120,7 @@ impl Default for Config {
                 crate::plugins::fetch::ID.to_string(),
                 "sessions".to_string(),
                 "user-input".to_string(),
+                crate::plugins::processes::ID.to_string(),
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
@@ -448,7 +449,7 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(
             config.plugins,
-            ["tools-core", "fetch", "sessions", "user-input"]
+            ["tools-core", "fetch", "sessions", "user-input", "processes"]
         );
         assert_eq!(config.thinking, "none");
         assert_eq!(config.max_tool_rounds, 10000);

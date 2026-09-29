@@ -10,7 +10,7 @@ The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../s
 
 The server accepts a loopback address only. A public bind fails before the socket opens.
 
-File tools use bubblewrap. A missing `bwrap` returns an error and leaves the file unchanged. Network stays off inside the sandbox.
+File tools and background processes use bubblewrap. A missing `bwrap` returns an error and leaves the target unchanged. Network stays off inside the sandbox.
 
 Keep provider keys in the environment. Leave them out of `config.toml`, logs, and commits.
 
@@ -182,7 +182,7 @@ The file is at most 64 KiB. Unknown keys are rejected.
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "sessions", "user-input"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -191,7 +191,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "sessions", "user-input"]` | Ids in call order. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes"]` | Ids in call order. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -219,7 +219,7 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
@@ -229,10 +229,30 @@ The tool can ask for text, a boolean choice, or one value from a bounded dropdow
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 256 KiB. The tool does not send request headers or URL credentials.
+
+## Background processes
+
+The default `processes` plugin adds five model-callable tools:
+
+| Tool | Effect |
+| --- | --- |
+| `process_start` | Start a shell command and return an opaque process id |
+| `process_list` | List process ids and states for the current conversation |
+| `process_stop` | Stop one process |
+| `process_restart` | Stop and start one process with its original command |
+| `process_status` | Return state and bounded stdout and stderr |
+
+Each conversation owns its process registry. A process stops when its conversation runtime ends.
+Each conversation can retain at most eight process ids. Each output stream retains at most 256 KiB.
+The command must pass the existing destructive-command check.
+
+The plugin always fails closed unless Bubblewrap supports both network and process namespaces.
+Only `HARN_WORKSPACE` is writable. The sandbox uses a clean environment and no network.
+The process id is not an operating-system PID.
 
 ## Rules
 

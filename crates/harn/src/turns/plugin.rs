@@ -42,6 +42,7 @@ pub(crate) struct PluginContext {
 pub(crate) fn plugins_for_runtime(
     plugins: &[Arc<dyn TurnPlugin>],
     input: Arc<InputBroker>,
+    workspace: PathBuf,
 ) -> Vec<Arc<dyn TurnPlugin>> {
     plugins
         .iter()
@@ -52,6 +53,9 @@ pub(crate) fn plugins_for_runtime(
                     &input,
                 ))) as Arc<dyn TurnPlugin>,
             ),
+            "processes" => Some(Arc::new(crate::plugins::processes::Processes::new(
+                workspace.clone(),
+            )) as Arc<dyn TurnPlugin>),
             _ => Some(Arc::clone(plugin)),
         })
         .collect()
@@ -345,6 +349,9 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,
         ))),
+        Arc::new(crate::plugins::processes::Processes::new(PathBuf::from(
+            &context.workspace,
+        ))),
     ]
 }
 
@@ -535,7 +542,7 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 4);
+        assert_eq!(report.known.len(), 5);
         assert_eq!(report.known[0].id, "tools-core");
         assert!(!report.known[0].enabled);
         assert_eq!(report.known[1].id, "fetch");
@@ -544,12 +551,17 @@ mod tests {
         assert!(!report.known[2].enabled);
         assert_eq!(report.known[3].id, "user-input");
         assert!(!report.known[3].enabled);
+        assert_eq!(report.known[4].id, "processes");
+        assert!(!report.known[4].enabled);
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
             Err(err) => panic!("catalog: {}", err.message),
         };
-        assert_eq!(ids, ["tools-core", "fetch", "sessions", "user-input"]);
+        assert_eq!(
+            ids,
+            ["tools-core", "fetch", "sessions", "user-input", "processes"]
+        );
     }
 
     #[test]
@@ -576,6 +588,12 @@ mod tests {
         };
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].session().is_some());
+        let processes = match catalog.enable(&["processes".to_string()]) {
+            Ok(plugins) => plugins,
+            Err(err) => panic!("enable processes: {}", err.message),
+        };
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].tools().len(), 5);
     }
 
     #[tokio::test]

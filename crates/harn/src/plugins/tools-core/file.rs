@@ -222,7 +222,7 @@ fn resolve_arg(root: &Path, arguments: &serde_json::Value) -> Result<PathBuf, St
     path::resolve(root, raw).map_err(ToString::to_string)
 }
 
-pub(super) fn required_str<'a>(
+pub(crate) fn required_str<'a>(
     arguments: &'a serde_json::Value,
     key: &str,
 ) -> Result<&'a str, String> {
