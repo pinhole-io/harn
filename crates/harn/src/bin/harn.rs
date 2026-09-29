@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
 
 use harn::{
     CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, chat,
-    consume_event, fetch_info, follow_events, init_tracing, parse_meta, plugin_report, post_cancel,
-    post_hello, post_ping, post_send, post_submit, serve,
+    consume_event, fetch_info, fetch_session, follow_events, init_tracing, parse_meta,
+    plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
+    post_ping, post_send, post_submit, serve,
 };
 
 #[derive(Parser)]
@@ -110,6 +111,52 @@ enum Command {
         /// Server base URL. Default is the config listen address.
         #[arg(long)]
         url: Option<String>,
+    },
+    /// Print the active session id and entry count.
+    Session {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Start an empty session. The previous file stays on disk.
+    New {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Name stored as the event origin.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+    },
+    /// Summarize older messages on the active path.
+    Compact {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Name stored as the event origin.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+        /// Optional focus for the summary.
+        instructions: Option<String>,
+    },
+    /// Copy the active path into a new session file.
+    Fork {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Name stored as the event origin.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+    },
+    /// Continue from an earlier entry.
+    Branch {
+        /// Server base URL. Default is the config listen address.
+        #[arg(long)]
+        url: Option<String>,
+        /// Name stored as the event origin.
+        #[arg(long, default_value = DEFAULT_SOURCE)]
+        source: String,
+        /// Entry id to continue from.
+        entry_id: String,
     },
     /// Print one event, then exit.
     Consume {
@@ -263,6 +310,41 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
         }
         Command::Cancel { url } => {
             println!("{}", post_cancel(&resolve_url(url)?, DEFAULT_SOURCE).await?);
+            Ok(())
+        }
+        Command::Session { url } => {
+            println!("{}", fetch_session(&resolve_url(url)?).await?);
+            Ok(())
+        }
+        Command::New { url, source } => {
+            println!("{}", post_new_session(&resolve_url(url)?, &source).await?);
+            Ok(())
+        }
+        Command::Compact {
+            url,
+            source,
+            instructions,
+        } => {
+            let text = instructions.unwrap_or_default();
+            println!(
+                "{}",
+                post_compact(&resolve_url(url)?, &text, &source).await?
+            );
+            Ok(())
+        }
+        Command::Fork { url, source } => {
+            println!("{}", post_fork(&resolve_url(url)?, "", &source).await?);
+            Ok(())
+        }
+        Command::Branch {
+            url,
+            source,
+            entry_id,
+        } => {
+            println!(
+                "{}",
+                post_branch(&resolve_url(url)?, &entry_id, &source).await?
+            );
             Ok(())
         }
         Command::Consume { url, after } => {

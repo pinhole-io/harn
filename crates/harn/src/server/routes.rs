@@ -33,6 +33,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/models", get(models))
         .route("/v1/events", get(events))
+        .route("/v1/session", get(session_view))
         .route("/v1/command", post(command))
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
         .with_state(state)
@@ -47,6 +48,7 @@ async fn health() -> Response {
 }
 
 async fn info(State(state): State<AppState>) -> Response {
+    let (session_id, leaf_id) = state.hub.session_ids().await;
     let last_event_seq = state.log.lock().await.last_seq();
     let body = ServerInfo {
         server_id: state.server_id.clone(),
@@ -55,8 +57,15 @@ async fn info(State(state): State<AppState>) -> Response {
         model: state.hub.current_model(),
         thinking: state.hub.current_thinking(),
         workspace: crate::rules::workspace_root().display().to_string(),
+        session_id,
+        leaf_id,
     };
     protobuf(body.encode_to_vec())
+}
+
+async fn session_view(State(state): State<AppState>) -> Response {
+    let snapshot = state.hub.snapshot().await;
+    protobuf(snapshot.encode_to_vec())
 }
 
 async fn models() -> Response {
@@ -127,7 +136,11 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
             v1::ui_command::Command::Submit(_)
             | v1::ui_command::Command::Cancel(_)
             | v1::ui_command::Command::SetModel(_)
-            | v1::ui_command::Command::SetThinking(_),
+            | v1::ui_command::Command::SetThinking(_)
+            | v1::ui_command::Command::NewSession(_)
+            | v1::ui_command::Command::Branch(_)
+            | v1::ui_command::Command::Fork(_)
+            | v1::ui_command::Command::Compact(_),
         ) => state.hub.handle(command).await,
         _ => state.log.lock().await.apply(command),
     };
@@ -157,6 +170,10 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Cancel(_)) => "cancel",
         Some(v1::ui_command::Command::SetModel(_)) => "set_model",
         Some(v1::ui_command::Command::SetThinking(_)) => "set_thinking",
+        Some(v1::ui_command::Command::NewSession(_)) => "new_session",
+        Some(v1::ui_command::Command::Branch(_)) => "branch",
+        Some(v1::ui_command::Command::Fork(_)) => "fork",
+        Some(v1::ui_command::Command::Compact(_)) => "compact",
         None => "unknown",
     }
 }

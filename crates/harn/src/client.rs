@@ -6,8 +6,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use harn_protocol::v1::{self, AgentEventEnvelope, CommandAck, ServerInfo};
 use harn_protocol::{
-    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, cancel_command,
-    decode_message, hello_command, ping_command, send_command, submit_command,
+    EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError, branch_command,
+    cancel_command, compact_command, decode_message, fork_command, hello_command,
+    new_session_command, ping_command, send_command, submit_command,
 };
 use prost::Message;
 
@@ -123,6 +124,69 @@ pub async fn post_ping(base_url: &str, source: &str) -> Result<String, ClientErr
 pub async fn post_submit(base_url: &str, text: &str, source: &str) -> Result<String, ClientError> {
     let command = submit_command(new_command_id().as_str(), text, source);
     post_command(base_url, &command).await
+}
+
+/// Print the active session id, leaf, and entry count.
+pub async fn fetch_session(base_url: &str) -> Result<String, ClientError> {
+    tracing::debug!(path = "/v1/session", "client request");
+    let url = endpoint(base_url, "/v1/session")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(
+        response,
+        usize::try_from(crate::session::MAX_SESSION_BYTES).unwrap_or(usize::MAX),
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let snapshot = decode_message::<v1::SessionSnapshot>(&bytes)?;
+    Ok(format!(
+        "session_id={} leaf_id={} entries={}",
+        one_line(&snapshot.id),
+        one_line(&snapshot.leaf_id),
+        snapshot.entries.len()
+    ))
+}
+
+/// Start an empty session and return the ack line.
+pub async fn post_new_session(base_url: &str, source: &str) -> Result<String, ClientError> {
+    let command = new_session_command(new_command_id().as_str(), source);
+    post_command(base_url, &command).await
+}
+
+/// Move the leaf to `entry_id` and return the ack line.
+pub async fn post_branch(
+    base_url: &str,
+    entry_id: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = branch_command(new_command_id().as_str(), entry_id, source);
+    post_slow(base_url, &command).await
+}
+
+/// Copy the path to `entry_id` into a new session. Empty uses the current leaf.
+pub async fn post_fork(
+    base_url: &str,
+    entry_id: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = fork_command(new_command_id().as_str(), entry_id, source);
+    post_command(base_url, &command).await
+}
+
+/// Summarize older messages and return the ack line.
+pub async fn post_compact(
+    base_url: &str,
+    instructions: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = compact_command(new_command_id().as_str(), instructions, source);
+    post_slow(base_url, &command).await
 }
 
 /// Cancel the active turn and return the ack line.
@@ -259,6 +323,27 @@ impl EventStream {
     }
 }
 
+async fn post_slow(
+    base_url: &str,
+    command: &harn_protocol::v1::UiCommand,
+) -> Result<String, ClientError> {
+    tracing::debug!(path = "/v1/command", "client request");
+    let url = endpoint(base_url, "/v1/command")?;
+    let response = timed_client(Duration::from_secs(120))?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(command.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let ack = decode_message::<CommandAck>(&bytes)?;
+    Ok(format_ack(&ack))
+}
+
 async fn post_command(
     base_url: &str,
     command: &harn_protocol::v1::UiCommand,
@@ -290,8 +375,12 @@ async fn post_ack(
 }
 
 fn short_client() -> Result<reqwest::Client, ClientError> {
+    timed_client(Duration::from_secs(5))
+}
+
+fn timed_client(timeout: Duration) -> Result<reqwest::Client, ClientError> {
     base_builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .build()
         .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))
 }
@@ -374,10 +463,12 @@ fn new_command_id() -> String {
 
 fn format_info(info: &ServerInfo) -> String {
     format!(
-        "server_id={} version={} last_event_seq={}",
+        "server_id={} version={} last_event_seq={} session_id={} leaf_id={}",
         one_line(&info.server_id),
         one_line(&info.version),
-        info.last_event_seq
+        info.last_event_seq,
+        one_line(&info.session_id),
+        one_line(&info.leaf_id)
     )
 }
 
@@ -448,6 +539,11 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             one_line(&event.command_id),
             one_line(&event.error),
             one_line(&event.arguments)
+        ),
+        Some(v1::agent_event::Event::SessionChanged(event)) => format!(
+            "session id={} reason={}",
+            one_line(&event.session_id),
+            one_line(&event.reason)
         ),
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
@@ -522,8 +618,13 @@ mod tests {
             model: String::new(),
             thinking: String::new(),
             workspace: String::new(),
+            session_id: "s1".to_string(),
+            leaf_id: String::new(),
         });
-        assert_eq!(info, "server_id=srv version=0.1.0 last_event_seq=1");
+        assert_eq!(
+            info,
+            "server_id=srv version=0.1.0 last_event_seq=1 session_id=s1 leaf_id="
+        );
 
         let ack = format_ack(&CommandAck {
             command_id: "c1".to_string(),

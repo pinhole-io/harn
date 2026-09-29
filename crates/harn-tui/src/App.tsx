@@ -1,9 +1,12 @@
 import { useKeyboard, useRenderer } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
+import { BranchPicker } from './BranchPicker'
 import { Composer } from './Composer'
 import {
   applyView,
+  type BranchChoice,
   beginTurn,
+  branchChoices,
   emptySession,
   failTurn,
   localNotice,
@@ -11,15 +14,21 @@ import {
   plain,
   promptProblem,
   type Session,
+  sessionFromSnapshot,
   viewEvent,
 } from './chat'
 import {
+  branchSession,
   ClientError,
   cancel,
+  compactSession,
   EventStream,
   fetchInfo,
+  fetchSession,
+  forkSession,
   isAbort,
   listModels,
+  newSession,
   setModel,
   setThinking,
   submit,
@@ -107,12 +116,26 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const listing = useRef(false)
   const openGen = useRef(0)
   const [workspace, setWorkspace] = useState('')
+  const [branch, setBranch] = useState<BranchChoice[] | null>(null)
+  const snapshotRef = useRef<Awaited<ReturnType<typeof fetchSession>> | null>(null)
+  const pendingReload = useRef(false)
   const slash = useSlash({
     busy: session.busy,
-    pickerOpen: picker !== null,
+    pickerOpen: picker !== null || branch !== null,
     onHelp: (text) => setSession((current) => localNotice(current, text)),
     onConfig: openCommands,
-    onClear: () => setSession(emptySession()),
+    onNew: () => {
+      void runSessionCommand('new')
+    },
+    onCompact: (instructions) => {
+      void runSessionCommand('compact', instructions)
+    },
+    onFork: () => {
+      void runSessionCommand('fork')
+    },
+    onBranch: () => {
+      void openBranch()
+    },
     onError: (message) => setSession((current) => failTurn(current, message)),
     onSkill: (display, submitted) => {
       if (busyRef.current) return
@@ -120,7 +143,78 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       void runTurn(display, submitted)
     },
   })
-  const mention = useMention(session.busy || picker !== null || slash.open, workspace)
+  const mention = useMention(
+    session.busy || picker !== null || branch !== null || slash.open,
+    workspace,
+  )
+
+  async function loadSnapshot(): Promise<void> {
+    const snapshot = await fetchSession(url)
+    snapshotRef.current = snapshot
+    if (busyRef.current) {
+      pendingReload.current = true
+      return
+    }
+    setSession(sessionFromSnapshot(snapshot))
+  }
+
+  async function runSessionCommand(
+    kind: 'new' | 'compact' | 'fork',
+    instructions = '',
+  ): Promise<void> {
+    if (busyRef.current) return
+    try {
+      const ack =
+        kind === 'new'
+          ? await newSession(url)
+          : kind === 'compact'
+            ? await compactSession(url, instructions)
+            : await forkSession(url)
+      if (!ack.accepted) {
+        setSession((current) => failTurn(current, plain(ack.error || 'rejected')))
+        return
+      }
+      if (kind === 'new') setSession(emptySession())
+      await loadSnapshot()
+    } catch (err) {
+      const message = err instanceof ClientError ? err.message : 'server unavailable'
+      setSession((current) => failTurn(current, message))
+    }
+  }
+
+  async function openBranch(): Promise<void> {
+    if (busyRef.current) return
+    try {
+      if (!snapshotRef.current) await loadSnapshot()
+      const snapshot = snapshotRef.current
+      if (!snapshot) return
+      const choices = branchChoices(snapshot)
+      if (choices.length === 0) {
+        setSession((current) => localNotice(current, 'No messages to branch from'))
+        return
+      }
+      setBranch(choices)
+    } catch (err) {
+      const message = err instanceof ClientError ? err.message : 'server unavailable'
+      setSession((current) => failTurn(current, message))
+    }
+  }
+
+  async function chooseBranch(id: string): Promise<void> {
+    setBranch(null)
+    if (busyRef.current) return
+    try {
+      const ack = await branchSession(url, id)
+      if (!ack.accepted) {
+        setSession((current) => failTurn(current, plain(ack.error || 'rejected')))
+        return
+      }
+      await loadSnapshot()
+    } catch (err) {
+      const message = err instanceof ClientError ? err.message : 'server unavailable'
+      setSession((current) => failTurn(current, message))
+    }
+  }
 
   useEffect(() => {
     let alive = true
@@ -130,6 +224,12 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         if (!alive) return
         setLink('connected')
         if (server.workspace.trim()) setWorkspace(server.workspace)
+        try {
+          await loadSnapshot()
+        } catch {
+          if (alive) setSession((current) => failTurn(current, 'session not loaded'))
+        }
+        if (!alive) return
         if (picked.current) {
           const model = keptModel(modelRef.current, saved?.model, server.model)
           if (model && model !== server.model) {
@@ -175,9 +275,42 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   }, [url])
 
   useEffect(() => {
+    if (link !== 'connected') return
+    let alive = true
+    const stop = new AbortController()
+    let stream: EventStream | null = null
+    void (async () => {
+      try {
+        const server = await fetchInfo(url, stop.signal)
+        stream = await EventStream.open(url, server.lastEventSeq, stop.signal)
+        while (alive) {
+          const batch = await stream.nextBatch()
+          if (batch === null || !alive) break
+          for (const envelope of batch) {
+            if (envelope.event?.event?.case !== 'sessionChanged') continue
+            try {
+              await loadSnapshot()
+            } catch {
+              // Keep the transcript already on screen.
+            }
+          }
+        }
+      } catch {
+        // The connect effect reports an offline server.
+      }
+    })()
+    return () => {
+      alive = false
+      stop.abort()
+      void stream?.close()
+    }
+  }, [link, url])
+
+  useEffect(() => {
     if (!session.busy) return
     openGen.current += 1
     setPicker(null)
+    setBranch(null)
   }, [session.busy])
 
   function closePicker(): void {
@@ -447,6 +580,14 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       if (turn === turnRef.current) {
         busyRef.current = false
         cancelRef.current = null
+        if (pendingReload.current) {
+          pendingReload.current = false
+          try {
+            await loadSnapshot()
+          } catch {
+            // Keep the lines from this turn.
+          }
+        }
       }
       await stream?.close()
     }
@@ -517,9 +658,18 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
           onToggleEnabled={toggleModel}
         />
       ) : null}
+      {branch ? (
+        <BranchPicker
+          choices={branch}
+          onClose={() => setBranch(null)}
+          onSelect={(id) => {
+            void chooseBranch(id)
+          }}
+        />
+      ) : null}
       <Composer
         busy={session.busy}
-        blocked={picker !== null}
+        blocked={picker !== null || branch !== null}
         model={modelName}
         thinking={thinking}
         status={link}

@@ -5,6 +5,7 @@ import { harnHome } from './home'
 
 const MAX_FILE_BYTES = 64 * 1024
 const MAX_SKILLS = 64
+const MIN_PANEL_HEIGHT = 7
 
 export type SlashSkill = {
   id: string
@@ -16,7 +17,7 @@ export type SlashItem = {
   id: string
   group: 'Commands' | 'Skills'
   description: string
-  kind: 'help' | 'config' | 'new' | 'skill'
+  kind: 'help' | 'config' | 'new' | 'compact' | 'fork' | 'branch' | 'skill'
 }
 
 export type SlashRun =
@@ -25,13 +26,24 @@ export type SlashRun =
   | { kind: 'help' }
   | { kind: 'config' }
   | { kind: 'new' }
+  | { kind: 'compact'; instructions: string }
+  | { kind: 'fork' }
+  | { kind: 'branch' }
   | { kind: 'skill'; display: string; submitted: string }
   | { kind: 'unknown' }
 
 const COMMANDS: readonly SlashItem[] = [
   { id: 'help', group: 'Commands', description: 'list commands and skills', kind: 'help' },
   { id: 'config', group: 'Commands', description: 'open the command palette', kind: 'config' },
-  { id: 'new', group: 'Commands', description: 'clear the chat', kind: 'new' },
+  { id: 'new', group: 'Commands', description: 'start a new session', kind: 'new' },
+  { id: 'compact', group: 'Commands', description: 'summarize older messages', kind: 'compact' },
+  { id: 'fork', group: 'Commands', description: 'copy this path to a new session', kind: 'fork' },
+  {
+    id: 'branch',
+    group: 'Commands',
+    description: 'continue from an earlier message',
+    kind: 'branch',
+  },
 ]
 
 /**
@@ -84,7 +96,7 @@ export function helpText(skills: readonly SlashSkill[]): string {
 
 export function slashPanelHeight(rows: number, composerRows: number): number {
   if (rows <= 0) return 0
-  const target = Math.floor(rows * 0.2)
+  const target = Math.max(Math.floor(rows * 0.2), MIN_PANEL_HEIGHT)
   const room = Math.max(0, rows - Math.max(0, composerRows))
   return Math.min(target, room)
 }
@@ -115,6 +127,7 @@ export function resolveSlash(text: string, skills: readonly SlashSkill[]): Slash
   const command = COMMANDS.find((item) => item.id === id)
   if (command) {
     if (command.kind === 'skill') return { kind: 'unknown' }
+    if (command.kind === 'compact') return { kind: 'compact', instructions: args }
     return { kind: command.kind }
   }
   const skill = skills.find((item) => item.id === id)

@@ -153,6 +153,50 @@ pub fn set_model_command(command_id: &str, model: &str, source: &str) -> UiComma
     }
 }
 
+/// Build a command that starts an empty session.
+pub fn new_session_command(command_id: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::NewSession(v1::NewSession {})),
+    }
+}
+
+/// Build a command that moves the leaf to `entry_id`.
+pub fn branch_command(command_id: &str, entry_id: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Branch(v1::Branch {
+            entry_id: entry_id.to_string(),
+        })),
+    }
+}
+
+/// Build a command that copies a path into a new session file.
+///
+/// An empty `entry_id` uses the current leaf.
+pub fn fork_command(command_id: &str, entry_id: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Fork(v1::Fork {
+            entry_id: entry_id.to_string(),
+        })),
+    }
+}
+
+/// Build a command that summarizes older messages.
+pub fn compact_command(command_id: &str, instructions: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        command: Some(v1::ui_command::Command::Compact(v1::Compact {
+            instructions: instructions.to_string(),
+        })),
+    }
+}
+
 /// Build a command that cancels the active turn.
 pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
     UiCommand {
@@ -236,6 +280,16 @@ pub fn assistant_with_usage(
             command_id: command_id.to_string(),
             prompt_tokens,
             cached_tokens,
+        })),
+    }
+}
+
+/// Tell clients to reload the session snapshot.
+pub fn session_changed_event(session_id: &str, reason: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::SessionChanged(v1::SessionChanged {
+            session_id: session_id.to_string(),
+            reason: reason.to_string(),
         })),
     }
 }

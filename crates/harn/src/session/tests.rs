@@ -1,0 +1,250 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+use super::format::{Body, encode_cwd};
+use super::{AssistantDraft, MAX_SESSION_BYTES, Session, SessionError};
+
+fn temp_root(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harn-session-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(err) = fs::create_dir_all(&path) {
+        panic!("temp dir: {err}");
+    }
+    path
+}
+
+fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(err) => panic!("{what}: {err}"),
+    }
+}
+
+fn some<T>(value: Option<T>, what: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("missing {what}"),
+    }
+}
+
+fn assistant(text: &str) -> AssistantDraft {
+    AssistantDraft {
+        text: text.to_string(),
+        model: "openai:test".to_string(),
+        thinking: "none".to_string(),
+        reasoning: String::new(),
+        prompt_tokens: None,
+        cached_tokens: None,
+    }
+}
+
+#[test]
+fn utc_epoch_is_stable() {
+    assert_eq!(super::format_utc(0, 0), "1970-01-01T00:00:00.000Z");
+}
+
+#[test]
+fn cwd_encoding_matches_pi() {
+    assert_eq!(encode_cwd("/home/nick/work"), "--home-nick-work--");
+    assert_eq!(encode_cwd("C:\\work"), "--C--work--");
+}
+
+#[test]
+fn round_trip_writes_a_private_file_and_continues_the_newest() {
+    let root = temp_root("round");
+    let mut older = Session::disk(&root, "/work");
+    must(older.append_user("old"), "user");
+    thread::sleep(Duration::from_millis(20));
+    let mut newer = Session::disk(&root, "/work");
+    let user = must(newer.append_user("new"), "user");
+    must(newer.append_assistant(assistant("reply")), "assistant");
+    let path = some(newer.path(), "path").to_path_buf();
+    let mode = must(fs::metadata(&path), "meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let parent = some(path.parent(), "parent");
+    let dir_mode = must(fs::metadata(parent), "dir").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    let text = must(fs::read_to_string(&path), "read");
+    let mut lines = text.lines();
+    let header = some(lines.next(), "header");
+    assert!(header.contains("\"type\":\"session\""));
+    assert!(header.contains("\"version\":1"));
+    assert!(header.contains("\"cwd\":\"/work\""));
+    let message = some(lines.next(), "message");
+    assert!(message.contains("\"parentId\":null"));
+    assert!(message.contains("\"role\":\"user\""));
+    assert!(message.contains("\"text\":\"new\""));
+    let loaded = Session::resume(&root, "/work");
+    assert_eq!(loaded.id(), newer.id());
+    assert_eq!(loaded.leaf_id(), newer.leaf_id());
+    let projection = loaded.projection();
+    assert_eq!(
+        projection
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new", "reply"]
+    );
+    assert_eq!(projection.messages[0].text, "new");
+    assert!(loaded.entries().iter().any(|entry| entry.id == user));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_bad_header_starts_a_fresh_session_and_leaves_the_file() {
+    let root = temp_root("bad");
+    let dir = root.join(encode_cwd("/work"));
+    must(fs::create_dir_all(&dir), "dir");
+    let path = dir.join("2000-01-01T00-00-00-000Z_bad.jsonl");
+    let mut file = must(File::create(&path), "file");
+    must(writeln!(file, "not-json"), "write");
+    let loaded = Session::resume(&root, "/work");
+    assert!(loaded.entries().is_empty());
+    assert!(loaded.path().is_none());
+    assert!(path.is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn branch_follows_the_new_leaf_and_a_full_file_does_not_move_it() {
+    let mut session = Session::memory("/work");
+    let first = must(session.append_user("one"), "user");
+    must(session.append_assistant(assistant("a")), "assistant");
+    must(session.append_user("two"), "user");
+    let leaf = some(session.leaf_id(), "leaf").to_string();
+    must(session.branch(&first, "left the second turn"), "branch");
+    must(session.append_user("other"), "user");
+    let projection = session.projection();
+    assert_eq!(
+        projection
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["one", "other"]
+    );
+    assert!(projection.system_note.contains("left the second turn"));
+    let current = some(session.leaf_id(), "leaf").to_string();
+    session.testing_set_bytes(MAX_SESSION_BYTES);
+    let err = match session.branch(&first, "again") {
+        Ok(()) => panic!("expected a full file"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, SessionError::TooLarge));
+    assert_eq!(session.leaf_id(), Some(current.as_str()));
+    assert_ne!(session.leaf_id(), Some(leaf.as_str()));
+}
+
+#[test]
+fn fork_writes_a_new_file_and_records_the_parent() {
+    let root = temp_root("fork");
+    let mut session = Session::disk(&root, "/work");
+    let first = must(session.append_user("one"), "user");
+    must(session.append_assistant(assistant("a")), "assistant");
+    must(session.append_user("two"), "user");
+    let source = some(session.path(), "path").display().to_string();
+    let old_id = session.id().to_string();
+    must(session.fork(Some(&first)), "fork");
+    assert_ne!(session.id(), old_id);
+    assert_eq!(session.parent_session(), Some(source.as_str()));
+    let projection = session.projection();
+    assert_eq!(projection.messages.len(), 1);
+    assert_eq!(projection.messages[0].text, "one");
+    let path = some(session.path(), "fork path");
+    assert!(path.is_file());
+    let text = must(fs::read_to_string(path), "read");
+    assert!(some(text.lines().next(), "header").contains("parentSession"));
+    let loaded = Session::resume(&root, "/work");
+    assert_eq!(loaded.id(), session.id());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn compaction_drops_older_messages_and_keeps_the_tail() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("old"), "user");
+    must(session.append_assistant(assistant("gone")), "assistant");
+    let keep = must(session.append_user("keep"), "user");
+    must(session.append_assistant(assistant("stay")), "assistant");
+    must(
+        session.append_compaction("talked about the old turn", Some(&keep), 40),
+        "compact",
+    );
+    let projection = session.projection();
+    assert_eq!(
+        projection
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep", "stay"]
+    );
+    assert!(projection.system_note.contains("talked about the old turn"));
+    assert!(
+        !projection
+            .messages
+            .iter()
+            .any(|message| message.text == "old" || message.text == "gone")
+    );
+}
+
+#[test]
+fn tool_entries_stay_out_of_the_model_projection() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("look"), "user");
+    must(
+        session.append_tool(super::ToolDraft {
+            name: "read".to_string(),
+            phase: "result".to_string(),
+            ok: true,
+            error: String::new(),
+            arguments: "{}".to_string(),
+        }),
+        "tool",
+    );
+    must(session.append_assistant(assistant("done")), "assistant");
+    let projection = session.projection();
+    assert_eq!(projection.messages.len(), 2);
+    assert!(
+        session
+            .entries()
+            .iter()
+            .any(|entry| { matches!(entry.body, Body::Tool { ref name, .. } if name == "read") })
+    );
+}
+
+#[test]
+fn the_latest_model_on_the_path_is_visible() {
+    let mut session = Session::memory("/work");
+    must(session.append_model("openai:one"), "model");
+    must(session.append_user("hi"), "user");
+    must(session.append_model("openai:two"), "model");
+    let projection = session.projection();
+    assert_eq!(projection.model.as_deref(), Some("openai:two"));
+}
+
+#[test]
+fn a_long_tail_is_the_kept_cut() {
+    let mut session = Session::memory("/work");
+    must(session.append_user(&"a".repeat(100_000)), "old");
+    must(
+        session.append_assistant(assistant("old reply")),
+        "assistant",
+    );
+    let keep = must(session.append_user("keep"), "user");
+    let cut = must(session.plan_cut(), "cut");
+    assert_eq!(cut.first_kept_id.as_deref(), Some(keep.as_str()));
+    assert!(cut.older_text.contains("user: "));
+    assert!(!cut.older_text.contains("keep"));
+}

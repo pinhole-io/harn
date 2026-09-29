@@ -212,12 +212,15 @@ async fn hub(
         plugins,
         tools,
         bus,
-        Arc::new(std::sync::Mutex::new(
-            crate::config::DEFAULT_MODEL.to_string(),
-        )),
-        Arc::new(std::sync::Mutex::new(
-            crate::config::DEFAULT_THINKING.to_string(),
-        )),
+        ModelSlots {
+            model: Arc::new(std::sync::Mutex::new(
+                crate::config::DEFAULT_MODEL.to_string(),
+            )),
+            thinking: Arc::new(std::sync::Mutex::new(
+                crate::config::DEFAULT_THINKING.to_string(),
+            )),
+        },
+        crate::session::Session::memory("test"),
     ));
     (hub, live)
 }
@@ -459,11 +462,11 @@ async fn cancel_stores_an_error_and_skips_history() {
         }
         _ => panic!("expected error"),
     }
-    assert_eq!(hub.history_len().await, 0);
+    assert_eq!(hub.history_len().await, 1);
 }
 
 #[tokio::test]
-async fn history_cap_drops_the_oldest_messages() {
+async fn turns_stay_on_the_active_path() {
     let (completer, _, _) = script(&["a"]);
     let (hub, mut live) = hub(completer, Vec::new()).await;
     for idx in 0..9 {
@@ -471,7 +474,7 @@ async fn history_cap_drops_the_oldest_messages() {
         let _ = ack_of(hub.handle(submit_command(&id, "p", "cli")).await);
         let _ = wait_kind(&mut live, "assistant").await;
     }
-    assert_eq!(hub.history_len().await, HISTORY_CAP);
+    assert_eq!(hub.history_len().await, 18);
 }
 
 #[tokio::test]
@@ -487,7 +490,7 @@ async fn plugin_error_skips_the_model() {
         _ => panic!("expected error"),
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(hub.history_len().await, 0);
+    assert_eq!(hub.history_len().await, 1);
 }
 
 #[tokio::test]

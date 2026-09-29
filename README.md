@@ -91,9 +91,20 @@ Slash commands in the composer:
 | --- | --- |
 | `/help` | List commands and skills |
 | `/config` | Open the command palette |
-| `/new` | Clear the chat on this client |
+| `/new` | Start a new session |
+| `/compact` | Summarize older messages. Trailing text is the instruction |
+| `/fork` | Copy the current path into a new session |
+| `/branch` | Continue from an earlier user message |
 
 A skill is a directory `~/.harn/skills/<id>/SKILL.md`. The id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt. `HARN_HOME` replaces `~/.harn`.
+
+## Sessions
+
+The server stores the chat in `$HARN_HOME/sessions/--<workspace>--/<timestamp>_<id>.jsonl`. `HARN_HOME` defaults to `~/.harn`. `HARN_SESSION_DIR` replaces the sessions root.
+
+On boot, the server opens the newest file for this workspace. `/new` leaves that file on disk and starts an empty session. The next user message creates the new file.
+
+`/compact` summarizes older messages and keeps the recent tail. `/fork` copies the current path into a new file. `/branch` continues from an earlier user message and writes a short summary of the path you left.
 
 The TUI log is `~/.harn/logs/tui.log`. Set `HARN_TUI_LOG` to `error`, `warn`, `info`, or `debug`. The default level is `info`.
 
@@ -107,6 +118,11 @@ Run these against a live server. `--url` defaults to the listen address in confi
 | `harn tui` | Open the terminal client |
 | `harn plugins` | Print known plugin ids and whether config enables them |
 | `harn info` | Print server info |
+| `harn session` | Print the session id, the leaf id, and the entry count |
+| `harn new` | Start a new session |
+| `harn compact` | Summarize older messages |
+| `harn fork` | Copy the current path into a new session |
+| `harn branch ID` | Continue from an entry id |
 | `harn chat` | Read prompts and print replies |
 | `harn submit "text"` | Start one turn |
 | `harn cancel` | Cancel the active turn |

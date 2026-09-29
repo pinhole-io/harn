@@ -3,16 +3,24 @@ import { create } from '@bufbuild/protobuf'
 
 import { parseArgs } from './args'
 import {
+  activeEntries,
   applyView,
   beginTurn,
+  branchChoices,
   emptySession,
   failTurn,
   formatToolTime,
+  sessionFromSnapshot,
   toolDetail,
   viewEvent,
 } from './chat'
 import { encodeFrame, FrameDecoder, MAX_FRAME_LEN } from './frame'
-import { AgentEventEnvelopeSchema, AgentEventSchema, ToolPhase } from './gen/harn_pb'
+import {
+  AgentEventEnvelopeSchema,
+  AgentEventSchema,
+  type SessionSnapshot,
+  ToolPhase,
+} from './gen/harn_pb'
 import { formatLine, logFilePath } from './log'
 
 describe('frames', () => {
@@ -217,6 +225,39 @@ describe('view', () => {
   })
 })
 
+describe('session snapshot', () => {
+  test('the active path drops a side branch and keeps every user choice', () => {
+    const snapshot = {
+      id: 's',
+      version: 1,
+      cwd: '/work',
+      parentSession: '',
+      leafId: 'a2',
+      entries: [
+        userEntry('u1', '', 'one'),
+        assistantEntry('a1', 'u1', 'first', ''),
+        userEntry('u2', 'a1', 'two'),
+        assistantEntry('a2', 'u2', 'second', 'think'),
+        userEntry('u3', 'u1', 'side'),
+      ],
+    } as SessionSnapshot
+    expect(activeEntries(snapshot).map((entry) => entry.id)).toEqual(['u1', 'a1', 'u2', 'a2'])
+    const session = sessionFromSnapshot(snapshot)
+    expect(session.lines.map((line) => `${line.role}:${line.text}`)).toEqual([
+      'user:one',
+      'assistant:first',
+      'user:two',
+      'reasoning:think',
+      'assistant:second',
+    ])
+    expect(branchChoices(snapshot)).toEqual([
+      { id: 'u1', text: 'one', active: true },
+      { id: 'u2', text: 'two', active: true },
+      { id: 'u3', text: 'side', active: false },
+    ])
+  })
+})
+
 describe('log', () => {
   test('a prompt field is omitted', () => {
     const line = formatLine('info', 'submit', {
@@ -257,6 +298,22 @@ function toolEnvelope(
       },
     }),
   })
+}
+
+function userEntry(id: string, parentId: string, text: string) {
+  return { id, parentId, timestamp: '', body: { case: 'user' as const, value: { text } } }
+}
+
+function assistantEntry(id: string, parentId: string, text: string, reasoning: string) {
+  return {
+    id,
+    parentId,
+    timestamp: '',
+    body: {
+      case: 'assistant' as const,
+      value: { text, model: '', thinking: '', reasoning },
+    },
+  }
 }
 
 function envelope(kind: 'delta' | 'assistant' | 'error', value: Record<string, string>) {

@@ -64,7 +64,7 @@ fn user_rules_dir() -> PathBuf {
     harn_home().join("rules")
 }
 
-fn harn_home() -> PathBuf {
+pub(crate) fn harn_home() -> PathBuf {
     if let Ok(value) = std::env::var("HARN_HOME") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {

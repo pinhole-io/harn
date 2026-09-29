@@ -10,7 +10,8 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use harn_protocol::v1::{self, UiCommand};
 use harn_protocol::{
-    assistant_with_usage, delta_event, error_event, reasoning_event, user_prompt_event,
+    assistant_with_usage, delta_event, error_event, reasoning_event, session_changed_event,
+    user_prompt_event,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -23,18 +24,22 @@ use crate::server::log::{
     CommandOutcome, EventLog, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id,
     valid_token,
 };
-use plugin::{Hook, ToolPoint, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook};
+use crate::session::{
+    AssistantDraft, ProjectedMessage, ProjectedRole, Session, SessionError, ToolDraft,
+};
+use plugin::{Hook, ToolPoint, TurnDone, TurnPrep, TurnRole, run_hook};
 
 pub(crate) use gate::{ToolBus, registry_from};
 pub(crate) use model::SuperGlueCompleter;
-pub(crate) use plugin::{MAX_PLUGINS, TurnPlugin, catalog, valid_plugin_id};
+pub(crate) use plugin::{MAX_PLUGINS, TurnMessage, TurnPlugin, catalog, valid_plugin_id};
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
-const HISTORY_CAP: usize = 16;
 const DELTA_CHARS: usize = 32;
+const COMPACT_PASSES: usize = 4;
 const SYSTEM_PROMPT: &str = "You are Harn. Answer the user.";
+const SUMMARY_SYSTEM: &str = "Summarize the earlier conversation. Keep decisions, names, and open work. Reply with the summary only.";
 
 const TURN_IN_PROGRESS: &str = "turn in progress";
 const INVALID_MODEL: &str = "invalid model";
@@ -44,6 +49,9 @@ const TURN_CANCELLED: &str = "turn cancelled";
 const TURN_FAILED: &str = "turn failed";
 const REPLY_TOO_LARGE: &str = "reply too large";
 const ENCODE_FAILED: &str = "failed to encode event";
+const COMPACT_FAILED: &str = "compaction failed";
+const CONTEXT_TOO_LARGE: &str = "context too large";
+const NOTHING_TO_COMPACT: &str = "nothing to compact";
 
 pub(crate) fn read_slot(slot: &std::sync::Mutex<String>) -> String {
     match slot.lock() {
@@ -85,6 +93,7 @@ pub(crate) enum StreamPiece {
 }
 
 /// One tool notice waiting on the turn lane.
+#[derive(Clone)]
 pub(crate) struct ToolPiece {
     /// Tool name.
     pub(crate) name: String,
@@ -168,9 +177,14 @@ struct ActiveTurn {
 }
 
 struct TurnInner {
-    history: Vec<TurnMessage>,
+    session: Session,
     active: Option<ActiveTurn>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
+}
+
+struct Finished {
+    reply: ModelReply,
+    reasoning: String,
 }
 
 enum TurnStop {
@@ -183,6 +197,13 @@ impl TurnStop {
         match self {
             Self::Static(text) => text,
             Self::Detail(text) => text,
+        }
+    }
+
+    fn static_reason(&self) -> &'static str {
+        match self {
+            Self::Static(text) => text,
+            Self::Detail(_) => COMPACT_FAILED,
         }
     }
 }
@@ -210,6 +231,16 @@ pub(crate) struct TurnHub {
     model: Arc<std::sync::Mutex<String>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
     thinking: Arc<std::sync::Mutex<String>>,
+    /// Model from config. A new session restores this when the path has no model.
+    boot_model: String,
+    /// Thinking level from config. A new session restores this when the path has none.
+    boot_thinking: String,
+}
+
+/// Live model name and thinking level. The completer reads the same mutexes.
+pub(crate) struct ModelSlots {
+    pub(crate) model: Arc<std::sync::Mutex<String>>,
+    pub(crate) thinking: Arc<std::sync::Mutex<String>>,
 }
 
 impl TurnHub {
@@ -220,13 +251,18 @@ impl TurnHub {
         plugins: Vec<Arc<dyn TurnPlugin>>,
         tools: superglue::tools::ToolRegistry,
         bus: Arc<ToolBus>,
-        model: Arc<std::sync::Mutex<String>>,
-        thinking: Arc<std::sync::Mutex<String>>,
+        slots: ModelSlots,
+        session: Session,
     ) -> Self {
+        let model = slots.model;
+        let thinking = slots.thinking;
+        let boot_model = read_slot(&model);
+        let boot_thinking = read_slot(&thinking);
+        apply_slots(&model, &thinking, &boot_model, &boot_thinking, &session);
         Self {
             log,
             inner: Mutex::new(TurnInner {
-                history: Vec::new(),
+                session,
                 active: None,
                 plugins,
             }),
@@ -235,6 +271,8 @@ impl TurnHub {
             bus,
             model,
             thinking,
+            boot_model,
+            boot_thinking,
         }
     }
 
@@ -256,10 +294,24 @@ impl TurnHub {
         }
     }
 
-    /// Number of messages kept after the hard cap.
+    /// User and assistant messages on the active path.
     #[cfg(test)]
     pub(crate) async fn history_len(&self) -> usize {
-        self.inner.lock().await.history.len()
+        self.inner.lock().await.session.projection().messages.len()
+    }
+
+    /// Active session id and leaf id. The leaf is empty when there are no entries.
+    pub(crate) async fn session_ids(&self) -> (String, String) {
+        let inner = self.inner.lock().await;
+        (
+            inner.session.id().to_string(),
+            inner.session.leaf_id().unwrap_or("").to_string(),
+        )
+    }
+
+    /// Full session tree for `GET /v1/session`.
+    pub(crate) async fn snapshot(&self) -> harn_protocol::v1::SessionSnapshot {
+        self.inner.lock().await.session.snapshot()
     }
 
     /// Dispatch submit and cancel. Other commands stay on [`EventLog::apply`].
@@ -271,6 +323,10 @@ impl TurnHub {
             Some(v1::ui_command::Command::SetThinking(_)) => {
                 self.handle_set_thinking(command).await
             }
+            Some(v1::ui_command::Command::NewSession(_)) => self.handle_new_session(command).await,
+            Some(v1::ui_command::Command::Branch(_)) => self.handle_branch(command).await,
+            Some(v1::ui_command::Command::Fork(_)) => self.handle_fork(command).await,
+            Some(v1::ui_command::Command::Compact(_)) => self.handle_compact(command).await,
             _ => CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         }
     }
@@ -299,6 +355,11 @@ impl TurnHub {
             }
             if inner.active.is_some() {
                 return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+            }
+            if let Err(err) = inner.session.append_user(&prompt) {
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, err.client_reason()),
+                );
             }
             let event = user_prompt_event(&prompt, &command.command_id);
             let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
@@ -346,7 +407,7 @@ impl TurnHub {
         if !crate::config::valid_model(&model) {
             return self.reject_stored(&command.command_id, INVALID_MODEL).await;
         }
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
             return CommandOutcome::Ack(ack);
@@ -356,6 +417,9 @@ impl TurnHub {
         }
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+        }
+        if let Err(err) = inner.session.append_model(&model) {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
         }
         write_slot(&self.model, &model);
         tracing::info!(model = %model, "model set");
@@ -385,7 +449,7 @@ impl TurnHub {
                 .reject_stored(&command.command_id, INVALID_THINKING)
                 .await;
         };
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
             return CommandOutcome::Ack(ack);
@@ -395,6 +459,9 @@ impl TurnHub {
         }
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+        }
+        if let Err(err) = inner.session.append_thinking(&level) {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
         }
         write_slot(&self.thinking, &level);
         tracing::info!(thinking = %level, "thinking set");
@@ -455,18 +522,24 @@ impl TurnHub {
     }
 
     async fn run_turn_inner(&self, job: Job) {
-        let (plugins, history) = {
+        if let Err(reason) = self.maybe_compact(&job.cancel).await {
+            self.store_error(&job.command_id, reason.as_str()).await;
+            return;
+        }
+        let (plugins, projection) = {
             let inner = self.inner.lock().await;
-            (inner.plugins.clone(), inner.history.clone())
+            let projection = inner.session.projection();
+            (inner.plugins.clone(), projection)
         };
+        let mut system_prompt = crate::rules::with_rules(SYSTEM_PROMPT, &job.prompt);
+        if !projection.system_note.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&projection.system_note);
+        }
         let mut prep = TurnPrep {
-            messages: history,
-            system_prompt: crate::rules::with_rules(SYSTEM_PROMPT, &job.prompt),
+            messages: projection.messages.into_iter().map(to_turn).collect(),
+            system_prompt,
         };
-        prep.messages.push(TurnMessage {
-            role: TurnRole::User,
-            text: job.prompt.clone(),
-        });
         if let Err(err) = run_hook(&plugins, Hook::BeforeModel(&mut prep)).await {
             self.store_error(&job.command_id, err.message).await;
             return;
@@ -475,8 +548,8 @@ impl TurnHub {
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
-        let reply = match self.drive(&job, &prep).await {
-            Ok(reply) => reply,
+        let finished = match self.drive(&job, &prep).await {
+            Ok(finished) => finished,
             Err(reason) => {
                 self.store_error(&job.command_id, reason.as_str()).await;
                 return;
@@ -484,7 +557,7 @@ impl TurnHub {
         };
         let done = TurnDone {
             user_text: &job.prompt,
-            assistant_text: &reply.text,
+            assistant_text: &finished.reply.text,
         };
         if let Err(err) = run_hook(&plugins, Hook::AfterModel(&done)).await {
             self.store_error(&job.command_id, err.message).await;
@@ -495,10 +568,10 @@ impl TurnHub {
             assistant_bytes = done.assistant_text.len(),
             "turn reply"
         );
-        self.commit(&job.command_id, prep.messages, reply).await;
+        self.commit(&job.command_id, &finished).await;
     }
 
-    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<ModelReply, TurnStop> {
+    async fn drive(&self, job: &Job, prep: &TurnPrep) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
         let outcome = self.read_lane(job, prep, Arc::clone(&lane)).await;
@@ -511,7 +584,7 @@ impl TurnHub {
         job: &Job,
         prep: &TurnPrep,
         lane: Arc<PieceLane>,
-    ) -> Result<ModelReply, TurnStop> {
+    ) -> Result<Finished, TurnStop> {
         let run = self.completer.complete(
             &prep.system_prompt,
             &prep.messages,
@@ -522,6 +595,7 @@ impl TurnHub {
         tokio::pin!(run);
         let mut text_buf = DeltaBuf::default();
         let mut reason_buf = DeltaBuf::default();
+        let mut reasoning = String::new();
         let mut result = None;
         loop {
             let notified = lane.notified();
@@ -543,16 +617,28 @@ impl TurnHub {
                 continue;
             }
             for piece in batch {
-                self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, piece)
-                    .await?;
+                self.absorb_piece(
+                    &mut text_buf,
+                    &mut reason_buf,
+                    &mut reasoning,
+                    &job.command_id,
+                    piece,
+                )
+                .await?;
                 if text_buf.too_big {
                     job.cancel.cancel();
                 }
             }
         }
         for piece in lane.take() {
-            self.absorb_piece(&mut text_buf, &mut reason_buf, &job.command_id, piece)
-                .await?;
+            self.absorb_piece(
+                &mut text_buf,
+                &mut reason_buf,
+                &mut reasoning,
+                &job.command_id,
+                piece,
+            )
+            .await?;
         }
         self.flush_reasoning(&mut reason_buf, &job.command_id)
             .await?;
@@ -568,7 +654,7 @@ impl TurnHub {
             Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
                 Err(TurnStop::Static(REPLY_TOO_LARGE))
             }
-            Ok(reply) => Ok(reply),
+            Ok(reply) => Ok(Finished { reply, reasoning }),
             Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
             Err(
                 CompleterError::Credentials(message)
@@ -582,6 +668,7 @@ impl TurnHub {
         &self,
         text: &mut DeltaBuf,
         reason: &mut DeltaBuf,
+        reasoning: &mut String,
         command_id: &str,
         piece: StreamPiece,
     ) -> Result<(), &'static str> {
@@ -597,6 +684,7 @@ impl TurnHub {
                 if reason.too_big {
                     return Ok(());
                 }
+                reasoning.push_str(&chunk);
                 // Reply text already on the lane stays ahead of this thought.
                 self.flush_text(text, command_id).await?;
                 for piece in reason.push(&chunk) {
@@ -610,6 +698,7 @@ impl TurnHub {
                 // The tool follows the thinking and text that asked for it.
                 self.flush_reasoning(reason, command_id).await?;
                 self.flush_text(text, command_id).await?;
+                self.store_tool(&piece).await?;
                 self.bus.record_tool(piece).await;
             }
         }
@@ -648,17 +737,21 @@ impl TurnHub {
         Ok(())
     }
 
-    async fn commit(&self, command_id: &str, mut messages: Vec<TurnMessage>, reply: ModelReply) {
-        messages.push(TurnMessage {
-            role: TurnRole::Assistant,
-            text: reply.text.clone(),
-        });
-        while messages.len() > HISTORY_CAP {
-            messages.remove(0);
-        }
+    async fn commit(&self, command_id: &str, finished: &Finished) {
+        let reply = &finished.reply;
         {
             let mut inner = self.inner.lock().await;
-            inner.history = messages;
+            let draft = AssistantDraft {
+                text: reply.text.clone(),
+                model: self.current_model(),
+                thinking: self.current_thinking(),
+                reasoning: finished.reasoning.clone(),
+                prompt_tokens: reply.usage.as_ref().map(|usage| usage.prompt_tokens),
+                cached_tokens: reply.usage.as_ref().map(|usage| usage.cached_tokens),
+            };
+            if let Err(err) = inner.session.append_assistant(draft) {
+                tracing::warn!(reason = err.client_reason(), "session append failed");
+            }
         }
         let prompt_tokens = reply.usage.as_ref().map(|usage| usage.prompt_tokens);
         let cached_tokens = reply.usage.as_ref().map(|usage| usage.cached_tokens);
@@ -693,6 +786,333 @@ impl TurnHub {
         }
     }
 
+    async fn store_tool(&self, piece: &ToolPiece) -> Result<(), &'static str> {
+        let mut inner = self.inner.lock().await;
+        inner
+            .session
+            .append_tool(ToolDraft {
+                name: piece.name.clone(),
+                phase: phase_name(piece.point).to_string(),
+                ok: piece.ok,
+                error: piece.error.clone(),
+                arguments: piece.arguments.clone(),
+            })
+            .map_err(|err| err.client_reason())?;
+        Ok(())
+    }
+
+    async fn maybe_compact(&self, cancel: &CancellationToken) -> Result<(), TurnStop> {
+        for _ in 0..COMPACT_PASSES {
+            let cut = {
+                let inner = self.inner.lock().await;
+                if !inner.session.over_budget() {
+                    return Ok(());
+                }
+                match inner.session.plan_cut() {
+                    Ok(cut) => cut,
+                    Err(SessionError::NothingToCompact) => {
+                        return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
+                    }
+                    Err(err) => return Err(TurnStop::Static(err.client_reason())),
+                }
+            };
+            if cancel.is_cancelled() {
+                return Err(TurnStop::Static(TURN_CANCELLED));
+            }
+            let summary = self.summarize(&cut.older_text, "", cancel).await?;
+            let mut inner = self.inner.lock().await;
+            if let Err(err) = inner.session.append_compaction(
+                &summary,
+                cut.first_kept_id.as_deref(),
+                cut.tokens_before,
+            ) {
+                return Err(TurnStop::Static(err.client_reason()));
+            }
+        }
+        let inner = self.inner.lock().await;
+        if inner.session.over_budget() {
+            return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
+        }
+        Ok(())
+    }
+
+    async fn summarize(
+        &self,
+        older: &str,
+        instructions: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, TurnStop> {
+        let mut text = String::from("Summarize the earlier conversation.\n\n");
+        if !instructions.is_empty() {
+            text.push_str("Focus:\n");
+            text.push_str(instructions);
+            text.push_str("\n\n");
+        }
+        text.push_str(older);
+        let messages = [TurnMessage {
+            role: TurnRole::User,
+            text,
+        }];
+        let tools = superglue::tools::ToolRegistry::new();
+        let lane = Arc::new(PieceLane::new());
+        let reply = self
+            .completer
+            .complete(SUMMARY_SYSTEM, &messages, &tools, cancel.clone(), lane)
+            .await;
+        match reply {
+            Ok(reply) if reply.text.is_empty() => Err(TurnStop::Static(COMPACT_FAILED)),
+            Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
+                Err(TurnStop::Static(REPLY_TOO_LARGE))
+            }
+            Ok(reply) => Ok(reply.text),
+            Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
+            Err(
+                CompleterError::Credentials(message)
+                | CompleterError::Failed(message)
+                | CompleterError::Plugin(message),
+            ) => {
+                tracing::warn!(reason = %message, "summary failed");
+                Err(TurnStop::Static(COMPACT_FAILED))
+            }
+        }
+    }
+
+    async fn handle_new_session(&self, command: UiCommand) -> CommandOutcome {
+        if let Err(outcome) = self.claim(&command).await {
+            return outcome;
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            inner.session.start_new();
+            apply_slots(
+                &self.model,
+                &self.thinking,
+                &self.boot_model,
+                &self.boot_thinking,
+                &inner.session,
+            );
+        }
+        self.finish_ok(&command.command_id, "new").await
+    }
+
+    async fn handle_branch(&self, command: UiCommand) -> CommandOutcome {
+        let entry_id = match &command.command {
+            Some(v1::ui_command::Command::Branch(branch)) => branch.entry_id.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if !valid_token(&entry_id) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let cancel = match self.claim(&command).await {
+            Ok(cancel) => cancel,
+            Err(outcome) => return outcome,
+        };
+        let abandoned = {
+            let inner = self.inner.lock().await;
+            match inner.session.abandoned_text(&entry_id) {
+                Ok(text) => text,
+                Err(err) => {
+                    let reason = err.client_reason();
+                    drop(inner);
+                    return self.fail_claim(&command.command_id, reason).await;
+                }
+            }
+        };
+        let summary = if abandoned.is_empty() {
+            "No later messages.".to_string()
+        } else {
+            match self.summarize(&abandoned, "", &cancel).await {
+                Ok(summary) => summary,
+                Err(stop) => {
+                    return self
+                        .fail_claim(&command.command_id, stop.static_reason())
+                        .await;
+                }
+            }
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            if let Err(err) = inner.session.branch(&entry_id, &summary) {
+                let reason = err.client_reason();
+                drop(inner);
+                return self.fail_claim(&command.command_id, reason).await;
+            }
+            apply_slots(
+                &self.model,
+                &self.thinking,
+                &self.boot_model,
+                &self.boot_thinking,
+                &inner.session,
+            );
+        }
+        self.finish_ok(&command.command_id, "branch").await
+    }
+
+    async fn handle_fork(&self, command: UiCommand) -> CommandOutcome {
+        let entry_id = match &command.command {
+            Some(v1::ui_command::Command::Fork(fork)) => fork.entry_id.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if !entry_id.is_empty() && !valid_token(&entry_id) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        if let Err(outcome) = self.claim(&command).await {
+            return outcome;
+        }
+        {
+            let mut inner = self.inner.lock().await;
+            let target = if entry_id.is_empty() {
+                None
+            } else {
+                Some(entry_id.as_str())
+            };
+            if let Err(err) = inner.session.fork(target) {
+                let reason = err.client_reason();
+                drop(inner);
+                return self.fail_claim(&command.command_id, reason).await;
+            }
+            apply_slots(
+                &self.model,
+                &self.thinking,
+                &self.boot_model,
+                &self.boot_thinking,
+                &inner.session,
+            );
+        }
+        self.finish_ok(&command.command_id, "fork").await
+    }
+
+    async fn handle_compact(&self, command: UiCommand) -> CommandOutcome {
+        let instructions = match &command.command {
+            Some(v1::ui_command::Command::Compact(compact)) => compact.instructions.clone(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if instructions.len() > MAX_PROMPT_BYTES || instructions.as_bytes().contains(&0) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let cancel = match self.claim(&command).await {
+            Ok(cancel) => cancel,
+            Err(outcome) => return outcome,
+        };
+        let cut = {
+            let inner = self.inner.lock().await;
+            match inner.session.plan_cut() {
+                Ok(cut) => cut,
+                Err(SessionError::NothingToCompact) => {
+                    drop(inner);
+                    return self
+                        .fail_claim(&command.command_id, NOTHING_TO_COMPACT)
+                        .await;
+                }
+                Err(err) => {
+                    let reason = err.client_reason();
+                    drop(inner);
+                    return self.fail_claim(&command.command_id, reason).await;
+                }
+            }
+        };
+        let summary = match self
+            .summarize(&cut.older_text, &instructions, &cancel)
+            .await
+        {
+            Ok(summary) => summary,
+            Err(stop) => {
+                return self
+                    .fail_claim(&command.command_id, stop.static_reason())
+                    .await;
+            }
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            if let Err(err) = inner.session.append_compaction(
+                &summary,
+                cut.first_kept_id.as_deref(),
+                cut.tokens_before,
+            ) {
+                let reason = err.client_reason();
+                drop(inner);
+                return self.fail_claim(&command.command_id, reason).await;
+            }
+        }
+        self.finish_ok(&command.command_id, "compact").await
+    }
+
+    async fn claim(&self, command: &UiCommand) -> Result<CancellationToken, CommandOutcome> {
+        if !valid_command_id(&command.command_id) {
+            return Err(CommandOutcome::BadRequest(INVALID_COMMAND_ID));
+        }
+        if !valid_token(&command.source) {
+            return Err(self.reject_stored(&command.command_id, INVALID_FIELD).await);
+        }
+        let mut inner = self.inner.lock().await;
+        let log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return Err(CommandOutcome::Ack(ack));
+        }
+        if !log.has_ack_room() {
+            return Err(CommandOutcome::Ack(
+                log.rejection(&command.command_id, "too many commands"),
+            ));
+        }
+        if inner.active.is_some() {
+            return Err(CommandOutcome::Ack(
+                log.rejection(&command.command_id, TURN_IN_PROGRESS),
+            ));
+        }
+        let cancel = CancellationToken::new();
+        inner.active = Some(ActiveTurn {
+            command_id: command.command_id.clone(),
+            cancel: cancel.clone(),
+        });
+        Ok(cancel)
+    }
+
+    async fn fail_claim(&self, command_id: &str, reason: &'static str) -> CommandOutcome {
+        let mut inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.command_id == command_id)
+        {
+            inner.active = None;
+        }
+        if let Some(ack) = log.stored_ack(command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(command_id, "too many commands"));
+        }
+        CommandOutcome::Ack(log.store_rejection(command_id, reason))
+    }
+
+    async fn finish_ok(&self, command_id: &str, reason: &str) -> CommandOutcome {
+        let mut inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        let session_id = inner.session.id().to_string();
+        if log
+            .append_stored(SOURCE_SERVER, session_changed_event(&session_id, reason))
+            .is_err()
+        {
+            tracing::warn!("failed to encode event");
+        }
+        if inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.command_id == command_id)
+        {
+            inner.active = None;
+        }
+        let ack = harn_protocol::v1::CommandAck {
+            command_id: command_id.to_string(),
+            accepted: true,
+            event_seq: log.last_seq(),
+            error: String::new(),
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
     async fn clear_active(&self, command_id: &str) {
         self.bus.clear_command().await;
         let mut inner = self.inner.lock().await;
@@ -703,6 +1123,47 @@ impl TurnHub {
         {
             inner.active = None;
         }
+    }
+}
+
+fn apply_slots(
+    model_slot: &std::sync::Mutex<String>,
+    thinking_slot: &std::sync::Mutex<String>,
+    boot_model: &str,
+    boot_thinking: &str,
+    session: &Session,
+) {
+    let projection = session.projection();
+    match projection.model {
+        Some(model) if crate::config::valid_model(&model) => write_slot(model_slot, &model),
+        Some(_) => {}
+        None => write_slot(model_slot, boot_model),
+    }
+    match projection.thinking.as_deref() {
+        Some(level) => {
+            if let Some(level) = crate::config::valid_thinking(level) {
+                write_slot(thinking_slot, &level);
+            }
+        }
+        None => write_slot(thinking_slot, boot_thinking),
+    }
+}
+
+fn to_turn(message: ProjectedMessage) -> TurnMessage {
+    TurnMessage {
+        role: match message.role {
+            ProjectedRole::User => TurnRole::User,
+            ProjectedRole::Assistant => TurnRole::Assistant,
+        },
+        text: message.text,
+    }
+}
+
+fn phase_name(point: ToolPoint) -> &'static str {
+    match point {
+        ToolPoint::Call => "call",
+        ToolPoint::Result => "result",
+        ToolPoint::Blocked => "blocked",
     }
 }
 

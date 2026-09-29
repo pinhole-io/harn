@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use harn_protocol::v1::{CommandAck, ServerInfo, UiCommand};
-use harn_protocol::{FrameDecoder, hello_command};
+use harn_protocol::v1::{CommandAck, ServerInfo, SessionSnapshot, UiCommand};
+use harn_protocol::{FrameDecoder, hello_command, submit_command};
 use http_body_util::BodyExt;
 use prost::Message;
 use tokio::net::TcpListener;
@@ -12,7 +13,9 @@ use tower::ServiceExt;
 use crate::client::{consume_event, fetch_info, post_hello, post_ping, post_send};
 use crate::server::ServeError;
 use crate::server::routes::router;
-use crate::server::state::boot_state;
+use crate::server::state::{boot_state, boot_with};
+use crate::session::Session;
+use crate::turns::{Completer, CompleterError, ModelReply, PieceLane, StreamPiece};
 
 fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     match result {
@@ -318,5 +321,90 @@ async fn read_payload(body: &mut Body) -> Vec<u8> {
         if let Some(payload) = payloads.into_iter().next() {
             return payload;
         }
+    }
+}
+
+struct Echo;
+
+impl Completer for Echo {
+    fn complete<'a>(
+        &'a self,
+        _system_prompt: &'a str,
+        _messages: &'a [crate::turns::TurnMessage],
+        _tools: &'a superglue::tools::ToolRegistry,
+        _cancel: tokio_util::sync::CancellationToken,
+        lane: Arc<PieceLane>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            lane.push(StreamPiece::Text("hello".to_string()));
+            Ok(ModelReply {
+                text: "hello".to_string(),
+                usage: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn submit_lands_in_the_session_snapshot() {
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let state = match boot_with(
+        Arc::new(Echo),
+        Vec::new(),
+        Arc::clone(&model),
+        thinking,
+        Session::memory("test"),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(err) => panic!("boot: {err}"),
+    };
+    let app = router(state);
+    let command = submit_command("c1", "note", "cli");
+    let (status, ack_body) = call(
+        &app,
+        post(
+            "/v1/command",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            command.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ack = must(CommandAck::decode(ack_body.as_slice()), "ack");
+    assert!(ack.accepted, "{}", ack.error);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let (status, body) = call(&app, get("/v1/session")).await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot = must(SessionSnapshot::decode(body.as_slice()), "session");
+        let texts: Vec<&str> = snapshot
+            .entries
+            .iter()
+            .filter_map(|entry| match entry.body.as_ref() {
+                Some(harn_protocol::v1::session_entry::Body::User(user)) => {
+                    Some(user.text.as_str())
+                }
+                Some(harn_protocol::v1::session_entry::Body::Assistant(reply)) => {
+                    Some(reply.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if texts == ["note", "hello"] {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("session entries: {texts:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }

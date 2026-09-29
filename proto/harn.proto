@@ -2,7 +2,8 @@ syntax = "proto3";
 
 package harn.v1;
 
-// One server. Clients attach to the server. There is no session id.
+// One server. Clients attach to the server.
+// The server keeps one active session.
 
 message ServerInfo {
   string server_id = 1;
@@ -14,6 +15,10 @@ message ServerInfo {
   // Directory relative paths start from.
   // This is the directory that started the server, unless `HARN_WORKSPACE` is set.
   string workspace = 6;
+  // Active session id. Empty before the process has a session.
+  string session_id = 7;
+  // Current leaf entry. Empty when the session has no entries.
+  string leaf_id = 8;
 }
 
 message CommandAck {
@@ -52,6 +57,23 @@ message SetThinking {
   string level = 1;
 }
 
+message NewSession {}
+
+message Branch {
+  // Entry the next append should follow.
+  string entry_id = 1;
+}
+
+message Fork {
+  // Empty uses the current leaf.
+  string entry_id = 1;
+}
+
+message Compact {
+  // Optional focus for the summary. Bounded like a prompt.
+  string instructions = 1;
+}
+
 message ModelList {
   repeated string models = 1;
 }
@@ -68,6 +90,10 @@ message UiCommand {
     Cancel cancel = 7;
     SetModel set_model = 8;
     SetThinking set_thinking = 9;
+    NewSession new_session = 10;
+    Branch branch = 11;
+    Fork fork = 12;
+    Compact compact = 13;
   }
 }
 
@@ -155,7 +181,80 @@ message AgentEvent {
     Assistant assistant = 8;
     ToolEvent tool = 9;
     Reasoning reasoning = 10;
+    SessionChanged session_changed = 11;
   }
+}
+
+// The active session changed. Clients reload `GET /v1/session`.
+message SessionChanged {
+  string session_id = 1;
+  // `new`, `branch`, `fork`, or `compact`.
+  string reason = 2;
+}
+
+message SessionUser {
+  string text = 1;
+}
+
+message SessionAssistant {
+  string text = 1;
+  string model = 2;
+  string thinking = 3;
+  string reasoning = 4;
+  optional uint32 prompt_tokens = 5;
+  optional uint32 cached_tokens = 6;
+}
+
+message SessionTool {
+  string name = 1;
+  ToolPhase phase = 2;
+  bool ok = 3;
+  string error = 4;
+  string arguments = 5;
+}
+
+message SessionModelChange {
+  string model = 1;
+}
+
+message SessionThinkingChange {
+  string thinking_level = 1;
+}
+
+message SessionCompaction {
+  string summary = 1;
+  string first_kept_entry_id = 2;
+  uint32 tokens_before = 3;
+}
+
+message SessionBranchSummary {
+  string from_id = 1;
+  string summary = 2;
+}
+
+message SessionEntry {
+  string id = 1;
+  // Empty when this entry is a root.
+  string parent_id = 2;
+  string timestamp = 3;
+  oneof body {
+    SessionUser user = 4;
+    SessionAssistant assistant = 5;
+    SessionTool tool = 6;
+    SessionModelChange model_change = 7;
+    SessionThinkingChange thinking_change = 8;
+    SessionCompaction compaction = 9;
+    SessionBranchSummary branch_summary = 10;
+  }
+}
+
+message SessionSnapshot {
+  string id = 1;
+  uint32 version = 2;
+  string cwd = 3;
+  string parent_session = 4;
+  string leaf_id = 5;
+  repeated SessionEntry entries = 6;
 }
 
 message AgentEventEnvelope {

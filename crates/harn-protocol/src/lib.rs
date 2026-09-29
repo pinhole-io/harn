@@ -7,8 +7,9 @@ mod seq;
 pub use frame::{FrameDecoder, MAX_FRAME_LEN, ProtocolError, decode_message, encode_frame};
 pub use messages::{
     EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, assistant_event, assistant_with_usage,
-    cancel_command, delta_event, envelope, error_event, hello_command, hello_event, ping_command,
-    pong_event, reasoning_event, send_command, server_ready, set_model_command,
+    branch_command, cancel_command, compact_command, delta_event, envelope, error_event,
+    fork_command, hello_command, hello_event, new_session_command, ping_command, pong_event,
+    reasoning_event, send_command, server_ready, session_changed_event, set_model_command,
     set_thinking_command, submit_command, tool_event, user_event, user_prompt_event,
 };
 pub use seq::SeqCounter;

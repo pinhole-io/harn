@@ -9,12 +9,15 @@ import {
   ModelListSchema,
   type ServerInfo,
   ServerInfoSchema,
+  type SessionSnapshot,
+  SessionSnapshotSchema,
   UiCommandSchema,
 } from './gen/harn_pb'
 
 export const SOURCE = 'tui'
 export const PROTOBUF_CONTENT_TYPE = 'application/x-protobuf'
 export const EVENT_STREAM_CONTENT_TYPE = 'application/x-harn-events'
+const MAX_SESSION_BYTES = 32 * 1024 * 1024
 
 export class ClientError extends Error {
   constructor(message: string) {
@@ -67,6 +70,38 @@ export async function submit(
 
 export async function cancel(baseUrl: string): Promise<CommandAck> {
   return post(baseUrl, newCommandId(), undefined, { case: 'cancel', value: {} })
+}
+
+export async function fetchSession(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<SessionSnapshot> {
+  const bytes = await request(baseUrl, '/v1/session', { method: 'GET', signal }, MAX_SESSION_BYTES)
+  return fromBinary(SessionSnapshotSchema, bytes)
+}
+
+export async function newSession(baseUrl: string, signal?: AbortSignal): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'newSession', value: {} })
+}
+
+export async function compactSession(
+  baseUrl: string,
+  instructions: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'compact', value: { instructions } })
+}
+
+export async function forkSession(baseUrl: string, signal?: AbortSignal): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'fork', value: { entryId: '' } })
+}
+
+export async function branchSession(
+  baseUrl: string,
+  entryId: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, newCommandId(), signal, { case: 'branch', value: { entryId } })
 }
 
 export class EventStream {
@@ -128,7 +163,11 @@ async function post(
     | { case: 'submit'; value: { text: string } }
     | { case: 'cancel'; value: Record<string, never> }
     | { case: 'setModel'; value: { model: string } }
-    | { case: 'setThinking'; value: { level: string } },
+    | { case: 'setThinking'; value: { level: string } }
+    | { case: 'newSession'; value: Record<string, never> }
+    | { case: 'compact'; value: { instructions: string } }
+    | { case: 'fork'; value: { entryId: string } }
+    | { case: 'branch'; value: { entryId: string } },
 ): Promise<CommandAck> {
   const body = toBinary(
     UiCommandSchema,
@@ -147,7 +186,12 @@ async function post(
   return fromBinary(CommandAckSchema, bytes)
 }
 
-async function request(baseUrl: string, path: string, init: RequestInit): Promise<Uint8Array> {
+async function request(
+  baseUrl: string,
+  path: string,
+  init: RequestInit,
+  limit = MAX_FRAME_LEN,
+): Promise<Uint8Array> {
   let response: Response
   try {
     response = await fetch(endpoint(baseUrl, path), init)
@@ -155,7 +199,7 @@ async function request(baseUrl: string, path: string, init: RequestInit): Promis
     throw connectionError(err)
   }
   const bytes = new Uint8Array(await response.arrayBuffer())
-  if (bytes.byteLength > MAX_FRAME_LEN) throw new ClientError('response too large')
+  if (bytes.byteLength > limit) throw new ClientError('response too large')
   if (!response.ok) throw new ClientError(statusMessage(response.status, bytes))
   return bytes
 }

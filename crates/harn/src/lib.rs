@@ -1,7 +1,7 @@
 //! Harn server.
 //!
-//! The server keeps one event log. Clients attach to the server.
-//! There is no session id on the wire.
+//! The server keeps one event log and one active session.
+//! Clients attach to the server.
 
 mod chat;
 mod client;
@@ -10,6 +10,7 @@ mod fault;
 mod observe;
 mod rules;
 mod server;
+mod session;
 mod turns;
 
 #[path = "plugins/tools-core/mod.rs"]
@@ -20,8 +21,9 @@ pub use turns::{PluginReport, PluginStatus, plugin_report};
 
 pub use chat::chat;
 pub use client::{
-    ClientError, DEFAULT_SOURCE, consume_event, fetch_info, follow_events, parse_meta, post_cancel,
-    post_hello, post_ping, post_send, post_submit,
+    ClientError, DEFAULT_SOURCE, consume_event, fetch_info, fetch_session, follow_events,
+    parse_meta, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
+    post_ping, post_send, post_submit,
 };
 pub use observe::init_tracing;
 pub use server::{BindError, ServeError, parse_bind, serve};

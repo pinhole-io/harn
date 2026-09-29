@@ -5,9 +5,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::log::EventLog;
 use super::serve::ServeError;
+use crate::session::Session;
 use crate::turns::{Completer, SuperGlueCompleter, TurnHub, TurnPlugin};
 
-/// Shared server state. One event log. No session id.
+/// Shared server state. One event log and one active session.
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) server_id: String,
@@ -21,11 +22,23 @@ pub(crate) struct AppState {
 /// Create state with the default model. Tests use this so they do not read a config file.
 #[cfg(test)]
 pub(crate) async fn boot_state() -> Result<AppState, ServeError> {
-    boot_with_model(
-        crate::config::DEFAULT_MODEL,
-        &[],
-        crate::config::DEFAULT_THINKING,
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let completer = SuperGlueCompleter::new(
+        Arc::clone(&model),
+        Arc::clone(&thinking),
         crate::config::DEFAULT_MAX_TOOL_ROUNDS,
+    )?;
+    boot_with(
+        Arc::new(completer),
+        Vec::new(),
+        model,
+        thinking,
+        Session::memory("test"),
     )
     .await
 }
@@ -48,7 +61,18 @@ pub(crate) async fn boot_with_model(
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?
         .enable(plugin_ids)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    boot_with(Arc::new(completer), plugins, model_slot, thinking_slot).await
+    let cwd = crate::rules::workspace_root()
+        .to_string_lossy()
+        .into_owned();
+    let session = Session::resume(&crate::session::session_root(), &cwd);
+    boot_with(
+        Arc::new(completer),
+        plugins,
+        model_slot,
+        thinking_slot,
+        session,
+    )
+    .await
 }
 
 /// Boot with a caller-supplied completer and plugin list.
@@ -57,6 +81,7 @@ pub(crate) async fn boot_with(
     plugins: Vec<Arc<dyn TurnPlugin>>,
     model: Arc<std::sync::Mutex<String>>,
     thinking: Arc<std::sync::Mutex<String>>,
+    session: Session,
 ) -> Result<AppState, ServeError> {
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -74,8 +99,8 @@ pub(crate) async fn boot_with(
         plugins,
         tools,
         bus,
-        model,
-        thinking,
+        crate::turns::ModelSlots { model, thinking },
+        session,
     ));
     Ok(AppState {
         server_id,

@@ -36,6 +36,9 @@ test('the filter keeps commands and matching skills', () => {
     'help',
     'config',
     'new',
+    'compact',
+    'fork',
+    'branch',
     'debug',
     'dev-process',
   ])
@@ -44,7 +47,8 @@ test('the filter keeps commands and matching skills', () => {
 
 test('the panel stays inside the terminal', () => {
   expect(slashPanelHeight(40, 3)).toBe(8)
-  expect(slashPanelHeight(10, 3)).toBe(2)
+  expect(slashPanelHeight(25, 3)).toBe(7)
+  expect(slashPanelHeight(10, 3)).toBe(7)
   expect(slashPanelHeight(0, 3)).toBe(0)
   expect(slashPanelWidth(100)).toEqual({ width: 100, left: 0 })
   expect(slashPanelWidth(20)).toEqual({ width: 20, left: 0 })
@@ -69,6 +73,12 @@ test('a chosen row waits in the composer', () => {
 
 test('enter runs a command or a skill', () => {
   expect(resolveSlash('/config', [])).toEqual({ kind: 'config' })
+  expect(resolveSlash('/compact keep the plan', [])).toEqual({
+    kind: 'compact',
+    instructions: 'keep the plan',
+  })
+  expect(resolveSlash('/fork', [])).toEqual({ kind: 'fork' })
+  expect(resolveSlash('/branch', [])).toEqual({ kind: 'branch' })
   expect(resolveSlash('/help extra', [])).toEqual({ kind: 'help' })
   expect(resolveSlash('/', [])).toEqual({ kind: 'empty' })
   expect(resolveSlash('hello', [])).toEqual({ kind: 'prompt' })

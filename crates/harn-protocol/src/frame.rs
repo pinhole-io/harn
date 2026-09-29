@@ -113,6 +113,8 @@ mod tests {
             model: "openai:gpt-6-luna".to_string(),
             thinking: "none".to_string(),
             workspace: String::new(),
+            session_id: String::new(),
+            leaf_id: String::new(),
         }
     }
 

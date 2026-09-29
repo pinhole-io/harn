@@ -20,7 +20,10 @@ type SlashHost = {
   pickerOpen: boolean
   onHelp: (text: string) => void
   onConfig: () => void
-  onClear: () => void
+  onNew: () => void
+  onCompact: (instructions: string) => void
+  onFork: () => void
+  onBranch: () => void
   onError: (message: string) => void
   onSkill: (display: string, submitted: string) => void
 }
@@ -80,7 +83,19 @@ export function useSlash(host: SlashHost): {
       return
     }
     if (action.kind === 'new') {
-      current.onClear()
+      current.onNew()
+      return
+    }
+    if (action.kind === 'compact') {
+      current.onCompact(action.instructions)
+      return
+    }
+    if (action.kind === 'fork') {
+      current.onFork()
+      return
+    }
+    if (action.kind === 'branch') {
+      current.onBranch()
       return
     }
     const problem = promptProblem(action.submitted)

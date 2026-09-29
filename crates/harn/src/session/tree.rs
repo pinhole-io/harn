@@ -1,0 +1,290 @@
+//! Active path, model context, and the compaction cut.
+
+use super::format::{
+    Body, COMPACT_RESERVE_TOKENS, CONTEXT_WINDOW_TOKENS, Entry, KEEP_RECENT_TOKENS, estimate_tokens,
+};
+use super::{Session, SessionError};
+
+/// One user or assistant message the provider will see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedMessage {
+    pub(crate) role: ProjectedRole,
+    pub(crate) text: String,
+}
+
+/// Role in a [`ProjectedMessage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectedRole {
+    /// Text from the caller.
+    User,
+    /// Text from the model.
+    Assistant,
+}
+
+/// What the next model call should see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Projection {
+    /// User and assistant text on the compacted path.
+    pub(crate) messages: Vec<ProjectedMessage>,
+    /// Compaction and branch summaries. The caller appends this to the system prompt.
+    pub(crate) system_note: String,
+    /// Latest model on the raw leaf path.
+    pub(crate) model: Option<String>,
+    /// Latest thinking level on the raw leaf path.
+    pub(crate) thinking: Option<String>,
+}
+
+/// Where a compaction splits the active path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// Text the summary call should read.
+    pub(crate) older_text: String,
+    /// First entry that stays after the summary. `None` keeps nothing.
+    pub(crate) first_kept_id: Option<String>,
+    /// Estimated tokens before this compaction.
+    pub(crate) tokens_before: u32,
+}
+
+struct Visible {
+    id: String,
+    role: ProjectedRole,
+    text: String,
+}
+
+impl Session {
+    /// Model context for the current leaf.
+    pub(crate) fn projection(&self) -> Projection {
+        let path = self.walk(self.leaf_id.as_deref());
+        let context = context_entries(&path);
+        Projection {
+            messages: visible(&context)
+                .into_iter()
+                .map(|item| ProjectedMessage {
+                    role: item.role,
+                    text: item.text,
+                })
+                .collect(),
+            system_note: system_note(&context),
+            model: latest_model(&path),
+            thinking: latest_thinking(&path),
+        }
+    }
+
+    /// True when the projected context is above the compact line.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.context_tokens() > CONTEXT_WINDOW_TOKENS.saturating_sub(COMPACT_RESERVE_TOKENS)
+    }
+
+    /// Choose the older span a compaction should replace.
+    ///
+    /// A short path returns [`SessionError::NothingToCompact`].
+    pub(crate) fn plan_cut(&self) -> Result<Cut, SessionError> {
+        let path = self.walk(self.leaf_id.as_deref());
+        let context = context_entries(&path);
+        let messages = visible(&context);
+        if messages.is_empty() {
+            return Err(SessionError::NothingToCompact);
+        }
+        let tokens_before = self.context_tokens();
+        let mut kept = 0u32;
+        let mut cut_at = messages.len();
+        for index in (0..messages.len()).rev() {
+            let tokens = estimate_tokens(messages[index].text.len());
+            if tokens > KEEP_RECENT_TOKENS || kept.saturating_add(tokens) > KEEP_RECENT_TOKENS {
+                cut_at = index + 1;
+                break;
+            }
+            kept = kept.saturating_add(tokens);
+            cut_at = index;
+        }
+        while cut_at < messages.len() && messages[cut_at].role != ProjectedRole::User {
+            cut_at += 1;
+        }
+        if cut_at >= messages.len() {
+            return Ok(Cut {
+                older_text: join_visible(&messages),
+                first_kept_id: None,
+                tokens_before,
+            });
+        }
+        if cut_at == 0 {
+            return Err(SessionError::NothingToCompact);
+        }
+        Ok(Cut {
+            older_text: join_visible(&messages[..cut_at]),
+            first_kept_id: Some(messages[cut_at].id.clone()),
+            tokens_before,
+        })
+    }
+
+    /// Text on the current leaf path after `entry_id`.
+    ///
+    /// When `entry_id` is off that path, the whole path is the abandoned text.
+    pub(crate) fn abandoned_text(&self, entry_id: &str) -> Result<String, SessionError> {
+        if !self.index.contains_key(entry_id) {
+            return Err(SessionError::NotFound);
+        }
+        let path = self.walk(self.leaf_id.as_deref());
+        let start = path
+            .iter()
+            .position(|entry| entry.id == entry_id)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let mut parts = Vec::new();
+        for entry in path.iter().skip(start) {
+            if let Some(text) = entry_text(entry) {
+                parts.push(text);
+            }
+        }
+        Ok(parts.join("\n"))
+    }
+
+    pub(super) fn walk<'a>(&'a self, leaf: Option<&str>) -> Vec<&'a Entry> {
+        let Some(start) = leaf else {
+            return Vec::new();
+        };
+        if !self.index.contains_key(start) {
+            return Vec::new();
+        }
+        let mut reversed = Vec::new();
+        let mut cursor = start.to_string();
+        let mut guard = 0usize;
+        loop {
+            if guard > self.entries.len() {
+                break;
+            }
+            guard += 1;
+            let Some(index) = self.index.get(&cursor).copied() else {
+                break;
+            };
+            let Some(entry) = self.entries.get(index) else {
+                break;
+            };
+            reversed.push(entry);
+            let Some(parent) = entry.parent_id.as_ref() else {
+                break;
+            };
+            if parent == &entry.id || !self.index.contains_key(parent) {
+                break;
+            }
+            cursor = parent.clone();
+        }
+        reversed.reverse();
+        reversed
+    }
+
+    fn context_tokens(&self) -> u32 {
+        let projection = self.projection();
+        let mut chars = projection.system_note.len();
+        for message in &projection.messages {
+            chars = chars.saturating_add(message.text.len());
+        }
+        estimate_tokens(chars)
+    }
+}
+
+fn context_entries<'a>(path: &[&'a Entry]) -> Vec<&'a Entry> {
+    let Some(index) = path
+        .iter()
+        .rposition(|entry| matches!(entry.body, Body::Compaction { .. }))
+    else {
+        return path.to_vec();
+    };
+    let Some(compaction) = path.get(index).copied() else {
+        return path.to_vec();
+    };
+    let first_kept = match &compaction.body {
+        Body::Compaction { first_kept_id, .. } => first_kept_id.as_str(),
+        _ => "",
+    };
+    let mut out = vec![compaction];
+    let mut found = false;
+    for entry in path.iter().take(index) {
+        if entry.id == first_kept {
+            found = true;
+        }
+        if found {
+            out.push(entry);
+        }
+    }
+    out.extend_from_slice(&path[index + 1..]);
+    out
+}
+
+fn visible(entries: &[&Entry]) -> Vec<Visible> {
+    let mut messages = Vec::new();
+    for entry in entries {
+        match &entry.body {
+            Body::User { text } => messages.push(Visible {
+                id: entry.id.clone(),
+                role: ProjectedRole::User,
+                text: text.clone(),
+            }),
+            Body::Assistant { text, .. } => messages.push(Visible {
+                id: entry.id.clone(),
+                role: ProjectedRole::Assistant,
+                text: text.clone(),
+            }),
+            _ => {}
+        }
+    }
+    messages
+}
+
+fn system_note(entries: &[&Entry]) -> String {
+    let mut parts = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.body {
+            Body::Compaction { summary, .. } if index == 0 && !summary.is_empty() => {
+                parts.push(format!("Previous conversation summary:\n{summary}"));
+            }
+            Body::Branch { summary, .. } if !summary.is_empty() => {
+                parts.push(format!("Abandoned branch:\n{summary}"));
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn latest_model(path: &[&Entry]) -> Option<String> {
+    let mut model = None;
+    for entry in path {
+        if let Body::Model { model: next } = &entry.body {
+            model = Some(next.clone());
+        }
+    }
+    model
+}
+
+fn latest_thinking(path: &[&Entry]) -> Option<String> {
+    let mut level = None;
+    for entry in path {
+        if let Body::Thinking { level: next } = &entry.body {
+            level = Some(next.clone());
+        }
+    }
+    level
+}
+
+fn join_visible(messages: &[Visible]) -> String {
+    let mut parts = Vec::new();
+    for message in messages {
+        let role = match message.role {
+            ProjectedRole::User => "user",
+            ProjectedRole::Assistant => "assistant",
+        };
+        parts.push(format!("{role}: {}", message.text));
+    }
+    parts.join("\n")
+}
+
+fn entry_text(entry: &Entry) -> Option<String> {
+    match &entry.body {
+        Body::User { text } | Body::Assistant { text, .. } => Some(text.clone()),
+        Body::Tool { name, phase, .. } => Some(format!("tool {phase} {name}")),
+        Body::Compaction { summary, .. } | Body::Branch { summary, .. } => Some(summary.clone()),
+        Body::Model { model } => Some(format!("model {model}")),
+        Body::Thinking { level } => Some(format!("thinking {level}")),
+    }
+}
