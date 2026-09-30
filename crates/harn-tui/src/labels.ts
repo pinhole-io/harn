@@ -6,10 +6,10 @@ export function fpsLabel(fps: number): string {
   return `${rate} fps`
 }
 
-export function modelTitle(model: string, thinking = 'none'): string {
+export function modelTitle(model: string, thinking = 'none', agentStatus = ''): string {
   const name = model.trim() === '' ? 'model' : model.trim()
   const level = thinking.trim() || 'none'
-  return `${name} · ${level} · Tab`
+  return [name, level, 'Tab', agentStatus.trim()].filter(Boolean).join(' · ')
 }
 
 export function formatTokenCount(tokens: number): string {

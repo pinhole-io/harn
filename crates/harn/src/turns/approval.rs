@@ -191,7 +191,7 @@ fn approval_detail(tool: &str) -> String {
 
 fn resource(tool: &str, arguments: &serde_json::Value) -> String {
     if let Some(path) = arguments.get("path").and_then(serde_json::Value::as_str) {
-        return bounded(path);
+        return bounded(&normalize_path(path));
     }
     if tool == "fetch"
         && let Some(url) = arguments.get("url").and_then(serde_json::Value::as_str)
@@ -231,9 +231,35 @@ fn matches_rule(rule: &Rule, capability: &Capability) -> bool {
 fn matches_pattern(pattern: &str, value: &str) -> bool {
     pattern == "*"
         || pattern == value
-        || pattern
-            .strip_suffix("/**")
-            .is_some_and(|prefix| value.starts_with(prefix))
+        || pattern.strip_suffix("/**").is_some_and(|prefix| {
+            let prefix = prefix.trim_end_matches('/');
+            value == prefix
+                || value
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
+fn normalize_path(value: &str) -> String {
+    let absolute = value.starts_with('/');
+    let mut parts = Vec::new();
+    for part in value.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
 }
 
 #[derive(Clone)]

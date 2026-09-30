@@ -66,6 +66,7 @@ impl InputQuestion {
             request_id: request_id.to_string(),
             prompt: self.prompt(),
             question: Some(question),
+            agent_id: String::new(),
         }
     }
 

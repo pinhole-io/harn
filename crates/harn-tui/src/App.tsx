@@ -30,6 +30,7 @@ import {
   branchSession,
   ClientError,
   cancel,
+  cancelAgent,
   clearConversations,
   compactSession,
   createConversation,
@@ -41,13 +42,14 @@ import {
   listConversations,
   listModels,
   queuePrompt,
+  resumeAgent,
   setModel,
   setThinking,
   steerPrompt,
   submit,
 } from './client'
 import { readEnabledModels, writeEnabledModels } from './enabledModels'
-import { ConversationTurnState } from './gen/harn_pb'
+import { ConversationTurnState, SubAgentState } from './gen/harn_pb'
 import { EMPTY_PROMPT, fpsLabel } from './labels'
 import { debug, debugEnabled, info, warn } from './log'
 import { ModelPicker } from './ModelPicker'
@@ -55,6 +57,7 @@ import { availableModels, toggleEnabled } from './models'
 import { QuestionPrompt } from './QuestionPrompt'
 import { reasoningForModel } from './reasoning'
 import { SlashPanel } from './SlashPanel'
+import { subAgentLabel } from './SubAgents'
 import { choiceToSend, keptModel, readSelection, writeSelection } from './selection'
 import { Transcript } from './Transcript'
 import { theme } from './theme'
@@ -291,7 +294,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
     updateConversation(id, (current) => {
       if (current.busy) return current
-      return snapshot.transcript ? sessionFromSnapshot(snapshot.transcript) : current
+      return snapshot.transcript
+        ? sessionFromSnapshot(snapshot.transcript, snapshot.subAgents)
+        : current
     })
   }
 
@@ -317,7 +322,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     if (cached) {
       setSession(cached)
     } else if (snapshot) {
-      const loaded = snapshot.transcript ? sessionFromSnapshot(snapshot.transcript) : emptySession()
+      const loaded = snapshot.transcript
+        ? sessionFromSnapshot(snapshot.transcript, snapshot.subAgents)
+        : emptySession()
       cacheSession(id, loaded)
       setSession(loaded)
     } else {
@@ -799,7 +806,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     if (!current || answeringQuestion.current === current.requestId) return
     const id = conversationIdRef.current
     answeringQuestion.current = current.requestId
-    void answerQuestion(url, id, current.requestId, answer)
+    void answerQuestion(url, id, current.requestId, answer, current.agentId)
       .then((ack) => {
         if (ack.accepted) {
           const answered = answeredQuestionsRef.current.get(id) ?? new Set()
@@ -869,6 +876,38 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       cancelRef.current?.()
       return
     }
+    if (key.ctrl && key.name === 'a') {
+      const agent = session.agents.find(
+        (item) =>
+          item.state !== SubAgentState.COMPLETED &&
+          item.state !== SubAgentState.FAILED &&
+          item.state !== SubAgentState.CANCELLED &&
+          item.state !== SubAgentState.INTERRUPTED,
+      )
+      if (agent) {
+        key.preventDefault()
+        void cancelAgent(url, conversationIdRef.current, agent.id)
+      }
+      return
+    }
+    if (key.ctrl && key.name === 'r') {
+      const agent = session.agents.find(
+        (item) =>
+          item.state === SubAgentState.INTERRUPTED ||
+          item.state === SubAgentState.FAILED ||
+          item.state === SubAgentState.CANCELLED,
+      )
+      if (agent) {
+        key.preventDefault()
+        void resumeAgent(
+          url,
+          conversationIdRef.current,
+          agent.id,
+          'Continue the previous task from the durable child transcript.',
+        )
+      }
+      return
+    }
     if (key.name === 'tab' && !key.ctrl && !key.shift) {
       key.preventDefault()
       openModels(false)
@@ -931,7 +970,9 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     if (resumeCommand) {
       const snapshot = snapshotsRef.current.get(id)
       updateConversation(id, (current) => {
-        const restored = snapshot?.transcript ? sessionFromSnapshot(snapshot.transcript) : current
+        const restored = snapshot?.transcript
+          ? sessionFromSnapshot(snapshot.transcript, snapshot.subAgents)
+          : current
         return { ...restored, busy: true, commandId: resumeCommand }
       })
     } else {
@@ -1280,6 +1321,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         }
         model={modelName}
         thinking={thinking}
+        agentStatus={subAgentLabel(session.agents)}
         status={link}
         usage={session.usage}
         prefill={branchDraft?.text}

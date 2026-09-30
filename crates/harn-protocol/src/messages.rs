@@ -275,6 +275,7 @@ pub fn answer_text_command(
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Text(value.to_string())),
+            agent_id: String::new(),
         })),
     }
 }
@@ -293,6 +294,7 @@ pub fn answer_boolean_command(
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Boolean(value)),
+            agent_id: String::new(),
         })),
     }
 }
@@ -311,6 +313,7 @@ pub fn answer_select_command(
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Select(value.to_string())),
+            agent_id: String::new(),
         })),
     }
 }
@@ -324,6 +327,7 @@ pub fn answer_cancelled_command(command_id: &str, request_id: &str, source: &str
         command: Some(v1::ui_command::Command::AnswerInput(v1::AnswerInput {
             request_id: request_id.to_string(),
             answer: Some(v1::answer_input::Answer::Cancelled(true)),
+            agent_id: String::new(),
         })),
     }
 }
@@ -335,6 +339,46 @@ pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
         source: source.to_string(),
         conversation_id: String::new(),
         command: Some(v1::ui_command::Command::Cancel(v1::Cancel {})),
+    }
+}
+
+/// Build a parent-scoped child cancellation command.
+pub fn sub_agent_cancel_command(
+    command_id: &str,
+    agent_id: &str,
+    source: &str,
+    conversation_id: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        conversation_id: conversation_id.to_string(),
+        command: Some(v1::ui_command::Command::SubAgentCancel(
+            v1::SubAgentCancel {
+                agent_id: agent_id.to_string(),
+            },
+        )),
+    }
+}
+
+/// Build a parent-scoped child resume command.
+pub fn sub_agent_resume_command(
+    command_id: &str,
+    agent_id: &str,
+    prompt: &str,
+    source: &str,
+    conversation_id: &str,
+) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        conversation_id: conversation_id.to_string(),
+        command: Some(v1::ui_command::Command::SubAgentResume(
+            v1::SubAgentResume {
+                agent_id: agent_id.to_string(),
+                prompt: prompt.to_string(),
+            },
+        )),
     }
 }
 
@@ -471,6 +515,15 @@ pub fn prompt_cancelled_event(command_id: &str) -> AgentEvent {
                 command_id: command_id.to_string(),
             },
         )),
+    }
+}
+
+/// Build a bounded background-agent status update.
+pub fn sub_agent_update_event(summary: v1::SubAgentSummary) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::SubAgentUpdate(v1::SubAgentUpdate {
+            summary: Some(summary),
+        })),
     }
 }
 

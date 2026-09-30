@@ -62,6 +62,7 @@ pub async fn serve(
     let state = boot_with_model(model, plugin_ids, thinking, max_tool_rounds, capabilities).await?;
     let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
+    let agents = state.agent_coordinator.clone();
     let app = super::routes::router(state);
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -87,6 +88,9 @@ pub async fn serve(
         }
         tracing::info!("shutdown requested");
         force.cancel();
+        if let Some(agents) = agents {
+            agents.shutdown().await;
+        }
         hub.cancel_active().await;
         if tokio::signal::ctrl_c().await.is_err() {
             return;

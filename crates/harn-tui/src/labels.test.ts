@@ -21,6 +21,9 @@ test('the frame rate label rounds to a whole number', () => {
 test('the composer labels stay static', () => {
   expect(modelTitle('')).toBe('model · none · Tab')
   expect(modelTitle('openai:gpt-6-luna', 'high')).toBe('openai:gpt-6-luna · high · Tab')
+  expect(modelTitle('openai:gpt-6-luna', 'high', 'agent running · Ctrl+A')).toBe(
+    'openai:gpt-6-luna · high · Tab · agent running · Ctrl+A',
+  )
   expect(TOKEN_LABEL).toBe('0 tokens')
   expect(meterLabel(undefined, undefined)).toBe('0 tokens')
   expect(meterLabel(12_400, 8_200)).toBe('12k tokens 66%')

@@ -368,6 +368,8 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::QueuePrompt(_)) => "queue_prompt",
         Some(v1::ui_command::Command::SteerPrompt(_)) => "steer_prompt",
         Some(v1::ui_command::Command::CancelPending(_)) => "cancel_pending",
+        Some(v1::ui_command::Command::SubAgentCancel(_)) => "sub_agent_cancel",
+        Some(v1::ui_command::Command::SubAgentResume(_)) => "sub_agent_resume",
         None => "unknown",
     }
 }

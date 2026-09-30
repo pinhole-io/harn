@@ -147,6 +147,7 @@ message InputRequest {
     SelectQuestion select = 6;
     ApprovalQuestion approval = 7;
   }
+  string agent_id = 8;
 }
 
 message AnswerInput {
@@ -158,6 +159,7 @@ message AnswerInput {
     bool cancelled = 5;
     ApprovalAnswer approval = 6;
   }
+  string agent_id = 7;
 }
 
 message ApprovalAnswer {
@@ -167,6 +169,15 @@ message ApprovalAnswer {
 
 message ModelList {
   repeated string models = 1;
+}
+
+message SubAgentCancel {
+  string agent_id = 1;
+}
+
+message SubAgentResume {
+  string agent_id = 1;
+  string prompt = 2;
 }
 
 message UiCommand {
@@ -191,6 +202,8 @@ message UiCommand {
     QueuePrompt queue_prompt = 16;
     SteerPrompt steer_prompt = 17;
     CancelPending cancel_pending = 18;
+    SubAgentCancel sub_agent_cancel = 19;
+    SubAgentResume sub_agent_resume = 20;
   }
 }
 
@@ -285,7 +298,44 @@ message AgentEvent {
     PromptQueued prompt_queued = 13;
     PromptStarted prompt_started = 14;
     PromptCancelled prompt_cancelled = 15;
+    SubAgentUpdate sub_agent_update = 16;
   }
+}
+
+enum SubAgentProfile {
+  SUB_AGENT_PROFILE_UNSPECIFIED = 0;
+  SUB_AGENT_PROFILE_EXPLORER = 1;
+  SUB_AGENT_PROFILE_GENERIC = 2;
+}
+
+enum SubAgentState {
+  SUB_AGENT_STATE_UNSPECIFIED = 0;
+  SUB_AGENT_STATE_QUEUED = 1;
+  SUB_AGENT_STATE_RUNNING = 2;
+  SUB_AGENT_STATE_WAITING_FOR_APPROVAL = 3;
+  SUB_AGENT_STATE_CANCELLING = 4;
+  SUB_AGENT_STATE_COMPLETED = 5;
+  SUB_AGENT_STATE_FAILED = 6;
+  SUB_AGENT_STATE_CANCELLED = 7;
+  SUB_AGENT_STATE_INTERRUPTED = 8;
+}
+
+message SubAgentSummary {
+  string id = 1;
+  string label = 2;
+  SubAgentProfile profile = 3;
+  SubAgentState state = 4;
+  uint32 run_number = 5;
+  string current_step = 6;
+  string result = 7;
+  string error = 8;
+  string created_at = 9;
+  string updated_at = 10;
+  bool resumable = 11;
+}
+
+message SubAgentUpdate {
+  SubAgentSummary summary = 1;
 }
 
 // The active session changed. Clients reload `GET /v1/session`.
@@ -427,6 +477,7 @@ message ConversationSummary {
   ConversationVisibility visibility = 6;
   string updated_at = 7;
   string preview = 8;
+  uint32 active_sub_agent_count = 9;
 }
 
 message ConversationList {
@@ -440,6 +491,7 @@ message ConversationSnapshot {
   string active_command_id = 4;
   uint64 last_event_seq = 5;
   repeated PendingPrompt pending_prompts = 6;
+  repeated SubAgentSummary sub_agents = 7;
 }
 
 enum ConversationTurnState {

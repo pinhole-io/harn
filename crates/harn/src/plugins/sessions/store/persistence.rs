@@ -25,6 +25,7 @@ pub(crate) struct ConversationSummary {
     pub(crate) leaf_id: Option<String>,
     pub(crate) entry_count: usize,
     pub(crate) visibility: ConversationVisibility,
+    pub(crate) active_sub_agent_count: u32,
 }
 
 impl Session {
@@ -150,6 +151,7 @@ impl Session {
                 leaf_id: session.leaf_id().map(str::to_string),
                 entry_count: session.entries.len(),
                 visibility: session.visibility(),
+                active_sub_agent_count: 0,
             });
         }
         summaries.sort_by(|left, right| {

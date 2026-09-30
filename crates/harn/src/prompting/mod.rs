@@ -2,9 +2,7 @@
 
 mod builder;
 mod rules;
-#[cfg(test)]
-pub(super) use builder::PromptSlot;
-pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlots};
+pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
 pub(crate) use rules::{harn_home, workspace_root};
 
 #[cfg(test)]

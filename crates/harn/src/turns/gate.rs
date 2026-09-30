@@ -129,20 +129,31 @@ pub(crate) async fn registry_from_excluding(
         Arc::new(crate::plugins::user_input::InputBroker::new()),
         true,
     ));
-    registry_from_with_approval(plugins, bus, approval, excluded).await
+    registry_from_selected(plugins, bus, approval, ToolSelection::AllExcept(excluded)).await
 }
 
-pub(crate) async fn registry_from_with_approval(
+pub(crate) enum ToolSelection<'a> {
+    All,
+    Only(&'a [&'a str]),
+    AllExcept(&'a [&'a str]),
+}
+
+pub(crate) async fn registry_from_selected(
     plugins: &[Arc<dyn TurnPlugin>],
     bus: Arc<ToolBus>,
     approval: Arc<ApprovalGate>,
-    excluded: &[&str],
+    selection: ToolSelection<'_>,
 ) -> Result<ToolRegistry, PluginError> {
     let registry = ToolRegistry::new();
     for plugin in plugins {
         for tool in plugin.tools() {
             let name = tool.spec().name;
-            if excluded.iter().any(|excluded_name| *excluded_name == name) {
+            let selected = match &selection {
+                ToolSelection::All => true,
+                ToolSelection::Only(names) => names.iter().any(|allowed| *allowed == name),
+                ToolSelection::AllExcept(names) => !names.iter().any(|excluded| *excluded == name),
+            };
+            if !selected {
                 continue;
             }
             let gated = Arc::new(GatedTool {
@@ -276,7 +287,7 @@ fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
 fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
     if !matches!(
         name,
-        "fetch" | "write" | "create" | "edit" | "shell" | "process_start"
+        "fetch" | "write" | "create" | "edit" | "shell" | "process_start" | "agents"
     ) {
         return arguments.clone();
     }
@@ -295,7 +306,7 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
             serde_json::Value::String(redact_fetch_url(raw_url)),
         );
     }
-    for key in ["content", "old_string", "new_string", "command"] {
+    for key in ["content", "old_string", "new_string", "command", "prompt"] {
         if logged_object.contains_key(key) {
             logged_object.insert(
                 key.to_string(),

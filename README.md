@@ -10,7 +10,7 @@ The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../s
 
 The server accepts a loopback address only. A public bind fails before the socket opens.
 
-File tools and background processes use bubblewrap. A missing `bwrap` returns an error and leaves the target unchanged. Network stays off inside the sandbox.
+File tools and background processes use bubblewrap. A missing namespace returns an error and leaves the target unchanged. Network stays off inside the sandbox. The sandbox binds the workspace and explicit runtime paths only. It never mounts the host root.
 
 Keep provider keys in the environment. Leave them out of `config.toml`, logs, and commits.
 
@@ -127,6 +127,33 @@ The next user message creates the new file.
 
 The TUI log is `~/.harn/logs/tui.log`. Set `HARN_TUI_LOG` to `error`, `warn`, `info`, or `debug`. The default level is `info`.
 
+## Background agents
+
+The `agents` plugin adds one model-callable tool with these actions:
+
+| Action | Effect |
+| --- | --- |
+| `spawn` | Start one Explorer or Generic child in the background |
+| `list` | List child status for the current parent |
+| `status` | Read one child status |
+| `wait` | Wait for one child result |
+| `cancel` | Stop one child |
+| `resume` | Continue a failed, cancelled, or interrupted child |
+
+Explorer has only `read` and `ls`. It cannot write files, run shell commands, fetch URLs, ask the user, or spawn children.
+
+Generic inherits the enabled parent tools except `agents` and `ask_user`. Its shell and process tools use the strict Sandy workspace sandbox.
+
+Each parent can run at most four children. The server runs at most eight children. Each child has a 256-round tool limit and a 30-minute wall-clock limit.
+
+Child metadata and transcripts are durable. A restart marks active children as `interrupted`. Resume keeps the child transcript and increments its run number. Child ids are scoped to their parent.
+
+Approval requests show the child label in the TUI. The parent answers the request. Child results are bounded and marked as untrusted before delivery to the next parent turn.
+
+The TUI shows live child status and results in the Background agents panel. Press `Ctrl+A` to cancel the first active child. Press `Ctrl+R` to resume the first failed, cancelled, or interrupted child.
+
+Generic children can change workspace files through approved tools. Review concurrent child writes before starting several Generic tasks.
+
 ## Talk from the CLI
 
 Run these against a live server. `--url` defaults to the listen address in config.
@@ -182,7 +209,7 @@ The file is at most 64 KiB. Unknown keys are rejected.
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -191,7 +218,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes"]` | Ids in call order. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]` | Ids in call order. `agents` requires `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -219,7 +246,7 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
@@ -229,7 +256,7 @@ The tool can ask for text, a boolean choice, or one value from a bounded dropdow
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 256 KiB. The tool does not send request headers or URL credentials.

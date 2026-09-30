@@ -4,6 +4,7 @@ import {
   type InputRequest,
   type SessionEntry,
   type SessionSnapshot,
+  type SubAgentSummary,
   ToolPhase,
 } from './gen/harn_pb'
 
@@ -17,22 +18,25 @@ export type View =
   | { kind: 'error'; text: string }
   | { kind: 'tool'; name: string; detail: string; state: ToolState }
   | { kind: 'question'; question: InputQuestion }
+  | { kind: 'subAgent'; summary: SubAgentSummary }
 
 export type Role = 'user' | 'assistant' | 'reasoning' | 'error' | 'tool'
 
 export type ToolState = 'run' | 'ok' | 'fail'
 
 export type InputQuestion =
-  | { requestId: string; prompt: string; kind: 'text' }
-  | { requestId: string; prompt: string; kind: 'boolean'; defaultValue: boolean }
+  | { requestId: string; agentId?: string; prompt: string; kind: 'text' }
+  | { requestId: string; agentId?: string; prompt: string; kind: 'boolean'; defaultValue: boolean }
   | {
       requestId: string
+      agentId?: string
       prompt: string
       kind: 'select'
       options: { value: string; label: string }[]
     }
   | {
       requestId: string
+      agentId?: string
       prompt: string
       kind: 'approval'
       tool: string
@@ -60,10 +64,11 @@ export type Session = {
   commandId: string | null
   sawDelta: boolean
   usage: UsageCounts | null
+  agents: SubAgentSummary[]
 }
 
 export function emptySession(): Session {
-  return { lines: [], busy: false, commandId: null, sawDelta: false, usage: null }
+  return { lines: [], busy: false, commandId: null, sawDelta: false, usage: null, agents: [] }
 }
 
 export type BranchChoice = {
@@ -90,7 +95,10 @@ export function activeEntries(snapshot: SessionSnapshot): SessionEntry[] {
 }
 
 /** Render the active path with the live transcript line model. */
-export function sessionFromSnapshot(snapshot: SessionSnapshot): Session {
+export function sessionFromSnapshot(
+  snapshot: SessionSnapshot,
+  agents: readonly SubAgentSummary[] = [],
+): Session {
   const lines: Line[] = []
   let usage: UsageCounts | null = null
   for (const entry of activeEntries(snapshot)) {
@@ -115,7 +123,7 @@ export function sessionFromSnapshot(snapshot: SessionSnapshot): Session {
       lines.push({ role: 'assistant', text: `Branch: ${body.value.summary}` })
     }
   }
-  return { lines, busy: false, commandId: null, sawDelta: false, usage }
+  return { lines, busy: false, commandId: null, sawDelta: false, usage, agents: [...agents] }
 }
 
 /** User messages in the file, including ones off the active path. */
@@ -197,6 +205,10 @@ export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View
       return { kind: 'error', text: body.value.message }
     case 'tool':
       return body.value.commandId === commandId ? toolView(body.value) : { kind: 'ignore' }
+    case 'subAgentUpdate':
+      return body.value.summary
+        ? { kind: 'subAgent', summary: body.value.summary }
+        : { kind: 'ignore' }
     case 'inputRequest':
       if (body.value.commandId !== commandId) return { kind: 'ignore' }
       return inputQuestionView(body.value)
@@ -239,6 +251,7 @@ export function beginTurn(session: Session, text: string): Session {
     commandId: null,
     sawDelta: false,
     usage: session.usage,
+    agents: session.agents,
   }
 }
 
@@ -300,6 +313,11 @@ export function applyView(
     return { session: { ...session, lines }, done: false }
   }
   if (view.kind === 'question') return { session, done: false }
+  if (view.kind === 'subAgent') {
+    const agents = session.agents.filter((agent) => agent.id !== view.summary.id)
+    agents.push(view.summary)
+    return { session: { ...session, agents }, done: false }
+  }
   if (view.kind === 'assistant') {
     const lines: Line[] = session.sawDelta
       ? session.lines
@@ -355,6 +373,7 @@ function idle(session: Session, lines: Line[], usage?: UsageCounts): Session {
     commandId: null,
     sawDelta: false,
     usage: usage ?? session.usage,
+    agents: session.agents,
   }
 }
 
@@ -418,13 +437,22 @@ function inputQuestionView(value: InputRequest): View {
   const prompt = questionText(value.prompt)
   if (!value.requestId || !prompt) return { kind: 'ignore' }
   if (value.question.case === 'text') {
-    return { kind: 'question', question: { requestId: value.requestId, prompt, kind: 'text' } }
+    return {
+      kind: 'question',
+      question: {
+        requestId: value.requestId,
+        agentId: value.agentId || undefined,
+        prompt,
+        kind: 'text',
+      },
+    }
   }
   if (value.question.case === 'boolean') {
     return {
       kind: 'question',
       question: {
         requestId: value.requestId,
+        agentId: value.agentId || undefined,
         prompt,
         kind: 'boolean',
         defaultValue: value.question.value.defaultValue,
@@ -441,7 +469,13 @@ function inputQuestionView(value: InputRequest): View {
     if (options.length === 0) return { kind: 'ignore' }
     return {
       kind: 'question',
-      question: { requestId: value.requestId, prompt, kind: 'select', options },
+      question: {
+        requestId: value.requestId,
+        agentId: value.agentId || undefined,
+        prompt,
+        kind: 'select',
+        options,
+      },
     }
   }
   if (value.question.case === 'approval') {
@@ -453,6 +487,7 @@ function inputQuestionView(value: InputRequest): View {
       kind: 'question',
       question: {
         requestId: value.requestId,
+        agentId: value.agentId || undefined,
         prompt: questionText(`${prompt} [${context}]`),
         kind: 'approval',
         tool,

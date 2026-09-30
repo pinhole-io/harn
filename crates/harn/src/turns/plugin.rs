@@ -33,6 +33,7 @@ pub(crate) struct PluginContext {
     pub(crate) workspace: String,
     pub(crate) session_root: PathBuf,
     pub(crate) input: Arc<InputBroker>,
+    pub(crate) agents: Arc<crate::plugins::agents::AgentCoordinator>,
 }
 
 /// Build plugin state that is safe to share with one conversation runtime.
@@ -43,6 +44,7 @@ pub(crate) fn plugins_for_runtime(
     plugins: &[Arc<dyn TurnPlugin>],
     input: Arc<InputBroker>,
     workspace: PathBuf,
+    parent_id: &str,
 ) -> Vec<Arc<dyn TurnPlugin>> {
     plugins
         .iter()
@@ -56,19 +58,23 @@ pub(crate) fn plugins_for_runtime(
             "processes" => Some(Arc::new(crate::plugins::processes::Processes::new(
                 workspace.clone(),
             )) as Arc<dyn TurnPlugin>),
-            _ => Some(Arc::clone(plugin)),
+            _ => plugin
+                .for_runtime(parent_id)
+                .or_else(|| Some(Arc::clone(plugin))),
         })
         .collect()
 }
 
 impl PluginContext {
     pub(crate) fn from_environment() -> Self {
+        let session_root = crate::plugins::sessions::session_root();
         Self {
             workspace: crate::prompting::workspace_root()
                 .to_string_lossy()
                 .into_owned(),
-            session_root: crate::plugins::sessions::session_root(),
+            session_root: session_root.clone(),
             input: Arc::new(InputBroker::new()),
+            agents: crate::plugins::agents::AgentCoordinator::new(session_root),
         }
     }
 }
@@ -185,6 +191,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
 
     /// Return the session owned by this plugin, if it provides one.
     fn session(&self) -> Option<SessionHandle> {
+        None
+    }
+
+    /// Build runtime-local state for a conversation when the plugin needs it.
+    fn for_runtime(&self, _parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {
         None
     }
 
@@ -353,6 +364,9 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
         ))),
         Arc::new(crate::plugins::processes::Processes::new(PathBuf::from(
             &context.workspace,
+        ))),
+        Arc::new(crate::plugins::agents::Agents::new(Arc::clone(
+            &context.agents,
         ))),
     ]
 }
@@ -544,7 +558,7 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 5);
+        assert_eq!(report.known.len(), 6);
         assert_eq!(report.known[0].id, "tools-core");
         assert!(!report.known[0].enabled);
         assert_eq!(report.known[1].id, "fetch");
@@ -555,6 +569,8 @@ mod tests {
         assert!(!report.known[3].enabled);
         assert_eq!(report.known[4].id, "processes");
         assert!(!report.known[4].enabled);
+        assert_eq!(report.known[5].id, "agents");
+        assert!(!report.known[5].enabled);
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
@@ -562,7 +578,14 @@ mod tests {
         };
         assert_eq!(
             ids,
-            ["tools-core", "fetch", "sessions", "user-input", "processes"]
+            [
+                "tools-core",
+                "fetch",
+                "sessions",
+                "user-input",
+                "processes",
+                "agents"
+            ]
         );
     }
 

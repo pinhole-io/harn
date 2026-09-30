@@ -40,6 +40,7 @@ pub(crate) struct CompletionRequest<'a> {
     pub(crate) tools: &'a superglue::tools::ToolRegistry,
     pub(crate) model: &'a str,
     pub(crate) thinking: &'a str,
+    pub(crate) max_tool_rounds: u32,
     pub(crate) cancel: CancellationToken,
     pub(crate) lane: Arc<PieceLane>,
     pub(crate) steering: Arc<Mutex<VecDeque<TurnMessage>>>,

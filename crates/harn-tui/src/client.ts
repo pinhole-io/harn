@@ -31,6 +31,10 @@ import {
   ServerInfoSchema,
   type SteerPrompt,
   SteerPromptSchema,
+  type SubAgentCancel,
+  SubAgentCancelSchema,
+  type SubAgentResume,
+  SubAgentResumeSchema,
   UiCommandSchema,
 } from './gen/harn_pb'
 
@@ -176,6 +180,31 @@ export async function cancel(
   return post(baseUrl, conversationId, newCommandId(), signal, { case: 'cancel', value: {} })
 }
 
+export async function cancelAgent(
+  baseUrl: string,
+  conversationId: string,
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'subAgentCancel',
+    value: create(SubAgentCancelSchema, { agentId }),
+  })
+}
+
+export async function resumeAgent(
+  baseUrl: string,
+  conversationId: string,
+  agentId: string,
+  prompt: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'subAgentResume',
+    value: create(SubAgentResumeSchema, { agentId, prompt }),
+  })
+}
+
 export type QuestionAnswer =
   | { case: 'text'; value: string }
   | { case: 'boolean'; value: boolean }
@@ -194,6 +223,7 @@ export async function answerQuestion(
   conversationId: string,
   requestId: string,
   answer: QuestionAnswer,
+  agentId = '',
   signal?: AbortSignal,
 ): Promise<CommandAck> {
   const encoded =
@@ -214,7 +244,7 @@ export async function answerQuestion(
       : answer
   return post(baseUrl, conversationId, newCommandId(), signal, {
     case: 'answerInput',
-    value: create(AnswerInputSchema, { requestId, answer: encoded }),
+    value: create(AnswerInputSchema, { requestId, answer: encoded, agentId }),
   })
 }
 
@@ -381,6 +411,14 @@ async function post(
     | {
         case: 'answerInput'
         value: AnswerInput
+      }
+    | {
+        case: 'subAgentCancel'
+        value: SubAgentCancel
+      }
+    | {
+        case: 'subAgentResume'
+        value: SubAgentResume
       },
 ): Promise<CommandAck> {
   const body = toBinary(

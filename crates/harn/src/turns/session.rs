@@ -97,6 +97,7 @@ impl TurnHub {
                 tools: &tools,
                 model: &model,
                 thinking: &thinking,
+                max_tool_rounds: 0,
                 cancel: cancel.clone(),
                 lane,
                 steering: Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new())),

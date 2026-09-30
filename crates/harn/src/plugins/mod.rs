@@ -1,5 +1,6 @@
 //! Built-in server plugins.
 
+pub(crate) mod agents;
 pub(crate) mod fetch;
 pub(crate) mod processes;
 pub(crate) mod sessions;

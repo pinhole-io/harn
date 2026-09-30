@@ -107,6 +107,7 @@ pub(crate) struct TurnHub {
     pub(super) boot_model: String,
     /// Thinking level from config. A new session restores this when the path has none.
     pub(super) boot_thinking: String,
+    pub(super) max_tool_rounds: u32,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -127,6 +128,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) pending: Vec<PendingJob>,
     pub(crate) slots: ModelSlots,
     pub(crate) session: Option<SessionHandle>,
+    pub(crate) max_tool_rounds: u32,
 }
 
 impl TurnHub {
@@ -143,6 +145,7 @@ impl TurnHub {
             pending,
             slots,
             session: explicit_session,
+            max_tool_rounds,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -178,12 +181,44 @@ impl TurnHub {
             thinking,
             boot_model,
             boot_thinking,
+            max_tool_rounds,
         }
     }
 
     /// Subscribe to this conversation's event log.
     pub(crate) async fn subscribe(&self, after: u64) -> crate::server::log::Subscription {
         self.log.lock().await.subscribe(after)
+    }
+
+    pub(crate) async fn publish_sub_agent_update(&self, summary: v1::SubAgentSummary) {
+        let mut log = self.log.lock().await;
+        let _ = log.append_stored(
+            crate::server::log::SOURCE_SERVER,
+            harn_protocol::sub_agent_update_event(summary),
+        );
+    }
+
+    pub(crate) async fn publish_input_request(&self, request: v1::InputRequest) {
+        let mut log = self.log.lock().await;
+        let _ = log.append_stored(
+            crate::server::log::SOURCE_SERVER,
+            harn_protocol::input_request_event(request),
+        );
+    }
+
+    pub(crate) async fn answer_input(
+        &self,
+        request_id: &str,
+        answer: Option<v1::answer_input::Answer>,
+    ) -> Result<(), &'static str> {
+        let (_, command_id, _) = self.runtime_metadata().await;
+        if command_id.is_empty() {
+            return Err("child turn is not waiting for input");
+        }
+        self.input
+            .answer(&command_id, request_id, answer)
+            .await
+            .map_err(|error| error.message())
     }
 
     /// Apply a non-turn command to this conversation's event log.

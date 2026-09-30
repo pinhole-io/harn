@@ -8,7 +8,7 @@ use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
     ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, SuperGlueCompleter,
-    TurnHub, TurnHubConfig, TurnPlugin, registry_from_with_approval,
+    ToolSelection, TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -20,6 +20,7 @@ pub(crate) struct AppState {
     pub(crate) hub: Arc<TurnHub>,
     pub(crate) conversations: Arc<ConversationManager>,
     pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(crate) agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
 }
@@ -67,7 +68,11 @@ pub(crate) async fn boot_with_model(
         model_slot,
         thinking_slot,
         context.input,
-        capabilities,
+        BootExtras {
+            max_tool_rounds,
+            capabilities,
+            agent_coordinator: Some(Arc::clone(&context.agents)),
+        },
     )
     .await
 }
@@ -86,7 +91,11 @@ pub(crate) async fn boot_with(
         model,
         thinking,
         Arc::new(InputBroker::new()),
-        &crate::config::CapabilityConfig::default(),
+        BootExtras {
+            max_tool_rounds: crate::config::DEFAULT_MAX_TOOL_ROUNDS,
+            capabilities: &crate::config::CapabilityConfig::default(),
+            agent_coordinator: None,
+        },
     )
     .await
 }
@@ -97,8 +106,13 @@ async fn boot_with_shared(
     model: Arc<std::sync::Mutex<String>>,
     thinking: Arc<std::sync::Mutex<String>>,
     input: Arc<InputBroker>,
-    capabilities: &crate::config::CapabilityConfig,
+    extras: BootExtras<'_>,
 ) -> Result<AppState, ServeError> {
+    let BootExtras {
+        max_tool_rounds,
+        capabilities,
+        agent_coordinator,
+    } = extras;
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
     let mut log = EventLog::new();
@@ -111,19 +125,19 @@ async fn boot_with_shared(
         &workspace,
         crate::config::capability_rules(capabilities),
     ));
-    let tools = registry_from_with_approval(
+    let tools = registry_from_selected(
         &plugins,
         Arc::clone(&bus),
         Arc::new(approval_policy.gate(Arc::clone(&input), true)),
-        &[],
+        ToolSelection::All,
     )
     .await
     .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    let unattended_tools = registry_from_with_approval(
+    let unattended_tools = registry_from_selected(
         &plugins,
         Arc::clone(&bus),
         Arc::new(approval_policy.gate(Arc::clone(&input), false)),
-        &["ask_user"],
+        ToolSelection::AllExcept(&["ask_user"]),
     )
     .await
     .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
@@ -141,9 +155,16 @@ async fn boot_with_shared(
             thinking: Arc::clone(&thinking),
             initial,
             approval_policy: Arc::clone(&approval_policy),
+            agent_coordinator: agent_coordinator.clone(),
+            max_tool_rounds,
         })
         .await?,
     );
+    if let Some(ref agent_coordinator) = agent_coordinator {
+        agent_coordinator
+            .set_manager(Arc::downgrade(&conversations))
+            .await;
+    }
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log: Arc::clone(&log),
         completer,
@@ -155,6 +176,7 @@ async fn boot_with_shared(
         pending: Vec::new(),
         slots: crate::turns::ModelSlots { model, thinking },
         session: None,
+        max_tool_rounds,
     }));
     Ok(AppState {
         server_id,
@@ -163,8 +185,15 @@ async fn boot_with_shared(
         hub,
         conversations,
         plugins: enabled_plugins,
+        agent_coordinator,
         shutdown: CancellationToken::new(),
     })
+}
+
+struct BootExtras<'a> {
+    max_tool_rounds: u32,
+    capabilities: &'a crate::config::CapabilityConfig,
+    agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
 }
 
 fn new_server_id() -> String {

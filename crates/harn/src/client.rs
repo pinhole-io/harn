@@ -782,6 +782,17 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             "prompt cancelled command_id={}",
             one_line(&event.command_id)
         ),
+        Some(v1::agent_event::Event::SubAgentUpdate(event)) => {
+            let summary = event.summary.as_ref();
+            format!(
+                "sub-agent id={} state={} step={}",
+                summary.map(|value| one_line(&value.id)).unwrap_or_default(),
+                summary.map(|value| value.state).unwrap_or_default(),
+                summary
+                    .map(|value| one_line(&value.current_step))
+                    .unwrap_or_default()
+            )
+        }
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
                 "event name={} command_id={}",

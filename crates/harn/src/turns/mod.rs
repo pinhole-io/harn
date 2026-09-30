@@ -19,7 +19,7 @@ pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use completion::{
     Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
 };
-pub(crate) use gate::{ToolBus, registry_from_with_approval};
+pub(crate) use gate::{ToolBus, ToolSelection, registry_from_selected};
 #[cfg(test)]
 pub(super) use gate::{registry_from, registry_from_excluding};
 #[cfg(test)]
@@ -27,12 +27,13 @@ pub(super) use hub::write_slot;
 pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
 pub(crate) use limits::ModelBudget;
 pub(crate) use manager::{
-    ConversationManager, ConversationManagerConfig, ConversationManagerError, valid_conversation_id,
+    ConversationManager, ConversationManagerConfig, ConversationManagerError, RuntimeProfile,
+    valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::{
-    MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnPlugin, catalog_with,
-    valid_plugin_id,
+    Hook, MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnError, TurnPlugin,
+    catalog_with, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 pub(crate) use stream::{InputPiece, PieceLane, StreamPiece, ToolPiece};

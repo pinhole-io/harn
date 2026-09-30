@@ -133,6 +133,7 @@ impl TurnHub {
             tools,
             model: &model,
             thinking: &thinking,
+            max_tool_rounds: self.max_tool_rounds,
             cancel: job.cancel.clone(),
             lane: Arc::clone(&lane),
             steering: Arc::clone(&self.steering),

@@ -161,6 +161,7 @@ impl Default for Config {
                 "sessions".to_string(),
                 "user-input".to_string(),
                 crate::plugins::processes::ID.to_string(),
+                "agents".to_string(),
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
@@ -443,6 +444,9 @@ fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError
         }
         seen.push(id.clone());
     }
+    if seen.iter().any(|id| id == "agents") && !seen.iter().any(|id| id == "sessions") {
+        return Err(ConfigError::InvalidPlugin);
+    }
     *slot = seen;
     Ok(())
 }
@@ -536,7 +540,14 @@ mod tests {
         assert_eq!(config, Config::default());
         assert_eq!(
             config.plugins,
-            ["tools-core", "fetch", "sessions", "user-input", "processes"]
+            [
+                "tools-core",
+                "fetch",
+                "sessions",
+                "user-input",
+                "processes",
+                "agents"
+            ]
         );
         assert_eq!(config.thinking, "none");
         assert_eq!(config.max_tool_rounds, 10000);

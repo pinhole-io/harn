@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_several_paths_and_follows_a_symlink() {
+    async fn lists_several_paths_and_rejects_an_external_symlink() {
         if !bubblewrap_available() {
             return;
         }
@@ -330,11 +330,10 @@ mod tests {
         );
 
         let followed = call(&dir.0, serde_json::json!({"path": "link"})).await;
-        let secret = match outside.0.join("secret.txt").canonicalize() {
-            Ok(path) => path.to_string_lossy().into_owned(),
-            Err(err) => panic!("secret: {err}"),
-        };
-        assert!(names(&followed).iter().any(|path| path == &secret));
+        assert_eq!(
+            followed.get("error").and_then(serde_json::Value::as_str),
+            Some("path rejected")
+        );
         assert_eq!(
             std::fs::read_to_string(outside.0.join("secret.txt"))
                 .ok()

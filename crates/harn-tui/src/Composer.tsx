@@ -31,6 +31,7 @@ export function Composer({
   blocked,
   model,
   thinking,
+  agentStatus,
   status,
   usage,
   prefillImages,
@@ -49,6 +50,7 @@ export function Composer({
   blocked: boolean
   model: string
   thinking: string
+  agentStatus: string
   status: 'connected' | 'offline'
   usage: { prompt: number; cached: number } | null
   prefillImages?: ImageAttachment[]
@@ -183,7 +185,7 @@ export function Composer({
       border
       borderColor={theme.border}
       focusedBorderColor={theme.accent}
-      title={modelTitle(model, thinking)}
+      title={modelTitle(model, thinking, agentStatus)}
       titleColor={theme.accent}
       bottomTitle={slashPending(draft) && !busy ? 'Enter run' : composerHint(busy)}
       bottomTitleAlignment="left"

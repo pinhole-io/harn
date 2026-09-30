@@ -274,6 +274,7 @@ async fn hub_with_input(
             )),
         },
         session: None,
+        max_tool_rounds: 10_000,
     }));
     (hub, live)
 }

@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use sandy::{BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult, SandboxError};
+use sandy::{
+    BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult, SandboxError,
+    WorkspaceBubblewrapSandbox,
+};
 
 pub use sandy::{ProcessSnapshot, ProcessStatus, SupervisedProcess};
 
@@ -46,7 +49,7 @@ impl SandboxType {
     pub fn is_available(self) -> bool {
         match self {
             Self::Off => true,
-            Self::Bubblewrap => BubblewrapSandbox.is_available(),
+            Self::Bubblewrap => WorkspaceBubblewrapSandbox.is_available(),
         }
     }
 }
@@ -100,9 +103,9 @@ find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -
 /// Read a text file inside bubblewrap.
 pub async fn read(path: &Path) -> Result<String, String> {
     ensure_available()?;
-    let control = Control::create(path, None, None)?;
+    let control = Control::create_existing(path, None)?;
     let policy = policy(&control.dir, None, MAX_FILE_BYTES)?;
-    let result = run(&policy, READ_CMD).await?;
+    let result = run_read_only(&policy, &control.target, READ_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(result.stdout),
         Some(2) => Err("not found".to_string()),
@@ -159,7 +162,7 @@ pub use command::check_command;
 /// root. Network stays off. A missing `bwrap` returns an error and does not
 /// run the command. A destructive command returns an error and does not run.
 pub async fn shell(cwd: &Path, command: &str) -> Result<ShellOutput, String> {
-    shell_when(BubblewrapSandbox.is_available(), cwd, command).await
+    shell_when(WorkspaceBubblewrapSandbox.is_available(), cwd, command).await
 }
 
 /// Start one long-running shell command inside a fail-closed Bubblewrap sandbox.
@@ -184,7 +187,7 @@ pub async fn start_background(cwd: &Path, command: &str) -> Result<BackgroundPro
         },
         max_output_bytes: MAX_BACKGROUND_OUTPUT,
     };
-    BubblewrapSandbox
+    WorkspaceBubblewrapSandbox
         .start_shell_process(&policy, command)
         .await
         .map_err(background_error)
@@ -209,7 +212,10 @@ async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellO
         },
         max_output_bytes: MAX_FILE_BYTES,
     };
-    match BubblewrapSandbox.run_shell(&policy, command, TIMEOUT).await {
+    match WorkspaceBubblewrapSandbox
+        .run_shell(&policy, command, TIMEOUT)
+        .await
+    {
         Ok(result) => {
             let exit_code = result
                 .exit_code
@@ -235,9 +241,9 @@ async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellO
 pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
     ensure_available()?;
     let depth = max_depth.min(MAX_DEPTH).saturating_add(1);
-    let control = Control::create(dir, None, Some(depth))?;
+    let control = Control::create_existing(dir, Some(depth))?;
     let policy = policy(&control.dir, None, 1024 * 1024)?;
-    let result = run(&policy, LIST_CMD).await?;
+    let result = run_read_only(&policy, &control.target, LIST_CMD).await?;
     match result.exit_code {
         Some(0 | 1) => Ok(parse_listing(&result.stdout)),
         Some(2) => Err("not found".to_string()),
@@ -273,7 +279,7 @@ async fn write_when(
 }
 
 fn ensure_available() -> Result<(), String> {
-    gate(BubblewrapSandbox.is_available())
+    gate(WorkspaceBubblewrapSandbox.is_available())
 }
 
 fn gate(available: bool) -> Result<(), String> {
@@ -308,7 +314,7 @@ fn policy(
     let cwd = cwd
         .canonicalize()
         .map_err(|_| "sandbox failed".to_string())?;
-    let mut writable_roots = Vec::new();
+    let mut writable_roots = vec![cwd.clone()];
     if let Some(root) = writable {
         let root = root.canonicalize().map_err(|_| "not found".to_string())?;
         writable_roots.push(root);
@@ -326,6 +332,21 @@ fn policy(
 
 async fn run(policy: &ExecPolicy, command: &str) -> Result<ExecResult, String> {
     match BubblewrapSandbox.run_shell(policy, command, TIMEOUT).await {
+        Ok(result) => Ok(result),
+        Err(SandboxError::OutputLimitExceeded(_)) => Err("file too large".to_string()),
+        Err(_) => Err("sandbox failed".to_string()),
+    }
+}
+
+async fn run_read_only(
+    policy: &ExecPolicy,
+    root: &Path,
+    command: &str,
+) -> Result<ExecResult, String> {
+    match BubblewrapSandbox
+        .run_shell_with_read_only_roots(policy, &[root.to_path_buf()], command, TIMEOUT)
+        .await
+    {
         Ok(result) => Ok(result),
         Err(SandboxError::OutputLimitExceeded(_)) => Err("file too large".to_string()),
         Err(_) => Err("sandbox failed".to_string()),
@@ -357,11 +378,26 @@ fn parse_listing(stdout: &str) -> Listing {
 
 struct Control {
     dir: PathBuf,
+    target: PathBuf,
 }
 
 impl Control {
     fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, String> {
-        let bytes = path_bytes(path)?;
+        let target = normalize_path(path)?;
+        Self::create_for_target(target, body, depth)
+    }
+
+    fn create_existing(path: &Path, depth: Option<usize>) -> Result<Self, String> {
+        let target = path.canonicalize().map_err(|_| "not found".to_string())?;
+        Self::create_for_target(target, None, depth)
+    }
+
+    fn create_for_target(
+        target: PathBuf,
+        body: Option<&str>,
+        depth: Option<usize>,
+    ) -> Result<Self, String> {
+        let bytes = path_bytes(&target)?;
         let dir = fresh_dir()?;
         let mut path_line = bytes;
         path_line.push(b'\n');
@@ -372,7 +408,7 @@ impl Control {
         if let Some(depth) = depth {
             write_bytes(&dir.join("harn-depth"), format!("{depth}\n").as_bytes())?;
         }
-        Ok(Self { dir })
+        Ok(Self { dir, target })
     }
 }
 
@@ -380,6 +416,17 @@ impl Drop for Control {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("invalid path".to_string());
+    }
+    let parent = parent_dir(path)?
+        .canonicalize()
+        .map_err(|_| "not found".to_string())?;
+    let name = path.file_name().ok_or_else(|| "invalid path".to_string())?;
+    Ok(parent.join(name))
 }
 
 fn path_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -441,6 +488,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn target_path_uses_a_canonical_parent() {
+        let dir = temp_dir();
+        let nested = dir.0.join("nested");
+        if let Err(error) = std::fs::create_dir(&nested) {
+            panic!("nested dir: {error}");
+        }
+        let normalized = match normalize_path(&nested.join("..").join("note.txt")) {
+            Ok(path) => path,
+            Err(error) => panic!("normalize: {error}"),
+        };
+        let parent = match dir.0.canonicalize() {
+            Ok(path) => path,
+            Err(error) => panic!("canonical parent: {error}"),
+        };
+        assert_eq!(normalized, parent.join("note.txt"));
+    }
+
     #[tokio::test]
     async fn closed_gate_does_not_change_the_file() {
         let dir = temp_dir();
@@ -496,6 +561,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_round_trip_when_bwrap_is_present() {
+        if !WorkspaceBubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        if let Err(error) = std::fs::write(dir.0.join("note.txt"), "text") {
+            panic!("fixture: {error}");
+        }
+        let listing = match list(&dir.0, 0).await {
+            Ok(listing) => listing,
+            Err(error) => panic!("list: {error}"),
+        };
+        let parent = match dir.0.canonicalize() {
+            Ok(path) => path,
+            Err(error) => panic!("canonical parent: {error}"),
+        };
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|entry| entry.path == parent.join("note.txt") && !entry.is_dir)
+        );
+    }
+
+    #[tokio::test]
     async fn closed_gate_does_not_run_the_command() {
         let dir = temp_dir();
         let marker = dir.0.join("ran");
@@ -535,6 +625,30 @@ mod tests {
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "hello\n");
         assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    async fn shell_cannot_read_a_sibling_directory() {
+        if !WorkspaceBubblewrapSandbox.is_available() {
+            return;
+        }
+        let parent = temp_dir();
+        let workspace = parent.0.join("workspace");
+        let sibling = parent.0.join("sibling.txt");
+        match std::fs::create_dir(&workspace) {
+            Ok(()) => {}
+            Err(error) => panic!("workspace: {error}"),
+        }
+        match std::fs::write(&sibling, "secret") {
+            Ok(()) => {}
+            Err(error) => panic!("sibling: {error}"),
+        }
+        let output = match shell(&workspace, "cat ../sibling.txt").await {
+            Ok(output) => output,
+            Err(error) => panic!("shell: {error}"),
+        };
+        assert_ne!(output.exit_code, 0);
+        assert!(!output.stdout.contains("secret"));
     }
 
     #[tokio::test]

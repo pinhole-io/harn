@@ -59,6 +59,7 @@ impl Completer for SuperGlueCompleter {
                 tools,
                 model,
                 thinking,
+                max_tool_rounds,
                 cancel,
                 lane,
                 steering,
@@ -74,7 +75,11 @@ impl Completer for SuperGlueCompleter {
             // SuperGlue drops `reasoning_effort` for models outside its effort table.
             // gpt-6-luna then applies its own effort and rejects function tools.
             // `extra_json` keeps the configured level on the chat body.
-            options.max_tool_rounds = self.max_tool_rounds;
+            options.max_tool_rounds = if max_tool_rounds == 0 {
+                self.max_tool_rounds
+            } else {
+                max_tool_rounds
+            };
             options.reasoning_effort = Some(thinking.to_string());
             options.extra_json = Some(serde_json::json!({
                 "reasoning_effort": thinking,

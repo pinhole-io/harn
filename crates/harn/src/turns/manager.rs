@@ -8,12 +8,14 @@ use harn_protocol::v1;
 use tokio::sync::Mutex;
 
 use super::approval::ApprovalPolicy;
-use super::gate::{ToolBus, registry_from_with_approval};
+use super::gate::{ToolBus, ToolSelection, registry_from_selected};
 use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot};
 use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
 use super::session::lock_session;
+use crate::plugins::agents::AgentCoordinator;
 use crate::plugins::sessions::{Conversation, ConversationSummary, ConversationVisibility};
 use crate::plugins::user_input::InputBroker;
+use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::ServeError;
 use crate::server::log::{EventLog, Subscription};
 
@@ -59,6 +61,15 @@ pub(crate) struct ConversationManager {
     runtimes: Mutex<HashMap<String, Arc<TurnHub>>>,
     fork_acks: Mutex<HashMap<String, v1::CommandAck>>,
     approval_policy: Arc<ApprovalPolicy>,
+    agent_coordinator: Option<Arc<AgentCoordinator>>,
+    max_tool_rounds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeProfile {
+    Primary,
+    Explorer,
+    Generic,
 }
 
 pub(crate) struct ConversationManagerConfig {
@@ -70,6 +81,8 @@ pub(crate) struct ConversationManagerConfig {
     pub(crate) thinking: Arc<std::sync::Mutex<String>>,
     pub(crate) initial: Option<ConversationHandle>,
     pub(crate) approval_policy: Arc<ApprovalPolicy>,
+    pub(crate) agent_coordinator: Option<Arc<AgentCoordinator>>,
+    pub(crate) max_tool_rounds: u32,
 }
 
 impl ConversationManager {
@@ -84,6 +97,8 @@ impl ConversationManager {
             thinking,
             initial,
             approval_policy,
+            agent_coordinator,
+            max_tool_rounds,
         } = config;
         let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
@@ -101,11 +116,13 @@ impl ConversationManager {
             runtimes: Mutex::new(HashMap::new()),
             fork_acks: Mutex::new(HashMap::new()),
             approval_policy,
+            agent_coordinator,
+            max_tool_rounds,
         };
         if let Some(session) = initial {
             let id = conversation_id(&session);
             let runtime = manager
-                .build_runtime(session)
+                .build_runtime(session, RuntimeProfile::Primary)
                 .await
                 .map_err(|_| ServeError::Plugins("conversation runtime unavailable".to_string()))?;
             manager.runtimes.lock().await.insert(id, runtime);
@@ -133,7 +150,7 @@ impl ConversationManager {
             .map_err(|_| ConversationManagerError::Build)?;
         let id = session.id().to_string();
         let runtime = self
-            .build_runtime(session_handle(session))
+            .build_runtime(session_handle(session), RuntimeProfile::Primary)
             .await
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(id, Arc::clone(&runtime));
@@ -156,7 +173,64 @@ impl ConversationManager {
         let session = Conversation::load_by_id(&self.root, &self.cwd, id)
             .ok_or(ConversationManagerError::NotFound)?;
         let runtime = self
-            .build_runtime(session_handle(session))
+            .build_runtime(session_handle(session), RuntimeProfile::Primary)
+            .await
+            .map_err(|_| ConversationManagerError::Build)?;
+        runtimes.insert(id.to_string(), Arc::clone(&runtime));
+        Ok(runtime)
+    }
+
+    /// Create a durable internal runtime with a strict child profile.
+    pub(crate) async fn create_agent(
+        &self,
+        profile: RuntimeProfile,
+    ) -> Result<(String, Arc<TurnHub>), ConversationManagerError> {
+        self.ensure_enabled()?;
+        let mut runtimes = self.runtimes.lock().await;
+        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+            return Err(ConversationManagerError::Capacity);
+        }
+        let mut session = Conversation::disk_with_visibility(
+            &self.root,
+            &self.cwd,
+            ConversationVisibility::Internal,
+        );
+        session
+            .persist_header()
+            .map_err(|_| ConversationManagerError::Build)?;
+        let id = session.id().to_string();
+        let runtime = self
+            .build_runtime(session_handle(session), profile)
+            .await
+            .map_err(|_| ConversationManagerError::Build)?;
+        runtimes.insert(id.clone(), Arc::clone(&runtime));
+        Ok((id, runtime))
+    }
+
+    /// Load an internal child runtime with its persisted profile.
+    pub(crate) async fn agent_runtime(
+        &self,
+        id: &str,
+        profile: RuntimeProfile,
+    ) -> Result<Arc<TurnHub>, ConversationManagerError> {
+        self.ensure_enabled()?;
+        if !valid_conversation_id(id) {
+            return Err(ConversationManagerError::NotFound);
+        }
+        let mut runtimes = self.runtimes.lock().await;
+        if let Some(runtime) = runtimes.get(id) {
+            return Ok(Arc::clone(runtime));
+        }
+        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+            return Err(ConversationManagerError::Capacity);
+        }
+        let session = Conversation::load_by_id(&self.root, &self.cwd, id)
+            .ok_or(ConversationManagerError::NotFound)?;
+        if session.visibility() != ConversationVisibility::Internal {
+            return Err(ConversationManagerError::NotFound);
+        }
+        let runtime = self
+            .build_runtime(session_handle(session), profile)
             .await
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(id.to_string(), Arc::clone(&runtime));
@@ -170,6 +244,61 @@ impl ConversationManager {
         command: harn_protocol::v1::UiCommand,
     ) -> Result<crate::server::log::CommandOutcome, ConversationManagerError> {
         let runtime = self.runtime(id).await?;
+        if let Some(coordinator) = &self.agent_coordinator {
+            let agent_result = match command.command.as_ref() {
+                Some(v1::ui_command::Command::SubAgentCancel(cancel)) => {
+                    Some(coordinator.cancel(id, &cancel.agent_id).await.map(|_| ()))
+                }
+                Some(v1::ui_command::Command::SubAgentResume(resume)) => Some(
+                    coordinator
+                        .resume(id, &resume.agent_id, &resume.prompt)
+                        .await
+                        .map(|_| ()),
+                ),
+                _ => None,
+            };
+            if let Some(result) = agent_result {
+                let (_, _, event_seq) = runtime.runtime_metadata().await;
+                let error = result.err().unwrap_or_default();
+                return Ok(crate::server::log::CommandOutcome::Ack(v1::CommandAck {
+                    command_id: command.command_id,
+                    accepted: error.is_empty(),
+                    event_seq,
+                    error: error.to_string(),
+                    conversation_id: id.to_string(),
+                }));
+            }
+        }
+        if let Some(v1::ui_command::Command::AnswerInput(answer)) = command.command.as_ref()
+            && !answer.agent_id.is_empty()
+        {
+            let Some(coordinator) = &self.agent_coordinator else {
+                return Ok(crate::server::log::CommandOutcome::Ack(v1::CommandAck {
+                    command_id: command.command_id,
+                    accepted: false,
+                    event_seq: 0,
+                    error: "agent approvals are unavailable".to_string(),
+                    conversation_id: id.to_string(),
+                }));
+            };
+            let result = coordinator
+                .answer(
+                    id,
+                    &answer.agent_id,
+                    &answer.request_id,
+                    answer.answer.clone(),
+                )
+                .await;
+            let (_, _, event_seq) = runtime.runtime_metadata().await;
+            let error = result.err().unwrap_or_default();
+            return Ok(crate::server::log::CommandOutcome::Ack(v1::CommandAck {
+                command_id: command.command_id,
+                accepted: error.is_empty(),
+                event_seq,
+                error: error.to_string(),
+                conversation_id: id.to_string(),
+            }));
+        }
         let turn_command = matches!(
             &command.command,
             Some(
@@ -185,6 +314,8 @@ impl ConversationManager {
                     | v1::ui_command::Command::Fork(_)
                     | v1::ui_command::Command::Compact(_)
                     | v1::ui_command::Command::AnswerInput(_)
+                    | v1::ui_command::Command::SubAgentCancel(_)
+                    | v1::ui_command::Command::SubAgentResume(_)
             )
         );
         if turn_command {
@@ -232,7 +363,7 @@ impl ConversationManager {
             .map_err(|_| ConversationManagerError::NotFound)?;
         let new_id = conversation_id(&session);
         let runtime = self
-            .build_runtime(session)
+            .build_runtime(session, RuntimeProfile::Primary)
             .await
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(new_id.clone(), Arc::clone(&runtime));
@@ -257,6 +388,11 @@ impl ConversationManager {
             .snapshot()
             .await
             .ok_or(ConversationManagerError::NotFound)?;
+        let sub_agents = if let Some(coordinator) = &self.agent_coordinator {
+            coordinator.summaries(id).await
+        } else {
+            Vec::new()
+        };
         let (turn_state, active_command_id, last_event_seq) = runtime.runtime_metadata().await;
         let pending_prompts = runtime.pending_prompts().await;
         Ok(v1::ConversationSnapshot {
@@ -266,6 +402,7 @@ impl ConversationManager {
             active_command_id,
             last_event_seq,
             pending_prompts,
+            sub_agents,
         })
     }
 
@@ -281,11 +418,42 @@ impl ConversationManager {
             let Some(snapshot) = runtime.snapshot().await else {
                 continue;
             };
-            let summary = summary_from_snapshot(&snapshot);
+            let mut summary = summary_from_snapshot(&snapshot);
+            if let Some(coordinator) = &self.agent_coordinator {
+                summary.active_sub_agent_count = coordinator
+                    .summaries(&summary.id)
+                    .await
+                    .into_iter()
+                    .filter(|agent| {
+                        !matches!(
+                            agent.state,
+                            value if value != v1::SubAgentState::Completed as i32
+                                && value != v1::SubAgentState::Failed as i32
+                                && value != v1::SubAgentState::Cancelled as i32
+                                && value != v1::SubAgentState::Interrupted as i32
+                        )
+                    })
+                    .count() as u32;
+            }
             if include_internal || summary.visibility != v1::ConversationVisibility::Internal as i32
             {
                 summaries.retain(|item| item.id != summary.id);
                 summaries.push(summary_to_store(&summary));
+            }
+        }
+        if let Some(coordinator) = &self.agent_coordinator {
+            for summary in &mut summaries {
+                summary.active_sub_agent_count = coordinator
+                    .summaries(&summary.id)
+                    .await
+                    .into_iter()
+                    .filter(|agent| {
+                        agent.state != v1::SubAgentState::Completed as i32
+                            && agent.state != v1::SubAgentState::Failed as i32
+                            && agent.state != v1::SubAgentState::Cancelled as i32
+                            && agent.state != v1::SubAgentState::Interrupted as i32
+                    })
+                    .count() as u32;
             }
         }
         summaries.sort_by(|left, right| {
@@ -346,6 +514,7 @@ impl ConversationManager {
     async fn build_runtime(
         &self,
         session: SessionHandle,
+        profile: RuntimeProfile,
     ) -> Result<Arc<TurnHub>, ConversationManagerError> {
         let id = conversation_id(&session);
         let log = Arc::new(Mutex::new(EventLog::new_for(&id)));
@@ -369,21 +538,39 @@ impl ConversationManager {
                 })
                 .collect()
         };
-        let plugins =
-            plugins_for_runtime(&self.plugins, Arc::clone(&input), PathBuf::from(&self.cwd));
-        let tools = registry_from_with_approval(
+        let plugins = plugins_for_runtime(
+            &self.plugins,
+            Arc::clone(&input),
+            PathBuf::from(&self.cwd),
+            &id,
+        );
+        let mut plugins = plugins;
+        if profile != RuntimeProfile::Primary {
+            plugins.push(Arc::new(ProfileInstructions(profile)));
+        }
+        let selection = match profile {
+            RuntimeProfile::Primary => ToolSelection::All,
+            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
+            RuntimeProfile::Generic => ToolSelection::AllExcept(&["agents", "ask_user"]),
+        };
+        let tools = registry_from_selected(
             &plugins,
             Arc::clone(&bus),
             Arc::new(self.approval_policy.gate(Arc::clone(&input), true)),
-            &[],
+            selection,
         )
         .await
         .map_err(|_| ConversationManagerError::Build)?;
-        let unattended_tools = registry_from_with_approval(
+        let unattended_selection = match profile {
+            RuntimeProfile::Primary => ToolSelection::AllExcept(&["ask_user"]),
+            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
+            RuntimeProfile::Generic => ToolSelection::AllExcept(&["agents", "ask_user"]),
+        };
+        let unattended_tools = registry_from_selected(
             &plugins,
             Arc::clone(&bus),
             Arc::new(self.approval_policy.gate(Arc::clone(&input), false)),
-            &["ask_user"],
+            unattended_selection,
         )
         .await
         .map_err(|_| ConversationManagerError::Build)?;
@@ -400,6 +587,10 @@ impl ConversationManager {
             slots: ModelSlots { model, thinking },
             pending,
             session: Some(session),
+            max_tool_rounds: match profile {
+                RuntimeProfile::Primary => self.max_tool_rounds,
+                RuntimeProfile::Explorer | RuntimeProfile::Generic => 256,
+            },
         }));
         runtime.start_pending().await;
         Ok(runtime)
@@ -411,6 +602,35 @@ impl ConversationManager {
         } else {
             Err(ConversationManagerError::Disabled)
         }
+    }
+}
+
+struct ProfileInstructions(RuntimeProfile);
+
+impl TurnPlugin for ProfileInstructions {
+    fn id(&self) -> &'static str {
+        "child-profile"
+    }
+
+    fn contribute_prompt(
+        &self,
+        _context: &PromptContext<'_>,
+        slots: &mut PromptSlots,
+    ) -> Result<(), &'static str> {
+        let text = match self.0 {
+            RuntimeProfile::Explorer => {
+                "You are the Explorer child agent. Investigate the workspace using only \
+read-only tools. Do not edit files, run commands, or fetch network resources. \
+Return concise findings and cite relevant paths."
+            }
+            RuntimeProfile::Generic => {
+                "You are a Generic child agent. Complete only the assigned task. \
+Use the workspace tools within their approval policy. Do not spawn child agents \
+and do not ask the user; return a bounded result for the parent."
+            }
+            RuntimeProfile::Primary => return Ok(()),
+        };
+        slots.add(PromptSlot::StablePlugin, text)
     }
 }
 
@@ -450,6 +670,7 @@ fn summary_from_snapshot(snapshot: &v1::SessionSnapshot) -> v1::ConversationSumm
         },
         updated_at,
         preview: snapshot.preview.clone(),
+        active_sub_agent_count: 0,
     }
 }
 
@@ -472,6 +693,7 @@ fn summary_to_store(summary: &v1::ConversationSummary) -> ConversationSummary {
             }
             _ => ConversationVisibility::User,
         },
+        active_sub_agent_count: summary.active_sub_agent_count,
     }
 }
 
@@ -488,5 +710,6 @@ fn summary_to_proto(summary: &ConversationSummary) -> v1::ConversationSummary {
         },
         updated_at: summary.updated_at.clone(),
         preview: summary.preview.clone(),
+        active_sub_agent_count: summary.active_sub_agent_count,
     }
 }
