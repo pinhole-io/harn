@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use super::approval::ApprovalPolicy;
 use super::gate::{ToolBus, ToolSelection, registry_from_selected};
-use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot};
+use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, write_slot};
 use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
 use super::session::lock_session;
 use crate::plugins::agents::AgentCoordinator;
@@ -17,7 +17,7 @@ use crate::plugins::sessions::{Conversation, ConversationSummary, ConversationVi
 use crate::plugins::user_input::InputBroker;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::ServeError;
-use crate::server::log::{EventLog, Subscription};
+use crate::server::log::{CommandOutcome, EventLog, Subscription};
 
 const MAX_LOADED_CONVERSATIONS: usize = 64;
 
@@ -54,7 +54,7 @@ pub(crate) struct ConversationManager {
     cwd: String,
     completer: Arc<dyn super::Completer>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
-    boot_model: String,
+    default_model: Arc<std::sync::Mutex<String>>,
     boot_thinking: String,
     enabled: bool,
     durable: bool,
@@ -100,7 +100,6 @@ impl ConversationManager {
             agent_coordinator,
             max_tool_rounds,
         } = config;
-        let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
         let enabled = initial.is_some();
         let durable = initial.as_ref().is_none_or(conversation_is_durable);
@@ -109,7 +108,7 @@ impl ConversationManager {
             cwd,
             completer,
             plugins,
-            boot_model,
+            default_model: Arc::new(std::sync::Mutex::new(read_slot(&model))),
             boot_thinking,
             enabled,
             durable,
@@ -318,11 +317,21 @@ impl ConversationManager {
                     | v1::ui_command::Command::SubAgentResume(_)
             )
         );
-        if turn_command {
-            Ok(runtime.handle(command).await)
+        let requested_model = match command.command.as_ref() {
+            Some(v1::ui_command::Command::SetModel(set)) => Some(set.model.clone()),
+            _ => None,
+        };
+        let outcome = if turn_command {
+            runtime.handle(command).await
         } else {
-            Ok(runtime.apply_event_command(command).await)
+            runtime.apply_event_command(command).await
+        };
+        if let (Some(model), CommandOutcome::Ack(ack)) = (requested_model, &outcome)
+            && ack.accepted
+        {
+            self.remember_model(&model);
         }
+        Ok(outcome)
     }
 
     /// Subscribe to one conversation's independent event cursor.
@@ -574,7 +583,7 @@ impl ConversationManager {
         )
         .await
         .map_err(|_| ConversationManagerError::Build)?;
-        let model = Arc::new(std::sync::Mutex::new(self.boot_model.clone()));
+        let model = Arc::new(std::sync::Mutex::new(self.default_model()));
         let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
         let runtime = Arc::new(TurnHub::new_with_session(TurnHubConfig {
             log,
@@ -594,6 +603,18 @@ impl ConversationManager {
         }));
         runtime.start_pending().await;
         Ok(runtime)
+    }
+
+    /// Return the model that a new conversation will use.
+    pub(crate) fn default_model(&self) -> String {
+        read_slot(&self.default_model)
+    }
+
+    /// Use an accepted model choice for future conversations.
+    pub(crate) fn remember_model(&self, model: &str) {
+        if crate::config::valid_model(model) {
+            write_slot(&self.default_model, model);
+        }
     }
 
     fn ensure_enabled(&self) -> Result<(), ConversationManagerError> {

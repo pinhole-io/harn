@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,12 @@ impl AgentProfile {
             Self::Generic => RuntimeProfile::Generic,
         }
     }
+}
+
+pub(crate) struct AgentTask {
+    pub(crate) label: String,
+    pub(crate) profile: AgentProfile,
+    pub(crate) prompt: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -218,57 +224,70 @@ Review them before using them:\n",
         find_record(&load_records(&self.root, parent_id), id)
     }
 
-    pub(crate) async fn start(
+    pub(crate) async fn start_many(
         self: &Arc<Self>,
         parent_id: &str,
-        label: &str,
-        profile: AgentProfile,
-        prompt: &str,
-    ) -> Result<AgentRecord, &'static str> {
-        validate_label(label)?;
-        validate_prompt(prompt)?;
+        tasks: Vec<AgentTask>,
+    ) -> Result<Vec<AgentRecord>, &'static str> {
+        if tasks.is_empty() || tasks.len() > MAX_AGENTS_PER_PARENT {
+            return Err("spawn requires one to four tasks");
+        }
+        let mut labels = HashSet::with_capacity(tasks.len());
+        for task in &tasks {
+            validate_label(&task.label)?;
+            validate_prompt(&task.prompt)?;
+            if !labels.insert(task.label.as_str()) {
+                return Err("agent labels must be unique");
+            }
+        }
         let mut records = load_records(&self.root, parent_id);
-        if records
-            .iter()
-            .any(|record| record.label == label && !record.state.terminal())
-        {
+        if tasks.iter().any(|task| {
+            records
+                .iter()
+                .any(|record| record.label == task.label && !record.state.terminal())
+        }) {
             return Err("an agent with that label is already active");
         }
-        if records
+        let active = records
             .iter()
             .filter(|record| !record.state.terminal())
-            .count()
-            >= MAX_AGENTS_PER_PARENT
-        {
+            .count();
+        if active.saturating_add(tasks.len()) > MAX_AGENTS_PER_PARENT {
             return Err("too many active agents for this conversation");
         }
         let manager = self.manager().await?;
-        let (child_id, runtime) = manager
-            .create_agent(profile.runtime_profile())
-            .await
-            .map_err(|_| "agent runtime unavailable")?;
         let now = timestamp();
-        let record = AgentRecord {
-            id: unique_id(),
-            parent_id: parent_id.to_string(),
-            child_id,
-            label: label.to_string(),
-            profile,
-            state: AgentState::Queued,
-            run_number: 1,
-            current_step: "queued".to_string(),
-            result: String::new(),
-            error: String::new(),
-            created_at: now.clone(),
-            updated_at: now,
-            delivered: false,
-        };
-        records.push(record.clone());
+        let mut prepared = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let (child_id, runtime) = manager
+                .create_agent(task.profile.runtime_profile())
+                .await
+                .map_err(|_| "agent runtime unavailable")?;
+            let record = AgentRecord {
+                id: unique_id(),
+                parent_id: parent_id.to_string(),
+                child_id,
+                label: task.label,
+                profile: task.profile,
+                state: AgentState::Queued,
+                run_number: 1,
+                current_step: "queued".to_string(),
+                result: String::new(),
+                error: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                delivered: false,
+            };
+            prepared.push((record, runtime, task.prompt));
+        }
+        records.extend(prepared.iter().map(|(record, _, _)| record.clone()));
         prune_records(&mut records);
         save_records(&self.root, parent_id, &records)?;
-        self.spawn_run(record.clone(), runtime, prompt.to_string())
-            .await?;
-        Ok(record)
+        for (record, runtime, prompt) in &prepared {
+            self.spawn_run(record.clone(), Arc::clone(runtime), prompt.clone())
+                .await?;
+        }
+        Ok(prepared.into_iter().map(|(record, _, _)| record).collect())
     }
 
     pub(crate) async fn resume(
@@ -655,21 +674,18 @@ fn find_record(records: &[AgentRecord], id: &str) -> Result<AgentRecord, &'stati
         .ok_or("agent not found")
 }
 
-fn validate_label(label: &str) -> Result<(), &'static str> {
-    let mut chars = label.chars();
-    let Some(first) = chars.next() else {
-        return Err("invalid agent label");
-    };
-    if label.len() > 32
-        || !(first.is_ascii_lowercase() || first.is_ascii_digit())
-        || !chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+pub(super) fn validate_label(label: &str) -> Result<(), &'static str> {
+    if label.is_empty()
+        || label.trim() != label
+        || label.chars().count() > 32
+        || label.chars().any(char::is_control)
     {
         return Err("invalid agent label");
     }
     Ok(())
 }
 
-fn validate_prompt(prompt: &str) -> Result<(), &'static str> {
+pub(super) fn validate_prompt(prompt: &str) -> Result<(), &'static str> {
     if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES || prompt.contains('\0') {
         return Err("invalid agent prompt");
     }

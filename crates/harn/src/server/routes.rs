@@ -79,7 +79,7 @@ async fn info(State(state): State<AppState>) -> Response {
         server_id: state.server_id.clone(),
         version: state.version.to_string(),
         last_event_seq,
-        model: state.hub.current_model(),
+        model: state.conversations.default_model(),
         thinking: state.hub.current_thinking(),
         workspace: crate::prompting::workspace_root().display().to_string(),
         session_id,
@@ -152,6 +152,10 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         }
     };
     let kind = command_kind(&command);
+    let requested_model = match command.command.as_ref() {
+        Some(v1::ui_command::Command::SetModel(set)) => Some(set.model.clone()),
+        _ => None,
+    };
     let outcome = match &command.command {
         Some(
             v1::ui_command::Command::Submit(_)
@@ -168,6 +172,11 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     };
     match outcome {
         CommandOutcome::Ack(ack) => {
+            if ack.accepted
+                && let Some(model) = requested_model
+            {
+                state.conversations.remember_model(&model);
+            }
             tracing::debug!(command_id = %ack.command_id, "command");
             if ack.accepted {
                 tracing::info!(kind, accepted = true, event_seq = ack.event_seq, "command");

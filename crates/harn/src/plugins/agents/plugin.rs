@@ -4,14 +4,17 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
-use super::coordinator::{AgentCoordinator, AgentProfile, public_record};
+use super::coordinator::{
+    AgentCoordinator, AgentProfile, AgentTask, public_record, validate_label, validate_prompt,
+};
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
 Use profile `explorer` for read-only investigation and `generic` for tasks \
-that may use the parent's approved tools. Child agents cannot spawn agents \
-or ask the user directly.";
+that may use the parent's approved tools. Spawn accepts one `tasks` array \
+with one to four labeled tasks. Child agents cannot spawn agents or ask the \
+user directly.";
 
 pub(crate) struct Agents {
     coordinator: Arc<AgentCoordinator>,
@@ -107,9 +110,41 @@ impl Tool for AgentsTool {
                         "enum": ["spawn", "list", "status", "wait", "cancel", "resume"]
                     },
                     "id": {"type": "string", "maxLength": 128},
-                    "label": {"type": "string", "maxLength": 32},
+                    "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32,
+                        "description": "A short unique display label. Spaces are allowed."
+                    },
                     "profile": {"type": "string", "enum": ["explorer", "generic"]},
-                    "prompt": {"type": "string", "minLength": 1, "maxLength": 16384}
+                    "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "label": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 32,
+                                    "description": "A short unique display label. Spaces are allowed."
+                                },
+                                "profile": {
+                                    "type": "string",
+                                    "enum": ["explorer", "generic"]
+                                },
+                                "prompt": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 16384
+                                }
+                            },
+                            "required": ["label", "profile", "prompt"]
+                        }
+                    }
                 },
                 "required": ["action"]
             }),
@@ -123,17 +158,15 @@ impl Tool for AgentsTool {
             .ok_or_else(|| invalid("action is required"))?;
         match action {
             "spawn" => {
-                let label = required_string(&arguments, "label")?;
-                let profile = required_string(&arguments, "profile").and_then(|value| {
-                    AgentProfile::parse(value).ok_or_else(|| invalid("invalid profile"))
-                })?;
-                let prompt = required_string(&arguments, "prompt")?;
-                let record = self
+                let tasks = spawn_tasks(&arguments)?;
+                let records = self
                     .coordinator
-                    .start(&self.parent_id, label, profile, prompt)
+                    .start_many(&self.parent_id, tasks)
                     .await
                     .map_err(invalid)?;
-                Ok(public_record(&record))
+                Ok(json!({
+                    "agents": records.iter().map(public_record).collect::<Vec<_>>()
+                }))
             }
             "list" => {
                 let records = self.coordinator.list(&self.parent_id).await;
@@ -181,6 +214,48 @@ impl Tool for AgentsTool {
     }
 }
 
+fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
+    let Some(tasks) = arguments.get("tasks") else {
+        return Ok(vec![spawn_task(arguments)?]);
+    };
+    if arguments.get("label").is_some()
+        || arguments.get("profile").is_some()
+        || arguments.get("prompt").is_some()
+    {
+        return Err(invalid("use tasks or singular spawn fields, not both"));
+    }
+    let tasks = tasks
+        .as_array()
+        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 4)
+        .ok_or_else(|| invalid("spawn requires one to four tasks"))?;
+    let tasks = tasks
+        .iter()
+        .map(spawn_task)
+        .collect::<Result<Vec<_>, _>>()?;
+    if tasks
+        .iter()
+        .enumerate()
+        .any(|(index, task)| tasks[..index].iter().any(|other| other.label == task.label))
+    {
+        return Err(invalid("agent labels must be unique"));
+    }
+    Ok(tasks)
+}
+
+fn spawn_task(arguments: &Value) -> Result<AgentTask, ToolInvokeError> {
+    let label = required_string(arguments, "label")?;
+    validate_label(label).map_err(invalid)?;
+    let profile = required_string(arguments, "profile")
+        .and_then(|value| AgentProfile::parse(value).ok_or_else(|| invalid("invalid profile")))?;
+    let prompt = required_string(arguments, "prompt")?;
+    validate_prompt(prompt).map_err(invalid)?;
+    Ok(AgentTask {
+        label: label.to_string(),
+        profile,
+        prompt: prompt.to_string(),
+    })
+}
+
 fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolInvokeError> {
     arguments
         .get(key)
@@ -191,4 +266,80 @@ fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolI
 
 fn invalid(message: &str) -> ToolInvokeError {
     ToolInvokeError::handler(message, Some("agents".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_batch_with_human_readable_labels() {
+        let arguments = json!({
+            "action": "spawn",
+            "tasks": [
+                {
+                    "label": "Project structure",
+                    "profile": "explorer",
+                    "prompt": "Map the project."
+                },
+                {
+                    "label": "Runtime paths",
+                    "profile": "explorer",
+                    "prompt": "Inspect runtime paths."
+                },
+                {
+                    "label": "Test coverage",
+                    "profile": "generic",
+                    "prompt": "Review test coverage."
+                }
+            ]
+        });
+
+        let Ok(tasks) = spawn_tasks(&arguments) else {
+            panic!("valid batch was rejected");
+        };
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].label, "Project structure");
+        assert_eq!(tasks[2].profile, AgentProfile::Generic);
+    }
+
+    #[test]
+    fn keeps_singular_spawn_compatible() {
+        let arguments = json!({
+            "action": "spawn",
+            "label": "Project structure",
+            "profile": "explorer",
+            "prompt": "Map the project."
+        });
+
+        let Ok(tasks) = spawn_tasks(&arguments) else {
+            panic!("valid singular spawn was rejected");
+        };
+        assert_eq!(tasks.len(), 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_batch_labels() {
+        let arguments = json!({
+            "action": "spawn",
+            "tasks": [
+                {"label": "Explore", "profile": "explorer", "prompt": "First."},
+                {"label": "Explore", "profile": "explorer", "prompt": "Second."}
+            ]
+        });
+
+        assert!(spawn_tasks(&arguments).is_err());
+    }
+
+    #[test]
+    fn rejects_control_characters_in_labels() {
+        let arguments = json!({
+            "action": "spawn",
+            "label": "Explore\nproject",
+            "profile": "explorer",
+            "prompt": "Map the project."
+        });
+
+        assert!(spawn_tasks(&arguments).is_err());
+    }
 }

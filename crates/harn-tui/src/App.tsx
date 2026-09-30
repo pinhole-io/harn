@@ -339,7 +339,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     busyRef.current = Boolean(runner)
     cancelRef.current = runner ? () => runner.abort() : null
     const settings = selectedSnapshot ? snapshotSettings(selectedSnapshot) : null
-    const model = settings?.model ?? serverDefaultsRef.current.model
+    const model = readSelection()?.model ?? settings?.model ?? serverDefaultsRef.current.model
     const level = settings?.thinking ?? serverDefaultsRef.current.thinking
     modelRef.current = model
     thinkingRef.current = level

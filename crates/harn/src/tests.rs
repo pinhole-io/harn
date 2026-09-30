@@ -5,7 +5,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use harn_protocol::v1::{CommandAck, ServerInfo, SessionSnapshot, UiCommand};
 use harn_protocol::{
-    FrameDecoder, fork_command, hello_command, new_session_command, submit_command,
+    FrameDecoder, fork_command, hello_command, new_session_command, set_model_command,
+    submit_command,
 };
 use http_body_util::BodyExt;
 use prost::Message;
@@ -15,6 +16,7 @@ use tower::ServiceExt;
 use crate::client::{consume_event, fetch_info, post_hello, post_ping, post_send};
 use crate::plugins::sessions::Sessions;
 use crate::server::ServeError;
+use crate::server::log::CommandOutcome;
 use crate::server::routes::router;
 use crate::server::state::{boot_state, boot_with};
 use crate::turns::{Completer, CompleterError, ModelReply, StreamPiece};
@@ -642,6 +644,65 @@ async fn conversation_routes_isolate_internal_work_and_events() {
         "internal conversation list",
     );
     assert!(all.conversations.iter().any(|item| item.id == internal.id));
+}
+
+#[tokio::test]
+async fn selected_model_becomes_the_default_for_new_conversations() {
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let state = match boot_with(
+        Arc::new(Echo),
+        vec![Arc::new(Sessions::memory("test"))],
+        model,
+        thinking,
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    let first = match state
+        .conversations
+        .create(crate::plugins::sessions::ConversationVisibility::User)
+        .await
+    {
+        Ok(runtime) => runtime,
+        Err(error) => panic!("create first conversation: {error:?}"),
+    };
+    let (first_id, _) = first.session_ids().await;
+    let outcome = match state
+        .conversations
+        .handle(
+            &first_id,
+            set_model_command("model-1", "openrouter:deepseek/test", "tui"),
+        )
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("set model: {error:?}"),
+    };
+    match outcome {
+        CommandOutcome::Ack(ack) => assert!(ack.accepted, "{}", ack.error),
+        CommandOutcome::BadRequest(error) => panic!("set model: {error}"),
+    }
+    assert_eq!(
+        state.conversations.default_model(),
+        "openrouter:deepseek/test"
+    );
+
+    let second = match state
+        .conversations
+        .create(crate::plugins::sessions::ConversationVisibility::User)
+        .await
+    {
+        Ok(runtime) => runtime,
+        Err(error) => panic!("create second conversation: {error:?}"),
+    };
+    assert_eq!(second.current_model(), "openrouter:deepseek/test");
 }
 
 #[tokio::test]

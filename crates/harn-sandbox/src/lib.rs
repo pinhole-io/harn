@@ -104,7 +104,7 @@ find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -
 pub async fn read(path: &Path) -> Result<String, String> {
     ensure_available()?;
     let control = Control::create_existing(path, None)?;
-    let policy = policy(&control.dir, None, MAX_FILE_BYTES)?;
+    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES)?;
     let result = run_read_only(&policy, &control.target, READ_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(result.stdout),
@@ -242,7 +242,7 @@ pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
     ensure_available()?;
     let depth = max_depth.min(MAX_DEPTH).saturating_add(1);
     let control = Control::create_existing(dir, Some(depth))?;
-    let policy = policy(&control.dir, None, 1024 * 1024)?;
+    let policy = read_only_policy(&control.dir, 1024 * 1024)?;
     let result = run_read_only(&policy, &control.target, LIST_CMD).await?;
     match result.exit_code {
         Some(0 | 1) => Ok(parse_listing(&result.stdout)),
@@ -330,6 +330,21 @@ fn policy(
     })
 }
 
+fn read_only_policy(cwd: &Path, max_output_bytes: usize) -> Result<ExecPolicy, String> {
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|_| "sandbox failed".to_string())?;
+    Ok(ExecPolicy {
+        cwd,
+        writable_roots: Vec::new(),
+        allow_network: false,
+        env: EnvPolicy::Clean {
+            allowlist: Vec::new(),
+        },
+        max_output_bytes,
+    })
+}
+
 async fn run(policy: &ExecPolicy, command: &str) -> Result<ExecResult, String> {
     match BubblewrapSandbox.run_shell(policy, command, TIMEOUT).await {
         Ok(result) => Ok(result),
@@ -343,8 +358,12 @@ async fn run_read_only(
     root: &Path,
     command: &str,
 ) -> Result<ExecResult, String> {
+    let mut read_only_roots = vec![root.to_path_buf()];
+    if root != policy.cwd {
+        read_only_roots.push(policy.cwd.clone());
+    }
     match BubblewrapSandbox
-        .run_shell_with_read_only_roots(policy, &[root.to_path_buf()], command, TIMEOUT)
+        .run_shell_with_read_only_roots(policy, &read_only_roots, command, TIMEOUT)
         .await
     {
         Ok(result) => Ok(result),
@@ -583,6 +602,24 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == parent.join("note.txt") && !entry.is_dir)
         );
+    }
+
+    #[tokio::test]
+    async fn list_accepts_a_target_that_contains_the_control_directory() {
+        if !WorkspaceBubblewrapSandbox.is_available() {
+            return;
+        }
+        let target = control_root()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| panic!("control root has no parent"));
+        if let Err(error) = std::fs::create_dir_all(&target) {
+            panic!("target: {error}");
+        }
+
+        if let Err(error) = list(&target, 0).await {
+            panic!("list: {error}");
+        }
     }
 
     #[tokio::test]
