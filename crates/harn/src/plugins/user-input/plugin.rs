@@ -95,6 +95,10 @@ impl Tool for AskUser {
                 "kind": "select",
                 "value": value
             })),
+            Ok(InputAnswer::Approval { .. }) => Err(ToolInvokeError::handler(
+                INPUT_UNAVAILABLE,
+                Some("plugin".to_string()),
+            )),
             Err(InputWaitError::Cancelled) => Err(ToolInvokeError::handler(
                 INPUT_CANCELLED,
                 Some("plugin".to_string()),

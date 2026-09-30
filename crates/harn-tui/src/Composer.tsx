@@ -60,7 +60,7 @@ export function Composer({
   onSlashEnter?: () => string | false
   onMentionKey?: (key: 'up' | 'down' | 'esc') => void
   onMentionEnter?: () => { text: string; cursor: number } | false
-  onSubmit: (text: string, images: ImageAttachment[]) => void
+  onSubmit: (text: string, images: ImageAttachment[], mode: 'submit' | 'queue' | 'steer') => void
   onNotice?: (text: string) => void
 }) {
   const area = useRef<TextareaRenderable | null>(null)
@@ -159,8 +159,7 @@ export function Composer({
     onDraft?.(text, cursor)
   }
 
-  function submit(): void {
-    if (busy) return
+  function submit(mode: 'submit' | 'queue' | 'steer' = busy ? 'queue' : 'submit'): void {
     if (slash) {
       const next = onSlashEnter?.() ?? false
       if (!next) return
@@ -175,7 +174,7 @@ export function Composer({
     }
     const text = (area.current?.plainText ?? '').trim()
     if (text === '' && attachments.length === 0) return
-    onSubmit(text, attachments)
+    onSubmit(text, attachments, mode)
     clearDraft()
   }
 
@@ -259,6 +258,11 @@ export function Composer({
             key.preventDefault()
             return
           }
+          if (busy && key.ctrl && (key.name === 'return' || key.name === 'enter')) {
+            key.preventDefault()
+            submit('steer')
+            return
+          }
           if (key.name === 'tab' || (key.ctrl && key.name === '.')) key.preventDefault()
           if (key.ctrl && key.name === 'v') {
             key.preventDefault()
@@ -287,7 +291,7 @@ export function Composer({
             pickerKey('esc')
           }
         }}
-        onSubmit={submit}
+        onSubmit={() => submit()}
       />
     </box>
   )

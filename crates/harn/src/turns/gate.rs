@@ -13,6 +13,9 @@ use harn_protocol::v1;
 use superglue::tools::{Tool, ToolInvokeError, ToolRegistry, ToolSpec};
 use tokio::sync::Mutex;
 
+use super::approval::ApprovalGate;
+#[cfg(test)]
+use super::approval::ApprovalPolicy;
 use super::plugin::{
     Hook, PluginError, ToolNotice, ToolPoint, ToolRequest, TurnPlugin, notify_tool, run_hook,
 };
@@ -107,6 +110,7 @@ impl ToolBus {
 /// Build one registry from `plugins`, in order.
 ///
 /// A repeated tool name fails with the duplicate-plugin error.
+#[cfg(test)]
 pub(crate) async fn registry_from(
     plugins: &[Arc<dyn TurnPlugin>],
     bus: Arc<ToolBus>,
@@ -115,9 +119,23 @@ pub(crate) async fn registry_from(
 }
 
 /// Build a registry while omitting tools with the listed names.
+#[cfg(test)]
 pub(crate) async fn registry_from_excluding(
     plugins: &[Arc<dyn TurnPlugin>],
     bus: Arc<ToolBus>,
+    excluded: &[&str],
+) -> Result<ToolRegistry, PluginError> {
+    let approval = Arc::new(ApprovalPolicy::allow_all(std::path::Path::new(".")).gate(
+        Arc::new(crate::plugins::user_input::InputBroker::new()),
+        true,
+    ));
+    registry_from_with_approval(plugins, bus, approval, excluded).await
+}
+
+pub(crate) async fn registry_from_with_approval(
+    plugins: &[Arc<dyn TurnPlugin>],
+    bus: Arc<ToolBus>,
+    approval: Arc<ApprovalGate>,
     excluded: &[&str],
 ) -> Result<ToolRegistry, PluginError> {
     let registry = ToolRegistry::new();
@@ -131,6 +149,7 @@ pub(crate) async fn registry_from_excluding(
                 inner: tool,
                 plugins: plugins.to_vec(),
                 bus: Arc::clone(&bus),
+                approval: Arc::clone(&approval),
             });
             if registry.register(gated).await.is_err() {
                 tracing::warn!("duplicate tool");
@@ -145,6 +164,7 @@ struct GatedTool {
     inner: Arc<dyn Tool>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
     bus: Arc<ToolBus>,
+    approval: Arc<ApprovalGate>,
 }
 
 #[async_trait::async_trait]
@@ -169,6 +189,15 @@ impl Tool for GatedTool {
         };
         self.announce(&name, &arguments, ToolPoint::Call, false, "")
             .await;
+        if let Err(reason) = self.approval.check(&name, &arguments).await {
+            tracing::warn!(tool = %name, reason, "tool blocked");
+            self.announce(&name, &arguments, ToolPoint::Blocked, false, reason)
+                .await;
+            return Err(ToolInvokeError::handler(
+                reason,
+                Some("approval".to_string()),
+            ));
+        }
         if let Err(err) = run_hook(&self.plugins, Hook::BeforeTool(&request)).await {
             let reason = crate::fault::sanitize(err.message);
             tracing::warn!(tool = %name, reason, "tool blocked");
@@ -245,23 +274,35 @@ fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
 }
 
 fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
-    if name != "fetch" {
+    if !matches!(
+        name,
+        "fetch" | "write" | "create" | "edit" | "shell" | "process_start"
+    ) {
         return arguments.clone();
     }
     let Some(object) = arguments.as_object() else {
-        return serde_json::json!({"url": "[REDACTED]"});
-    };
-    let Some(raw_url) = object.get("url").and_then(serde_json::Value::as_str) else {
-        return arguments.clone();
+        return serde_json::json!({"detail": "[REDACTED]"});
     };
     let mut logged = arguments.clone();
     let Some(logged_object) = logged.as_object_mut() else {
-        return serde_json::json!({"url": "[REDACTED]"});
+        return serde_json::json!({"detail": "[REDACTED]"});
     };
-    logged_object.insert(
-        "url".to_string(),
-        serde_json::Value::String(redact_fetch_url(raw_url)),
-    );
+    if name == "fetch"
+        && let Some(raw_url) = object.get("url").and_then(serde_json::Value::as_str)
+    {
+        logged_object.insert(
+            "url".to_string(),
+            serde_json::Value::String(redact_fetch_url(raw_url)),
+        );
+    }
+    for key in ["content", "old_string", "new_string", "command"] {
+        if logged_object.contains_key(key) {
+            logged_object.insert(
+                key.to_string(),
+                serde_json::Value::String("[REDACTED]".to_string()),
+            );
+        }
+    }
     logged
 }
 

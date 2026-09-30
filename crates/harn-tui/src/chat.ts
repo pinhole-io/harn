@@ -31,6 +31,14 @@ export type InputQuestion =
       kind: 'select'
       options: { value: string; label: string }[]
     }
+  | {
+      requestId: string
+      prompt: string
+      kind: 'approval'
+      tool: string
+      resources: string[]
+      detail: string
+    }
 
 export type Line = {
   role: Role
@@ -434,6 +442,23 @@ function inputQuestionView(value: InputRequest): View {
     return {
       kind: 'question',
       question: { requestId: value.requestId, prompt, kind: 'select', options },
+    }
+  }
+  if (value.question.case === 'approval') {
+    const tool = questionText(value.question.value.tool)
+    const resources = value.question.value.resources.map(questionText).filter(Boolean)
+    const detail = questionText(value.question.value.detail)
+    const context = [tool, resources.join(', '), detail].filter(Boolean).join(' · ')
+    return {
+      kind: 'question',
+      question: {
+        requestId: value.requestId,
+        prompt: questionText(`${prompt} [${context}]`),
+        kind: 'approval',
+        tool,
+        resources,
+        detail,
+      },
     }
   }
   return { kind: 'ignore' }

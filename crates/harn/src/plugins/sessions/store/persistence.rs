@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use super::error::SessionError;
 use super::format::{
     Body, ConversationVisibility, Entry, JsonLine, MAX_SESSION_BYTES, encode_cwd, entry_from_line,
-    header_from_line,
+    header_from_line, pending_from_line,
 };
 use super::session::{Persist, Session};
 
@@ -203,6 +203,14 @@ impl Session {
             body.push_str(&json_line(&entry.to_line())?);
             body.push('\n');
         }
+        for (id, pending) in &self.pending {
+            body.push_str(&json_line(&super::format::pending_line(
+                id,
+                pending,
+                &timestamp_now(),
+            ))?);
+            body.push('\n');
+        }
         file.write_all(body.as_bytes()).map_err(store_io)?;
         file.flush().map_err(store_io)?;
         self.file = Some(path);
@@ -369,6 +377,7 @@ fn load_file(path: &Path) -> Result<Session, LoadError> {
             .unwrap_or(text.len() as u64),
         sealed: false,
         persist: Persist::Memory,
+        pending: Vec::new(),
     };
     for line in lines {
         if line.is_empty() {
@@ -378,6 +387,18 @@ fn load_file(path: &Path) -> Result<Session, LoadError> {
             session.sealed = true;
             break;
         };
+        if let Some((id, pending)) = pending_from_line(&parsed) {
+            if let Some(pending) = pending {
+                session.pending.push((id, pending));
+            } else if let Some(index) = session
+                .pending
+                .iter()
+                .position(|(pending_id, _)| pending_id == &id)
+            {
+                session.pending.remove(index);
+            }
+            continue;
+        }
         let Ok(entry) = entry_from_line(parsed) else {
             session.sealed = true;
             break;

@@ -1,5 +1,6 @@
 import { useKeyboard, useRenderer } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
+import { ApprovalPrompt } from './ApprovalPrompt'
 import { type ImageAttachment, imageDisplayText } from './attachments'
 import { BranchingModal } from './BranchingModal'
 import { BranchPicker } from './BranchPicker'
@@ -39,8 +40,10 @@ import {
   isAbort,
   listConversations,
   listModels,
+  queuePrompt,
   setModel,
   setThinking,
+  steerPrompt,
   submit,
 } from './client'
 import { readEnabledModels, writeEnabledModels } from './enabledModels'
@@ -180,6 +183,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     images: ImageAttachment[]
   } | null>(null)
   const [question, setQuestion] = useState<InputQuestion | null>(null)
+  const [pendingCount, setPendingCount] = useState(0)
   const snapshotRef = useRef<Awaited<ReturnType<typeof fetchConversation>> | null>(null)
   const conversationIdRef = useRef('')
   conversationIdRef.current = conversationId
@@ -279,6 +283,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     const snapshot = await fetchConversation(url, id)
     snapshotsRef.current.set(id, snapshot)
     if (id === conversationIdRef.current) snapshotRef.current = snapshot
+    if (id === conversationIdRef.current) setPendingCount(snapshot.pendingPrompts.length)
     const cached = sessionsRef.current.get(id)
     if (cached?.busy) {
       if (id === conversationIdRef.current) pendingReload.current = true
@@ -321,6 +326,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
     const selectedSnapshot = snapshotsRef.current.get(id)
     snapshotRef.current = selectedSnapshot ?? null
+    setPendingCount(selectedSnapshot?.pendingPrompts.length ?? 0)
     setQuestion(questionsRef.current.get(id) ?? null)
     const runner = runnersRef.current.get(id)
     busyRef.current = Boolean(runner)
@@ -869,13 +875,35 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   })
 
-  function onSubmit(text: string, images: ImageAttachment[]): void {
+  function onSubmit(
+    text: string,
+    images: ImageAttachment[],
+    mode: 'submit' | 'queue' | 'steer',
+  ): void {
     if (text === '/quit' && images.length === 0) {
       onQuit()
       return
     }
     if (images.length === 0 && slash.consume(text)) return
-    if (busyRef.current) return
+    if (busyRef.current) {
+      const id = conversationIdRef.current
+      const send = mode === 'steer' ? steerPrompt : queuePrompt
+      void send(url, id, text, images)
+        .then((ack) => {
+          if (!ack.accepted) {
+            setSession((current) => failTurn(current, plain(ack.error || 'prompt rejected')))
+          } else {
+            if (mode === 'queue') setPendingCount((count) => count + 1)
+            setSession((current) =>
+              localNotice(current, mode === 'steer' ? 'steering prompt accepted' : 'prompt queued'),
+            )
+          }
+        })
+        .catch(() => {
+          setSession((current) => failTurn(current, 'prompt could not be queued'))
+        })
+      return
+    }
     const problem = promptProblem(text)
     if (problem) {
       setSession((current) => failTurn(current, problem))
@@ -1014,6 +1042,10 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         let resync = false
         for (const envelope of batch) {
           if (envelope.eventSeq > after) after = envelope.eventSeq
+          const event = envelope.event?.event
+          if (event?.case === 'promptStarted' || event?.case === 'promptCancelled') {
+            setPendingCount((count) => Math.max(0, count - 1))
+          }
           if (envelope.event?.event?.case === 'error') {
             const message = envelope.event.event.value.message
             if (message === 'event log gap' || message === 'event stream lagged') {
@@ -1217,12 +1249,21 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         />
       ) : null}
       {question ? (
-        <QuestionPrompt
-          key={question.requestId}
-          question={question}
-          onAnswer={answerPendingQuestion}
-          onCancel={() => answerPendingQuestion({ case: 'cancelled', value: true })}
-        />
+        question.kind === 'approval' ? (
+          <ApprovalPrompt
+            key={question.requestId}
+            question={question}
+            onAnswer={answerPendingQuestion}
+            onCancel={() => answerPendingQuestion({ case: 'cancelled', value: true })}
+          />
+        ) : (
+          <QuestionPrompt
+            key={question.requestId}
+            question={question}
+            onAnswer={answerPendingQuestion}
+            onCancel={() => answerPendingQuestion({ case: 'cancelled', value: true })}
+          />
+        )
       ) : null}
       <Composer
         busy={session.busy}
@@ -1256,6 +1297,11 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         onSubmit={onSubmit}
         onNotice={(text) => setSession((current) => localNotice(current, text))}
       />
+      {pendingCount > 0 ? (
+        <text
+          fg={theme.textFaint}
+        >{`${pendingCount} pending prompt${pendingCount === 1 ? '' : 's'}`}</text>
+      ) : null}
       {debugEnabled() ? <Fps /> : null}
     </box>
   )

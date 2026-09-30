@@ -6,7 +6,9 @@ use harn_protocol::v1;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use super::question::{InputAnswer, InputKind, InputQuestion, valid_answer, valid_id};
+use super::question::{
+    ApprovalDecision, ApprovalScope, InputAnswer, InputKind, InputQuestion, valid_answer, valid_id,
+};
 use crate::turns::{InputPiece, PieceLane, StreamPiece};
 
 const MAX_PENDING_INPUTS: usize = 64;
@@ -106,7 +108,9 @@ impl InputBroker {
                 InputQuestion::Select { options, .. } => {
                     options.iter().map(|option| option.value.clone()).collect()
                 }
-                InputQuestion::Text { .. } | InputQuestion::Boolean { .. } => Vec::new(),
+                InputQuestion::Text { .. }
+                | InputQuestion::Boolean { .. }
+                | InputQuestion::Approval { .. } => Vec::new(),
             };
             let request = question.request(&command_id, &request_id);
             state.pending.insert(
@@ -171,6 +175,22 @@ impl InputBroker {
             {
                 InputAnswer::Select(value.clone())
             }
+            Some(v1::answer_input::Answer::Approval(value))
+                if pending.kind == InputKind::Approval =>
+            {
+                let decision = match v1::ApprovalDecision::try_from(value.decision).ok() {
+                    Some(v1::ApprovalDecision::Allow) => ApprovalDecision::Allow,
+                    Some(v1::ApprovalDecision::Deny) => ApprovalDecision::Deny,
+                    _ => return Err(InputAnswerError::Invalid),
+                };
+                let scope = match v1::ApprovalScope::try_from(value.scope).ok() {
+                    Some(v1::ApprovalScope::Once) => ApprovalScope::Once,
+                    Some(v1::ApprovalScope::Session) => ApprovalScope::Session,
+                    Some(v1::ApprovalScope::Project) => ApprovalScope::Project,
+                    _ => return Err(InputAnswerError::Invalid),
+                };
+                InputAnswer::Approval { decision, scope }
+            }
             Some(v1::answer_input::Answer::Cancelled(_)) => {
                 let pending = state
                     .pending
@@ -183,7 +203,8 @@ impl InputBroker {
             Some(
                 v1::answer_input::Answer::Text(_)
                 | v1::answer_input::Answer::Boolean(_)
-                | v1::answer_input::Answer::Select(_),
+                | v1::answer_input::Answer::Select(_)
+                | v1::answer_input::Answer::Approval(_),
             )
             | None => {
                 return Err(InputAnswerError::Invalid);

@@ -768,6 +768,20 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
             one_line(&event.session_id),
             one_line(&event.reason)
         ),
+        Some(v1::agent_event::Event::PromptQueued(event)) => format!(
+            "prompt queued command_id={} mode={}",
+            one_line(&event.command_id),
+            event.mode
+        ),
+        Some(v1::agent_event::Event::PromptStarted(event)) => format!(
+            "prompt started command_id={} mode={}",
+            one_line(&event.command_id),
+            event.mode
+        ),
+        Some(v1::agent_event::Event::PromptCancelled(event)) => format!(
+            "prompt cancelled command_id={}",
+            one_line(&event.command_id)
+        ),
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
                 "event name={} command_id={}",

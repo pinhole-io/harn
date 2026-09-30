@@ -365,6 +365,9 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Fork(_)) => "fork",
         Some(v1::ui_command::Command::Compact(_)) => "compact",
         Some(v1::ui_command::Command::AnswerInput(_)) => "answer_input",
+        Some(v1::ui_command::Command::QueuePrompt(_)) => "queue_prompt",
+        Some(v1::ui_command::Command::SteerPrompt(_)) => "steer_prompt",
+        Some(v1::ui_command::Command::CancelPending(_)) => "cancel_pending",
         None => "unknown",
     }
 }

@@ -53,12 +53,13 @@ pub async fn serve(
     plugin_ids: &[String],
     thinking: &str,
     max_tool_rounds: u32,
+    capabilities: &crate::config::CapabilityConfig,
 ) -> Result<(), ServeError> {
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
         return Err(ServeError::NotLoopback);
     }
-    let state = boot_with_model(model, plugin_ids, thinking, max_tool_rounds).await?;
+    let state = boot_with_model(model, plugin_ids, thinking, max_tool_rounds, capabilities).await?;
     let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
     let app = super::routes::router(state);
@@ -122,7 +123,16 @@ mod tests {
             Ok(addr) => addr,
             Err(err) => panic!("static address: {err}"),
         };
-        match serve(addr, "openai:gpt-6-luna", &[], "none", 16).await {
+        match serve(
+            addr,
+            "openai:gpt-6-luna",
+            &[],
+            "none",
+            16,
+            &crate::config::CapabilityConfig::default(),
+        )
+        .await
+        {
             Ok(()) => panic!("non-loopback bind was accepted"),
             Err(err) => assert_eq!(err.to_string(), "bind address is not loopback"),
         }

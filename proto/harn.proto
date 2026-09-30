@@ -59,6 +59,21 @@ message Submit {
   repeated ImageAttachment images = 3;
 }
 
+message QueuePrompt {
+  string text = 1;
+  bool unattended = 2;
+  repeated ImageAttachment images = 3;
+}
+
+message SteerPrompt {
+  string text = 1;
+  repeated ImageAttachment images = 2;
+}
+
+message CancelPending {
+  string command_id = 1;
+}
+
 message Cancel {}
 
 message SetModel {
@@ -103,6 +118,25 @@ message SelectQuestion {
   repeated InputOption options = 1;
 }
 
+enum ApprovalDecision {
+  APPROVAL_DECISION_UNSPECIFIED = 0;
+  APPROVAL_DECISION_ALLOW = 1;
+  APPROVAL_DECISION_DENY = 2;
+}
+
+enum ApprovalScope {
+  APPROVAL_SCOPE_UNSPECIFIED = 0;
+  APPROVAL_SCOPE_ONCE = 1;
+  APPROVAL_SCOPE_SESSION = 2;
+  APPROVAL_SCOPE_PROJECT = 3;
+}
+
+message ApprovalQuestion {
+  string tool = 1;
+  repeated string resources = 2;
+  string detail = 3;
+}
+
 message InputRequest {
   string command_id = 1;
   string request_id = 2;
@@ -111,6 +145,7 @@ message InputRequest {
     TextQuestion text = 4;
     BooleanQuestion boolean = 5;
     SelectQuestion select = 6;
+    ApprovalQuestion approval = 7;
   }
 }
 
@@ -121,7 +156,13 @@ message AnswerInput {
     bool boolean = 3;
     string select = 4;
     bool cancelled = 5;
+    ApprovalAnswer approval = 6;
   }
+}
+
+message ApprovalAnswer {
+  ApprovalDecision decision = 1;
+  ApprovalScope scope = 2;
 }
 
 message ModelList {
@@ -147,6 +188,9 @@ message UiCommand {
     Fork fork = 12;
     Compact compact = 13;
     AnswerInput answer_input = 14;
+    QueuePrompt queue_prompt = 16;
+    SteerPrompt steer_prompt = 17;
+    CancelPending cancel_pending = 18;
   }
 }
 
@@ -238,6 +282,9 @@ message AgentEvent {
     Reasoning reasoning = 10;
     SessionChanged session_changed = 11;
     InputRequest input_request = 12;
+    PromptQueued prompt_queued = 13;
+    PromptStarted prompt_started = 14;
+    PromptCancelled prompt_cancelled = 15;
   }
 }
 
@@ -246,6 +293,34 @@ message SessionChanged {
   string session_id = 1;
   // `new`, `branch`, `fork`, or `compact`.
   string reason = 2;
+}
+
+enum PromptMode {
+  PROMPT_MODE_UNSPECIFIED = 0;
+  PROMPT_MODE_QUEUE = 1;
+  PROMPT_MODE_STEER = 2;
+}
+
+message PendingPrompt {
+  string command_id = 1;
+  PromptMode mode = 2;
+  string target_command_id = 3;
+  string preview = 4;
+  uint32 position = 5;
+}
+
+message PromptQueued {
+  string command_id = 1;
+  PromptMode mode = 2;
+}
+
+message PromptStarted {
+  string command_id = 1;
+  PromptMode mode = 2;
+}
+
+message PromptCancelled {
+  string command_id = 1;
 }
 
 message SessionUser {
@@ -364,6 +439,7 @@ message ConversationSnapshot {
   ConversationTurnState turn_state = 3;
   string active_command_id = 4;
   uint64 last_event_seq = 5;
+  repeated PendingPrompt pending_prompts = 6;
 }
 
 enum ConversationTurnState {

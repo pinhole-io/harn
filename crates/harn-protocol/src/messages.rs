@@ -443,6 +443,37 @@ pub fn input_request_event(request: v1::InputRequest) -> AgentEvent {
     }
 }
 
+/// Build the event emitted when a prompt enters the pending queue.
+pub fn prompt_queued_event(command_id: &str, mode: v1::PromptMode) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::PromptQueued(v1::PromptQueued {
+            command_id: command_id.to_string(),
+            mode: mode as i32,
+        })),
+    }
+}
+
+/// Build the event emitted when a pending prompt starts.
+pub fn prompt_started_event(command_id: &str, mode: v1::PromptMode) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::PromptStarted(v1::PromptStarted {
+            command_id: command_id.to_string(),
+            mode: mode as i32,
+        })),
+    }
+}
+
+/// Build the event emitted when a pending prompt is cancelled.
+pub fn prompt_cancelled_event(command_id: &str) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::PromptCancelled(
+            v1::PromptCancelled {
+                command_id: command_id.to_string(),
+            },
+        )),
+    }
+}
+
 fn meta_map(meta: &[(&str, &str)]) -> HashMap<String, String> {
     meta.iter()
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))

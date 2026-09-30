@@ -78,7 +78,7 @@ fn round_trip_writes_a_private_file_and_continues_the_newest() {
     let mut lines = text.lines();
     let header = some(lines.next(), "header");
     assert!(header.contains("\"type\":\"session\""));
-    assert!(header.contains("\"version\":2"));
+    assert!(header.contains("\"version\":3"));
     assert!(header.contains("\"cwd\":\"/work\""));
     let message = some(lines.next(), "message");
     assert!(message.contains("\"parentId\":null"));

@@ -1,0 +1,417 @@
+//! Capability checks for model-triggered tools.
+//!
+//! Approval is a defense-in-depth layer. It never replaces path containment,
+//! Bubblewrap, or the destructive-command check.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::plugins::user_input::{
+    ApprovalDecision, ApprovalScope, InputAnswer, InputBroker, InputQuestion,
+};
+
+const MAX_APPROVAL_FILE_BYTES: u64 = 64 * 1024;
+const MAX_PROJECT_RULES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rule {
+    pub(crate) tool: String,
+    pub(crate) resource: String,
+    pub(crate) decision: PolicyDecision,
+}
+
+#[derive(Clone)]
+pub(crate) struct ApprovalPolicy {
+    rules: Arc<Vec<Rule>>,
+    project: Arc<ProjectStore>,
+    safe_defaults: bool,
+}
+
+impl ApprovalPolicy {
+    #[cfg(test)]
+    pub(crate) fn safe(workspace: &Path) -> Self {
+        Self::with_rules(workspace, Vec::new())
+    }
+
+    pub(crate) fn with_rules(workspace: &Path, rules: Vec<Rule>) -> Self {
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            project: Arc::new(ProjectStore::new(&workspace)),
+            rules: Arc::new(rules),
+            safe_defaults: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_all(workspace: &Path) -> Self {
+        let mut policy = Self::safe(workspace);
+        policy.safe_defaults = false;
+        policy
+    }
+
+    pub(crate) fn gate(&self, input: Arc<InputBroker>, interactive: bool) -> ApprovalGate {
+        ApprovalGate {
+            policy: self.clone(),
+            input,
+            interactive,
+            session: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+pub(crate) struct ApprovalGate {
+    policy: ApprovalPolicy,
+    input: Arc<InputBroker>,
+    interactive: bool,
+    session: Arc<Mutex<HashMap<Capability, PolicyDecision>>>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Capability {
+    tool: String,
+    resource: String,
+}
+
+impl ApprovalGate {
+    pub(crate) async fn check(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<(), &'static str> {
+        let capability = Capability {
+            tool: tool.to_string(),
+            resource: resource(tool, arguments),
+        };
+        let configured = self
+            .policy
+            .rules
+            .iter()
+            .rev()
+            .find(|rule| matches_rule(rule, &capability))
+            .map(|rule| rule.decision)
+            .unwrap_or_else(|| {
+                if self.policy.safe_defaults {
+                    default_decision(tool)
+                } else {
+                    PolicyDecision::Allow
+                }
+            });
+        let decision = if configured == PolicyDecision::Ask {
+            self.session
+                .lock()
+                .await
+                .get(&capability)
+                .copied()
+                .or_else(|| self.policy.project.get(&capability))
+                .unwrap_or(PolicyDecision::Ask)
+        } else {
+            configured
+        };
+        match decision {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Deny => Err("tool denied by policy"),
+            PolicyDecision::Ask if !self.interactive => Err("tool requires approval"),
+            PolicyDecision::Ask => {
+                let question = InputQuestion::Approval {
+                    tool: capability.tool.clone(),
+                    resources: vec![capability.resource.clone()],
+                    detail: approval_detail(tool),
+                };
+                let answer = self
+                    .input
+                    .request(question)
+                    .await
+                    .map_err(|_| "tool approval unavailable")?;
+                let InputAnswer::Approval { decision, scope } = answer else {
+                    return Err("invalid tool approval");
+                };
+                let selected = match decision {
+                    ApprovalDecision::Allow => PolicyDecision::Allow,
+                    ApprovalDecision::Deny => PolicyDecision::Deny,
+                };
+                match scope {
+                    ApprovalScope::Once => {}
+                    ApprovalScope::Session => {
+                        self.session
+                            .lock()
+                            .await
+                            .insert(capability.clone(), selected);
+                    }
+                    ApprovalScope::Project => {
+                        self.policy
+                            .project
+                            .remember(&capability, selected)
+                            .map_err(|_| "approval persistence failed")?;
+                    }
+                }
+                if selected == PolicyDecision::Allow {
+                    Ok(())
+                } else {
+                    Err("tool denied by user")
+                }
+            }
+        }
+    }
+}
+
+fn default_decision(tool: &str) -> PolicyDecision {
+    match tool {
+        "read" | "ls" | "process_list" | "process_status" | "ask_user" => PolicyDecision::Allow,
+        _ => PolicyDecision::Ask,
+    }
+}
+
+fn approval_detail(tool: &str) -> String {
+    match tool {
+        "fetch" => "This tool can send an HTTP request.".to_string(),
+        "shell" | "process_start" | "process_restart" => {
+            "This tool can execute a command.".to_string()
+        }
+        "write" | "create" | "edit" | "delete" => {
+            "This tool can change workspace files.".to_string()
+        }
+        _ => "This tool is not in the default read-only set.".to_string(),
+    }
+}
+
+fn resource(tool: &str, arguments: &serde_json::Value) -> String {
+    if let Some(path) = arguments.get("path").and_then(serde_json::Value::as_str) {
+        return bounded(path);
+    }
+    if tool == "fetch"
+        && let Some(url) = arguments.get("url").and_then(serde_json::Value::as_str)
+        && let Ok(mut parsed) = reqwest::Url::parse(url)
+    {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return bounded(parsed.as_str());
+    }
+    if matches!(tool, "shell" | "process_start") {
+        return "workspace://command".to_string();
+    }
+    "tool://default".to_string()
+}
+
+fn bounded(value: &str) -> String {
+    const MAX_RESOURCE_BYTES: usize = 512;
+    if value.len() <= MAX_RESOURCE_BYTES {
+        value.to_string()
+    } else {
+        let end = value
+            .char_indices()
+            .take_while(|(index, _)| *index < MAX_RESOURCE_BYTES)
+            .last()
+            .map_or(0, |(index, character)| index + character.len_utf8());
+        format!("{}…", &value[..end])
+    }
+}
+
+fn matches_rule(rule: &Rule, capability: &Capability) -> bool {
+    matches_pattern(&rule.tool, &capability.tool)
+        && matches_pattern(&rule.resource, &capability.resource)
+}
+
+fn matches_pattern(pattern: &str, value: &str) -> bool {
+    pattern == "*"
+        || pattern == value
+        || pattern
+            .strip_suffix("/**")
+            .is_some_and(|prefix| value.starts_with(prefix))
+}
+
+#[derive(Clone)]
+struct ProjectStore {
+    path: PathBuf,
+    workspace: String,
+    rules: Arc<std::sync::Mutex<Vec<StoredRule>>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRule {
+    workspace: String,
+    tool: String,
+    resource: String,
+    decision: String,
+}
+
+impl ProjectStore {
+    fn new(workspace: &str) -> Self {
+        let home = std::env::var_os("HARN_HOME")
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".harn").into_os_string())
+            })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".harn"));
+        let path = home.join("approvals.toml");
+        let rules = load_rules(&path);
+        Self {
+            path,
+            workspace: workspace.to_string(),
+            rules: Arc::new(std::sync::Mutex::new(rules)),
+        }
+    }
+
+    fn get(&self, capability: &Capability) -> Option<PolicyDecision> {
+        let rules = self.rules.lock().ok()?;
+        rules
+            .iter()
+            .rev()
+            .find(|rule| {
+                rule.workspace == self.workspace
+                    && rule.tool == capability.tool
+                    && rule.resource == capability.resource
+            })
+            .and_then(|rule| match rule.decision.as_str() {
+                "allow" => Some(PolicyDecision::Allow),
+                "deny" => Some(PolicyDecision::Deny),
+                _ => None,
+            })
+    }
+
+    fn remember(
+        &self,
+        capability: &Capability,
+        decision: PolicyDecision,
+    ) -> Result<(), std::io::Error> {
+        let mut rules = self
+            .rules
+            .lock()
+            .map_err(|_| std::io::Error::other("approval state poisoned"))?;
+        rules.push(StoredRule {
+            workspace: self.workspace.clone(),
+            tool: capability.tool.clone(),
+            resource: capability.resource.clone(),
+            decision: match decision {
+                PolicyDecision::Allow => "allow".to_string(),
+                PolicyDecision::Deny => "deny".to_string(),
+                PolicyDecision::Ask => "ask".to_string(),
+            },
+        });
+        if rules.len() > MAX_PROJECT_RULES {
+            let excess = rules.len() - MAX_PROJECT_RULES;
+            rules.drain(..excess);
+        }
+        let parent = self.path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(parent)?;
+        let temp = self.path.with_extension("toml.tmp");
+        let text = toml::to_string(&ApprovalFile {
+            rules: rules.clone(),
+        })
+        .map_err(|_| std::io::Error::other("invalid approval state"))?;
+        std::fs::write(&temp, text)?;
+        std::fs::rename(temp, &self.path)?;
+        set_private(&self.path);
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct ApprovalFile {
+    rules: Vec<StoredRule>,
+}
+
+fn load_rules(path: &Path) -> Vec<StoredRule> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_APPROVAL_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        rules: Vec<StoredRule>,
+    }
+    toml::from_str::<File>(&text)
+        .ok()
+        .map(|file| file.rules.into_iter().take(MAX_PROJECT_RULES).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn set_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_private(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_tools_are_allowed_by_default() {
+        let policy = ApprovalPolicy::safe(Path::new("."));
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check("read", &serde_json::json!({"path": "note.txt"}))
+                .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_mutations_fail_closed() {
+        let policy = ApprovalPolicy::safe(Path::new("."));
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check(
+                "write",
+                &serde_json::json!({"path": "note.txt", "content": "x"})
+            )
+            .await,
+            Err("tool requires approval")
+        );
+    }
+
+    #[test]
+    fn trailing_resource_prefix_matches_only_that_tree() {
+        let rule = Rule {
+            tool: "write".to_string(),
+            resource: "/workspace/**".to_string(),
+            decision: PolicyDecision::Deny,
+        };
+        assert!(matches_rule(
+            &rule,
+            &Capability {
+                tool: "write".to_string(),
+                resource: "/workspace/note.txt".to_string(),
+            }
+        ));
+        assert!(!matches_rule(
+            &rule,
+            &Capability {
+                tool: "write".to_string(),
+                resource: "/other/note.txt".to_string(),
+            }
+        ));
+    }
+}

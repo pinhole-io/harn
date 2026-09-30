@@ -182,10 +182,7 @@ async fn each_file_operation() {
         serde_json::json!({"path": outside_file.to_string_lossy()}),
     )
     .await;
-    assert_eq!(
-        absolute.get("text").and_then(serde_json::Value::as_str),
-        Some("secret")
-    );
+    assert_error(&absolute, "path rejected");
     let outside_name = match outside.0.file_name().and_then(|name| name.to_str()) {
         Some(name) => name,
         None => panic!("outside dir has no name"),
@@ -195,10 +192,7 @@ async fn each_file_operation() {
         serde_json::json!({"path": format!("../{outside_name}/secret.txt")}),
     )
     .await;
-    assert_eq!(
-        relative.get("text").and_then(serde_json::Value::as_str),
-        Some("secret")
-    );
+    assert_error(&relative, "path rejected");
 
     let huge = "x".repeat(MAX_FILE_BYTES as usize + 1);
     let too_big = call(
@@ -211,7 +205,7 @@ async fn each_file_operation() {
 }
 
 #[tokio::test]
-async fn symlink_outside_the_root_is_followed() {
+async fn symlink_outside_the_root_is_rejected() {
     if !bubblewrap_available() {
         return;
     }
@@ -227,10 +221,7 @@ async fn symlink_outside_the_root_is_followed() {
     let core = ToolsCore::new(dir.0.clone());
     let tools = core.tools();
     let value = call(tool(&tools, "read"), serde_json::json!({"path": "link"})).await;
-    assert_eq!(
-        value.get("text").and_then(serde_json::Value::as_str),
-        Some("secret")
-    );
+    assert_error(&value, "path rejected");
     assert_eq!(read_fixture(&secret), "secret");
 }
 

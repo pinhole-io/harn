@@ -268,6 +268,7 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
                 &config.plugins,
                 &config.thinking,
                 config.max_tool_rounds,
+                &config.capabilities,
             )
             .await?;
             Ok(())

@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +42,7 @@ pub(crate) struct CompletionRequest<'a> {
     pub(crate) thinking: &'a str,
     pub(crate) cancel: CancellationToken,
     pub(crate) lane: Arc<PieceLane>,
+    pub(crate) steering: Arc<Mutex<VecDeque<TurnMessage>>>,
 }
 
 /// Streams one reply. Tests supply a fake. Production uses SuperGlue.

@@ -3,11 +3,14 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use harn_protocol::v1::{self, UiCommand};
-use harn_protocol::{session_changed_event, user_prompt_event_with_images};
+use harn_protocol::{
+    prompt_cancelled_event, prompt_queued_event, prompt_started_event, session_changed_event,
+    user_prompt_event_with_images,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::hub::write_slot;
-use super::hub::{ActiveTurn, Job, TurnHub};
+use super::hub::{ActiveTurn, Job, PendingJob, TurnHub};
 use super::limits::{
     INVALID_IMAGE, INVALID_MODEL, INVALID_THINKING, NO_TURN, TURN_FAILED, TURN_IN_PROGRESS,
 };
@@ -18,6 +21,211 @@ use crate::server::log::{
 };
 
 impl TurnHub {
+    const MAX_PENDING_PROMPTS: usize = 8;
+    const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
+    pub(super) async fn handle_queue_prompt(
+        self: &Arc<Self>,
+        command: UiCommand,
+    ) -> CommandOutcome {
+        let Some(v1::ui_command::Command::QueuePrompt(prompt)) = command.command.as_ref() else {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        };
+        let submit = UiCommand {
+            command_id: command.command_id.clone(),
+            source: command.source.clone(),
+            conversation_id: command.conversation_id.clone(),
+            command: Some(v1::ui_command::Command::Submit(v1::Submit {
+                text: prompt.text.clone(),
+                unattended: prompt.unattended,
+                images: prompt.images.clone(),
+            })),
+        };
+        self.enqueue_or_start(command, submit, v1::PromptMode::Queue, String::new())
+            .await
+    }
+
+    pub(super) async fn handle_steer_prompt(
+        self: &Arc<Self>,
+        command: UiCommand,
+    ) -> CommandOutcome {
+        let Some(v1::ui_command::Command::SteerPrompt(prompt)) = command.command.as_ref() else {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        };
+        let submit = UiCommand {
+            command_id: command.command_id.clone(),
+            source: command.source.clone(),
+            conversation_id: command.conversation_id.clone(),
+            command: Some(v1::ui_command::Command::Submit(v1::Submit {
+                text: prompt.text.clone(),
+                unattended: false,
+                images: prompt.images.clone(),
+            })),
+        };
+        self.enqueue_or_start(
+            command,
+            submit,
+            v1::PromptMode::Steer,
+            self.active_command_id().await.unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn enqueue_or_start(
+        self: &Arc<Self>,
+        command: UiCommand,
+        submit: UiCommand,
+        mode: v1::PromptMode,
+        target_command_id: String,
+    ) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let (text, unattended, raw_images) = match submit.command.as_ref() {
+            Some(v1::ui_command::Command::Submit(submit)) => {
+                (submit.text.clone(), submit.unattended, &submit.images)
+            }
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        if raw_images.is_empty() && !prompt_ok(&text) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let images = match validate_images(raw_images) {
+            Ok(images) => images,
+            Err(reason) => return self.reject_stored(&command.command_id, reason).await,
+        };
+        let mut inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        if !log.has_ack_room() {
+            return CommandOutcome::Ack(log.rejection(&command.command_id, "too many commands"));
+        }
+        if inner.active.is_none() && inner.pending.is_empty() {
+            drop(log);
+            drop(inner);
+            return self.handle_submit(submit).await;
+        }
+        if mode == v1::PromptMode::Steer {
+            let event = prompt_queued_event(&command.command_id, mode);
+            let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
+                Ok(ack) => ack,
+                Err(reason) => return CommandOutcome::BadRequest(reason),
+            };
+            drop(log);
+            drop(inner);
+            self.steering
+                .lock()
+                .await
+                .push_back(super::plugin::TurnMessage {
+                    role: super::plugin::TurnRole::User,
+                    text,
+                    images,
+                });
+            return CommandOutcome::Ack(ack);
+        }
+        if inner.pending.len() >= Self::MAX_PENDING_PROMPTS {
+            return CommandOutcome::Ack(
+                log.rejection(&command.command_id, "too many pending prompts"),
+            );
+        }
+        let pending_bytes = inner
+            .pending
+            .iter()
+            .map(|item| {
+                item.prompt.len()
+                    + item
+                        .images
+                        .iter()
+                        .map(|image| image.data.len())
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        let next_bytes = pending_bytes
+            .saturating_add(text.len())
+            .saturating_add(images.iter().map(|image| image.data.len()).sum::<usize>());
+        if next_bytes > Self::MAX_PENDING_BYTES {
+            return CommandOutcome::Ack(
+                log.rejection(&command.command_id, "pending prompts too large"),
+            );
+        }
+        if let Some(session) = inner.session.as_ref()
+            && lock_session(session)
+                .append_pending(crate::plugins::sessions::StoredPending {
+                    command_id: command.command_id.clone(),
+                    mode: match mode {
+                        v1::PromptMode::Steer => "steer".to_string(),
+                        _ => "queue".to_string(),
+                    },
+                    target_command_id: target_command_id.clone(),
+                    text: text.clone(),
+                    images: images.clone(),
+                })
+                .is_err()
+        {
+            return CommandOutcome::Ack(
+                log.rejection(&command.command_id, "failed to persist pending prompt"),
+            );
+        }
+        let event = prompt_queued_event(&command.command_id, mode);
+        let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
+            Ok(ack) => ack,
+            Err(reason) => return CommandOutcome::BadRequest(reason),
+        };
+        inner.pending.push_back(PendingJob {
+            command_id: command.command_id,
+            prompt: text,
+            images,
+            unattended,
+            mode,
+            target_command_id,
+        });
+        CommandOutcome::Ack(ack)
+    }
+
+    pub(super) async fn handle_cancel_pending(
+        self: &Arc<Self>,
+        command: UiCommand,
+    ) -> CommandOutcome {
+        let Some(v1::ui_command::Command::CancelPending(cancel)) = command.command.as_ref() else {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        };
+        if !valid_command_id(&command.command_id) || !valid_command_id(&cancel.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let mut inner = self.inner.lock().await;
+        let mut log = self.log.lock().await;
+        if let Some(ack) = log.stored_ack(&command.command_id) {
+            return CommandOutcome::Ack(ack);
+        }
+        let Some(index) = inner
+            .pending
+            .iter()
+            .position(|item| item.command_id == cancel.command_id)
+        else {
+            return CommandOutcome::Ack(
+                log.rejection(&command.command_id, "pending prompt not found"),
+            );
+        };
+        inner.pending.remove(index);
+        if let Some(session) = inner.session.as_ref() {
+            let _ = lock_session(session).finish_pending(&cancel.command_id, true);
+        }
+        let event = prompt_cancelled_event(&cancel.command_id);
+        let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
+            Ok(ack) => ack,
+            Err(reason) => return CommandOutcome::BadRequest(reason),
+        };
+        CommandOutcome::Ack(ack)
+    }
+
     pub(super) async fn handle_answer(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
@@ -125,7 +333,7 @@ impl TurnHub {
                     log.rejection(&command.command_id, "too many commands"),
                 );
             }
-            if inner.active.is_some() {
+            if inner.active.is_some() || !inner.pending.is_empty() {
                 return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
             }
             if let Some(session) = inner.session.as_ref()
@@ -157,17 +365,78 @@ impl TurnHub {
                 },
             )
         };
+        self.spawn_job(job);
+        CommandOutcome::Ack(ack)
+    }
+
+    fn spawn_job(self: &Arc<Self>, job: Job) {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let command_id = job.command_id.clone();
             let run = AssertUnwindSafe(hub.run_turn(job));
             let outcome = run.catch_unwind().await;
-            hub.clear_active(&command_id).await;
             if outcome.is_err() {
                 hub.store_error(&command_id, TURN_FAILED).await;
             }
+            if let Some(next) = hub.clear_active(&command_id).await {
+                hub.spawn_job(next);
+            }
         });
-        CommandOutcome::Ack(ack)
+    }
+
+    pub(crate) async fn start_pending(self: &Arc<Self>) {
+        let Some(job) = self.claim_pending().await else {
+            return;
+        };
+        self.spawn_job(job);
+    }
+
+    async fn claim_pending(&self) -> Option<Job> {
+        let mut inner = self.inner.lock().await;
+        if inner.active.is_some() {
+            return None;
+        }
+        let pending = inner.pending.pop_front()?;
+        if let Some(session) = inner.session.as_ref() {
+            let _ = lock_session(session).finish_pending(&pending.command_id, false);
+        }
+        let images = pending
+            .images
+            .iter()
+            .map(|image| harn_protocol::v1::ImageAttachment {
+                data: image.data.clone(),
+                media_type: image.media_type.clone(),
+                filename: image.filename.clone(),
+            })
+            .collect::<Vec<_>>();
+        if let Some(session) = inner.session.as_ref()
+            && lock_session(session)
+                .append_user_with_images(&pending.prompt, pending.images.clone())
+                .is_err()
+        {
+            return None;
+        }
+        let mut log = self.log.lock().await;
+        let _ = log.append_stored(
+            SOURCE_SERVER,
+            prompt_started_event(&pending.command_id, pending.mode),
+        );
+        let _ = log.append_stored(
+            SOURCE_SERVER,
+            user_prompt_event_with_images(&pending.prompt, &pending.command_id, &images),
+        );
+        let cancel = CancellationToken::new();
+        inner.active = Some(ActiveTurn {
+            command_id: pending.command_id.clone(),
+            cancel: cancel.clone(),
+        });
+        Some(Job {
+            command_id: pending.command_id,
+            prompt: pending.prompt,
+            images: pending.images,
+            unattended: pending.unattended,
+            cancel,
+        })
     }
 
     pub(super) async fn handle_set_model(&self, command: UiCommand) -> CommandOutcome {
@@ -454,17 +723,60 @@ impl TurnHub {
         CommandOutcome::Ack(ack)
     }
 
-    pub(super) async fn clear_active(&self, command_id: &str) {
+    pub(super) async fn clear_active(&self, command_id: &str) -> Option<Job> {
         self.bus.clear_command().await;
         self.input.end_turn().await;
+        self.steering.lock().await.clear();
         let mut inner = self.inner.lock().await;
         if inner
             .active
             .as_ref()
-            .is_some_and(|active| active.command_id == command_id)
+            .is_none_or(|active| active.command_id != command_id)
         {
-            inner.active = None;
+            return None;
         }
+        inner.active = None;
+        let pending = inner.pending.pop_front()?;
+        if let Some(session) = inner.session.as_ref() {
+            let _ = lock_session(session).finish_pending(&pending.command_id, false);
+        }
+        let images = pending
+            .images
+            .iter()
+            .map(|image| harn_protocol::v1::ImageAttachment {
+                data: image.data.clone(),
+                media_type: image.media_type.clone(),
+                filename: image.filename.clone(),
+            })
+            .collect::<Vec<_>>();
+        if let Some(session) = inner.session.as_ref()
+            && lock_session(session)
+                .append_user_with_images(&pending.prompt, pending.images.clone())
+                .is_err()
+        {
+            return None;
+        }
+        let mut log = self.log.lock().await;
+        let _ = log.append_stored(
+            SOURCE_SERVER,
+            prompt_started_event(&pending.command_id, pending.mode),
+        );
+        let _ = log.append_stored(
+            SOURCE_SERVER,
+            user_prompt_event_with_images(&pending.prompt, &pending.command_id, &images),
+        );
+        let cancel = CancellationToken::new();
+        inner.active = Some(ActiveTurn {
+            command_id: pending.command_id.clone(),
+            cancel: cancel.clone(),
+        });
+        Some(Job {
+            command_id: pending.command_id,
+            prompt: pending.prompt,
+            images: pending.images,
+            unattended: pending.unattended,
+            cancel,
+        })
     }
 }
 

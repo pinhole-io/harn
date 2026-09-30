@@ -283,7 +283,10 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
             | v1::ui_command::Command::Branch(_)
             | v1::ui_command::Command::Fork(_)
             | v1::ui_command::Command::Compact(_)
-            | v1::ui_command::Command::AnswerInput(_),
+            | v1::ui_command::Command::AnswerInput(_)
+            | v1::ui_command::Command::QueuePrompt(_)
+            | v1::ui_command::Command::SteerPrompt(_)
+            | v1::ui_command::Command::CancelPending(_),
         ) => Err(UNKNOWN_COMMAND),
     }
 }

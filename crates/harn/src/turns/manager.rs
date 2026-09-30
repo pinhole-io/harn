@@ -7,9 +7,11 @@ use std::sync::Arc;
 use harn_protocol::v1;
 use tokio::sync::Mutex;
 
-use super::gate::{ToolBus, registry_from, registry_from_excluding};
-use super::hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
+use super::approval::ApprovalPolicy;
+use super::gate::{ToolBus, registry_from_with_approval};
+use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot};
 use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
+use super::session::lock_session;
 use crate::plugins::sessions::{Conversation, ConversationSummary, ConversationVisibility};
 use crate::plugins::user_input::InputBroker;
 use crate::server::ServeError;
@@ -56,19 +58,33 @@ pub(crate) struct ConversationManager {
     durable: bool,
     runtimes: Mutex<HashMap<String, Arc<TurnHub>>>,
     fork_acks: Mutex<HashMap<String, v1::CommandAck>>,
+    approval_policy: Arc<ApprovalPolicy>,
+}
+
+pub(crate) struct ConversationManagerConfig {
+    pub(crate) root: PathBuf,
+    pub(crate) cwd: String,
+    pub(crate) completer: Arc<dyn super::Completer>,
+    pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(crate) model: Arc<std::sync::Mutex<String>>,
+    pub(crate) thinking: Arc<std::sync::Mutex<String>>,
+    pub(crate) initial: Option<ConversationHandle>,
+    pub(crate) approval_policy: Arc<ApprovalPolicy>,
 }
 
 impl ConversationManager {
     /// Build a registry and load the process's initial conversation.
-    pub(crate) async fn new(
-        root: PathBuf,
-        cwd: String,
-        completer: Arc<dyn super::Completer>,
-        plugins: Vec<Arc<dyn TurnPlugin>>,
-        model: Arc<std::sync::Mutex<String>>,
-        thinking: Arc<std::sync::Mutex<String>>,
-        initial: Option<ConversationHandle>,
-    ) -> Result<Self, ServeError> {
+    pub(crate) async fn new(config: ConversationManagerConfig) -> Result<Self, ServeError> {
+        let ConversationManagerConfig {
+            root,
+            cwd,
+            completer,
+            plugins,
+            model,
+            thinking,
+            initial,
+            approval_policy,
+        } = config;
         let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
         let enabled = initial.is_some();
@@ -84,6 +100,7 @@ impl ConversationManager {
             durable,
             runtimes: Mutex::new(HashMap::new()),
             fork_acks: Mutex::new(HashMap::new()),
+            approval_policy,
         };
         if let Some(session) = initial {
             let id = conversation_id(&session);
@@ -157,6 +174,9 @@ impl ConversationManager {
             &command.command,
             Some(
                 v1::ui_command::Command::Submit(_)
+                    | v1::ui_command::Command::QueuePrompt(_)
+                    | v1::ui_command::Command::SteerPrompt(_)
+                    | v1::ui_command::Command::CancelPending(_)
                     | v1::ui_command::Command::Cancel(_)
                     | v1::ui_command::Command::SetModel(_)
                     | v1::ui_command::Command::SetThinking(_)
@@ -238,12 +258,14 @@ impl ConversationManager {
             .await
             .ok_or(ConversationManagerError::NotFound)?;
         let (turn_state, active_command_id, last_event_seq) = runtime.runtime_metadata().await;
+        let pending_prompts = runtime.pending_prompts().await;
         Ok(v1::ConversationSnapshot {
             summary: Some(summary_from_snapshot(&transcript)),
             transcript: Some(transcript),
             turn_state: turn_state as i32,
             active_command_id,
             last_event_seq,
+            pending_prompts,
         })
     }
 
@@ -329,17 +351,45 @@ impl ConversationManager {
         let log = Arc::new(Mutex::new(EventLog::new_for(&id)));
         let bus = Arc::new(ToolBus::new(Arc::clone(&log)));
         let input = Arc::new(InputBroker::new());
+        let pending = {
+            let session_guard = lock_session(&session);
+            session_guard
+                .pending_records()
+                .into_iter()
+                .map(|pending| PendingJob {
+                    command_id: pending.command_id,
+                    prompt: pending.text,
+                    images: pending.images,
+                    unattended: false,
+                    mode: match pending.mode.as_str() {
+                        "steer" => v1::PromptMode::Steer,
+                        _ => v1::PromptMode::Queue,
+                    },
+                    target_command_id: pending.target_command_id,
+                })
+                .collect()
+        };
         let plugins =
             plugins_for_runtime(&self.plugins, Arc::clone(&input), PathBuf::from(&self.cwd));
-        let tools = registry_from(&plugins, Arc::clone(&bus))
-            .await
-            .map_err(|_| ConversationManagerError::Build)?;
-        let unattended_tools = registry_from_excluding(&plugins, Arc::clone(&bus), &["ask_user"])
-            .await
-            .map_err(|_| ConversationManagerError::Build)?;
+        let tools = registry_from_with_approval(
+            &plugins,
+            Arc::clone(&bus),
+            Arc::new(self.approval_policy.gate(Arc::clone(&input), true)),
+            &[],
+        )
+        .await
+        .map_err(|_| ConversationManagerError::Build)?;
+        let unattended_tools = registry_from_with_approval(
+            &plugins,
+            Arc::clone(&bus),
+            Arc::new(self.approval_policy.gate(Arc::clone(&input), false)),
+            &["ask_user"],
+        )
+        .await
+        .map_err(|_| ConversationManagerError::Build)?;
         let model = Arc::new(std::sync::Mutex::new(self.boot_model.clone()));
         let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
-        Ok(Arc::new(TurnHub::new_with_session(TurnHubConfig {
+        let runtime = Arc::new(TurnHub::new_with_session(TurnHubConfig {
             log,
             completer: Arc::clone(&self.completer),
             plugins,
@@ -348,8 +398,11 @@ impl ConversationManager {
             bus,
             input,
             slots: ModelSlots { model, thinking },
+            pending,
             session: Some(session),
-        })))
+        }));
+        runtime.start_pending().await;
+        Ok(runtime)
     }
 
     fn ensure_enabled(&self) -> Result<(), ConversationManagerError> {

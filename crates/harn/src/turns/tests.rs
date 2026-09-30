@@ -264,6 +264,7 @@ async fn hub_with_input(
         unattended_tools,
         bus,
         input,
+        pending: Vec::new(),
         slots: ModelSlots {
             model: Arc::new(std::sync::Mutex::new(
                 crate::config::DEFAULT_MODEL.to_string(),

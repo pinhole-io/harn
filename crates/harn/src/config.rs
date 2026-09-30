@@ -7,6 +7,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::turns::{PolicyDecision, Rule};
+
 /// Default model. A name with no provider prefix uses OpenAI.
 pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
 
@@ -40,6 +42,26 @@ pub struct Config {
     pub thinking: String,
     /// Maximum model calls in one turn, including tool follow-ups.
     pub max_tool_rounds: u32,
+    /// Rules for model-triggered tool capabilities.
+    pub capabilities: CapabilityConfig,
+}
+
+/// Capability rules applied before a model-triggered tool runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapabilityConfig {
+    /// Ordered rules. The last matching rule wins.
+    pub rules: Vec<CapabilityRule>,
+}
+
+/// One bounded capability rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityRule {
+    /// Exact tool name or `*`.
+    pub tool: String,
+    /// Exact resource, `*`, or a trailing `/**` prefix.
+    pub resource: String,
+    /// `allow`, `ask`, or `deny`.
+    pub decision: String,
 }
 
 /// Explicit CLI values. `None` means the flag was omitted.
@@ -86,6 +108,9 @@ pub enum ConfigError {
     /// The tool-round limit is zero or above the cap.
     #[error("invalid max tool rounds")]
     InvalidToolRounds,
+    /// Capability rules are malformed or exceed their limits.
+    #[error("invalid capability rules")]
+    InvalidCapabilities,
 }
 
 #[derive(serde::Deserialize)]
@@ -96,6 +121,21 @@ struct FileConfig {
     plugins: Option<Vec<String>>,
     thinking: Option<String>,
     max_tool_rounds: Option<u64>,
+    capabilities: Option<FileCapabilities>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCapabilities {
+    rules: Vec<FileCapabilityRule>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCapabilityRule {
+    tool: String,
+    resource: String,
+    decision: String,
 }
 
 struct Layers<'a> {
@@ -124,6 +164,7 @@ impl Default for Config {
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            capabilities: CapabilityConfig::default(),
         }
     }
 }
@@ -206,7 +247,53 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     if let Some(value) = file.max_tool_rounds {
         config.max_tool_rounds = valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
     }
+    if let Some(capabilities) = file.capabilities {
+        config.capabilities = parse_capabilities(capabilities)?;
+    }
     Ok(())
+}
+
+fn parse_capabilities(value: FileCapabilities) -> Result<CapabilityConfig, ConfigError> {
+    if value.rules.len() > 128 {
+        return Err(ConfigError::InvalidCapabilities);
+    }
+    let mut rules = Vec::with_capacity(value.rules.len());
+    for rule in value.rules {
+        if rule.tool.is_empty()
+            || rule.tool.len() > 64
+            || rule.resource.is_empty()
+            || rule.resource.len() > 512
+            || !matches!(rule.decision.as_str(), "allow" | "ask" | "deny")
+        {
+            return Err(ConfigError::InvalidCapabilities);
+        }
+        rules.push(CapabilityRule {
+            tool: rule.tool,
+            resource: rule.resource,
+            decision: rule.decision,
+        });
+    }
+    Ok(CapabilityConfig { rules })
+}
+
+pub(crate) fn capability_rules(config: &CapabilityConfig) -> Vec<Rule> {
+    config
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let decision = match rule.decision.as_str() {
+                "allow" => PolicyDecision::Allow,
+                "ask" => PolicyDecision::Ask,
+                "deny" => PolicyDecision::Deny,
+                _ => return None,
+            };
+            Some(Rule {
+                tool: rule.tool.clone(),
+                resource: rule.resource.clone(),
+                decision,
+            })
+        })
+        .collect()
 }
 
 fn apply_cli(

@@ -135,6 +135,7 @@ impl TurnHub {
             thinking: &thinking,
             cancel: job.cancel.clone(),
             lane: Arc::clone(&lane),
+            steering: Arc::clone(&self.steering),
         });
         tokio::pin!(run);
         let mut text_buf = DeltaBuf::default();

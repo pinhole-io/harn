@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use harn_protocol::v1::{self, UiCommand};
@@ -36,6 +37,7 @@ pub(super) struct TurnInner {
     pub(super) session: Option<SessionHandle>,
     pub(super) active: Option<ActiveTurn>,
     pub(super) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(super) pending: VecDeque<PendingJob>,
 }
 
 pub(super) struct Finished {
@@ -78,6 +80,15 @@ pub(super) struct Job {
     pub(super) cancel: CancellationToken,
 }
 
+pub(crate) struct PendingJob {
+    pub(super) command_id: String,
+    pub(super) prompt: String,
+    pub(super) images: Vec<StoredImage>,
+    pub(super) unattended: bool,
+    pub(super) mode: v1::PromptMode,
+    pub(super) target_command_id: String,
+}
+
 /// Transcript, plugin list, and the single active turn.
 pub(crate) struct TurnHub {
     pub(super) log: Arc<Mutex<EventLog>>,
@@ -87,6 +98,7 @@ pub(crate) struct TurnHub {
     pub(super) unattended_tools: superglue::tools::ToolRegistry,
     pub(super) bus: Arc<ToolBus>,
     pub(super) input: Arc<InputBroker>,
+    pub(super) steering: Arc<Mutex<VecDeque<super::plugin::TurnMessage>>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
     pub(super) model: Arc<std::sync::Mutex<String>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
@@ -112,6 +124,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) unattended_tools: superglue::tools::ToolRegistry,
     pub(crate) bus: Arc<ToolBus>,
     pub(crate) input: Arc<InputBroker>,
+    pub(crate) pending: Vec<PendingJob>,
     pub(crate) slots: ModelSlots,
     pub(crate) session: Option<SessionHandle>,
 }
@@ -127,6 +140,7 @@ impl TurnHub {
             unattended_tools,
             bus,
             input,
+            pending,
             slots,
             session: explicit_session,
         } = config;
@@ -152,12 +166,14 @@ impl TurnHub {
                 session,
                 active: None,
                 plugins,
+                pending: pending.into_iter().collect(),
             }),
             completer,
             tools,
             unattended_tools,
             bus,
             input,
+            steering: Arc::new(Mutex::new(VecDeque::new())),
             model,
             thinking,
             boot_model,
@@ -210,6 +226,22 @@ impl TurnHub {
         };
         let last_event_seq = self.log.lock().await.last_seq();
         (state, command_id, last_event_seq)
+    }
+
+    pub(crate) async fn pending_prompts(&self) -> Vec<v1::PendingPrompt> {
+        let inner = self.inner.lock().await;
+        inner
+            .pending
+            .iter()
+            .enumerate()
+            .map(|(index, pending)| v1::PendingPrompt {
+                command_id: pending.command_id.clone(),
+                mode: pending.mode as i32,
+                target_command_id: pending.target_command_id.clone(),
+                preview: pending.prompt.chars().take(256).collect(),
+                position: u32::try_from(index).unwrap_or(u32::MAX),
+            })
+            .collect()
     }
 
     /// Copy this runtime's conversation into a new durable conversation.
@@ -273,6 +305,15 @@ impl TurnHub {
     pub(crate) async fn handle(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         match &command.command {
             Some(v1::ui_command::Command::Submit(_)) => self.handle_submit(command).await,
+            Some(v1::ui_command::Command::QueuePrompt(_)) => {
+                self.handle_queue_prompt(command).await
+            }
+            Some(v1::ui_command::Command::SteerPrompt(_)) => {
+                self.handle_steer_prompt(command).await
+            }
+            Some(v1::ui_command::Command::CancelPending(_)) => {
+                self.handle_cancel_pending(command).await
+            }
             Some(v1::ui_command::Command::Cancel(_)) => self.handle_cancel(command).await,
             Some(v1::ui_command::Command::AnswerInput(_)) => self.handle_answer(command).await,
             Some(v1::ui_command::Command::SetModel(_)) => self.handle_set_model(command).await,

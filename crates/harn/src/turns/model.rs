@@ -61,6 +61,7 @@ impl Completer for SuperGlueCompleter {
                 thinking,
                 cancel,
                 lane,
+                steering,
             } = request;
             let messages = messages.iter().map(chat_message).collect();
             let mut options =
@@ -87,6 +88,19 @@ impl Completer for SuperGlueCompleter {
             let guardrails = superglue::guardrails::GuardrailRegistry::new();
             let text_lane = Arc::clone(&lane);
             let reason_lane = Arc::clone(&lane);
+            let steering_source: superglue::chat::RoundBoundary = {
+                let steering = Arc::clone(&steering);
+                Arc::new(move || {
+                    let steering = Arc::clone(&steering);
+                    Box::pin(async move {
+                        let mut queue = steering.lock().await;
+                        Ok(queue
+                            .drain(..)
+                            .map(|message| chat_message(&message))
+                            .collect())
+                    })
+                })
+            };
             let on_delta = move |chunk: String| {
                 text_lane.push(StreamPiece::Text(chunk));
             };
@@ -94,7 +108,7 @@ impl Completer for SuperGlueCompleter {
                 reason_lane.push(StreamPiece::Reasoning(chunk));
             };
             let outcome = if use_tools {
-                superglue::chat::stream_complete_with_tools(
+                superglue::chat::stream_complete_with_tools_at_boundary(
                     &self.http,
                     tools,
                     &hooks,
@@ -103,6 +117,7 @@ impl Completer for SuperGlueCompleter {
                     &options,
                     on_delta,
                     on_reasoning,
+                    Some(steering_source),
                 )
                 .await
                 .map(|item| (item.content, item.usage))

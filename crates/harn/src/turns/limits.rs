@@ -20,3 +20,31 @@ pub(super) const COMPACT_FAILED: &str = "compaction failed";
 pub(super) const CONTEXT_TOO_LARGE: &str = "context too large";
 pub(super) const NOTHING_TO_COMPACT: &str = "nothing to compact";
 pub(super) const SESSIONS_DISABLED: &str = "sessions plugin is disabled";
+
+/// Context and output limits used when the provider does not expose metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelBudget {
+    pub(crate) context_tokens: u32,
+    pub(crate) output_reserve: u32,
+}
+
+pub(crate) fn model_budget(model: &str) -> ModelBudget {
+    let name = model
+        .rsplit(':')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let context_tokens = if name.contains("claude") {
+        200_000
+    } else if name.contains("gemini") {
+        1_000_000
+    } else if name.contains("gpt-4") || name.contains("gpt-5") || name.contains("gpt-6") {
+        128_000
+    } else {
+        64_000
+    };
+    ModelBudget {
+        context_tokens,
+        output_reserve: context_tokens.min(16_384),
+    }
+}

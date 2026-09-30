@@ -4,6 +4,13 @@ import { FrameDecoder, MAX_FRAME_LEN } from './frame'
 import {
   type AgentEventEnvelope,
   AgentEventEnvelopeSchema,
+  type AnswerInput,
+  AnswerInputSchema,
+  ApprovalAnswerSchema,
+  ApprovalDecision,
+  ApprovalScope,
+  type CancelPending,
+  CancelPendingSchema,
   type CommandAck,
   CommandAckSchema,
   type ConversationList,
@@ -18,8 +25,12 @@ import {
   type ModelList,
   ModelListSchema,
   type ImageAttachment as ProtoImageAttachment,
+  type QueuePrompt,
+  QueuePromptSchema,
   type ServerInfo,
   ServerInfoSchema,
+  type SteerPrompt,
+  SteerPromptSchema,
   UiCommandSchema,
 } from './gen/harn_pb'
 
@@ -99,6 +110,64 @@ export async function submit(
   })
 }
 
+export async function queuePrompt(
+  baseUrl: string,
+  conversationId: string,
+  text: string,
+  images: readonly ImageAttachment[] = [],
+  unattended = false,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'queuePrompt',
+    value: create(QueuePromptSchema, {
+      text,
+      unattended,
+      images: images.map((image) =>
+        create(ImageAttachmentSchema, {
+          data: image.data,
+          mediaType: image.mediaType,
+          filename: image.filename,
+        }),
+      ),
+    }),
+  })
+}
+
+export async function steerPrompt(
+  baseUrl: string,
+  conversationId: string,
+  text: string,
+  images: readonly ImageAttachment[] = [],
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'steerPrompt',
+    value: create(SteerPromptSchema, {
+      text,
+      images: images.map((image) =>
+        create(ImageAttachmentSchema, {
+          data: image.data,
+          mediaType: image.mediaType,
+          filename: image.filename,
+        }),
+      ),
+    }),
+  })
+}
+
+export async function cancelPending(
+  baseUrl: string,
+  conversationId: string,
+  pendingCommandId: string,
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'cancelPending',
+    value: create(CancelPendingSchema, { commandId: pendingCommandId }),
+  })
+}
+
 export async function cancel(
   baseUrl: string,
   conversationId: string,
@@ -112,6 +181,13 @@ export type QuestionAnswer =
   | { case: 'boolean'; value: boolean }
   | { case: 'select'; value: string }
   | { case: 'cancelled'; value: boolean }
+  | {
+      case: 'approval'
+      value: {
+        decision: 'allow' | 'deny'
+        scope: 'once' | 'session' | 'project'
+      }
+    }
 
 export async function answerQuestion(
   baseUrl: string,
@@ -120,9 +196,25 @@ export async function answerQuestion(
   answer: QuestionAnswer,
   signal?: AbortSignal,
 ): Promise<CommandAck> {
+  const encoded =
+    answer.case === 'approval'
+      ? {
+          case: 'approval' as const,
+          value: create(ApprovalAnswerSchema, {
+            decision:
+              answer.value.decision === 'allow' ? ApprovalDecision.ALLOW : ApprovalDecision.DENY,
+            scope:
+              answer.value.scope === 'session'
+                ? ApprovalScope.SESSION
+                : answer.value.scope === 'project'
+                  ? ApprovalScope.PROJECT
+                  : ApprovalScope.ONCE,
+          }),
+        }
+      : answer
   return post(baseUrl, conversationId, newCommandId(), signal, {
     case: 'answerInput',
-    value: { requestId, answer },
+    value: create(AnswerInputSchema, { requestId, answer: encoded }),
   })
 }
 
@@ -283,12 +375,12 @@ async function post(
     | { case: 'compact'; value: { instructions: string } }
     | { case: 'fork'; value: { entryId: string } }
     | { case: 'branch'; value: { entryId: string; summarize: boolean } }
+    | { case: 'queuePrompt'; value: QueuePrompt }
+    | { case: 'steerPrompt'; value: SteerPrompt }
+    | { case: 'cancelPending'; value: CancelPending }
     | {
         case: 'answerInput'
-        value: {
-          requestId: string
-          answer: QuestionAnswer
-        }
+        value: AnswerInput
       },
 ): Promise<CommandAck> {
   const body = toBinary(

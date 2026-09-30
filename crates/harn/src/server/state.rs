@@ -7,8 +7,8 @@ use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
-    Completer, ConversationManager, SuperGlueCompleter, TurnHub, TurnHubConfig, TurnPlugin,
-    registry_from, registry_from_excluding,
+    ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, SuperGlueCompleter,
+    TurnHub, TurnHubConfig, TurnPlugin, registry_from_with_approval,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -47,6 +47,7 @@ pub(crate) async fn boot_with_model(
     plugin_ids: &[String],
     thinking: &str,
     max_tool_rounds: u32,
+    capabilities: &crate::config::CapabilityConfig,
 ) -> Result<AppState, ServeError> {
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -66,6 +67,7 @@ pub(crate) async fn boot_with_model(
         model_slot,
         thinking_slot,
         context.input,
+        capabilities,
     )
     .await
 }
@@ -84,6 +86,7 @@ pub(crate) async fn boot_with(
         model,
         thinking,
         Arc::new(InputBroker::new()),
+        &crate::config::CapabilityConfig::default(),
     )
     .await
 }
@@ -94,6 +97,7 @@ async fn boot_with_shared(
     model: Arc<std::sync::Mutex<String>>,
     thinking: Arc<std::sync::Mutex<String>>,
     input: Arc<InputBroker>,
+    capabilities: &crate::config::CapabilityConfig,
 ) -> Result<AppState, ServeError> {
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -102,26 +106,42 @@ async fn boot_with_shared(
         .map_err(|_| ServeError::Ready)?;
     let log = Arc::new(Mutex::new(log));
     let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log)));
-    let tools = registry_from(&plugins, Arc::clone(&bus))
-        .await
-        .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    let unattended_tools = registry_from_excluding(&plugins, Arc::clone(&bus), &["ask_user"])
-        .await
-        .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    let workspace = crate::prompting::workspace_root();
+    let approval_policy = Arc::new(ApprovalPolicy::with_rules(
+        &workspace,
+        crate::config::capability_rules(capabilities),
+    ));
+    let tools = registry_from_with_approval(
+        &plugins,
+        Arc::clone(&bus),
+        Arc::new(approval_policy.gate(Arc::clone(&input), true)),
+        &[],
+    )
+    .await
+    .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    let unattended_tools = registry_from_with_approval(
+        &plugins,
+        Arc::clone(&bus),
+        Arc::new(approval_policy.gate(Arc::clone(&input), false)),
+        &["ask_user"],
+    )
+    .await
+    .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     let enabled_plugins = plugins.clone();
     let initial = plugins.iter().find_map(|plugin| plugin.session());
     let conversations = Arc::new(
-        ConversationManager::new(
-            crate::plugins::sessions::session_root(),
-            crate::prompting::workspace_root()
+        ConversationManager::new(ConversationManagerConfig {
+            root: crate::plugins::sessions::session_root(),
+            cwd: crate::prompting::workspace_root()
                 .to_string_lossy()
                 .into_owned(),
-            Arc::clone(&completer),
-            enabled_plugins.clone(),
-            Arc::clone(&model),
-            Arc::clone(&thinking),
+            completer: Arc::clone(&completer),
+            plugins: enabled_plugins.clone(),
+            model: Arc::clone(&model),
+            thinking: Arc::clone(&thinking),
             initial,
-        )
+            approval_policy: Arc::clone(&approval_policy),
+        })
         .await?,
     );
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
@@ -132,6 +152,7 @@ async fn boot_with_shared(
         unattended_tools,
         bus,
         input,
+        pending: Vec::new(),
         slots: crate::turns::ModelSlots { model, thinking },
         session: None,
     }));

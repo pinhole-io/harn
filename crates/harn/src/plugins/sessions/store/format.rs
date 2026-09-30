@@ -6,10 +6,8 @@ use base64::Engine;
 use harn_protocol::v1;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const SESSION_VERSION: u32 = 2;
+pub(crate) const SESSION_VERSION: u32 = 3;
 pub(crate) const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
-pub(crate) const CONTEXT_WINDOW_TOKENS: u32 = 128_000;
-pub(crate) const COMPACT_RESERVE_TOKENS: u32 = 16_384;
 pub(crate) const KEEP_RECENT_TOKENS: u32 = 20_000;
 const MAX_STORED_IMAGE_COUNT: usize = 4;
 const MAX_STORED_IMAGE_BYTES: usize = 900 * 1024;
@@ -163,6 +161,34 @@ pub(super) enum JsonLine {
         from_id: String,
         summary: String,
     },
+    PromptPending {
+        id: String,
+        timestamp: String,
+        #[serde(rename = "commandId")]
+        command_id: String,
+        mode: String,
+        #[serde(
+            rename = "targetCommandId",
+            default,
+            skip_serializing_if = "String::is_empty"
+        )]
+        target_command_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<JsonImage>,
+    },
+    PromptActivated {
+        id: String,
+        timestamp: String,
+        #[serde(rename = "commandId")]
+        command_id: String,
+    },
+    PromptCancelled {
+        id: String,
+        timestamp: String,
+        #[serde(rename = "commandId")]
+        command_id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,12 +230,21 @@ pub(super) enum JsonMessage {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct JsonImage {
     data: String,
     #[serde(rename = "mediaType")]
     media_type: String,
     filename: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredPending {
+    pub(crate) command_id: String,
+    pub(crate) mode: String,
+    pub(crate) target_command_id: String,
+    pub(crate) text: String,
+    pub(crate) images: Vec<StoredImage>,
 }
 
 impl Header {
@@ -222,6 +257,34 @@ impl Header {
             parent_session: self.parent_session.clone(),
             visibility: Some(self.visibility.as_str().to_string()),
         }
+    }
+}
+
+pub(super) fn pending_line(id: &str, pending: &StoredPending, timestamp: &str) -> JsonLine {
+    JsonLine::PromptPending {
+        id: id.to_string(),
+        timestamp: timestamp.to_string(),
+        command_id: pending.command_id.clone(),
+        mode: pending.mode.clone(),
+        target_command_id: pending.target_command_id.clone(),
+        text: pending.text.clone(),
+        images: pending.images.iter().map(json_image).collect(),
+    }
+}
+
+pub(super) fn activated_line(id: &str, command_id: &str, timestamp: &str) -> JsonLine {
+    JsonLine::PromptActivated {
+        id: id.to_string(),
+        timestamp: timestamp.to_string(),
+        command_id: command_id.to_string(),
+    }
+}
+
+pub(super) fn cancelled_line(id: &str, command_id: &str, timestamp: &str) -> JsonLine {
+    JsonLine::PromptCancelled {
+        id: id.to_string(),
+        timestamp: timestamp.to_string(),
+        command_id: command_id.to_string(),
     }
 }
 
@@ -380,6 +443,43 @@ pub(super) fn entry_from_line(line: JsonLine) -> Result<Entry, ()> {
             timestamp,
             body: Body::Branch { from_id, summary },
         }),
+        JsonLine::PromptPending { .. }
+        | JsonLine::PromptActivated { .. }
+        | JsonLine::PromptCancelled { .. } => Err(()),
+    }
+}
+
+pub(super) fn pending_from_line(line: &JsonLine) -> Option<(String, Option<StoredPending>)> {
+    match line {
+        JsonLine::PromptPending {
+            id,
+            command_id,
+            mode,
+            target_command_id,
+            text,
+            images,
+            ..
+        } => {
+            let images = images
+                .iter()
+                .cloned()
+                .map(stored_image)
+                .collect::<Option<Vec<_>>>()?;
+            Some((
+                id.clone(),
+                Some(StoredPending {
+                    command_id: command_id.clone(),
+                    mode: mode.clone(),
+                    target_command_id: target_command_id.clone(),
+                    text: text.clone(),
+                    images,
+                }),
+            ))
+        }
+        JsonLine::PromptActivated { id, .. } | JsonLine::PromptCancelled { id, .. } => {
+            Some((id.clone(), None))
+        }
+        _ => None,
     }
 }
 
@@ -500,7 +600,7 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
             cwd,
             parent_session,
             visibility,
-        } if (version == 1 || version == SESSION_VERSION) && !id.is_empty() && !cwd.is_empty() => {
+        } if (matches!(version, 1 | 2 | SESSION_VERSION)) && !id.is_empty() && !cwd.is_empty() => {
             Ok(Header {
                 version: SESSION_VERSION,
                 id,
@@ -517,9 +617,9 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
     }
 }
 
-/// Estimate tokens as `chars / 4`.
-pub(crate) fn estimate_tokens(chars: usize) -> u32 {
-    u32::try_from(chars / 4).unwrap_or(u32::MAX)
+/// Estimate tokens as Unicode scalar values divided by four.
+pub(crate) fn estimate_tokens(text: &str) -> u32 {
+    u32::try_from(text.chars().count() / 4).unwrap_or(u32::MAX)
 }
 
 /// Directory name for `cwd`, matching pi's `--path--` encoding.

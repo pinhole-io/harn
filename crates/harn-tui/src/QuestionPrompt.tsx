@@ -7,7 +7,7 @@ import type { QuestionAnswer } from './client'
 import { clampIndex } from './models'
 import { theme } from './theme'
 
-type QuestionPromptProps = {
+export type QuestionPromptProps = {
   question: InputQuestion
   onAnswer: (answer: QuestionAnswer) => void
   onCancel: () => void
@@ -59,7 +59,8 @@ export function questionPromptLayout(
   const width = Math.max(1, Math.min(80, dimensions.width - 2))
   const contentWidth = Math.max(1, width - 4)
   const promptRows = wrappedRows(question.prompt, contentWidth)
-  const optionCount = question.kind === 'select' ? question.options.length : 2
+  const optionCount =
+    question.kind === 'select' ? question.options.length : question.kind === 'approval' ? 4 : 2
   const desiredBodyRows = question.kind === 'text' ? 4 : Math.min(5, optionCount)
   const minimumHeight = question.kind === 'text' ? 9 : 8
   const maximumHeight = Math.max(1, Math.min(16, dimensions.height - 2))
@@ -84,10 +85,17 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
   const options =
     question.kind === 'select'
       ? question.options
-      : [
-          { value: 'true', label: 'Yes' },
-          { value: 'false', label: 'No' },
-        ]
+      : question.kind === 'approval'
+        ? [
+            { value: 'allow-once', label: 'Allow once' },
+            { value: 'allow-session', label: 'Allow for this session' },
+            { value: 'allow-project', label: 'Allow for this project' },
+            { value: 'deny', label: 'Deny' },
+          ]
+        : [
+            { value: 'true', label: 'Yes' },
+            { value: 'false', label: 'No' },
+          ]
   const [selected, setSelected] = useState(
     question.kind === 'boolean' ? (question.defaultValue ? 0 : 1) : 0,
   )
@@ -122,6 +130,22 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
       if (!option) return
       if (question.kind === 'boolean') {
         onAnswer({ case: 'boolean', value: option.value === 'true' })
+      } else if (question.kind === 'approval') {
+        const [decision, scope] =
+          option.value === 'deny'
+            ? ['deny', 'once']
+            : option.value === 'allow-session'
+              ? ['allow', 'session']
+              : option.value === 'allow-project'
+                ? ['allow', 'project']
+                : ['allow', 'once']
+        onAnswer({
+          case: 'approval',
+          value: {
+            decision: decision as 'allow' | 'deny',
+            scope: scope as 'once' | 'session' | 'project',
+          },
+        })
       } else {
         onAnswer({ case: 'select', value: option.value })
       }

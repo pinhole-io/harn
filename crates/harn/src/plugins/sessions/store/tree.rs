@@ -1,10 +1,8 @@
 //! Active path, model context, and the compaction cut.
 
-use super::format::{
-    Body, COMPACT_RESERVE_TOKENS, CONTEXT_WINDOW_TOKENS, Entry, KEEP_RECENT_TOKENS, StoredImage,
-    estimate_tokens,
-};
+use super::format::{Body, Entry, KEEP_RECENT_TOKENS, StoredImage, estimate_tokens};
 use super::{Session, SessionError};
+use crate::turns::ModelBudget;
 
 /// One user or assistant message the provider will see.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,8 +73,8 @@ impl Session {
     }
 
     /// True when the projected context is above the compact line.
-    pub(crate) fn over_budget(&self) -> bool {
-        self.context_tokens() > CONTEXT_WINDOW_TOKENS.saturating_sub(COMPACT_RESERVE_TOKENS)
+    pub(crate) fn over_budget(&self, budget: ModelBudget) -> bool {
+        self.context_tokens() > budget.context_tokens.saturating_sub(budget.output_reserve)
     }
 
     /// Choose the older span a compaction should replace.
@@ -93,7 +91,7 @@ impl Session {
         let mut kept = 0u32;
         let mut cut_at = messages.len();
         for index in (0..messages.len()).rev() {
-            let tokens = estimate_tokens(messages[index].text.len());
+            let tokens = estimate_tokens(&messages[index].text);
             if tokens > KEEP_RECENT_TOKENS || kept.saturating_add(tokens) > KEEP_RECENT_TOKENS {
                 cut_at = index + 1;
                 break;
@@ -180,11 +178,31 @@ impl Session {
 
     fn context_tokens(&self) -> u32 {
         let projection = self.projection();
-        let mut chars = projection.system_note.len();
+        let mut tokens = estimate_tokens(&projection.system_note);
         for message in &projection.messages {
-            chars = chars.saturating_add(display_text(&message.text, &message.images).len());
+            tokens = tokens.saturating_add(estimate_tokens(&message.text));
+            tokens = tokens.saturating_add(message.images.iter().map(image_tokens).sum::<u32>());
         }
-        estimate_tokens(chars)
+        let measured = self.latest_prompt_tokens();
+        tokens.max(measured.unwrap_or(0))
+    }
+
+    fn latest_prompt_tokens(&self) -> Option<u32> {
+        let path = self.walk(self.leaf_id.as_deref());
+        let current_model = latest_model(&path);
+        path.iter().rev().find_map(|entry| {
+            if let Body::Assistant {
+                model,
+                prompt_tokens,
+                ..
+            } = &entry.body
+                && model.as_ref() == current_model.as_ref()
+            {
+                *prompt_tokens
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -311,4 +329,8 @@ fn display_text(text: &str, images: &[StoredImage]) -> String {
         displayed.push(']');
     }
     displayed
+}
+
+fn image_tokens(image: &StoredImage) -> u32 {
+    1_024u32.saturating_add(u32::try_from(image.data.len() / 4_096).unwrap_or(u32::MAX))
 }

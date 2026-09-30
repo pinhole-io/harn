@@ -2,6 +2,7 @@
 //!
 //! Lock `inner` before `log`. Do not hold either lock across the model call.
 
+mod approval;
 mod command;
 mod completion;
 mod execution;
@@ -14,14 +15,20 @@ mod plugin;
 mod session;
 mod stream;
 
+pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use completion::{
     Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
 };
-pub(crate) use gate::{ToolBus, registry_from, registry_from_excluding};
+pub(crate) use gate::{ToolBus, registry_from_with_approval};
+#[cfg(test)]
+pub(super) use gate::{registry_from, registry_from_excluding};
 #[cfg(test)]
 pub(super) use hub::write_slot;
 pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
-pub(crate) use manager::{ConversationManager, ConversationManagerError, valid_conversation_id};
+pub(crate) use limits::ModelBudget;
+pub(crate) use manager::{
+    ConversationManager, ConversationManagerConfig, ConversationManagerError, valid_conversation_id,
+};
 pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::{
     MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnPlugin, catalog_with,

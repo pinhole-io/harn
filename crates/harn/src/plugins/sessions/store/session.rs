@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use super::error::SessionError;
 use super::format::{
-    Body, ConversationVisibility, Entry, Header, SESSION_VERSION, StoredImage, non_empty,
+    Body, ConversationVisibility, Entry, Header, SESSION_VERSION, StoredImage, StoredPending,
+    activated_line, cancelled_line, non_empty, pending_line,
 };
 use super::persistence::{entries_len, fresh_id, line_len, timestamp_now};
 
@@ -27,6 +28,7 @@ pub(crate) struct Session {
     pub(super) bytes: u64,
     pub(super) sealed: bool,
     pub(super) persist: Persist,
+    pub(super) pending: Vec<(String, StoredPending)>,
 }
 
 /// Assistant fields stored on one reply entry.
@@ -127,6 +129,13 @@ impl Session {
         self.leaf_id.as_deref()
     }
 
+    pub(crate) fn pending_records(&self) -> Vec<StoredPending> {
+        self.pending
+            .iter()
+            .map(|(_, pending)| pending.clone())
+            .collect()
+    }
+
     pub(crate) fn cwd(&self) -> &str {
         &self.header.cwd
     }
@@ -196,6 +205,56 @@ impl Session {
         self.push(Body::Thinking {
             level: level.to_string(),
         })
+    }
+
+    pub(crate) fn append_pending(&mut self, pending: StoredPending) -> Result<(), SessionError> {
+        if self.sealed {
+            return Err(SessionError::Corrupt);
+        }
+        if self.file.is_none() {
+            self.write_all()?;
+        }
+        let id = fresh_id(&self.index);
+        let line = super::persistence::json_line(&pending_line(&id, &pending, &timestamp_now()))?;
+        let extra = (line.len() as u64).saturating_add(1);
+        if self.bytes.saturating_add(extra) > super::format::MAX_SESSION_BYTES {
+            return Err(SessionError::TooLarge);
+        }
+        self.sync(true, &line)?;
+        self.bytes = self.bytes.saturating_add(extra);
+        self.pending.push((id, pending));
+        Ok(())
+    }
+
+    pub(crate) fn finish_pending(
+        &mut self,
+        command_id: &str,
+        cancelled: bool,
+    ) -> Result<bool, SessionError> {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|(_, pending)| pending.command_id == command_id)
+        else {
+            return Ok(false);
+        };
+        let (id, _) = self.pending.remove(index);
+        if self.file.is_none() {
+            self.write_all()?;
+        }
+        let line = if cancelled {
+            cancelled_line(&id, command_id, &timestamp_now())
+        } else {
+            activated_line(&id, command_id, &timestamp_now())
+        };
+        let encoded = super::persistence::json_line(&line)?;
+        let extra = (encoded.len() as u64).saturating_add(1);
+        if self.bytes.saturating_add(extra) > super::format::MAX_SESSION_BYTES {
+            return Err(SessionError::TooLarge);
+        }
+        self.sync(true, &encoded)?;
+        self.bytes = self.bytes.saturating_add(extra);
+        Ok(true)
     }
 
     /// Append a compaction entry.
@@ -308,6 +367,7 @@ impl Session {
             bytes,
             sealed: false,
             persist: self.persist.clone(),
+            pending: self.pending.clone(),
         };
         next.reindex();
         if matches!(next.persist, Persist::Disk { .. }) {
@@ -355,6 +415,7 @@ impl Session {
             bytes,
             sealed: false,
             persist,
+            pending: Vec::new(),
         }
     }
 

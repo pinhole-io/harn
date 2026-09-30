@@ -20,6 +20,7 @@ use crate::server::log::{CommandOutcome, INVALID_COMMAND_ID, INVALID_FIELD, vali
 
 impl TurnHub {
     pub(super) async fn maybe_compact(&self, cancel: &CancellationToken) -> Result<(), TurnStop> {
+        let budget = super::limits::model_budget(&self.current_model());
         for _ in 0..COMPACT_PASSES {
             let cut = {
                 let inner = self.inner.lock().await;
@@ -27,7 +28,7 @@ impl TurnHub {
                     return Ok(());
                 };
                 let session = lock_session(session);
-                if !session.over_budget() {
+                if !session.over_budget(budget) {
                     return Ok(());
                 }
                 match session.plan_cut() {
@@ -58,7 +59,7 @@ impl TurnHub {
         if inner
             .session
             .as_ref()
-            .is_some_and(|session| lock_session(session).over_budget())
+            .is_some_and(|session| lock_session(session).over_budget(budget))
         {
             return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
         }
@@ -98,6 +99,7 @@ impl TurnHub {
                 thinking: &thinking,
                 cancel: cancel.clone(),
                 lane,
+                steering: Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new())),
             })
             .await;
         match reply {

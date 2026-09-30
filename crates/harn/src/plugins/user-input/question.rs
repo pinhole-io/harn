@@ -18,6 +18,11 @@ pub(crate) enum InputQuestion {
         prompt: String,
         options: Vec<InputOption>,
     },
+    Approval {
+        tool: String,
+        resources: Vec<String>,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -46,20 +51,30 @@ impl InputQuestion {
                         .collect(),
                 })
             }
+            Self::Approval {
+                tool,
+                resources,
+                detail,
+            } => v1::input_request::Question::Approval(v1::ApprovalQuestion {
+                tool: tool.clone(),
+                resources: resources.clone(),
+                detail: detail.clone(),
+            }),
         };
         v1::InputRequest {
             command_id: command_id.to_string(),
             request_id: request_id.to_string(),
-            prompt: self.prompt().to_string(),
+            prompt: self.prompt(),
             question: Some(question),
         }
     }
 
-    pub(super) fn prompt(&self) -> &str {
+    pub(super) fn prompt(&self) -> String {
         match self {
             Self::Text { prompt } | Self::Boolean { prompt, .. } | Self::Select { prompt, .. } => {
-                prompt
+                prompt.clone()
             }
+            Self::Approval { tool, .. } => format!("Approve tool call: {tool}"),
         }
     }
 
@@ -68,6 +83,7 @@ impl InputQuestion {
             Self::Text { .. } => InputKind::Text,
             Self::Boolean { .. } => InputKind::Boolean,
             Self::Select { .. } => InputKind::Select,
+            Self::Approval { .. } => InputKind::Approval,
         }
     }
 }
@@ -77,6 +93,7 @@ pub(super) enum InputKind {
     Text,
     Boolean,
     Select,
+    Approval,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +101,23 @@ pub(crate) enum InputAnswer {
     Text(String),
     Boolean(bool),
     Select(String),
+    Approval {
+        decision: ApprovalDecision,
+        scope: ApprovalScope,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalScope {
+    Once,
+    Session,
+    Project,
 }
 
 pub(crate) fn parse_question(arguments: &serde_json::Value) -> Result<InputQuestion, &'static str> {
