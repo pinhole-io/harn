@@ -81,6 +81,7 @@ impl TurnHub {
         let messages = [TurnMessage {
             role: TurnRole::User,
             text,
+            images: Vec::new(),
         }];
         let prompt = PromptBlocks::cached_only(SUMMARY_SYSTEM);
         let tools = superglue::tools::ToolRegistry::new();
@@ -383,6 +384,7 @@ pub(super) fn to_turn(message: ProjectedMessage) -> TurnMessage {
             ProjectedRole::Assistant => TurnRole::Assistant,
         },
         text: message.text,
+        images: message.images,
     }
 }
 

@@ -1,6 +1,20 @@
-import type { TextareaRenderable } from '@opentui/core'
+import {
+  createHostClipboard,
+  decodePasteBytes,
+  type HostClipboardService,
+  type TextareaRenderable,
+} from '@opentui/core'
+import { usePaste } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
 
+import {
+  type ImageAttachment,
+  imageAttachment,
+  imageLabel,
+  inspectImage,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_COUNT,
+} from './attachments'
 import {
   composerHint,
   composerPlaceholder,
@@ -19,6 +33,7 @@ export function Composer({
   thinking,
   status,
   usage,
+  prefillImages,
   slash = false,
   mention = false,
   onDraft,
@@ -28,6 +43,7 @@ export function Composer({
   onMentionKey,
   onMentionEnter,
   onSubmit,
+  onNotice,
 }: {
   busy: boolean
   blocked: boolean
@@ -35,6 +51,7 @@ export function Composer({
   thinking: string
   status: 'connected' | 'offline'
   usage: { prompt: number; cached: number } | null
+  prefillImages?: ImageAttachment[]
   slash?: boolean
   mention?: boolean
   onDraft?: (text: string, cursor: number) => void
@@ -43,12 +60,15 @@ export function Composer({
   onSlashEnter?: () => string | false
   onMentionKey?: (key: 'up' | 'down' | 'esc') => void
   onMentionEnter?: () => { text: string; cursor: number } | false
-  onSubmit: (text: string) => void
+  onSubmit: (text: string, images: ImageAttachment[]) => void
+  onNotice?: (text: string) => void
 }) {
   const area = useRef<TextareaRenderable | null>(null)
+  const clipboard = useRef<HostClipboardService | null>(null)
   const [draft, setDraft] = useState('')
   const [draftKey, setDraftKey] = useState(0)
-  const size = composerSize(draft)
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([])
+  const size = composerSize(draft, attachments.length)
 
   useEffect(() => {
     if (prefill === undefined || !area.current) return
@@ -56,7 +76,65 @@ export function Composer({
     area.current.cursorOffset = prefill?.length ?? 0
     setDraft(prefill ?? '')
     onDraft?.(prefill ?? '', prefill?.length ?? 0)
-  }, [prefill])
+    setAttachments(prefillImages ?? [])
+  }, [prefill, prefillImages])
+
+  useEffect(() => {
+    return () => {
+      void clipboard.current?.dispose()
+    }
+  }, [])
+
+  usePaste((event) => {
+    const mimeType = event.metadata?.mimeType?.toLowerCase() ?? ''
+    const detected = inspectImage(event.bytes)
+    if (!mimeType.startsWith('image/') && !detected) return
+    event.preventDefault()
+    addImage(event.bytes)
+  })
+
+  function addImage(data: Uint8Array): void {
+    if (attachments.length >= MAX_IMAGE_COUNT) {
+      onNotice?.('too many images')
+      return
+    }
+    const totalBytes = attachments.reduce((total, image) => total + image.data.byteLength, 0)
+    if (totalBytes + data.byteLength > MAX_IMAGE_BYTES) {
+      onNotice?.('image is too large')
+      return
+    }
+    const image = imageAttachment(data, `pasted-image-${attachments.length + 1}`)
+    if (!image) {
+      onNotice?.('invalid image')
+      return
+    }
+    setAttachments((current) => [...current, image])
+  }
+
+  async function pasteFromClipboard(): Promise<void> {
+    try {
+      clipboard.current ??= createHostClipboard({
+        maxReadBytes: MAX_IMAGE_BYTES,
+      })
+      const result = await clipboard.current.read({
+        preferredTypes: ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain'],
+        selection: 'clipboard',
+      })
+      if (result.status === 'limit-exceeded') {
+        onNotice?.('image is too large')
+        return
+      }
+      if (result.status !== 'read') return
+      if (result.representation.mimeType === 'text/plain') {
+        area.current?.insertText(decodePasteBytes(result.representation.bytes))
+        remember()
+        return
+      }
+      addImage(result.representation.bytes)
+    } catch {
+      onNotice?.('clipboard read failed')
+    }
+  }
 
   function remember(): void {
     const text = area.current?.plainText ?? ''
@@ -67,6 +145,7 @@ export function Composer({
 
   function clearDraft(): void {
     setDraft('')
+    setAttachments([])
     onDraft?.('', 0)
     setDraftKey((key) => key + 1)
   }
@@ -95,8 +174,8 @@ export function Composer({
       return
     }
     const text = (area.current?.plainText ?? '').trim()
-    if (text === '') return
-    onSubmit(text)
+    if (text === '' && attachments.length === 0) return
+    onSubmit(text, attachments)
     clearDraft()
   }
 
@@ -118,6 +197,18 @@ export function Composer({
         zIndex: 2,
       }}
     >
+      <box
+        style={{
+          backgroundColor: theme.canvas,
+          height: attachments.length > 0 ? 1 : 0,
+          flexShrink: 0,
+          width: '100%',
+        }}
+      >
+        {attachments.length > 0 ? (
+          <text fg={theme.textFaint}>{attachments.map(imageLabel).join('  ')}</text>
+        ) : null}
+      </box>
       <box
         style={{
           backgroundColor: theme.canvas,
@@ -164,7 +255,27 @@ export function Composer({
         onContentChange={remember}
         onCursorChange={remember}
         onKeyDown={(key) => {
-          if (blocked || key.name === 'tab' || (key.ctrl && key.name === '.')) key.preventDefault()
+          if (blocked) {
+            key.preventDefault()
+            return
+          }
+          if (key.name === 'tab' || (key.ctrl && key.name === '.')) key.preventDefault()
+          if (key.ctrl && key.name === 'v') {
+            key.preventDefault()
+            void pasteFromClipboard()
+            return
+          }
+          if (
+            key.name === 'backspace' &&
+            draft === '' &&
+            attachments.length > 0 &&
+            !key.ctrl &&
+            !key.meta
+          ) {
+            key.preventDefault()
+            setAttachments((current) => current.slice(0, -1))
+            return
+          }
           const pickerKey = slash ? onSlashKey : mention ? onMentionKey : undefined
           if (!pickerKey) return
           if (key.name === 'up' || key.name === 'down') {

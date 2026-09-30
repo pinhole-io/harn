@@ -173,6 +173,7 @@ fn submit_command_with_mode(
         command: Some(v1::ui_command::Command::Submit(v1::Submit {
             text: text.to_string(),
             unattended,
+            images: Vec::new(),
         })),
     }
 }
@@ -339,10 +340,20 @@ pub fn cancel_command(command_id: &str, source: &str) -> UiCommand {
 
 /// Build the stored user prompt for [`submit_command`].
 pub fn user_prompt_event(text: &str, command_id: &str) -> AgentEvent {
+    user_prompt_event_with_images(text, command_id, &[])
+}
+
+/// Build the stored user prompt with validated image attachments.
+pub fn user_prompt_event_with_images(
+    text: &str,
+    command_id: &str,
+    images: &[v1::ImageAttachment],
+) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::UserPrompt(v1::UserPrompt {
             text: text.to_string(),
             command_id: command_id.to_string(),
+            images: images.to_vec(),
         })),
     }
 }

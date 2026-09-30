@@ -1,3 +1,4 @@
+import { imageDisplayText } from './attachments'
 import {
   type AgentEventEnvelope,
   type InputRequest,
@@ -87,7 +88,10 @@ export function sessionFromSnapshot(snapshot: SessionSnapshot): Session {
   for (const entry of activeEntries(snapshot)) {
     const body = entry.body
     if (body.case === 'user') {
-      lines.push({ role: 'user', text: body.value.text })
+      lines.push({
+        role: 'user',
+        text: imageDisplayText(body.value.text, body.value.images),
+      })
     } else if (body.case === 'assistant') {
       if (body.value.reasoning) lines.push({ role: 'reasoning', text: body.value.reasoning })
       lines.push({ role: 'assistant', text: body.value.text })
@@ -112,7 +116,9 @@ export function branchChoices(snapshot: SessionSnapshot): BranchChoice[] {
   const choices: BranchChoice[] = []
   for (const entry of snapshot.entries) {
     if (entry.body.case !== 'user') continue
-    const text = entry.body.value.text.replace(/\s+/g, ' ').trim()
+    const text = imageDisplayText(entry.body.value.text, entry.body.value.images)
+      .replace(/\s+/g, ' ')
+      .trim()
     choices.push({
       id: entry.id,
       text: text.length > 80 ? text.slice(0, 80) : text,
@@ -141,7 +147,7 @@ export function treeChoices(snapshot: SessionSnapshot): BranchChoice[] {
 function treeEntryText(entry: SessionEntry): string | null {
   switch (entry.body.case) {
     case 'user':
-      return entry.body.value.text
+      return imageDisplayText(entry.body.value.text, entry.body.value.images)
     case 'assistant':
       return `assistant: ${entry.body.value.text}`
     case 'tool':

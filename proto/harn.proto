@@ -46,10 +46,17 @@ message SendEvent {
   map<string, string> meta = 2;
 }
 
+message ImageAttachment {
+  bytes data = 1;
+  string media_type = 2;
+  string filename = 3;
+}
+
 message Submit {
   string text = 1;
   // Run without interactive user-input tools.
   bool unattended = 2;
+  repeated ImageAttachment images = 3;
 }
 
 message Cancel {}
@@ -174,6 +181,7 @@ message UserEvent {
 message UserPrompt {
   string text = 1;
   string command_id = 2;
+  repeated ImageAttachment images = 3;
 }
 
 message Delta {
@@ -242,6 +250,7 @@ message SessionChanged {
 
 message SessionUser {
   string text = 1;
+  repeated ImageAttachment images = 2;
 }
 
 message SessionAssistant {

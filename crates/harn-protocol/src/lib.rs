@@ -13,7 +13,7 @@ pub use messages::{
     hello_event, input_request_event, new_session_command, ping_command, pong_event,
     reasoning_event, send_command, server_ready, session_changed_event, set_model_command,
     set_thinking_command, submit_command, tool_event, unattended_submit_command, user_event,
-    user_prompt_event,
+    user_prompt_event, user_prompt_event_with_images,
 };
 pub use seq::SeqCounter;
 

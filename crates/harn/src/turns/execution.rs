@@ -5,7 +5,7 @@ use harn_protocol::{assistant_with_usage, delta_event, error_event_for_command, 
 use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::hub::{Finished, Job, TurnHub, TurnStop};
 use super::limits::{ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED};
-use super::plugin::{Hook, TurnDone, TurnPrep, run_hook, run_prompt};
+use super::plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook, run_prompt};
 use super::session::{empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
 use crate::plugins::sessions::{AssistantDraft, ToolDraft};
@@ -61,6 +61,13 @@ impl TurnHub {
         let mut prep = TurnPrep {
             messages: projection.messages.into_iter().map(to_turn).collect(),
         };
+        if prep.messages.is_empty() && !job.images.is_empty() {
+            prep.messages.push(TurnMessage {
+                role: TurnRole::User,
+                text: job.prompt.clone(),
+                images: job.images.clone(),
+            });
+        }
         if let Err(err) = run_hook(&plugins, Hook::BeforeModel(&mut prep)).await {
             self.store_error(&job.command_id, err.message).await;
             return;

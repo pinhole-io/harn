@@ -3,7 +3,7 @@
 use harn_protocol::v1::{self, ToolPhase};
 
 use super::Session;
-use super::format::{Body, Entry};
+use super::format::{Body, Entry, proto_image};
 
 impl Session {
     /// Header, leaf, and every entry. Clients render the active path themselves.
@@ -34,9 +34,10 @@ fn entry_proto(entry: &Entry) -> v1::SessionEntry {
 
 fn body_proto(body: &Body) -> v1::session_entry::Body {
     match body {
-        Body::User { text } => {
-            v1::session_entry::Body::User(v1::SessionUser { text: text.clone() })
-        }
+        Body::User { text, images } => v1::session_entry::Body::User(v1::SessionUser {
+            text: text.clone(),
+            images: images.iter().map(proto_image).collect(),
+        }),
         Body::Assistant {
             text,
             model,

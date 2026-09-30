@@ -1,4 +1,5 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
+import type { ImageAttachment } from './attachments'
 import { FrameDecoder, MAX_FRAME_LEN } from './frame'
 import {
   type AgentEventEnvelope,
@@ -13,8 +14,10 @@ import {
   ConversationSnapshotSchema,
   ConversationVisibility,
   CreateConversationSchema,
+  ImageAttachmentSchema,
   type ModelList,
   ModelListSchema,
+  type ImageAttachment as ProtoImageAttachment,
   type ServerInfo,
   ServerInfoSchema,
   UiCommandSchema,
@@ -78,9 +81,22 @@ export async function submit(
   baseUrl: string,
   conversationId: string,
   text: string,
+  images: readonly ImageAttachment[] = [],
   signal?: AbortSignal,
 ): Promise<CommandAck> {
-  return post(baseUrl, conversationId, newCommandId(), signal, { case: 'submit', value: { text } })
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'submit',
+    value: {
+      text,
+      images: images.map((image) =>
+        create(ImageAttachmentSchema, {
+          data: image.data,
+          mediaType: image.mediaType,
+          filename: image.filename,
+        }),
+      ),
+    },
+  })
 }
 
 export async function cancel(
@@ -254,7 +270,13 @@ async function post(
   commandId: string,
   signal: AbortSignal | undefined,
   command:
-    | { case: 'submit'; value: { text: string } }
+    | {
+        case: 'submit'
+        value: {
+          text: string
+          images: ProtoImageAttachment[]
+        }
+      }
     | { case: 'cancel'; value: Record<string, never> }
     | { case: 'setModel'; value: { model: string } }
     | { case: 'setThinking'; value: { level: string } }

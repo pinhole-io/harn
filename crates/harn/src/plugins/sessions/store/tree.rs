@@ -1,7 +1,8 @@
 //! Active path, model context, and the compaction cut.
 
 use super::format::{
-    Body, COMPACT_RESERVE_TOKENS, CONTEXT_WINDOW_TOKENS, Entry, KEEP_RECENT_TOKENS, estimate_tokens,
+    Body, COMPACT_RESERVE_TOKENS, CONTEXT_WINDOW_TOKENS, Entry, KEEP_RECENT_TOKENS, StoredImage,
+    estimate_tokens,
 };
 use super::{Session, SessionError};
 
@@ -10,6 +11,7 @@ use super::{Session, SessionError};
 pub(crate) struct ProjectedMessage {
     pub(crate) role: ProjectedRole,
     pub(crate) text: String,
+    pub(crate) images: Vec<StoredImage>,
 }
 
 /// Role in a [`ProjectedMessage`].
@@ -49,6 +51,7 @@ struct Visible {
     id: String,
     role: ProjectedRole,
     text: String,
+    images: Vec<StoredImage>,
 }
 
 impl Session {
@@ -62,6 +65,7 @@ impl Session {
                 .map(|item| ProjectedMessage {
                     role: item.role,
                     text: item.text,
+                    images: item.images,
                 })
                 .collect(),
             system_note: system_note(&context),
@@ -178,7 +182,7 @@ impl Session {
         let projection = self.projection();
         let mut chars = projection.system_note.len();
         for message in &projection.messages {
-            chars = chars.saturating_add(message.text.len());
+            chars = chars.saturating_add(display_text(&message.text, &message.images).len());
         }
         estimate_tokens(chars)
     }
@@ -216,15 +220,17 @@ fn visible(entries: &[&Entry]) -> Vec<Visible> {
     let mut messages = Vec::new();
     for entry in entries {
         match &entry.body {
-            Body::User { text } => messages.push(Visible {
+            Body::User { text, images } => messages.push(Visible {
                 id: entry.id.clone(),
                 role: ProjectedRole::User,
                 text: text.clone(),
+                images: images.clone(),
             }),
             Body::Assistant { text, .. } => messages.push(Visible {
                 id: entry.id.clone(),
                 role: ProjectedRole::Assistant,
                 text: text.clone(),
+                images: Vec::new(),
             }),
             _ => {}
         }
@@ -275,17 +281,34 @@ fn join_visible(messages: &[Visible]) -> String {
             ProjectedRole::User => "user",
             ProjectedRole::Assistant => "assistant",
         };
-        parts.push(format!("{role}: {}", message.text));
+        parts.push(format!(
+            "{role}: {}",
+            display_text(&message.text, &message.images)
+        ));
     }
     parts.join("\n")
 }
 
 fn entry_text(entry: &Entry) -> Option<String> {
     match &entry.body {
-        Body::User { text } | Body::Assistant { text, .. } => Some(text.clone()),
+        Body::User { text, images } => Some(display_text(text, images)),
+        Body::Assistant { text, .. } => Some(text.clone()),
         Body::Tool { name, phase, .. } => Some(format!("tool {phase} {name}")),
         Body::Compaction { summary, .. } | Body::Branch { summary, .. } => Some(summary.clone()),
         Body::Model { model } => Some(format!("model {model}")),
         Body::Thinking { level } => Some(format!("thinking {level}")),
     }
+}
+
+fn display_text(text: &str, images: &[StoredImage]) -> String {
+    let mut displayed = text.to_string();
+    for image in images {
+        if !displayed.is_empty() {
+            displayed.push('\n');
+        }
+        displayed.push_str("[image: ");
+        displayed.push_str(&image.filename);
+        displayed.push(']');
+    }
+    displayed
 }

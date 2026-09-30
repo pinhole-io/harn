@@ -1,4 +1,7 @@
 pub(super) const MAX_PROMPT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_IMAGE_COUNT: usize = 4;
+pub(super) const MAX_IMAGE_BYTES: usize = 900 * 1024;
+pub(super) const MAX_IMAGE_PIXELS: usize = 16_000_000;
 pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024;
 pub(super) const DELTA_CHARS: usize = 32;
 pub(super) const COMPACT_PASSES: usize = 4;
@@ -7,6 +10,7 @@ pub(super) const SUMMARY_SYSTEM: &str = "Summarize the earlier conversation. Kee
 pub(super) const TURN_IN_PROGRESS: &str = "turn in progress";
 pub(super) const INVALID_MODEL: &str = "invalid model";
 pub(super) const INVALID_THINKING: &str = "invalid thinking level";
+pub(super) const INVALID_IMAGE: &str = "invalid image";
 pub(super) const NO_TURN: &str = "no turn";
 pub(super) const TURN_CANCELLED: &str = "turn cancelled";
 pub(super) const TURN_FAILED: &str = "turn failed";

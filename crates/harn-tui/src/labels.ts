@@ -67,9 +67,9 @@ export function composerStatus(status: string): string {
 const MAX_CONTENT_LINES = 3
 const BORDER_ROWS = 2
 
-/** Box height is one content row by default, and at most three. */
-export function composerSize(text: string): { box: number; content: number } {
+/** Box height is one content row by default, and at most three text rows. */
+export function composerSize(text: string, attachments = 0): { box: number; content: number } {
   const rows = text.length === 0 ? 1 : text.split('\n').length
   const content = Math.min(MAX_CONTENT_LINES, Math.max(1, rows))
-  return { box: content + BORDER_ROWS, content }
+  return { box: content + (attachments > 0 ? 1 : 0) + BORDER_ROWS, content }
 }

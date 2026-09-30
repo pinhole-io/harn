@@ -378,7 +378,22 @@ async fn submit_lands_in_the_session_snapshot() {
         Err(err) => panic!("boot: {err}"),
     };
     let app = router(state);
-    let command = submit_command("c1", "note", "cli");
+    let mut command = submit_command("c1", "note", "cli");
+    let Some(harn_protocol::v1::ui_command::Command::Submit(submit)) = command.command.as_mut()
+    else {
+        panic!("submit command missing");
+    };
+    submit.images.push(harn_protocol::v1::ImageAttachment {
+        data: match base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        ) {
+            Ok(data) => data,
+            Err(err) => panic!("test image: {err}"),
+        },
+        media_type: "image/png".to_string(),
+        filename: "test.png".to_string(),
+    });
     let (status, ack_body) = call(
         &app,
         post(
@@ -409,7 +424,15 @@ async fn submit_lands_in_the_session_snapshot() {
                 _ => None,
             })
             .collect();
-        if texts == ["note", "hello"] {
+        let has_image = snapshot.entries.iter().any(|entry| {
+            matches!(
+                entry.body.as_ref(),
+                Some(harn_protocol::v1::session_entry::Body::User(user))
+                    if user.images.len() == 1
+                        && user.images[0].filename == "test.png"
+            )
+        });
+        if texts == ["note", "hello"] && has_image {
             return;
         }
         if tokio::time::Instant::now() > deadline {

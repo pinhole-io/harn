@@ -6,7 +6,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::error::SessionError;
-use super::format::{Body, ConversationVisibility, Entry, Header, SESSION_VERSION, non_empty};
+use super::format::{
+    Body, ConversationVisibility, Entry, Header, SESSION_VERSION, StoredImage, non_empty,
+};
 use super::persistence::{entries_len, fresh_id, line_len, timestamp_now};
 
 #[derive(Clone)]
@@ -103,7 +105,7 @@ impl Session {
         self.entries
             .iter()
             .find_map(|entry| match &entry.body {
-                Body::User { text } => Some(preview_text(text)),
+                Body::User { text, .. } => Some(preview_text(text)),
                 _ => None,
             })
             .unwrap_or_default()
@@ -144,9 +146,19 @@ impl Session {
         &self.entries
     }
 
+    #[cfg(test)]
     pub(crate) fn append_user(&mut self, text: &str) -> Result<String, SessionError> {
+        self.append_user_with_images(text, Vec::new())
+    }
+
+    pub(crate) fn append_user_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<StoredImage>,
+    ) -> Result<String, SessionError> {
         self.push(Body::User {
             text: text.to_string(),
+            images,
         })
     }
 

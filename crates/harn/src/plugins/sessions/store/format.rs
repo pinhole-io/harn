@@ -2,6 +2,8 @@
 //!
 //! The names follow pi. The message body is harn's. Pi cannot read the file.
 
+use base64::Engine;
+use harn_protocol::v1;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SESSION_VERSION: u32 = 2;
@@ -9,6 +11,17 @@ pub(crate) const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const CONTEXT_WINDOW_TOKENS: u32 = 128_000;
 pub(crate) const COMPACT_RESERVE_TOKENS: u32 = 16_384;
 pub(crate) const KEEP_RECENT_TOKENS: u32 = 20_000;
+const MAX_STORED_IMAGE_COUNT: usize = 4;
+const MAX_STORED_IMAGE_BYTES: usize = 900 * 1024;
+const MAX_STORED_IMAGE_PIXELS: usize = 16_000_000;
+
+/// Image bytes stored with a user message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredImage {
+    pub(crate) data: Vec<u8>,
+    pub(crate) media_type: String,
+    pub(crate) filename: String,
+}
 
 /// Visibility controls whether a conversation appears in normal listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +59,10 @@ pub(crate) struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Body {
     /// Text from the caller.
-    User { text: String },
+    User {
+        text: String,
+        images: Vec<StoredImage>,
+    },
     /// Final model reply. `reasoning` is for the client, not the next request.
     Assistant {
         text: String,
@@ -154,6 +170,8 @@ pub(super) enum JsonLine {
 pub(super) enum JsonMessage {
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<JsonImage>,
     },
     Assistant {
         text: String,
@@ -186,6 +204,14 @@ pub(super) enum JsonMessage {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct JsonImage {
+    data: String,
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    filename: String,
+}
+
 impl Header {
     pub(super) fn to_line(&self) -> JsonLine {
         JsonLine::Session {
@@ -205,11 +231,14 @@ impl Entry {
         let parent_id = self.parent_id.clone();
         let timestamp = self.timestamp.clone();
         match &self.body {
-            Body::User { text } => JsonLine::Message {
+            Body::User { text, images } => JsonLine::Message {
                 id,
                 parent_id,
                 timestamp,
-                message: JsonMessage::User { text: text.clone() },
+                message: JsonMessage::User {
+                    text: text.clone(),
+                    images: images.iter().map(json_image).collect(),
+                },
             },
             Body::Assistant {
                 text,
@@ -296,7 +325,7 @@ pub(super) fn entry_from_line(line: JsonLine) -> Result<Entry, ()> {
             id,
             parent_id,
             timestamp,
-            body: body_from_message(message),
+            body: body_from_message(message)?,
         }),
         JsonLine::ModelChange {
             id,
@@ -354,9 +383,20 @@ pub(super) fn entry_from_line(line: JsonLine) -> Result<Entry, ()> {
     }
 }
 
-fn body_from_message(message: JsonMessage) -> Body {
+fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
     match message {
-        JsonMessage::User { text } => Body::User { text },
+        JsonMessage::User { text, images } => Ok(Body::User {
+            text,
+            images: if images.len() > MAX_STORED_IMAGE_COUNT {
+                return Err(());
+            } else {
+                images
+                    .into_iter()
+                    .map(stored_image)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(())?
+            },
+        }),
         JsonMessage::Assistant {
             text,
             model,
@@ -364,27 +404,90 @@ fn body_from_message(message: JsonMessage) -> Body {
             reasoning,
             prompt_tokens,
             cached_tokens,
-        } => Body::Assistant {
+        } => Ok(Body::Assistant {
             text,
             model,
             thinking,
             reasoning,
             prompt_tokens,
             cached_tokens,
-        },
+        }),
         JsonMessage::Tool {
             name,
             phase,
             ok,
             error,
             arguments,
-        } => Body::Tool {
+        } => Ok(Body::Tool {
             name,
             phase,
             ok,
             error,
             arguments,
-        },
+        }),
+    }
+}
+
+fn json_image(image: &StoredImage) -> JsonImage {
+    JsonImage {
+        data: base64::engine::general_purpose::STANDARD.encode(&image.data),
+        media_type: image.media_type.clone(),
+        filename: image.filename.clone(),
+    }
+}
+
+fn stored_image(image: JsonImage) -> Option<StoredImage> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(image.data.as_bytes())
+        .ok()?;
+    if data.len() > MAX_STORED_IMAGE_BYTES
+        || !allowed_media_type(&image.media_type)
+        || !valid_filename(&image.filename)
+        || !matches_media_type(&image.media_type, &data)
+    {
+        return None;
+    }
+    let size = imagesize::blob_size(&data).ok()?;
+    if size.width.saturating_mul(size.height) > MAX_STORED_IMAGE_PIXELS {
+        return None;
+    }
+    Some(StoredImage {
+        data,
+        media_type: image.media_type,
+        filename: image.filename,
+    })
+}
+
+fn allowed_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn matches_media_type(media_type: &str, data: &[u8]) -> bool {
+    match media_type {
+        "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => data.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        "image/webp" => data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn valid_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename.len() <= 96
+        && filename
+            .chars()
+            .all(|ch| !ch.is_control() && ch != '/' && ch != '\\')
+}
+
+pub(super) fn proto_image(image: &StoredImage) -> v1::ImageAttachment {
+    v1::ImageAttachment {
+        data: image.data.clone(),
+        media_type: image.media_type.clone(),
+        filename: image.filename.clone(),
     }
 }
 
@@ -439,5 +542,54 @@ pub(super) fn non_empty(value: &str) -> Option<String> {
         None
     } else {
         Some(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Body, Entry, StoredImage, entry_from_line};
+    use base64::Engine;
+    use jiff::Timestamp;
+
+    fn image() -> StoredImage {
+        StoredImage {
+            data: match base64::engine::general_purpose::STANDARD.decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            ) {
+                Ok(data) => data,
+                Err(err) => panic!("test image: {err}"),
+            },
+            media_type: "image/png".to_string(),
+            filename: "pasted-image.png".to_string(),
+        }
+    }
+
+    #[test]
+    fn image_bytes_round_trip_through_jsonl() {
+        let entry = Entry {
+            id: "entry".to_string(),
+            parent_id: None,
+            timestamp: Timestamp::now().to_string(),
+            body: Body::User {
+                text: "describe this".to_string(),
+                images: vec![image()],
+            },
+        };
+        let line = entry.to_line();
+        let encoded = match serde_json::to_string(&line) {
+            Ok(encoded) => encoded,
+            Err(err) => panic!("encode line: {err}"),
+        };
+        assert!(encoded.contains("\"mediaType\":\"image/png\""));
+        assert!(encoded.contains("\"data\":\"iVBORw0KGgo"));
+        let decoded = match serde_json::from_str(&encoded) {
+            Ok(decoded) => decoded,
+            Err(err) => panic!("decode line: {err}"),
+        };
+        let restored = match entry_from_line(decoded) {
+            Ok(restored) => restored,
+            Err(()) => panic!("restore entry"),
+        };
+        assert_eq!(restored, entry);
     }
 }

@@ -9,6 +9,7 @@ use super::gate::ToolBus;
 use super::limits::COMPACT_FAILED;
 use super::plugin::{SessionHandle, TurnPlugin};
 use super::session::{apply_slots, lock_session};
+use crate::plugins::sessions::StoredImage;
 use crate::plugins::user_input::InputBroker;
 use crate::server::log::{CommandOutcome, EventLog, INVALID_COMMAND_ID};
 
@@ -72,6 +73,7 @@ impl From<&'static str> for TurnStop {
 pub(super) struct Job {
     pub(super) command_id: String,
     pub(super) prompt: String,
+    pub(super) images: Vec<StoredImage>,
     pub(super) unattended: bool,
     pub(super) cancel: CancellationToken,
 }

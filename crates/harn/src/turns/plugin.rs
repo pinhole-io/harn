@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
-use crate::plugins::sessions::Session;
+use crate::plugins::sessions::{Session, StoredImage};
 use crate::plugins::user_input::InputBroker;
 use crate::prompting::{PromptContext, PromptSlots};
 use crate::server::state::AppState;
@@ -80,6 +80,8 @@ pub(crate) struct TurnMessage {
     pub(crate) role: TurnRole,
     /// Message text.
     pub(crate) text: String,
+    /// Images attached to this message.
+    pub(crate) images: Vec<StoredImage>,
 }
 
 /// Role stored in the transcript.

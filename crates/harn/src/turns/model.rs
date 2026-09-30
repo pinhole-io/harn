@@ -4,6 +4,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use base64::Engine;
+
 use super::{
     Completer, CompleterError, CompletionRequest, ModelReply, PieceLane, PromptBlocks, StreamPiece,
     TokenCounts,
@@ -60,15 +62,7 @@ impl Completer for SuperGlueCompleter {
                 cancel,
                 lane,
             } = request;
-            let messages = messages
-                .iter()
-                .map(|message| {
-                    superglue::openai::ChatMessage::text(
-                        message.role.as_str(),
-                        message.text.clone(),
-                    )
-                })
-                .collect();
+            let messages = messages.iter().map(chat_message).collect();
             let mut options =
                 superglue::chat::ChatOptions::new("https://api.openai.com", "", model);
             options.provider_credentials = Some(Arc::new(
@@ -133,6 +127,32 @@ impl Completer for SuperGlueCompleter {
                 Err(err) => Err(map_chat_error(&err)),
             }
         })
+    }
+}
+
+fn chat_message(message: &super::plugin::TurnMessage) -> superglue::openai::ChatMessage {
+    if message.images.is_empty() {
+        return superglue::openai::ChatMessage::text(message.role.as_str(), message.text.clone());
+    }
+    let mut parts = Vec::with_capacity(message.images.len() + 1);
+    if !message.text.is_empty() {
+        parts.push(superglue::openai::ContentPart::Text {
+            text: message.text.clone(),
+        });
+    }
+    for image in &message.images {
+        let data = base64::engine::general_purpose::STANDARD.encode(&image.data);
+        parts.push(superglue::openai::ContentPart::ImageUrl {
+            image_url: superglue::openai::ImageUrl {
+                url: format!("data:{};base64,{data}", image.media_type),
+                detail: None,
+            },
+        });
+    }
+    superglue::openai::ChatMessage {
+        role: message.role.as_str().to_string(),
+        content: Some(superglue::openai::MessageContent::Parts(parts)),
+        ..Default::default()
     }
 }
 
@@ -237,6 +257,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::SuperGlueCompleter;
+    use crate::plugins::sessions::StoredImage;
+    use crate::turns::plugin::{TurnMessage, TurnRole};
     use crate::turns::{PromptBlocks, read_slot, write_slot};
 
     #[test]
@@ -275,5 +297,32 @@ mod tests {
         assert_eq!(volatile.len(), 2);
         assert_eq!(volatile[0].text, "current time");
         assert!(!volatile[0].cache);
+    }
+
+    #[test]
+    fn image_messages_use_ordered_multipart_content() {
+        let message = TurnMessage {
+            role: TurnRole::User,
+            text: "describe".to_string(),
+            images: vec![StoredImage {
+                data: b"image".to_vec(),
+                media_type: "image/png".to_string(),
+                filename: "one.png".to_string(),
+            }],
+        };
+
+        let actual = super::chat_message(&message);
+        let Some(superglue::openai::MessageContent::Parts(parts)) = actual.content else {
+            panic!("image message was not multipart");
+        };
+        assert!(matches!(
+            parts.first(),
+            Some(superglue::openai::ContentPart::Text { text }) if text == "describe"
+        ));
+        assert!(matches!(
+            parts.get(1),
+            Some(superglue::openai::ContentPart::ImageUrl { image_url })
+                if image_url.url.starts_with("data:image/png;base64,aW1hZ2U")
+        ));
     }
 }

@@ -1,5 +1,6 @@
 import { useKeyboard, useRenderer } from '@opentui/react'
 import { useEffect, useRef, useState } from 'react'
+import { type ImageAttachment, imageDisplayText } from './attachments'
 import { BranchingModal } from './BranchingModal'
 import { BranchPicker } from './BranchPicker'
 import { BranchSummaryPicker } from './BranchSummaryPicker'
@@ -174,7 +175,10 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [pendingBranch, setPendingBranch] = useState<BranchChoice | null>(null)
   const [branching, setBranching] = useState(false)
   const [summarizingBranch, setSummarizingBranch] = useState(false)
-  const [branchDraft, setBranchDraft] = useState<string | null>(null)
+  const [branchDraft, setBranchDraft] = useState<{
+    text: string
+    images: ImageAttachment[]
+  } | null>(null)
   const [question, setQuestion] = useState<InputQuestion | null>(null)
   const snapshotRef = useRef<Awaited<ReturnType<typeof fetchConversation>> | null>(null)
   const conversationIdRef = useRef('')
@@ -498,7 +502,18 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       }
       await loadSnapshot()
       await refreshConversations()
-      setBranchDraft(selected.body.case === 'user' ? selected.body.value.text : null)
+      setBranchDraft(
+        selected.body.case === 'user'
+          ? {
+              text: selected.body.value.text,
+              images: selected.body.value.images.map((image) => ({
+                data: image.data.slice(),
+                mediaType: image.mediaType,
+                filename: image.filename,
+              })),
+            }
+          : null,
+      )
     } catch (err) {
       const message = err instanceof ClientError ? err.message : 'server unavailable'
       setSession((current) => failTurn(current, message))
@@ -854,12 +869,12 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
   })
 
-  function onSubmit(text: string): void {
-    if (text === '/quit') {
+  function onSubmit(text: string, images: ImageAttachment[]): void {
+    if (text === '/quit' && images.length === 0) {
       onQuit()
       return
     }
-    if (slash.consume(text)) return
+    if (images.length === 0 && slash.consume(text)) return
     if (busyRef.current) return
     const problem = promptProblem(text)
     if (problem) {
@@ -868,7 +883,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     }
     setBranchDraft(null)
     busyRef.current = true
-    void runTurn(text)
+    void runTurn(imageDisplayText(text, images), text, conversationIdRef.current, undefined, images)
   }
 
   async function runTurn(
@@ -876,6 +891,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     submitted = display,
     id = conversationIdRef.current,
     resumeCommand?: string,
+    images: readonly ImageAttachment[] = [],
   ): Promise<void> {
     if (!id || runnersRef.current.has(id)) return
     const stop = new AbortController()
@@ -967,7 +983,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       stream = await EventStream.open(url, id, after, stop.signal)
       let commandId = resumeCommand
       if (!resumeCommand) {
-        const ack = await submit(url, id, submitted, stop.signal)
+        const ack = await submit(url, id, submitted, images, stop.signal)
         if (!ack.accepted) {
           const reason = ack.error.trim() || 'rejected'
           warn('submit rejected', { commandId: ack.commandId, error: reason })
@@ -1225,7 +1241,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         thinking={thinking}
         status={link}
         usage={session.usage}
-        prefill={branchDraft}
+        prefill={branchDraft?.text}
+        prefillImages={branchDraft?.images}
         slash={slash.open}
         mention={mention.open}
         onDraft={(text, cursor) => {
@@ -1237,6 +1254,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         onMentionKey={mention.onKey}
         onMentionEnter={mention.onEnter}
         onSubmit={onSubmit}
+        onNotice={(text) => setSession((current) => localNotice(current, text))}
       />
       {debugEnabled() ? <Fps /> : null}
     </box>
