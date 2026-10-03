@@ -165,19 +165,20 @@ Run these against a live server. `--url` defaults to the listen address in confi
 | `harn plugins` | Print known plugin ids and whether config enables them |
 | `harn info` | Print server info |
 | `harn session` | Print the session id, the leaf id, and the entry count |
-| `harn new` | Start a new session |
-| `harn compact` | Summarize older messages |
-| `harn fork` | Copy the current path into a new session |
-| `harn branch ID` | Continue from an entry id |
+| `harn session show` | Same as `harn session` |
+| `harn session new` | Start a new session |
+| `harn session compact` | Summarize older messages |
+| `harn session fork` | Copy the current path into a new session |
+| `harn session branch ID` | Continue from an entry id |
 | `harn chat` | Read prompts and print replies |
 | `harn run "query"` | Run one query without interactive user input |
 | `harn submit "text"` | Start one turn |
 | `harn cancel` | Cancel the active turn |
-| `harn events` | Print the log, then follow new frames |
-| `harn consume` | Print one event after `--after`, then exit |
-| `harn hello` | Send hello |
-| `harn ping` | Send ping |
-| `harn send NAME` | Send one named event |
+| `harn event follow` | Print the log, then follow new frames |
+| `harn event consume` | Print one event after `--after`, then exit |
+| `harn event hello` | Send hello |
+| `harn event ping` | Send ping |
+| `harn event send NAME` | Send one named event |
 
 `--source` names the event origin. The CLI default is `cli`. The TUI sends `tui`. The server writes `server` on events it creates.
 
@@ -185,7 +186,7 @@ In `harn chat`, the prompt is on stderr and the reply is on stdout. Type `/quit`
 
 `harn run "query"` creates an internal conversation, waits for the final reply, and prints it to stdout. It omits the `ask_user` tool for that turn.
 
-Repeat `--meta KEY=VALUE` on `harn send`. At most 16 pairs. Keys and values are short tokens.
+Repeat `--meta KEY=VALUE` on `harn event send`. At most 16 pairs. Keys and values are short tokens.
 
 ## Configuration
 

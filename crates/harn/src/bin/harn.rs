@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use harn::{
     CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, consume_event,
@@ -27,13 +27,26 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Debug, Args)]
+struct UrlArgs {
+    /// Server base URL. Default is the config listen address.
+    #[arg(long, global = true)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SourceArgs {
+    /// Name stored as the event origin.
+    #[arg(long, default_value = DEFAULT_SOURCE)]
+    source: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Open the terminal client.
     Tui {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
+        #[command(flatten)]
+        url: UrlArgs,
     },
     /// List built-in plugins and whether config enables them.
     Plugins,
@@ -51,139 +64,115 @@ enum Command {
     },
     /// Print server info.
     Info {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
+        #[command(flatten)]
+        url: UrlArgs,
     },
+    /// Read prompts and print replies.
+    Chat {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+    },
+    /// Run one query without interactive user input.
+    Run {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Query text. Quote the text when it contains spaces.
+        query: String,
+    },
+    /// Start one model turn.
+    Submit {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Prompt text. Quote the text when it contains spaces.
+        text: String,
+    },
+    /// Cancel the active turn.
+    Cancel {
+        #[command(flatten)]
+        url: UrlArgs,
+    },
+    /// Inspect or change the active session.
+    Session {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(subcommand)]
+        command: Option<SessionCommand>,
+    },
+    /// Send or follow protocol events.
+    Event {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(subcommand)]
+        command: EventCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Print the active session id and entry count.
+    Show,
+    /// Start an empty session. The previous file stays on disk.
+    New {
+        #[command(flatten)]
+        source: SourceArgs,
+    },
+    /// Summarize older messages on the active path.
+    Compact {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Optional focus for the summary.
+        instructions: Option<String>,
+    },
+    /// Copy the active path into a new session file.
+    Fork {
+        #[command(flatten)]
+        source: SourceArgs,
+    },
+    /// Continue from an earlier entry.
+    Branch {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Entry id to continue from.
+        entry_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EventCommand {
     /// Send hello.
     Hello {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
+        #[command(flatten)]
+        source: SourceArgs,
     },
     /// Send ping.
     Ping {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
+        #[command(flatten)]
+        source: SourceArgs,
     },
     /// Send one named event.
     Send {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
+        #[command(flatten)]
+        source: SourceArgs,
         /// Metadata pair. Repeat for more than one pair.
         #[arg(long = "meta", value_name = "KEY=VALUE")]
         meta: Vec<String>,
         /// Event name. Letters, digits, and `-` are typical. No spaces.
         name: String,
     },
-    /// Read prompts and print replies.
-    Chat {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-    },
-    /// Run one query without interactive user input.
-    Run {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-        /// Query text. Quote the text when it contains spaces.
-        query: String,
-    },
-    /// Start one model turn.
-    Submit {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-        /// Prompt text. Quote the text when it contains spaces.
-        text: String,
-    },
-    /// Cancel the active turn.
-    Cancel {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-    },
-    /// Print the active session id and entry count.
-    Session {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-    },
-    /// Start an empty session. The previous file stays on disk.
-    New {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-    },
-    /// Summarize older messages on the active path.
-    Compact {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-        /// Optional focus for the summary.
-        instructions: Option<String>,
-    },
-    /// Copy the active path into a new session file.
-    Fork {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-    },
-    /// Continue from an earlier entry.
-    Branch {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
-        /// Name stored as the event origin.
-        #[arg(long, default_value = DEFAULT_SOURCE)]
-        source: String,
-        /// Entry id to continue from.
-        entry_id: String,
-    },
     /// Print one event, then exit.
     Consume {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
         /// Read an event with a sequence greater than this value.
         #[arg(long, default_value_t = 0)]
         after: u64,
     },
     /// Print events, then follow the live stream.
-    Events {
-        /// Server base URL. Default is the config listen address.
-        #[arg(long)]
-        url: Option<String>,
+    Follow {
         /// Replay frames with a sequence greater than this value.
         #[arg(long, default_value_t = 0)]
         after: u64,
@@ -210,7 +199,9 @@ enum CliError {
 async fn main() {
     let cli = Cli::parse();
     init_tracing(cli.debug);
-    let command = cli.command.unwrap_or(Command::Tui { url: None });
+    let command = cli.command.unwrap_or(Command::Tui {
+        url: UrlArgs { url: None },
+    });
     if let Err(err) = dispatch(command, cli.debug).await {
         eprintln!("error: {err}");
         std::process::exit(1);
@@ -255,7 +246,7 @@ fn launch_tui_at(dir: &Path, url: &str, debug: bool) -> Result<(), CliError> {
 
 async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
     match command {
-        Command::Tui { url } => launch_tui(&resolve_url(url)?, debug),
+        Command::Tui { url } => launch_tui(&resolve_url(url.url)?, debug),
         Command::Server { host, port, model } => {
             let config = Config::load(CliOverrides {
                 host: host.as_deref(),
@@ -285,93 +276,97 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             Ok(())
         }
         Command::Info { url } => {
-            println!("{}", fetch_info(&resolve_url(url)?).await?);
+            println!("{}", fetch_info(&resolve_url(url.url)?).await?);
             Ok(())
         }
-        Command::Hello { url, source } => {
-            println!("{}", post_hello(&resolve_url(url)?, &source).await?);
+        Command::Chat { url, source } => {
+            chat(&resolve_url(url.url)?, &source.source).await?;
             Ok(())
         }
-        Command::Ping { url, source } => {
-            println!("{}", post_ping(&resolve_url(url)?, &source).await?);
+        Command::Run { url, source, query } => {
+            run_query(&resolve_url(url.url)?, &source.source, &query).await?;
             Ok(())
         }
-        Command::Send {
-            url,
+        Command::Submit { url, source, text } => {
+            println!(
+                "{}",
+                post_submit(&resolve_url(url.url)?, &text, &source.source).await?
+            );
+            Ok(())
+        }
+        Command::Cancel { url } => {
+            println!(
+                "{}",
+                post_cancel(&resolve_url(url.url)?, DEFAULT_SOURCE).await?
+            );
+            Ok(())
+        }
+        Command::Session { url, command } => dispatch_session(url.url, command).await,
+        Command::Event { url, command } => dispatch_event(url.url, command).await,
+    }
+}
+
+async fn dispatch_session(
+    url: Option<String>,
+    command: Option<SessionCommand>,
+) -> Result<(), CliError> {
+    let url = resolve_url(url)?;
+    match command.unwrap_or(SessionCommand::Show) {
+        SessionCommand::Show => {
+            println!("{}", fetch_session(&url).await?);
+            Ok(())
+        }
+        SessionCommand::New { source } => {
+            println!("{}", post_new_session(&url, &source.source).await?);
+            Ok(())
+        }
+        SessionCommand::Compact {
             source,
-            meta,
-            name,
+            instructions,
         } => {
+            let text = instructions.unwrap_or_default();
+            println!("{}", post_compact(&url, &text, &source.source).await?);
+            Ok(())
+        }
+        SessionCommand::Fork { source } => {
+            println!("{}", post_fork(&url, "", &source.source).await?);
+            Ok(())
+        }
+        SessionCommand::Branch { source, entry_id } => {
+            println!("{}", post_branch(&url, &entry_id, &source.source).await?);
+            Ok(())
+        }
+    }
+}
+
+async fn dispatch_event(url: Option<String>, command: EventCommand) -> Result<(), CliError> {
+    let url = resolve_url(url)?;
+    match command {
+        EventCommand::Hello { source } => {
+            println!("{}", post_hello(&url, &source.source).await?);
+            Ok(())
+        }
+        EventCommand::Ping { source } => {
+            println!("{}", post_ping(&url, &source.source).await?);
+            Ok(())
+        }
+        EventCommand::Send { source, meta, name } => {
             let meta = parse_meta(&meta)?;
             let pairs: Vec<(&str, &str)> = meta
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str()))
                 .collect();
-            println!(
-                "{}",
-                post_send(&resolve_url(url)?, &name, &source, &pairs).await?
-            );
+            println!("{}", post_send(&url, &name, &source.source, &pairs).await?);
             Ok(())
         }
-        Command::Chat { url, source } => {
-            chat(&resolve_url(url)?, &source).await?;
-            Ok(())
-        }
-        Command::Run { url, source, query } => {
-            run_query(&resolve_url(url)?, &source, &query).await?;
-            Ok(())
-        }
-        Command::Submit { url, source, text } => {
-            println!("{}", post_submit(&resolve_url(url)?, &text, &source).await?);
-            Ok(())
-        }
-        Command::Cancel { url } => {
-            println!("{}", post_cancel(&resolve_url(url)?, DEFAULT_SOURCE).await?);
-            Ok(())
-        }
-        Command::Session { url } => {
-            println!("{}", fetch_session(&resolve_url(url)?).await?);
-            Ok(())
-        }
-        Command::New { url, source } => {
-            println!("{}", post_new_session(&resolve_url(url)?, &source).await?);
-            Ok(())
-        }
-        Command::Compact {
-            url,
-            source,
-            instructions,
-        } => {
-            let text = instructions.unwrap_or_default();
-            println!(
-                "{}",
-                post_compact(&resolve_url(url)?, &text, &source).await?
-            );
-            Ok(())
-        }
-        Command::Fork { url, source } => {
-            println!("{}", post_fork(&resolve_url(url)?, "", &source).await?);
-            Ok(())
-        }
-        Command::Branch {
-            url,
-            source,
-            entry_id,
-        } => {
-            println!(
-                "{}",
-                post_branch(&resolve_url(url)?, &entry_id, &source).await?
-            );
-            Ok(())
-        }
-        Command::Consume { url, after } => {
-            if let Some(line) = consume_event(&resolve_url(url)?, after).await? {
+        EventCommand::Consume { after } => {
+            if let Some(line) = consume_event(&url, after).await? {
                 println!("{line}");
             }
             Ok(())
         }
-        Command::Events { url, after } => {
-            follow_events(&resolve_url(url)?, after).await?;
+        EventCommand::Follow { after } => {
+            follow_events(&url, after).await?;
             Ok(())
         }
     }
@@ -379,7 +374,9 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, CliError, Command, DEFAULT_SOURCE, launch_tui_at};
+    use super::{
+        Cli, CliError, Command, DEFAULT_SOURCE, EventCommand, SessionCommand, launch_tui_at,
+    };
     use clap::Parser;
 
     fn parse(args: &[&str]) -> Cli {
@@ -407,7 +404,9 @@ mod tests {
     fn tui_command_accepts_url() {
         let cli = parse(&["harn", "tui", "--url", "http://127.0.0.1:4097"]);
         match cli.command {
-            Some(Command::Tui { url }) => assert_eq!(url.as_deref(), Some("http://127.0.0.1:4097")),
+            Some(Command::Tui { url }) => {
+                assert_eq!(url.url.as_deref(), Some("http://127.0.0.1:4097"));
+            }
             Some(_) => panic!("expected tui"),
             None => panic!("expected tui"),
         }
@@ -418,8 +417,8 @@ mod tests {
         let cli = parse(&["harn", "run", "inspect the repository"]);
         match cli.command {
             Some(Command::Run { url, source, query }) => {
-                assert!(url.is_none());
-                assert_eq!(source, DEFAULT_SOURCE);
+                assert!(url.url.is_none());
+                assert_eq!(source.source, DEFAULT_SOURCE);
                 assert_eq!(query, "inspect the repository");
             }
             Some(_) => panic!("expected run"),
@@ -438,6 +437,62 @@ mod tests {
             }
             Some(_) => panic!("expected server"),
             None => panic!("expected server"),
+        }
+    }
+
+    #[test]
+    fn session_with_no_subcommand_means_show() {
+        let cli = parse(&["harn", "session"]);
+        match cli.command {
+            Some(Command::Session { url, command }) => {
+                assert!(url.url.is_none());
+                assert!(command.is_none());
+            }
+            Some(_) => panic!("expected session"),
+            None => panic!("expected session"),
+        }
+    }
+
+    #[test]
+    fn session_branch_parses_under_session() {
+        let cli = parse(&[
+            "harn",
+            "session",
+            "branch",
+            "entry-1",
+            "--url",
+            "http://127.0.0.1:4097",
+        ]);
+        match cli.command {
+            Some(Command::Session { url, command }) => {
+                assert_eq!(url.url.as_deref(), Some("http://127.0.0.1:4097"));
+                match command {
+                    Some(SessionCommand::Branch { source, entry_id }) => {
+                        assert_eq!(source.source, DEFAULT_SOURCE);
+                        assert_eq!(entry_id, "entry-1");
+                    }
+                    other => panic!("expected branch: {other:?}"),
+                }
+            }
+            Some(_) => panic!("expected session"),
+            None => panic!("expected session"),
+        }
+    }
+
+    #[test]
+    fn event_send_parses_under_event() {
+        let cli = parse(&["harn", "event", "send", "ping-custom", "--meta", "k=v"]);
+        match cli.command {
+            Some(Command::Event { command, .. }) => match command {
+                EventCommand::Send { name, meta, source } => {
+                    assert_eq!(name, "ping-custom");
+                    assert_eq!(meta, vec!["k=v"]);
+                    assert_eq!(source.source, DEFAULT_SOURCE);
+                }
+                other => panic!("expected send: {other:?}"),
+            },
+            Some(_) => panic!("expected event"),
+            None => panic!("expected event"),
         }
     }
 
