@@ -1,10 +1,10 @@
 import { createCliRenderer } from '@opentui/core'
 import { createRoot } from '@opentui/react'
-import { App } from './App'
-import { parseArgs } from './args'
-import { enableCodeHighlight } from './codeHighlight'
-import { TARGET_FPS } from './frameRate'
-import { info, openLog, warn } from './log'
+import { App } from './app/App'
+import { parseArgs } from './platform/args'
+import { info, openLog, warn } from './platform/log'
+import { enableCodeHighlight } from './rendering/codeHighlight'
+import { TARGET_FPS } from './rendering/frameRate'
 
 async function main(): Promise<void> {
   let url: string

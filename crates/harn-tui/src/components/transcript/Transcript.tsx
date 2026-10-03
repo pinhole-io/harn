@@ -1,0 +1,239 @@
+import {
+  BoxRenderable,
+  CodeRenderable,
+  getTreeSitterClient,
+  type MarkdownOptions,
+} from '@opentui/core'
+import { type ReactNode, useEffect, useState } from 'react'
+
+import { formatToolTime, type Line, type Role } from '../../features/chat'
+import { prepareMarkdown } from '../../rendering/markdown'
+import { reasoningStyle, replyStyle } from '../../rendering/markdownStyle'
+import { useStreamFade } from '../../rendering/streamFade'
+import { theme } from '../../rendering/theme'
+import { thinkingFrame } from '../../rendering/thinking'
+
+const THINKING_MS = 400
+
+const tableOptions = {
+  borders: true,
+  borderColor: theme.textFaint,
+  borderStyle: 'rounded',
+  cellPaddingX: 1,
+  cellPaddingY: 0,
+  outerBorder: true,
+  style: 'grid',
+  widthMode: 'full',
+  wrapMode: 'word',
+} as const
+
+export function Transcript({
+  lines,
+  thinking,
+  streaming,
+}: {
+  lines: Line[]
+  thinking: boolean
+  streaming: boolean
+}) {
+  const dots = useThinkingDots(thinking || streaming)
+  const live = streaming ? lines.length - 1 : -1
+  return (
+    <scrollbox
+      stickyScroll
+      stickyStart="bottom"
+      contentOptions={{ paddingLeft: 1, paddingRight: 1 }}
+      style={{ flexGrow: 1, minHeight: 0, width: '100%' }}
+    >
+      {lines.map((line, index) => (
+        <box
+          key={`${index}-${line.role}`}
+          style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}
+        >
+          {stepBreak(lines[index - 1]?.role, line.role) ? <text> </text> : null}
+          <Message line={line} streaming={index === live} dots={dots} />
+        </box>
+      ))}
+      {thinking ? (
+        <text fg={theme.textFaint} wrapMode="word">
+          <span fg={theme.reasoning}>💭</span> thinking{dots}
+        </text>
+      ) : null}
+    </scrollbox>
+  )
+}
+
+/** A tool stays with the step above it. A thought or a reply starts a new step. */
+function stepBreak(prev: Role | undefined, role: Role): boolean {
+  if (!prev || role === 'tool') return false
+  return prev !== role
+}
+
+function Message({ line, streaming, dots }: { line: Line; streaming: boolean; dots: string }) {
+  if (line.role === 'tool') {
+    const failed = line.toolState === 'fail'
+    const ink = failed ? theme.error : theme.textFaint
+    return (
+      <text fg={ink} wrapMode="word">
+        {'  · '}
+        <span fg={failed ? theme.error : theme.textMuted}>{line.toolName ?? 'tool'}</span>
+        {line.text ? `  ${line.text}` : ''}
+        {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
+      </text>
+    )
+  }
+  if (line.role === 'reasoning') {
+    return (
+      <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
+        <text fg={theme.textFaint} wrapMode="word">
+          <span fg={theme.reasoning}>💭</span> thinking{streaming ? dots : ''}
+        </text>
+        <Indent>
+          <Markdown text={line.text} streaming={streaming} fg={theme.textFaint} kind="reasoning" />
+        </Indent>
+      </box>
+    )
+  }
+  return (
+    <box
+      style={{
+        flexDirection: 'column',
+        flexShrink: 0,
+        width: '100%',
+      }}
+    >
+      <text fg={roleColor(line.role)}>● {roleName(line.role)}</text>
+      <Indent>
+        {line.role === 'assistant' ? (
+          <Markdown text={line.text} streaming={streaming} fg={theme.text} kind="reply" />
+        ) : (
+          <Body text={line.text} streaming={false} fg={theme.text} />
+        )}
+      </Indent>
+    </box>
+  )
+}
+
+function paintCode(
+  token: Parameters<NonNullable<MarkdownOptions['renderNode']>>[0],
+  context: Parameters<NonNullable<MarkdownOptions['renderNode']>>[1],
+) {
+  const renderable = context.defaultRender()
+  if (token.type !== 'code' || !(renderable instanceof CodeRenderable)) return renderable
+  renderable.marginTop = 0
+  renderable.marginBottom = 0
+  renderable.bg = theme.codeSurface
+  const panel = new BoxRenderable(renderable.ctx, {
+    width: '100%',
+    flexShrink: 0,
+    backgroundColor: theme.codeSurface,
+    border: true,
+    borderStyle: 'rounded',
+    borderColor: theme.textFaint,
+    paddingLeft: 1,
+    paddingRight: 1,
+    title: fenceLang(token.lang),
+    titleColor: theme.textMuted,
+  })
+  panel.add(renderable)
+  return panel
+}
+
+function fenceLang(lang: string | undefined): string | undefined {
+  const name = lang?.trim().split(/\s+/, 1)[0]
+  return name ? name : undefined
+}
+
+function Markdown({
+  text,
+  streaming,
+  fg,
+  kind,
+}: {
+  text: string
+  streaming: boolean
+  fg: string
+  kind: 'reply' | 'reasoning'
+}) {
+  return (
+    <markdown
+      content={prepareMarkdown(visible(text))}
+      fg={fg}
+      syntaxStyle={kind === 'reasoning' ? reasoningStyle() : replyStyle()}
+      streaming={streaming}
+      conceal
+      concealCode={false}
+      internalBlockMode="top-level"
+      tableOptions={tableOptions}
+      treeSitterClient={getTreeSitterClient()}
+      renderNode={paintCode}
+      width="100%"
+    />
+  )
+}
+
+function Body({ text, streaming, fg }: { text: string; streaming: boolean; fg: string }) {
+  const shown = visible(text)
+  const fade = useStreamFade(shown, streaming, fg)
+  if (!fade.active || fade.chunks.length === 0) {
+    return (
+      <text fg={fg} wrapMode="word">
+        {shown}
+      </text>
+    )
+  }
+  return (
+    <text wrapMode="word">
+      {fade.head ? <span fg={fg}>{fade.head}</span> : null}
+      {fade.chunks.map((chunk) => (
+        <span key={chunk.key} fg={chunk.fg}>
+          {chunk.text}
+        </span>
+      ))}
+    </text>
+  )
+}
+
+function Indent({ children }: { children: ReactNode }) {
+  return (
+    <box style={{ flexDirection: 'row', flexShrink: 0, width: '100%' }}>
+      <box style={{ flexShrink: 0, width: 2 }}>
+        <text>{' '.repeat(2)}</text>
+      </box>
+      <box style={{ flexGrow: 1, minWidth: 0 }}>{children}</box>
+    </box>
+  )
+}
+
+function roleName(role: Role): string {
+  if (role === 'user') return 'you'
+  if (role === 'assistant') return 'harn'
+  if (role === 'reasoning') return 'thinking'
+  return 'error'
+}
+
+function roleColor(role: Role): string {
+  if (role === 'user') return theme.user
+  if (role === 'assistant') return theme.agent
+  if (role === 'reasoning') return theme.reasoning
+  return theme.error
+}
+
+function visible(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+}
+
+function useThinkingDots(active: boolean): string {
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    if (!active) {
+      setTick(0)
+      return
+    }
+    const timer = setInterval(() => {
+      setTick((current) => current + 1)
+    }, THINKING_MS)
+    return () => clearInterval(timer)
+  }, [active])
+  return thinkingFrame(tick)
+}

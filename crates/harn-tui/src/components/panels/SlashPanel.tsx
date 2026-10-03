@@ -1,0 +1,124 @@
+import { useTerminalDimensions } from '@opentui/react'
+import { useEffect, useState } from 'react'
+import { slashPanelHeight, slashPanelWidth, slideHeight } from '../../features/commands/slash'
+import { clampIndex, paletteRows, windowRows } from '../../features/models/models'
+import { theme } from '../../rendering/theme'
+
+const FRAME_MS = 16
+
+export function SlashPanel({
+  title,
+  composerRows,
+  items,
+  selected,
+}: {
+  title: string
+  composerRows: number
+  items: readonly { id: string; group: string; label?: string; description?: string }[]
+  selected: number
+}) {
+  const dimensions = useTerminalDimensions()
+  const target = slashPanelHeight(dimensions.height, composerRows)
+  const frame = slashPanelWidth(dimensions.width)
+  const height = useSlide(target)
+  const rows = paletteRows(
+    items.map((item) => ({
+      id: item.id,
+      category: item.group,
+      label: item.label ?? `/${item.id}`,
+      description: item.description,
+    })),
+  ).filter((row) => row.kind !== 'header' || row.category !== title)
+  const active = clampIndex(selected, items.length)
+  const listHeight = Math.max(0, height - 2)
+  const shown = windowRows(rows, active, listHeight)
+  if (height <= 0) return null
+
+  return (
+    <box
+      border={['top', 'left', 'right']}
+      borderColor={theme.border}
+      style={{
+        backgroundColor: theme.canvas,
+        bottom: composerRows,
+        flexDirection: 'column',
+        height,
+        left: frame.left,
+        overflow: 'hidden',
+        position: 'absolute',
+        width: frame.width,
+        zIndex: 1,
+      }}
+    >
+      <box
+        style={{
+          flexDirection: 'row',
+          flexShrink: 0,
+          height: 1,
+          justifyContent: 'space-between',
+          paddingLeft: 2,
+          paddingRight: 2,
+          width: '100%',
+        }}
+      >
+        <text fg={theme.paletteSelection}>{title}</text>
+        <text fg={theme.textFaint}>esc</text>
+      </box>
+      <box style={{ flexDirection: 'column', height: listHeight, width: '100%' }}>
+        {shown.length === 0 ? (
+          <box style={{ height: 1, paddingLeft: 2, paddingRight: 2, width: '100%' }}>
+            <text fg={theme.textFaint}>No matches</text>
+          </box>
+        ) : (
+          shown.map((row, rowIndex) => {
+            if (row.kind === 'header') {
+              return (
+                <box
+                  key={`h-${row.category}`}
+                  style={{ height: 1, paddingLeft: 2, paddingRight: 2, width: '100%' }}
+                >
+                  <text fg={theme.paletteCategory}>{row.category}</text>
+                </box>
+              )
+            }
+            if (row.kind === 'gap') {
+              return <box key={`gap-${rowIndex}`} style={{ height: 1, width: '100%' }} />
+            }
+            const marked = row.index === active
+            return (
+              <box
+                key={row.item.id}
+                style={{
+                  backgroundColor: marked ? theme.paletteSelection : theme.canvas,
+                  flexDirection: 'row',
+                  height: 1,
+                  paddingLeft: 2,
+                  paddingRight: 2,
+                  width: '100%',
+                }}
+              >
+                <text fg={marked ? theme.paletteSelectionText : theme.text}>
+                  {row.item.label}
+                  {row.item.description ? `  ${row.item.description}` : ''}
+                </text>
+              </box>
+            )
+          })
+        )}
+      </box>
+    </box>
+  )
+}
+
+function useSlide(target: number): number {
+  const [height, setHeight] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setHeight((current) => slideHeight(current, target))
+    }, FRAME_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [target])
+  return height
+}
