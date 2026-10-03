@@ -31,6 +31,14 @@ pub enum ServeError {
     /// The config named a plugin the catalog cannot enable.
     #[error("plugin list is invalid: {0}")]
     Plugins(String),
+    /// An enabled plugin could not initialize its backend.
+    #[error("failed to start plugin {plugin}: {reason}")]
+    PluginStart {
+        /// Stable plugin id.
+        plugin: &'static str,
+        /// Safe reason that does not expose backend credentials.
+        reason: &'static str,
+    },
     /// The accept loop stopped.
     #[error("server stopped: {source}")]
     Serve {

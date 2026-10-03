@@ -444,7 +444,11 @@ fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError
         }
         seen.push(id.clone());
     }
-    if seen.iter().any(|id| id == "agents") && !seen.iter().any(|id| id == "sessions") {
+    if seen
+        .iter()
+        .any(|id| matches!(id.as_str(), "agents" | "porque"))
+        && !seen.iter().any(|id| id == "sessions")
+    {
         return Err(ConfigError::InvalidPlugin);
     }
     *slot = seen;
@@ -682,6 +686,21 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err, ConfigError::InvalidPlugin);
+    }
+
+    #[test]
+    fn porque_requires_sessions() {
+        let err = match from_layers(layers(Some("plugins = [\"porque\"]\n"))) {
+            Ok(_) => panic!("porque without sessions was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::InvalidPlugin);
+
+        let config = match from_layers(layers(Some("plugins = [\"sessions\", \"porque\"]\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("porque with sessions: {err}"),
+        };
+        assert_eq!(config.plugins, ["sessions", "porque"]);
     }
 
     #[test]

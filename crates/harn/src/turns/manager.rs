@@ -1,7 +1,9 @@
 //! Conversation registry and isolated runtime construction.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harn_protocol::v1;
@@ -633,25 +635,27 @@ impl TurnPlugin for ProfileInstructions {
         "child-profile"
     }
 
-    fn contribute_prompt(
-        &self,
-        _context: &PromptContext<'_>,
-        slots: &mut PromptSlots,
-    ) -> Result<(), &'static str> {
-        let text = match self.0 {
-            RuntimeProfile::Explorer => {
-                "You are the Explorer child agent. Investigate the workspace using only \
+    fn contribute_prompt<'a>(
+        &'a self,
+        _context: &'a PromptContext<'_>,
+        slots: &'a mut PromptSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+        Box::pin(async move {
+            let text = match self.0 {
+                RuntimeProfile::Explorer => {
+                    "You are the Explorer child agent. Investigate the workspace using only \
 read-only tools. Do not edit files, run commands, or fetch network resources. \
 Return concise findings and cite relevant paths."
-            }
-            RuntimeProfile::Generic => {
-                "You are a Generic child agent. Complete only the assigned task. \
+                }
+                RuntimeProfile::Generic => {
+                    "You are a Generic child agent. Complete only the assigned task. \
 Use the workspace tools within their approval policy. Do not spawn child agents \
 and do not ask the user; return a bounded result for the parent."
-            }
-            RuntimeProfile::Primary => return Ok(()),
-        };
-        slots.add(PromptSlot::StablePlugin, text)
+                }
+                RuntimeProfile::Primary => return Ok(()),
+            };
+            slots.add(PromptSlot::StablePlugin, text)
+        })
     }
 }
 

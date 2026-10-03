@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Harn server and command-line client"
 
+[features]
+default = []
+porque = ["dep:porque", "dep:uuid"]
+
 [lints]
 workspace = true
 
@@ -21,6 +25,7 @@ harn-sandbox = { path = "../harn-sandbox" }
 imagesize = "0.14"
 jiff = { workspace = true }
 prost = { workspace = true }
+porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"], optional = true }
 superglue = { path = "../../../superglue", default-features = false }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -31,6 +36,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { version = "1", features = ["v5"], optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -169,12 +169,12 @@ impl TurnPlugin for Suffix {
         "suffix"
     }
 
-    fn contribute_prompt(
-        &self,
-        _context: &PromptContext<'_>,
-        slots: &mut PromptSlots,
-    ) -> Result<(), &'static str> {
-        slots.add(PromptSlot::StablePlugin, "RULE")
+    fn contribute_prompt<'a>(
+        &'a self,
+        _context: &'a PromptContext<'_>,
+        slots: &'a mut PromptSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+        Box::pin(async move { slots.add(PromptSlot::StablePlugin, "RULE") })
     }
 
     fn on<'a>(

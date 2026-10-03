@@ -31,6 +31,8 @@ pub(crate) use manager::{
     valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
+#[cfg(all(test, feature = "porque"))]
+pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
     Hook, MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnError, TurnPlugin,
     catalog_with, valid_plugin_id,

@@ -34,6 +34,8 @@ pub(crate) struct PluginContext {
     pub(crate) session_root: PathBuf,
     pub(crate) input: Arc<InputBroker>,
     pub(crate) agents: Arc<crate::plugins::agents::AgentCoordinator>,
+    #[cfg(feature = "porque")]
+    pub(crate) porque: Option<Arc<porque::AppState>>,
 }
 
 /// Build plugin state that is safe to share with one conversation runtime.
@@ -75,6 +77,8 @@ impl PluginContext {
             session_root: session_root.clone(),
             input: Arc::new(InputBroker::new()),
             agents: crate::plugins::agents::AgentCoordinator::new(session_root),
+            #[cfg(feature = "porque")]
+            porque: None,
         }
     }
 }
@@ -205,12 +209,12 @@ pub(crate) trait TurnPlugin: Send + Sync {
     }
 
     /// Add content to the ordered prompt slots.
-    fn contribute_prompt(
-        &self,
-        _context: &PromptContext<'_>,
-        _slots: &mut PromptSlots,
-    ) -> Result<(), &'static str> {
-        Ok(())
+    fn contribute_prompt<'a>(
+        &'a self,
+        _context: &'a PromptContext<'_>,
+        _slots: &'a mut PromptSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Handle `hook`. The default ignores every hook.
@@ -352,23 +356,30 @@ pub(crate) fn catalog_with(context: &PluginContext) -> Result<PluginRegistry, Pl
 }
 
 fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
-    vec![
+    let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
         Arc::new(crate::tools_core::ToolsCore::from_env()),
         Arc::new(crate::plugins::fetch::Fetch::new()),
         Arc::new(crate::plugins::sessions::Sessions::new(
             context.session_root.clone(),
             context.workspace.clone(),
         )),
+    ];
+    #[cfg(feature = "porque")]
+    plugins.push(Arc::new(crate::plugins::porque::Porque::new(
+        context.porque.clone(),
+    )));
+    plugins.extend([
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,
-        ))),
+        ))) as Arc<dyn TurnPlugin>,
         Arc::new(crate::plugins::processes::Processes::new(PathBuf::from(
             &context.workspace,
-        ))),
+        ))) as Arc<dyn TurnPlugin>,
         Arc::new(crate::plugins::agents::Agents::new(Arc::clone(
             &context.agents,
-        ))),
-    ]
+        ))) as Arc<dyn TurnPlugin>,
+    ]);
+    plugins
 }
 
 /// Compare `enabled` with the built-in catalog.
@@ -425,13 +436,13 @@ pub(crate) async fn run_hook(
 }
 
 /// Ask every plugin to contribute to the prompt slots in plugin order.
-pub(crate) fn run_prompt(
+pub(crate) async fn run_prompt(
     plugins: &[Arc<dyn TurnPlugin>],
     context: &PromptContext<'_>,
     slots: &mut PromptSlots,
 ) -> Result<(), TurnError> {
     for plugin in plugins {
-        if let Err(message) = plugin.contribute_prompt(context, slots) {
+        if let Err(message) = plugin.contribute_prompt(context, slots).await {
             tracing::warn!(
                 plugin = plugin.id(),
                 error = message,
@@ -462,6 +473,7 @@ pub(crate) async fn notify_tool(plugins: &[Arc<dyn TurnPlugin>], notice: &ToolNo
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::Arc;
 
     use super::{
@@ -485,12 +497,12 @@ mod tests {
             "prompt"
         }
 
-        fn contribute_prompt(
-            &self,
-            _context: &PromptContext<'_>,
-            slots: &mut PromptSlots,
-        ) -> Result<(), &'static str> {
-            slots.add(PromptSlot::DynamicPlugin, self.0)
+        fn contribute_prompt<'a>(
+            &'a self,
+            _context: &'a PromptContext<'_>,
+            slots: &'a mut PromptSlots,
+        ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+            Box::pin(async move { slots.add(PromptSlot::DynamicPlugin, self.0) })
         }
     }
 
@@ -505,8 +517,8 @@ mod tests {
         registry
     }
 
-    #[test]
-    fn prompt_contributions_follow_plugin_order() {
+    #[tokio::test]
+    async fn prompt_contributions_follow_plugin_order() {
         let current_time = jiff::Timestamp::now();
         let context = PromptContext {
             user_text: "hello",
@@ -516,7 +528,7 @@ mod tests {
         let plugins: Vec<Arc<dyn TurnPlugin>> =
             vec![Arc::new(PromptNamed("one")), Arc::new(PromptNamed("two"))];
         let mut slots = PromptSlots::new();
-        assert!(run_prompt(&plugins, &context, &mut slots).is_ok());
+        assert!(run_prompt(&plugins, &context, &mut slots).await.is_ok());
         let prompt = match PromptBuilder::new(context, slots).build() {
             Ok(prompt) => prompt,
             Err(err) => panic!("prompt: {err}"),
@@ -558,35 +570,41 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        assert_eq!(report.known.len(), 6);
-        assert_eq!(report.known[0].id, "tools-core");
-        assert!(!report.known[0].enabled);
-        assert_eq!(report.known[1].id, "fetch");
-        assert!(!report.known[1].enabled);
-        assert_eq!(report.known[2].id, "sessions");
-        assert!(!report.known[2].enabled);
-        assert_eq!(report.known[3].id, "user-input");
-        assert!(!report.known[3].enabled);
-        assert_eq!(report.known[4].id, "processes");
-        assert!(!report.known[4].enabled);
-        assert_eq!(report.known[5].id, "agents");
-        assert!(!report.known[5].enabled);
+        #[cfg(not(feature = "porque"))]
+        let expected = vec![
+            "tools-core",
+            "fetch",
+            "sessions",
+            "user-input",
+            "processes",
+            "agents",
+        ];
+        #[cfg(feature = "porque")]
+        let expected = vec![
+            "tools-core",
+            "fetch",
+            "sessions",
+            "porque",
+            "user-input",
+            "processes",
+            "agents",
+        ];
+
+        assert_eq!(
+            report
+                .known
+                .iter()
+                .map(|plugin| plugin.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(report.known.iter().all(|plugin| !plugin.enabled));
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),
             Err(err) => panic!("catalog: {}", err.message),
         };
-        assert_eq!(
-            ids,
-            [
-                "tools-core",
-                "fetch",
-                "sessions",
-                "user-input",
-                "processes",
-                "agents"
-            ]
-        );
+        assert_eq!(ids, expected);
     }
 
     #[test]

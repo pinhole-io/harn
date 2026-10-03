@@ -56,18 +56,21 @@ impl TurnPlugin for Agents {
         Some(Arc::new(self.for_parent(parent_id)))
     }
 
-    fn contribute_prompt(
-        &self,
-        _context: &PromptContext<'_>,
-        slots: &mut PromptSlots,
-    ) -> Result<(), &'static str> {
-        let Some(parent_id) = &self.parent_id else {
-            return Ok(());
-        };
-        if let Some(text) = self.coordinator.pending_result_prompt(parent_id) {
-            slots.add(PromptSlot::DynamicPlugin, &text)?;
-        }
-        Ok(())
+    fn contribute_prompt<'a>(
+        &'a self,
+        _context: &'a PromptContext<'_>,
+        slots: &'a mut PromptSlots,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let Some(parent_id) = &self.parent_id else {
+                return Ok(());
+            };
+            if let Some(text) = self.coordinator.pending_result_prompt(parent_id) {
+                slots.add(PromptSlot::DynamicPlugin, &text)?;
+            }
+            Ok(())
+        })
     }
 
     fn on<'a>(

@@ -58,6 +58,40 @@ pub(crate) async fn boot_with_model(
         max_tool_rounds,
     )?;
     let context = crate::turns::PluginContext::from_environment();
+    #[cfg(feature = "porque")]
+    let mut context = context;
+    #[cfg(feature = "porque")]
+    if plugin_ids
+        .iter()
+        .any(|plugin| plugin == crate::plugins::porque::ID)
+    {
+        let config =
+            porque::config::PorqueConfig::from_env_for_external_agent().map_err(|error| {
+                let error = crate::fault::safe_error(&error);
+                tracing::warn!(
+                    plugin = crate::plugins::porque::ID,
+                    %error,
+                    "porque configuration failed"
+                );
+                ServeError::PluginStart {
+                    plugin: crate::plugins::porque::ID,
+                    reason: "configuration is invalid",
+                }
+            })?;
+        let porque = porque::AppState::build(config).await.map_err(|error| {
+            let error = crate::fault::safe_error(&error);
+            tracing::warn!(
+                plugin = crate::plugins::porque::ID,
+                %error,
+                "porque startup failed"
+            );
+            ServeError::PluginStart {
+                plugin: crate::plugins::porque::ID,
+                reason: "backend is unavailable",
+            }
+        })?;
+        context.porque = Some(Arc::new(porque));
+    }
     let plugins = crate::turns::catalog_with(&context)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?
         .enable(plugin_ids)

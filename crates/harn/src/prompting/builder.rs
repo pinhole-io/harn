@@ -74,6 +74,12 @@ impl PromptSlots {
         Ok(())
     }
 
+    /// Bytes still available under the total prompt contribution limit.
+    #[cfg(feature = "porque")]
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        MAX_PROMPT_BYTES.saturating_sub(self.total_bytes)
+    }
+
     fn add_core(&mut self, text: &str) -> Result<(), &'static str> {
         if text.is_empty() {
             return Ok(());

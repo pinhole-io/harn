@@ -2,6 +2,8 @@
 
 pub(crate) mod agents;
 pub(crate) mod fetch;
+#[cfg(feature = "porque")]
+pub(crate) mod porque;
 pub(crate) mod processes;
 pub(crate) mod sessions;
 #[path = "user-input/mod.rs"]

@@ -47,7 +47,7 @@ impl TurnHub {
             current_time: jiff::Timestamp::now(),
         };
         let mut prompt_slots = PromptSlots::new();
-        if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots) {
+        if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots).await {
             self.store_error(&job.command_id, err.message).await;
             return;
         }

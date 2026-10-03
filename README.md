@@ -219,7 +219,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]` | Ids in call order. `agents` requires `sessions`. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]` | Ids in call order. `agents` and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -241,6 +241,26 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 | `SUPERGLUE_GATEWAY_KEY` | Key for `GET /v1/models` |
 
 `GET /v1/models` calls `https://gateway.myharn.sh/v1/models`. Chat uses the provider key. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
+
+## Porque memory
+
+The `porque` plugin is optional. Build Harn with the feature before you enable the plugin:
+
+```bash
+cargo run -p harn --features porque -- server
+```
+
+Add `porque` after `sessions` in the plugin list:
+
+```toml
+plugins = ["tools-core", "fetch", "sessions", "porque", "user-input", "processes", "agents"]
+```
+
+Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin runs Porque migrations during server startup. Startup fails if the database is unavailable.
+
+The plugin retrieves memory before each model call. It persists the user and assistant messages after the model call. Harn remains the model and tool owner, so the plugin does not use Porque's internal turn completer. When `OPENAI_API_KEY` is set, Porque uses its LLM only to extract facts and patterns from the completed turn.
+
+Redis, Qdrant, Graphiti, and their Porque environment variables remain optional. A retrieval or persistence failure disables memory for that turn. It does not prevent Harn from committing the conversation history.
 
 ## User input
 
