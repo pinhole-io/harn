@@ -1,5 +1,10 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
-
+import {
+  type DispatchSchedule,
+  parseSchedule,
+  parseScheduleList,
+  type ScheduleAction,
+} from '../features/plugins/schedules'
 import {
   type ConfigUpdateResult,
   ConfigUpdateResultSchema,
@@ -22,6 +27,7 @@ import {
   ServerInfoSchema,
 } from '../gen/harn_pb'
 import { CONVERSATION_SNAPSHOT_RESPONSE_LIMIT, PROTOBUF_CONTENT_TYPE } from './constants'
+import { ClientError } from './errors'
 import { request } from './request'
 import { conversationPath } from './urls'
 
@@ -93,6 +99,37 @@ export async function clearConversations(baseUrl: string, signal?: AbortSignal):
   await request(baseUrl, '/v1/conversations', { method: 'DELETE', signal })
 }
 
+export async function listSchedules(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<DispatchSchedule[]> {
+  const bytes = await request(baseUrl, '/v1/schedules', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    signal,
+  })
+  const schedules = parseScheduleList(parseJson(bytes))
+  if (!schedules) throw new ClientError('invalid schedule response')
+  return schedules
+}
+
+export async function updateSchedule(
+  baseUrl: string,
+  id: string,
+  action: ScheduleAction,
+  signal?: AbortSignal,
+): Promise<DispatchSchedule> {
+  const suffix = action === 'cancel' ? '' : `/${action}`
+  const bytes = await request(baseUrl, `/v1/schedules/${encodeURIComponent(id)}${suffix}`, {
+    method: action === 'cancel' ? 'DELETE' : 'POST',
+    headers: { accept: 'application/json' },
+    signal,
+  })
+  const schedule = parseSchedule(parseJson(bytes))
+  if (!schedule) throw new ClientError('invalid schedule response')
+  return schedule
+}
+
 export async function fetchConversation(
   baseUrl: string,
   conversationId: string,
@@ -105,4 +142,12 @@ export async function fetchConversation(
     CONVERSATION_SNAPSHOT_RESPONSE_LIMIT,
   )
   return fromBinary(ConversationSnapshotSchema, bytes)
+}
+
+function parseJson(bytes: Uint8Array): unknown {
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes))
+  } catch {
+    throw new ClientError('invalid schedule response')
+  }
 }

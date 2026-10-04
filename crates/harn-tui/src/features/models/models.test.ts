@@ -48,11 +48,11 @@ test('the command page offers switch model', () => {
 test('commands keep sections until search starts', () => {
   const items = commandItems('openai:luna', null, 'high')
   const empty = filterPalette(items, '', true)
-  expect(paletteRows(empty).filter((row) => row.kind === 'header').map((row) => row.category)).toEqual([
-    'Model',
-    'Session',
-    'Plugins',
-  ])
+  expect(
+    paletteRows(empty)
+      .filter((row) => row.kind === 'header')
+      .map((row) => row.category),
+  ).toEqual(['Model', 'Session', 'Plugins'])
   const searched = filterPalette(items, 'switch', true)
   expect(searched.every((item) => item.category === 'Suggested')).toBe(true)
   expect(paletteRows(searched)).toEqual([

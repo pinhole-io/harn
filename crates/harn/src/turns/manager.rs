@@ -15,7 +15,9 @@ use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, writ
 use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
 use super::session::lock_session;
 use crate::plugins::agents::AgentCoordinator;
-use crate::plugins::sessions::{Conversation, ConversationSummary, ConversationVisibility};
+use crate::plugins::sessions::{
+    Conversation, ConversationOrigin, ConversationSummary, ConversationVisibility,
+};
 use crate::plugins::user_input::InputBroker;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::ServeError;
@@ -131,10 +133,20 @@ impl ConversationManager {
         Ok(manager)
     }
 
-    /// Create a durable conversation with the requested visibility.
+    /// Create a user-originated conversation with the requested visibility.
     pub(crate) async fn create(
         &self,
         visibility: ConversationVisibility,
+    ) -> Result<Arc<TurnHub>, ConversationManagerError> {
+        self.create_with_origin(visibility, ConversationOrigin::User)
+            .await
+    }
+
+    /// Create a durable conversation with the requested visibility and origin.
+    pub(crate) async fn create_with_origin(
+        &self,
+        visibility: ConversationVisibility,
+        origin: ConversationOrigin,
     ) -> Result<Arc<TurnHub>, ConversationManagerError> {
         self.ensure_enabled()?;
         let mut runtimes = self.runtimes.lock().await;
@@ -142,9 +154,9 @@ impl ConversationManager {
             return Err(ConversationManagerError::Capacity);
         }
         let mut session = if self.durable {
-            Conversation::disk_with_visibility(&self.root, &self.cwd, visibility)
+            Conversation::disk_with_origin(&self.root, &self.cwd, visibility, origin)
         } else {
-            Conversation::memory_with_visibility(&self.cwd, visibility)
+            Conversation::memory_with_origin(&self.cwd, visibility, origin)
         };
         session
             .persist_header()
@@ -562,7 +574,9 @@ impl ConversationManager {
         let selection = match profile {
             RuntimeProfile::Primary => ToolSelection::All,
             RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
-            RuntimeProfile::Generic => ToolSelection::AllExcept(&["agents", "ask_user"]),
+            RuntimeProfile::Generic => {
+                ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
+            }
         };
         let tools = registry_from_selected(
             &plugins,
@@ -575,7 +589,9 @@ impl ConversationManager {
         let unattended_selection = match profile {
             RuntimeProfile::Primary => ToolSelection::AllExcept(&["ask_user"]),
             RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
-            RuntimeProfile::Generic => ToolSelection::AllExcept(&["agents", "ask_user"]),
+            RuntimeProfile::Generic => {
+                ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
+            }
         };
         let unattended_tools = registry_from_selected(
             &plugins,
@@ -696,6 +712,12 @@ fn summary_from_snapshot(snapshot: &v1::SessionSnapshot) -> v1::ConversationSumm
         updated_at,
         preview: snapshot.preview.clone(),
         active_sub_agent_count: 0,
+        origin: match snapshot.origin {
+            value if value == v1::ConversationOrigin::Dispatcher as i32 => {
+                v1::ConversationOrigin::Dispatcher as i32
+            }
+            _ => v1::ConversationOrigin::User as i32,
+        },
     }
 }
 
@@ -719,6 +741,12 @@ fn summary_to_store(summary: &v1::ConversationSummary) -> ConversationSummary {
             _ => ConversationVisibility::User,
         },
         active_sub_agent_count: summary.active_sub_agent_count,
+        origin: match summary.origin {
+            value if value == v1::ConversationOrigin::Dispatcher as i32 => {
+                ConversationOrigin::Dispatcher
+            }
+            _ => ConversationOrigin::User,
+        },
     }
 }
 
@@ -736,5 +764,9 @@ fn summary_to_proto(summary: &ConversationSummary) -> v1::ConversationSummary {
         updated_at: summary.updated_at.clone(),
         preview: summary.preview.clone(),
         active_sub_agent_count: summary.active_sub_agent_count,
+        origin: match summary.origin {
+            ConversationOrigin::User => v1::ConversationOrigin::User as i32,
+            ConversationOrigin::Dispatcher => v1::ConversationOrigin::Dispatcher as i32,
+        },
     }
 }

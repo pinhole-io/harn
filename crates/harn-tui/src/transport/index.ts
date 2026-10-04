@@ -26,5 +26,7 @@ export {
   fetchInfo,
   listConversations,
   listModels,
+  listSchedules,
   updatePluginSetting,
+  updateSchedule,
 } from './queries'

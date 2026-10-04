@@ -6,7 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use super::format::{Body, encode_cwd};
-use super::{AssistantDraft, ConversationVisibility, MAX_SESSION_BYTES, Session, SessionError};
+use super::{
+    AssistantDraft, ConversationOrigin, ConversationVisibility, MAX_SESSION_BYTES, Session,
+    SessionError,
+};
 
 fn temp_root(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -118,6 +121,26 @@ fn old_headers_load_as_user_conversations() {
     let loaded = Session::load_by_id(&root, "/work", "old");
     let loaded = some(loaded, "old conversation");
     assert_eq!(loaded.visibility(), ConversationVisibility::User);
+    assert_eq!(loaded.origin(), ConversationOrigin::User);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dispatcher_origin_survives_persistence() {
+    let root = temp_root("dispatcher-origin");
+    let mut session = Session::disk_with_origin(
+        &root,
+        "/work",
+        ConversationVisibility::User,
+        ConversationOrigin::Dispatcher,
+    );
+    must(session.persist_header(), "persist header");
+    let id = session.id().to_string();
+    let loaded = some(
+        Session::load_by_id(&root, "/work", &id),
+        "dispatcher conversation",
+    );
+    assert_eq!(loaded.origin(), ConversationOrigin::Dispatcher);
     let _ = fs::remove_dir_all(&root);
 }
 

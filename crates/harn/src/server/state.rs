@@ -24,6 +24,8 @@ pub(crate) struct AppState {
     pub(crate) plugin_registry: Arc<PluginRegistry>,
     pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
     pub(crate) agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    pub(crate) dispatcher_coordinator:
+        Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
 }
@@ -113,6 +115,10 @@ pub(crate) async fn boot_with_model(
     let plugins = plugin_registry
         .enable(plugin_ids)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    let dispatcher_coordinator = plugins
+        .iter()
+        .any(|plugin| plugin.id() == crate::plugins::dispatcher::ID)
+        .then(|| Arc::clone(&context.dispatcher));
     boot_with_shared(
         Arc::new(completer),
         plugins,
@@ -123,6 +129,7 @@ pub(crate) async fn boot_with_model(
             max_tool_rounds,
             capabilities,
             agent_coordinator: Some(Arc::clone(&context.agents)),
+            dispatcher_coordinator,
             plugin_registry,
             config_store,
         },
@@ -149,6 +156,7 @@ pub(crate) async fn boot_with(
             max_tool_rounds: crate::config::DEFAULT_MAX_TOOL_ROUNDS,
             capabilities: &crate::config::CapabilityConfig::default(),
             agent_coordinator: None,
+            dispatcher_coordinator: None,
             plugin_registry,
             config_store: None,
         },
@@ -168,6 +176,7 @@ async fn boot_with_shared(
         max_tool_rounds,
         capabilities,
         agent_coordinator,
+        dispatcher_coordinator,
         plugin_registry,
         config_store,
     } = extras;
@@ -223,6 +232,15 @@ async fn boot_with_shared(
             .set_manager(Arc::downgrade(&conversations))
             .await;
     }
+    if let Some(ref dispatcher_coordinator) = dispatcher_coordinator {
+        dispatcher_coordinator
+            .start(Arc::downgrade(&conversations))
+            .await
+            .map_err(|_| ServeError::PluginStart {
+                plugin: crate::plugins::dispatcher::ID,
+                reason: "schedule store is unavailable",
+            })?;
+    }
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log: Arc::clone(&log),
         completer,
@@ -246,6 +264,7 @@ async fn boot_with_shared(
         plugin_registry,
         config_store,
         agent_coordinator,
+        dispatcher_coordinator,
         shutdown: CancellationToken::new(),
     })
 }
@@ -254,6 +273,7 @@ struct BootExtras<'a> {
     max_tool_rounds: u32,
     capabilities: &'a crate::config::CapabilityConfig,
     agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    dispatcher_coordinator: Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
     plugin_registry: Arc<PluginRegistry>,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
 }

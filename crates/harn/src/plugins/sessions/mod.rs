@@ -6,7 +6,7 @@ mod store;
 
 pub(crate) use plugin::Sessions;
 pub(crate) use store::{
-    AssistantDraft, Conversation, ConversationSummary, ConversationVisibility, MAX_SESSION_BYTES,
-    ProjectedMessage, ProjectedRole, Projection, Session, SessionError, StoredImage, StoredPending,
-    ToolDraft, session_root,
+    AssistantDraft, Conversation, ConversationOrigin, ConversationSummary, ConversationVisibility,
+    MAX_SESSION_BYTES, ProjectedMessage, ProjectedRole, Projection, Session, SessionError,
+    StoredImage, StoredPending, ToolDraft, session_root,
 };

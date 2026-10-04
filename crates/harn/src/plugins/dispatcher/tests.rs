@@ -1,0 +1,502 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+use super::job::{DispatchError, DispatchRequest, JobStatus, MAX_PROMPT_BYTES, Recurrence};
+use super::store::JobStore;
+use super::{Dispatcher, DispatcherCoordinator};
+use crate::plugins::sessions::Sessions;
+use crate::turns::{
+    Completer, CompleterError, CompletionRequest, ModelReply, StreamPiece, TurnPlugin,
+};
+
+const JANUARY_1_2025_MS: u64 = 1_735_689_600_000;
+const JANUARY_2_2025_MS: u64 = JANUARY_1_2025_MS + 24 * 60 * 60 * 1_000;
+
+struct Reply {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Completer for Reply {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        let calls = Arc::clone(&self.calls);
+        let lane = request.lane;
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            lane.push(StreamPiece::Text("done".to_string()));
+            Ok(ModelReply {
+                text: "done".to_string(),
+                usage: None,
+            })
+        })
+    }
+}
+
+fn request(id: &str) -> DispatchRequest {
+    DispatchRequest {
+        id: id.to_string(),
+        name: Some("Morning review".to_string()),
+        prompt: "Review the workspace.".to_string(),
+        wake_at_ms: Some(JANUARY_1_2025_MS),
+        interval_ms: None,
+        rrule: None,
+        timezone: None,
+    }
+}
+
+fn temp_root(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harn-dispatcher-{label}-{}-{}",
+        std::process::id(),
+        super::job::now_ms()
+    ));
+    if let Err(error) = fs::create_dir_all(&path) {
+        panic!("temp directory: {error}");
+    }
+    path
+}
+
+#[test]
+fn validates_one_shot_and_interval_schedules() {
+    let one_shot = match request("one").validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("one shot: {}", error.message()),
+    };
+    assert_eq!(one_shot.next_run_at_ms, Some(JANUARY_1_2025_MS));
+    assert!(matches!(one_shot.recurrence, Recurrence::OneShot { .. }));
+
+    let mut recurring = request("interval");
+    recurring.interval_ms = Some(60_000);
+    let recurring = match recurring.validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("interval: {}", error.message()),
+    };
+    assert_eq!(
+        recurring.next_after(JANUARY_1_2025_MS),
+        Ok(Some(JANUARY_1_2025_MS + 60_000))
+    );
+}
+
+#[test]
+fn rejects_invalid_or_unbounded_input() {
+    let mut invalid_id = request("bad id");
+    assert_eq!(
+        invalid_id.clone().validate(JANUARY_1_2025_MS),
+        Err(DispatchError::InvalidId)
+    );
+    invalid_id.id = "valid".to_string();
+    invalid_id.prompt = "x".repeat(MAX_PROMPT_BYTES + 1);
+    assert_eq!(
+        invalid_id.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::InvalidPrompt)
+    );
+
+    let mut too_fast = request("fast");
+    too_fast.interval_ms = Some(999);
+    assert_eq!(
+        too_fast.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::RecurrenceTooFrequent)
+    );
+
+    let mut unbounded = request("forever");
+    unbounded.rrule = Some("FREQ=DAILY".to_string());
+    assert_eq!(
+        unbounded.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::UnboundedRRule)
+    );
+
+    for rule in [
+        "FREQ=DAILY;COUNT=0",
+        "FREQ=DAILY;COUNT=2;UNTIL=20250103T000000Z",
+        "FREQ=DAILY;UNTIL=20240101T000000Z",
+    ] {
+        let mut invalid = request("invalid-rule");
+        invalid.rrule = Some(rule.to_string());
+        assert_eq!(
+            invalid.validate(JANUARY_1_2025_MS),
+            Err(DispatchError::InvalidRRule),
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn calculates_bounded_rrule_occurrences() {
+    let mut daily = request("daily");
+    daily.rrule = Some("FREQ=DAILY;COUNT=3".to_string());
+    daily.timezone = Some("America/Los_Angeles".to_string());
+    let daily = match daily.validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("rrule: {}", error.message()),
+    };
+    assert_eq!(
+        daily.next_after(JANUARY_1_2025_MS),
+        Ok(Some(JANUARY_2_2025_MS))
+    );
+    assert!(daily.next_after(JANUARY_2_2025_MS).ok().flatten().is_some());
+    assert_eq!(
+        daily
+            .next_after(JANUARY_2_2025_MS + 24 * 60 * 60 * 1_000)
+            .ok()
+            .flatten(),
+        None
+    );
+}
+
+#[test]
+fn rejects_invalid_timezones_and_fast_rrules() {
+    let mut timezone = request("timezone");
+    timezone.rrule = Some("FREQ=DAILY;COUNT=2".to_string());
+    timezone.timezone = Some("not/a-zone".to_string());
+    assert_eq!(
+        timezone.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::InvalidTimezone)
+    );
+
+    let mut fast = request("fast-rule");
+    fast.rrule = Some("FREQ=SECONDLY;COUNT=2".to_string());
+    assert_eq!(
+        fast.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::RecurrenceTooFrequent)
+    );
+}
+
+#[test]
+fn store_roundtrips_jobs() {
+    let root = temp_root("roundtrip");
+    let store = JobStore::new(&root);
+    let job = match request("stored").validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("job: {}", error.message()),
+    };
+    let mut jobs = BTreeMap::new();
+    jobs.insert(job.request.id.clone(), job.clone());
+    if let Err(error) = store.save(&jobs) {
+        panic!("save: {}", error.message());
+    }
+    let loaded = match store.load() {
+        Ok(loaded) => loaded,
+        Err(error) => panic!("load: {}", error.message()),
+    };
+    assert_eq!(loaded.get("stored"), Some(&job));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn recovers_interrupted_jobs_without_repeating_one_shots() {
+    let mut one_shot = match request("one").validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("one shot: {}", error.message()),
+    };
+    one_shot.status = JobStatus::Running;
+    assert_eq!(one_shot.recover(JANUARY_2_2025_MS), Ok(true));
+    assert_eq!(one_shot.status, JobStatus::Failed);
+
+    let mut interval_request = request("interval");
+    interval_request.interval_ms = Some(60_000);
+    let mut interval = match interval_request.validate(JANUARY_1_2025_MS) {
+        Ok(job) => job,
+        Err(error) => panic!("interval: {}", error.message()),
+    };
+    interval.status = JobStatus::Running;
+    assert_eq!(interval.recover(JANUARY_2_2025_MS), Ok(true));
+    assert_eq!(interval.status, JobStatus::Scheduled);
+    assert!(
+        interval
+            .next_run_at_ms
+            .is_some_and(|next| next > JANUARY_2_2025_MS)
+    );
+}
+
+#[tokio::test]
+async fn immediate_dispatch_creates_a_visible_conversation() {
+    let root = temp_root("immediate");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = match crate::server::state::boot_with(
+        Arc::new(Reply {
+            calls: Arc::clone(&calls),
+        }),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+
+    let mut immediate = request("immediate");
+    immediate.wake_at_ms = None;
+    if let Err(error) = coordinator.dispatch(immediate).await {
+        panic!("dispatch: {}", error.message());
+    }
+    let conversation_id = wait_for_completion(&coordinator, "immediate").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let conversations = match state.conversations.list(false).await {
+        Ok(conversations) => conversations,
+        Err(error) => panic!("list conversations: {}", error.message()),
+    };
+    let conversation = match conversations
+        .conversations
+        .iter()
+        .find(|conversation| conversation.id == conversation_id)
+    {
+        Some(conversation) => conversation,
+        None => panic!("dispatcher conversation is missing"),
+    };
+    assert_eq!(
+        conversation.origin,
+        harn_protocol::v1::ConversationOrigin::Dispatcher as i32
+    );
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pause_resume_and_cancel_are_durable_operations() {
+    let root = temp_root("lifecycle");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let state = match crate::server::state::boot_with(
+        Arc::new(Reply {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+
+    let mut future = request("lifecycle");
+    future.wake_at_ms = Some(super::job::now_ms() + 60_000);
+    if let Err(error) = coordinator.dispatch(future.clone()).await {
+        panic!("dispatch: {}", error.message());
+    }
+    assert!(coordinator.dispatch(future).await.is_ok());
+    let mut conflict = request("lifecycle");
+    conflict.prompt = "Different work.".to_string();
+    assert!(matches!(
+        coordinator.dispatch(conflict).await,
+        Err(DispatchError::Conflict)
+    ));
+    let paused = match coordinator.pause("lifecycle").await {
+        Ok(view) => view,
+        Err(error) => panic!("pause: {}", error.message()),
+    };
+    assert_eq!(paused.status, JobStatus::Paused);
+    let resumed = match coordinator.resume("lifecycle").await {
+        Ok(view) => view,
+        Err(error) => panic!("resume: {}", error.message()),
+    };
+    assert_eq!(resumed.status, JobStatus::Scheduled);
+    let cancelled = match coordinator.cancel("lifecycle").await {
+        Ok(view) => view,
+        Err(error) => panic!("cancel: {}", error.message()),
+    };
+    assert_eq!(cancelled.id, "lifecycle");
+    assert!(coordinator.list().await.is_ok_and(|jobs| jobs.is_empty()));
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dispatch_route_accepts_json_and_starts_work() {
+    let root = temp_root("route");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let state = match crate::server::state::boot_with(
+        Arc::new(Reply {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+    let app = super::route::router(Arc::clone(&coordinator)).with_state(state.clone());
+    let request = match Request::builder()
+        .method("POST")
+        .uri("/v1/dispatch")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "id": "route",
+                "prompt": "Run from HTTP."
+            })
+            .to_string(),
+        )) {
+        Ok(request) => request,
+        Err(error) => panic!("request: {error}"),
+    };
+    let response = match app.oneshot(request).await {
+        Ok(response) => response,
+        Err(error) => match error {},
+    };
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = match response.into_body().collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(error) => panic!("response body: {error}"),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => panic!("response JSON: {error}"),
+    };
+    assert_eq!(
+        value.get("id").and_then(serde_json::Value::as_str),
+        Some("route")
+    );
+    let _ = wait_for_completion(&coordinator, "route").await;
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn model_tools_create_list_and_cancel_a_schedule() {
+    let root = temp_root("tools");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let state = match crate::server::state::boot_with(
+        Arc::new(Reply {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+
+    let tools = Dispatcher::new(Arc::clone(&coordinator)).tools();
+    let dispatch = match tools.iter().find(|tool| tool.spec().name == "dispatch") {
+        Some(tool) => tool,
+        None => panic!("dispatch tool is missing"),
+    };
+    let schedules = match tools.iter().find(|tool| tool.spec().name == "schedules") {
+        Some(tool) => tool,
+        None => panic!("schedules tool is missing"),
+    };
+    let created = match dispatch
+        .call(serde_json::json!({
+            "id": "tool-job",
+            "prompt": "Run later.",
+            "wake_at_ms": super::job::now_ms() + 60_000
+        }))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => panic!("dispatch tool: {error}"),
+    };
+    assert_eq!(
+        created.get("id").and_then(serde_json::Value::as_str),
+        Some("tool-job")
+    );
+    let listed = match schedules.call(serde_json::json!({"action": "list"})).await {
+        Ok(value) => value,
+        Err(error) => panic!("list tool: {error}"),
+    };
+    assert_eq!(
+        listed
+            .get("schedules")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    if let Err(error) = schedules
+        .call(serde_json::json!({"action": "cancel", "id": "tool-job"}))
+        .await
+    {
+        panic!("cancel tool: {error}");
+    }
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+async fn wait_for_completion(coordinator: &DispatcherCoordinator, id: &str) -> String {
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let jobs = match coordinator.list().await {
+                Ok(jobs) => jobs,
+                Err(error) => panic!("list schedules: {}", error.message()),
+            };
+            if let Some(job) = jobs.iter().find(|job| job.id == id)
+                && job.status == JobStatus::Completed
+            {
+                return job.last_conversation_id.clone().unwrap_or_default();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(conversation_id) if !conversation_id.is_empty() => conversation_id,
+        Ok(_) => panic!("completed job has no conversation"),
+        Err(_) => panic!("dispatch did not complete"),
+    }
+}

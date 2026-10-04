@@ -13,6 +13,13 @@ import {
 } from '../../features/models/models'
 import { reasoningChoices } from '../../features/models/reasoning'
 import { theme } from '../../rendering/theme'
+import {
+  calculateModalLayout,
+  ModalBody,
+  ModalHeader,
+  ModalShell,
+  modalBodyRows,
+} from './ModalShell'
 
 export function ModelPicker({
   current,
@@ -68,11 +75,13 @@ export function ModelPicker({
   )
   const rows = useMemo(() => paletteRows(visible), [visible])
   const active = clampIndex(selected, visible.length)
-  const modalWidth = Math.max(24, Math.min(64, dimensions.width - 2))
-  const modalHeight = Math.max(14, Math.min(24, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - modalWidth) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - modalHeight) / 2))
-  const listHeight = Math.max(3, modalHeight - 7)
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 64,
+    preferredHeight: 24,
+    minimumWidth: 24,
+    minimumHeight: 14,
+  })
+  const listHeight = modalBodyRows(layout, 4)
   const shown = windowRows(rows, active, listHeight)
 
   useEffect(() => {
@@ -130,97 +139,89 @@ export function ModelPicker({
     }
   })
 
+  const title =
+    page === 'commands'
+      ? 'Commands'
+      : page === 'enabled'
+        ? 'Enabled models'
+        : page === 'reasoning'
+          ? 'Select reasoning'
+          : 'Select model'
+
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 10,
-      }}
-    >
+    <ModalShell layout={layout}>
+      <ModalHeader title={title} />
       <box
         style={{
           backgroundColor: theme.surface,
-          flexDirection: 'column',
-          height: modalHeight,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width: modalWidth,
+          flexShrink: 0,
+          height: 1,
+          width: '100%',
+        }}
+      />
+      <box
+        style={{
+          backgroundColor: theme.surfaceRaised,
+          flexShrink: 0,
+          height: 1,
+          overflow: 'hidden',
+          paddingLeft: 1,
+          paddingRight: 1,
+          width: '100%',
         }}
       >
-        <box
-          style={{
-            flexDirection: 'row',
-            flexShrink: 0,
-            height: 1,
-            justifyContent: 'space-between',
-            marginBottom: 1,
-            width: '100%',
+        <input
+          focused
+          value={query}
+          placeholder="Search"
+          placeholderColor={theme.textMuted}
+          textColor={theme.text}
+          focusedTextColor={theme.text}
+          cursorColor={theme.paletteSelection}
+          backgroundColor={theme.surfaceRaised}
+          focusedBackgroundColor={theme.surfaceRaised}
+          onInput={setQuery}
+          onSubmit={() => choose()}
+          onKeyDown={(key) => {
+            if (
+              key.name === 'escape' ||
+              key.name === 'esc' ||
+              key.name === 'up' ||
+              key.name === 'down' ||
+              key.name === 'tab' ||
+              key.name === 'return' ||
+              key.name === 'enter'
+            ) {
+              key.preventDefault()
+            }
           }}
-        >
-          <text fg={theme.text}>
-            {page === 'commands'
-              ? 'Commands'
-              : page === 'enabled'
-                ? 'Enabled models'
-                : page === 'reasoning'
-                  ? 'Select reasoning'
-                  : 'Select model'}
-          </text>
-          <text fg={theme.textFaint}>esc</text>
-        </box>
-        <box
-          style={{
-            backgroundColor: theme.surfaceRaised,
-            flexShrink: 0,
-            height: 1,
-            marginBottom: 1,
-            paddingLeft: 1,
-            paddingRight: 1,
-            width: '100%',
-          }}
-        >
-          <input
-            focused
-            value={query}
-            placeholder="Search"
-            placeholderColor={theme.textMuted}
-            textColor={theme.text}
-            focusedTextColor={theme.text}
-            cursorColor={theme.paletteSelection}
-            backgroundColor={theme.surfaceRaised}
-            focusedBackgroundColor={theme.surfaceRaised}
-            onInput={setQuery}
-            onSubmit={() => choose()}
-            onKeyDown={(key) => {
-              if (
-                key.name === 'escape' ||
-                key.name === 'esc' ||
-                key.name === 'up' ||
-                key.name === 'down' ||
-                key.name === 'tab' ||
-                key.name === 'return' ||
-                key.name === 'enter'
-              ) {
-                key.preventDefault()
-              }
-            }}
-          />
-        </box>
-        <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
+        />
+      </box>
+      <box
+        style={{
+          backgroundColor: theme.surface,
+          flexShrink: 0,
+          height: 1,
+          width: '100%',
+        }}
+      />
+      <ModalBody>
+        <box style={{ flexDirection: 'column', height: listHeight, width: '100%' }}>
           {shown.length === 0 ? (
-            <text fg={theme.textFaint}>No matches</text>
+            <text bg={theme.surface} fg={theme.textFaint} wrapMode="none" truncate>
+              No matches
+            </text>
           ) : (
             shown.map((row, rowIndex) => {
               if (row.kind === 'header') {
                 return (
-                  <text key={`h-${row.category}`} fg={theme.paletteCategory}>
+                  <text
+                    key={`h-${row.category}`}
+                    bg={theme.surface}
+                    fg={theme.paletteCategory}
+                    wrapMode="none"
+                    truncate
+                  >
                     {row.category}
                   </text>
                 )
@@ -229,25 +230,41 @@ export function ModelPicker({
                 return <box key={`gap-${rowIndex}`} style={{ height: 1, width: '100%' }} />
               }
               const marked = row.index === active
+              const background = marked ? theme.paletteSelection : theme.surface
+              const foreground = marked ? theme.paletteSelectionText : theme.text
+              const label = `${row.item.label}${
+                row.item.description ? `  ${row.item.description}` : ''
+              }`
               return (
                 <box
                   key={row.item.id}
                   style={{
-                    backgroundColor: marked ? theme.paletteSelection : theme.surface,
+                    backgroundColor: background,
                     flexDirection: 'row',
+                    flexShrink: 0,
                     height: 1,
                     justifyContent: 'space-between',
+                    overflow: 'hidden',
                     paddingLeft: 1,
                     paddingRight: 1,
                     width: '100%',
                   }}
                 >
-                  <text fg={marked ? theme.paletteSelectionText : theme.text}>
-                    {row.item.label}
-                    {row.item.description ? `  ${row.item.description}` : ''}
+                  <text
+                    bg={background}
+                    fg={foreground}
+                    wrapMode="none"
+                    truncate
+                    style={{ flexGrow: 1, minWidth: 0 }}
+                  >
+                    {label}
                   </text>
                   {row.item.shortcut ? (
-                    <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
+                    <text
+                      bg={background}
+                      fg={marked ? theme.paletteSelectionText : theme.textFaint}
+                      wrapMode="none"
+                    >
                       {row.item.shortcut}
                     </text>
                   ) : null}
@@ -256,7 +273,7 @@ export function ModelPicker({
             })
           )}
         </box>
-      </box>
-    </box>
+      </ModalBody>
+    </ModalShell>
   )
 }

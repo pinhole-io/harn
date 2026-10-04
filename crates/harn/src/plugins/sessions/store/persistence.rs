@@ -9,8 +9,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use super::error::SessionError;
 use super::format::{
-    Body, ConversationVisibility, Entry, JsonLine, MAX_SESSION_BYTES, encode_cwd, entry_from_line,
-    header_from_line, pending_from_line,
+    Body, ConversationOrigin, ConversationVisibility, Entry, JsonLine, MAX_SESSION_BYTES,
+    encode_cwd, entry_from_line, header_from_line, pending_from_line,
 };
 use super::session::{Persist, Session};
 
@@ -25,6 +25,7 @@ pub(crate) struct ConversationSummary {
     pub(crate) leaf_id: Option<String>,
     pub(crate) entry_count: usize,
     pub(crate) visibility: ConversationVisibility,
+    pub(crate) origin: ConversationOrigin,
     pub(crate) active_sub_agent_count: u32,
 }
 
@@ -151,6 +152,7 @@ impl Session {
                 leaf_id: session.leaf_id().map(str::to_string),
                 entry_count: session.entries.len(),
                 visibility: session.visibility(),
+                origin: session.origin(),
                 active_sub_agent_count: 0,
             });
         }

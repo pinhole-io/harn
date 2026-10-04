@@ -28,6 +28,7 @@ prost = { workspace = true }
 porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"], optional = true }
 superglue = { path = "../../../superglue", default-features = false }
 reqwest = { workspace = true }
+rrule = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
 thiserror = { workspace = true }

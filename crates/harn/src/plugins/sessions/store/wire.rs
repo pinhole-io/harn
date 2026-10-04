@@ -3,7 +3,7 @@
 use harn_protocol::v1::{self, ToolPhase};
 
 use super::Session;
-use super::format::{Body, Entry, proto_image};
+use super::format::{Body, ConversationOrigin, Entry, proto_image};
 
 impl Session {
     /// Header, leaf, and every entry. Clients render the active path themselves.
@@ -19,6 +19,10 @@ impl Session {
             created_at: self.header.timestamp.clone(),
             updated_at: self.updated_at().to_string(),
             preview: self.preview(),
+            origin: match self.origin() {
+                ConversationOrigin::User => v1::ConversationOrigin::User as i32,
+                ConversationOrigin::Dispatcher => v1::ConversationOrigin::Dispatcher as i32,
+            },
         }
     }
 }

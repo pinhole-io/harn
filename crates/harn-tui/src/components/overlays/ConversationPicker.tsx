@@ -1,16 +1,38 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useMemo, useState } from 'react'
 import { clampIndex } from '../../features/models/models'
-import type { ConversationSummary } from '../../gen/harn_pb'
+import { ConversationOrigin, type ConversationSummary } from '../../gen/harn_pb'
 import { theme } from '../../rendering/theme'
+import {
+  calculateModalLayout,
+  ModalBody,
+  ModalHeader,
+  ModalShell,
+  modalBodyRows,
+  visibleItems,
+} from './ModalShell'
+
+export type ConversationFilter = 'user' | 'background'
+
+export function conversationFilterLabel(filter: ConversationFilter): string {
+  return filter === 'user'
+    ? 'Filter: [User created]  Background  (Tab)'
+    : 'Filter: User created  [Background]  (Tab)'
+}
 
 export function filterConversations(
   summaries: readonly ConversationSummary[],
   query: string,
+  filter: ConversationFilter = 'user',
 ): ConversationSummary[] {
+  const byOrigin = summaries.filter((summary) =>
+    filter === 'background'
+      ? summary.origin === ConversationOrigin.DISPATCHER
+      : summary.origin !== ConversationOrigin.DISPATCHER,
+  )
   const needle = query.trim().toLowerCase()
-  if (!needle) return [...summaries]
-  return summaries.filter((summary) =>
+  if (!needle) return byOrigin
+  return byOrigin.filter((summary) =>
     [summary.preview, summary.id, summary.updatedAt, String(summary.entryCount)]
       .join(' ')
       .toLowerCase()
@@ -33,17 +55,25 @@ export function ConversationPicker({
 }) {
   const dimensions = useTerminalDimensions()
   const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<ConversationFilter>('user')
   const [selected, setSelected] = useState(0)
-  const visible = useMemo(() => filterConversations(summaries, query), [summaries, query])
+  const filterLabel = conversationFilterLabel(filter)
+  const visible = useMemo(
+    () => filterConversations(summaries, query, filter),
+    [summaries, query, filter],
+  )
   const active = clampIndex(selected, visible.length)
-  const width = Math.max(42, Math.min(96, dimensions.width - 2))
-  const height = Math.max(10, Math.min(24, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - width) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - height) / 2))
-  const listHeight = Math.max(3, height - 5)
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 96,
+    preferredHeight: 24,
+    minimumWidth: 42,
+    minimumHeight: 10,
+  })
+  const listRows = modalBodyRows(layout, 3)
+  const visibleCount = visibleItems(listRows, 2)
   const start = Math.max(
     0,
-    Math.min(active - Math.floor(listHeight / 2), visible.length - listHeight),
+    Math.min(active - Math.floor(visibleCount / 2), visible.length - visibleCount),
   )
 
   useKeyboard((key) => {
@@ -51,6 +81,12 @@ export function ConversationPicker({
     if (key.name === 'escape' || key.name === 'esc') {
       key.preventDefault()
       onClose()
+      return
+    }
+    if (key.name === 'tab') {
+      key.preventDefault()
+      setFilter((current) => (current === 'user' ? 'background' : 'user'))
+      setSelected(0)
       return
     }
     if (key.name === 'up' || key.name === 'down') {
@@ -66,32 +102,26 @@ export function ConversationPicker({
   })
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 11,
-      }}
-    >
+    <ModalShell layout={layout}>
+      <ModalHeader title="Conversations" />
+      <text
+        bg={theme.surface}
+        fg={theme.textMuted}
+        wrapMode="none"
+        truncate
+        style={{ flexShrink: 0, height: 1, width: '100%' }}
+      >
+        {filterLabel}
+      </text>
       <box
         style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
+          backgroundColor: theme.surfaceRaised,
+          flexShrink: 0,
+          height: 1,
+          overflow: 'hidden',
+          width: '100%',
         }}
       >
-        <text fg={theme.text}>Conversations</text>
         <input
           focused
           value={query}
@@ -99,7 +129,7 @@ export function ConversationPicker({
           placeholderColor={theme.textMuted}
           textColor={theme.text}
           focusedTextColor={theme.text}
-          cursorColor={theme.paletteSelection}
+          cursorColor={theme.textMuted}
           backgroundColor={theme.surfaceRaised}
           focusedBackgroundColor={theme.surfaceRaised}
           onInput={(value) => {
@@ -113,50 +143,65 @@ export function ConversationPicker({
               key.name === 'up' ||
               key.name === 'down' ||
               key.name === 'return' ||
-              key.name === 'enter'
+              key.name === 'enter' ||
+              key.name === 'tab'
             ) {
               key.preventDefault()
             }
           }}
         />
-        <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
+      </box>
+      <ModalBody>
+        <box style={{ flexDirection: 'column', height: listRows, width: '100%' }}>
           {visible.length === 0 ? (
-            <text fg={theme.textFaint}>No conversations</text>
+            <text bg={theme.surface} fg={theme.textFaint} wrapMode="none" truncate>
+              No conversations
+            </text>
           ) : (
-            visible.slice(start, start + listHeight).map((summary, index) => {
+            visible.slice(start, start + visibleCount).map((summary, index) => {
               const row = start + index
               const marked = row === active
               const current = summary.id === currentId
               const running = runningIds.has(summary.id)
+              const background = marked ? theme.paletteSelection : theme.surface
+              const foreground = marked ? theme.paletteSelectionText : theme.text
+              const marker = `${marked ? '> ' : '  '}${current ? '● ' : '  '}${
+                running ? '▶ ' : '  '
+              }`
+              const preview = `${marker}${summary.preview || 'New conversation'}`
+              const activity = `   ${formatActivity(summary.updatedAt)} · ${
+                summary.entryCount
+              } entries · #${summary.id.slice(-8)}`
               return (
                 <box
                   key={summary.id}
                   style={{
-                    backgroundColor: marked ? theme.paletteSelection : theme.surface,
+                    backgroundColor: background,
                     flexDirection: 'column',
+                    flexShrink: 0,
                     height: 2,
                     paddingLeft: 1,
                     width: '100%',
                   }}
                 >
-                  <text fg={marked ? theme.paletteSelectionText : theme.text}>
-                    {marked ? '> ' : '  '}
-                    {current ? '● ' : '  '}
-                    {running ? '▶ ' : '  '}
-                    {summary.preview || 'New conversation'}
+                  <text bg={background} fg={foreground} wrapMode="none" truncate>
+                    {preview}
                   </text>
-                  <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
-                    {'   '}
-                    {formatActivity(summary.updatedAt)} · {summary.entryCount} entries · #
-                    {summary.id.slice(-8)}
+                  <text
+                    bg={background}
+                    fg={marked ? theme.paletteSelectionText : theme.textFaint}
+                    wrapMode="none"
+                    truncate
+                  >
+                    {activity}
                   </text>
                 </box>
               )
             })
           )}
         </box>
-      </box>
-    </box>
+      </ModalBody>
+    </ModalShell>
   )
 }
 

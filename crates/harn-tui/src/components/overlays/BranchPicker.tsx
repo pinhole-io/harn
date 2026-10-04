@@ -4,6 +4,13 @@ import { useState } from 'react'
 import type { BranchChoice } from '../../features/chat'
 import { clampIndex } from '../../features/models/models'
 import { theme } from '../../rendering/theme'
+import {
+  calculateModalLayout,
+  ModalBody,
+  ModalHeader,
+  ModalShell,
+  modalBodyRows,
+} from './ModalShell'
 
 export function BranchPicker({
   choices,
@@ -19,11 +26,13 @@ export function BranchPicker({
   const dimensions = useTerminalDimensions()
   const [selected, setSelected] = useState(0)
   const active = clampIndex(selected, choices.length)
-  const width = Math.max(24, Math.min(72, dimensions.width - 2))
-  const height = Math.max(8, Math.min(20, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - width) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - height) / 2))
-  const listHeight = Math.max(3, height - 4)
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 72,
+    preferredHeight: 20,
+    minimumWidth: 24,
+    minimumHeight: 8,
+  })
+  const listHeight = modalBodyRows(layout, 1)
   const start = Math.max(
     0,
     Math.min(active - Math.floor(listHeight / 2), choices.length - listHeight),
@@ -52,42 +61,39 @@ export function BranchPicker({
   })
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-      }}
-    >
-      <box
-        style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
-        }}
-      >
-        <text fg={theme.text}>{title}</text>
+    <ModalShell layout={layout}>
+      <ModalHeader title={title} />
+      <ModalBody>
         {shown.map((choice, index) => {
           const row = start + index
           const marked = row === active
           const label = `${choice.active ? '* ' : '  '}${choice.text || choice.id}`
+          const background = marked ? theme.paletteSelection : theme.surface
           return (
-            <text key={choice.id} fg={marked ? theme.accent : theme.text}>
-              {marked ? `> ${label}` : `  ${label}`}
-            </text>
+            <box
+              key={choice.id}
+              style={{
+                backgroundColor: background,
+                flexShrink: 0,
+                height: 1,
+                overflow: 'hidden',
+                paddingLeft: 1,
+                paddingRight: 1,
+                width: '100%',
+              }}
+            >
+              <text
+                bg={background}
+                fg={marked ? theme.paletteSelectionText : theme.text}
+                wrapMode="none"
+                truncate
+              >
+                {marked ? `> ${label}` : `  ${label}`}
+              </text>
+            </box>
           )
         })}
-      </box>
-    </box>
+      </ModalBody>
+    </ModalShell>
   )
 }

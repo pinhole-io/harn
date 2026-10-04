@@ -1,0 +1,165 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
+
+use super::coordinator::DispatcherCoordinator;
+use super::job::DispatchRequest;
+use crate::turns::{PluginRouter, TurnPlugin};
+
+pub(crate) const ID: &str = "dispatcher";
+
+pub(crate) struct Dispatcher {
+    coordinator: Arc<DispatcherCoordinator>,
+}
+
+impl Dispatcher {
+    pub(crate) fn new(coordinator: Arc<DispatcherCoordinator>) -> Self {
+        Self { coordinator }
+    }
+}
+
+impl TurnPlugin for Dispatcher {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(DispatchTool {
+                coordinator: Arc::clone(&self.coordinator),
+            }),
+            Arc::new(SchedulesTool {
+                coordinator: Arc::clone(&self.coordinator),
+            }),
+        ]
+    }
+
+    fn routes(&self) -> PluginRouter {
+        super::route::router(Arc::clone(&self.coordinator))
+    }
+}
+
+struct DispatchTool {
+    coordinator: Arc<DispatcherCoordinator>,
+}
+
+#[async_trait]
+impl Tool for DispatchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "dispatch".to_string(),
+            description: Some(
+                "Start a request in a new conversation now or on a durable schedule. \
+Use one stable id for idempotency. Provide interval_ms or an RFC 5545 rrule for repeats."
+                    .to_string(),
+            ),
+            static_tool: false,
+            parameters_schema: dispatch_schema(),
+        }
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let request: DispatchRequest =
+            serde_json::from_value(arguments).map_err(|_| invalid("invalid dispatch input"))?;
+        let view = self
+            .coordinator
+            .dispatch(request)
+            .await
+            .map_err(|error| invalid(error.message()))?;
+        serde_json::to_value(view).map_err(|_| invalid("dispatch result unavailable"))
+    }
+}
+
+struct SchedulesTool {
+    coordinator: Arc<DispatcherCoordinator>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleRequest {
+    action: String,
+    id: Option<String>,
+}
+
+#[async_trait]
+impl Tool for SchedulesTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "schedules".to_string(),
+            description: Some(
+                "List, pause, resume, or cancel durable dispatcher schedules.".to_string(),
+            ),
+            static_tool: false,
+            parameters_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "pause", "resume", "cancel"]
+                    },
+                    "id": {"type": "string", "minLength": 1, "maxLength": 128}
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let request: ScheduleRequest =
+            serde_json::from_value(arguments).map_err(|_| invalid("invalid schedule input"))?;
+        match request.action.as_str() {
+            "list" => {
+                if request.id.is_some() {
+                    return Err(invalid("list does not accept an id"));
+                }
+                let schedules = self
+                    .coordinator
+                    .list()
+                    .await
+                    .map_err(|error| invalid(error.message()))?;
+                Ok(json!({"schedules": schedules}))
+            }
+            "pause" | "resume" | "cancel" => {
+                let id = request
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| invalid("schedule id is required"))?;
+                let view = match request.action.as_str() {
+                    "pause" => self.coordinator.pause(id).await,
+                    "resume" => self.coordinator.resume(id).await,
+                    "cancel" => self.coordinator.cancel(id).await,
+                    _ => return Err(invalid("unknown schedule action")),
+                }
+                .map_err(|error| invalid(error.message()))?;
+                serde_json::to_value(view).map_err(|_| invalid("schedule result unavailable"))
+            }
+            _ => Err(invalid("unknown schedule action")),
+        }
+    }
+}
+
+fn dispatch_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "name": {"type": ["string", "null"], "maxLength": 128},
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
+            "wake_at_ms": {"type": ["integer", "null"], "minimum": 0},
+            "interval_ms": {"type": ["integer", "null"], "minimum": 60000},
+            "rrule": {"type": ["string", "null"], "maxLength": 4096},
+            "timezone": {"type": ["string", "null"], "maxLength": 128}
+        },
+        "required": ["id", "prompt"]
+    })
+}
+
+fn invalid(message: &str) -> ToolInvokeError {
+    ToolInvokeError::handler(message, Some("dispatcher".to_string()))
+}

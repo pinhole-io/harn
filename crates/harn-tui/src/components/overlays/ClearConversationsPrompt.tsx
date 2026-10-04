@@ -1,6 +1,7 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 
 import { theme } from '../../rendering/theme'
+import { calculateModalLayout, ModalBody, ModalFooter, ModalHeader, ModalShell } from './ModalShell'
 
 export function ClearConversationsPrompt({
   clearing,
@@ -12,10 +13,12 @@ export function ClearConversationsPrompt({
   onConfirm: () => void
 }) {
   const dimensions = useTerminalDimensions()
-  const width = Math.max(42, Math.min(72, dimensions.width - 2))
-  const height = 8
-  const left = Math.max(0, Math.floor((dimensions.width - width) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - height) / 2))
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 72,
+    preferredHeight: 8,
+    minimumWidth: 42,
+    minimumHeight: 8,
+  })
 
   useKeyboard((key) => {
     if (key.eventType === 'release' || clearing) return
@@ -36,37 +39,16 @@ export function ClearConversationsPrompt({
   })
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 12,
-      }}
-    >
-      <box
-        style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
-        }}
-      >
-        <text fg={theme.text}>Delete all visible conversations?</text>
-        <text fg={theme.textMuted}>This permanently removes their stored history.</text>
-        <text fg={theme.textFaint}>
-          {clearing ? 'Deleting…' : 'Enter or y: delete · Escape or n: cancel'}
+    <ModalShell layout={layout}>
+      <ModalHeader title="Delete all visible conversations?" />
+      <ModalBody>
+        <text bg={theme.surface} fg={theme.textMuted} wrapMode="none" truncate>
+          This permanently removes their stored history.
         </text>
-      </box>
-    </box>
+      </ModalBody>
+      <ModalFooter>
+        {clearing ? 'Deleting…' : 'Enter or y: delete · Escape or n: cancel'}
+      </ModalFooter>
+    </ModalShell>
   )
 }

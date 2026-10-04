@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use super::error::SessionError;
 use super::format::{
-    Body, ConversationVisibility, Entry, Header, SESSION_VERSION, StoredImage, StoredPending,
-    activated_line, cancelled_line, non_empty, pending_line,
+    Body, ConversationOrigin, ConversationVisibility, Entry, Header, SESSION_VERSION, StoredImage,
+    StoredPending, activated_line, cancelled_line, non_empty, pending_line,
 };
 use super::persistence::{entries_len, fresh_id, line_len, timestamp_now};
 
@@ -54,12 +54,16 @@ impl Session {
     /// An in-memory session. Tests use this so they do not write `~/.harn`.
     #[cfg(test)]
     pub(crate) fn memory(cwd: &str) -> Self {
-        Self::memory_with_visibility(cwd, ConversationVisibility::User)
+        Self::fresh_with_visibility(cwd, Persist::Memory, ConversationVisibility::User)
     }
 
-    /// Build an in-memory conversation with explicit visibility.
-    pub(crate) fn memory_with_visibility(cwd: &str, visibility: ConversationVisibility) -> Self {
-        Self::fresh_with_visibility(cwd, Persist::Memory, visibility)
+    /// Build an in-memory conversation with explicit visibility and origin.
+    pub(crate) fn memory_with_origin(
+        cwd: &str,
+        visibility: ConversationVisibility,
+        origin: ConversationOrigin,
+    ) -> Self {
+        Self::fresh_with_origin(cwd, Persist::Memory, visibility, origin)
     }
 
     /// A disk session that stays in memory until the first user message.
@@ -83,6 +87,23 @@ impl Session {
         )
     }
 
+    /// Build a durable conversation with explicit visibility and origin.
+    pub(crate) fn disk_with_origin(
+        root: &Path,
+        cwd: &str,
+        visibility: ConversationVisibility,
+        origin: ConversationOrigin,
+    ) -> Self {
+        Self::fresh_with_origin(
+            cwd,
+            Persist::Disk {
+                root: root.to_path_buf(),
+            },
+            visibility,
+            origin,
+        )
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.header.id
     }
@@ -90,6 +111,11 @@ impl Session {
     /// Visibility stored in the conversation header.
     pub(crate) fn visibility(&self) -> ConversationVisibility {
         self.header.visibility
+    }
+
+    /// Origin stored in the conversation header.
+    pub(crate) fn origin(&self) -> ConversationOrigin {
+        self.header.origin
     }
 
     pub(crate) fn created_at(&self) -> &str {
@@ -353,6 +379,7 @@ impl Session {
             cwd: self.header.cwd.clone(),
             parent_session,
             visibility: self.header.visibility,
+            origin: ConversationOrigin::User,
         };
         let bytes = line_len(&header.to_line())?.saturating_add(entries_len(&relinked)?);
         if bytes > super::format::MAX_SESSION_BYTES {
@@ -397,6 +424,15 @@ impl Session {
         persist: Persist,
         visibility: ConversationVisibility,
     ) -> Self {
+        Self::fresh_with_origin(cwd, persist, visibility, ConversationOrigin::User)
+    }
+
+    pub(super) fn fresh_with_origin(
+        cwd: &str,
+        persist: Persist,
+        visibility: ConversationVisibility,
+        origin: ConversationOrigin,
+    ) -> Self {
         let header = Header {
             version: SESSION_VERSION,
             id: fresh_id(&HashMap::new()),
@@ -404,6 +440,7 @@ impl Session {
             cwd: cwd.to_string(),
             parent_session: None,
             visibility,
+            origin,
         };
         let bytes = line_len(&header.to_line()).unwrap_or(0);
         Self {

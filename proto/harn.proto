@@ -508,6 +508,7 @@ message SessionSnapshot {
   string created_at = 8;
   string updated_at = 9;
   string preview = 10;
+  ConversationOrigin origin = 11;
 }
 
 message AgentEventEnvelope {
@@ -525,6 +526,12 @@ enum ConversationVisibility {
   CONVERSATION_VISIBILITY_INTERNAL = 2;
 }
 
+enum ConversationOrigin {
+  CONVERSATION_ORIGIN_UNSPECIFIED = 0;
+  CONVERSATION_ORIGIN_USER = 1;
+  CONVERSATION_ORIGIN_DISPATCHER = 2;
+}
+
 message CreateConversation {
   ConversationVisibility visibility = 1;
 }
@@ -532,6 +539,7 @@ message CreateConversation {
 message ConversationRef {
   string id = 1;
   ConversationVisibility visibility = 2;
+  ConversationOrigin origin = 3;
 }
 
 message ConversationSummary {
@@ -544,6 +552,7 @@ message ConversationSummary {
   string updated_at = 7;
   string preview = 8;
   uint32 active_sub_agent_count = 9;
+  ConversationOrigin origin = 10;
 }
 
 message ConversationList {

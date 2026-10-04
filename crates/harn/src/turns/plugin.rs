@@ -39,6 +39,7 @@ pub(crate) struct PluginContext {
     pub(crate) session_root: PathBuf,
     pub(crate) input: Arc<InputBroker>,
     pub(crate) agents: Arc<crate::plugins::agents::AgentCoordinator>,
+    pub(crate) dispatcher: Arc<crate::plugins::dispatcher::DispatcherCoordinator>,
     #[cfg(feature = "porque")]
     pub(crate) porque: Option<Arc<porque::AppState>>,
 }
@@ -81,7 +82,10 @@ impl PluginContext {
                 .into_owned(),
             session_root: session_root.clone(),
             input: Arc::new(InputBroker::new()),
-            agents: crate::plugins::agents::AgentCoordinator::new(session_root),
+            agents: crate::plugins::agents::AgentCoordinator::new(session_root.clone()),
+            dispatcher: crate::plugins::dispatcher::DispatcherCoordinator::new(
+                session_root.clone(),
+            ),
             #[cfg(feature = "porque")]
             porque: None,
         }
@@ -462,6 +466,9 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
         Arc::new(crate::plugins::agents::Agents::new(Arc::clone(
             &context.agents,
         ))) as Arc<dyn TurnPlugin>,
+        Arc::new(crate::plugins::dispatcher::Dispatcher::new(Arc::clone(
+            &context.dispatcher,
+        ))) as Arc<dyn TurnPlugin>,
     ]);
     plugins
 }
@@ -704,6 +711,7 @@ mod tests {
             "user-input",
             "processes",
             "agents",
+            "dispatcher",
         ];
         #[cfg(feature = "porque")]
         let expected = vec![
@@ -714,6 +722,7 @@ mod tests {
             "user-input",
             "processes",
             "agents",
+            "dispatcher",
         ];
 
         assert_eq!(

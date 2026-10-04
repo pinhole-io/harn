@@ -183,6 +183,7 @@ impl Default for Config {
                 "user-input".to_string(),
                 crate::plugins::processes::ID.to_string(),
                 "agents".to_string(),
+                crate::plugins::dispatcher::ID.to_string(),
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
@@ -480,7 +481,7 @@ fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError
     }
     if seen
         .iter()
-        .any(|id| matches!(id.as_str(), "agents" | "porque"))
+        .any(|id| matches!(id.as_str(), "agents" | "dispatcher" | "porque"))
         && !seen.iter().any(|id| id == "sessions")
     {
         return Err(ConfigError::InvalidPlugin);
@@ -584,7 +585,8 @@ mod tests {
                 "sessions",
                 "user-input",
                 "processes",
-                "agents"
+                "agents",
+                "dispatcher"
             ]
         );
         assert_eq!(config.thinking, "none");
@@ -745,12 +747,15 @@ mod tests {
     }
 
     #[test]
-    fn porque_requires_sessions() {
-        let err = match from_layers(layers(Some("plugins = [\"porque\"]\n"))) {
-            Ok(_) => panic!("porque without sessions was accepted"),
-            Err(err) => err,
-        };
-        assert_eq!(err, ConfigError::InvalidPlugin);
+    fn session_dependent_plugins_require_sessions() {
+        for plugin in ["agents", "dispatcher", "porque"] {
+            let file = format!("plugins = [\"{plugin}\"]\n");
+            let err = match from_layers(layers(Some(&file))) {
+                Ok(_) => panic!("{plugin} without sessions was accepted"),
+                Err(err) => err,
+            };
+            assert_eq!(err, ConfigError::InvalidPlugin);
+        }
 
         let config = match from_layers(layers(Some("plugins = [\"sessions\", \"porque\"]\n"))) {
             Ok(config) => config,

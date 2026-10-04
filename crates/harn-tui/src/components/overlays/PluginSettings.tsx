@@ -1,6 +1,13 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useEffect, useMemo, useState } from 'react'
 import {
+  type DispatchSchedule,
+  type ScheduleAction,
+  scheduleActionLabel,
+  scheduleActions,
+  scheduleDetail,
+} from '../../features/plugins/schedules'
+import {
   parseSettingDraft,
   type SettingValue,
   settingChoices,
@@ -16,26 +23,46 @@ import {
   PluginSettingType,
 } from '../../gen/harn_pb'
 import { theme } from '../../rendering/theme'
+import {
+  calculateModalLayout,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  ModalShell,
+  modalBodyRows,
+} from './ModalShell'
 
 type Page =
   | { kind: 'plugins' }
   | { kind: 'settings'; pluginId: string }
+  | { kind: 'schedules'; pluginId: string }
+  | { kind: 'schedule'; pluginId: string; scheduleId: string }
+  | { kind: 'confirm-cancel'; pluginId: string; scheduleId: string }
   | { kind: 'choices'; pluginId: string; settingKey: string }
   | { kind: 'edit'; pluginId: string; settingKey: string }
+
+type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSchedule | string
 
 export function PluginSettings({
   view,
   models,
+  schedules,
   onClose,
   onSave,
+  onScheduleAction,
 }: {
   view: ConfigView
   models: readonly string[]
+  schedules: readonly DispatchSchedule[]
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
+  onScheduleAction: (id: string, action: ScheduleAction) => Promise<void>
 }) {
   const dimensions = useTerminalDimensions()
-  const plugins = useMemo(() => view.plugins.filter((plugin) => plugin.settings.length > 0), [view])
+  const plugins = useMemo(
+    () => view.plugins.filter((plugin) => plugin.settings.length > 0 || plugin.id === 'dispatcher'),
+    [view],
+  )
   const [page, setPage] = useState<Page>({ kind: 'plugins' })
   const [selected, setSelected] = useState(0)
   const [draft, setDraft] = useState('')
@@ -47,15 +74,20 @@ export function PluginSettings({
     page.kind === 'choices' || page.kind === 'edit'
       ? plugin?.settings.find((item) => item.key === page.settingKey)
       : undefined
+  const schedule =
+    page.kind === 'schedule' || page.kind === 'confirm-cancel'
+      ? schedules.find((item) => item.id === page.scheduleId)
+      : undefined
   const choices = setting ? settingChoices(setting, models) : []
-  const items =
-    page.kind === 'plugins'
-      ? plugins
-      : page.kind === 'settings'
-        ? (plugin?.settings ?? [])
-        : page.kind === 'choices'
-          ? choices
-          : []
+  const items: readonly ListItem[] = (() => {
+    if (page.kind === 'plugins') return plugins
+    if (page.kind === 'settings') return plugin?.settings ?? []
+    if (page.kind === 'schedules') return schedules
+    if (page.kind === 'schedule') return schedule ? scheduleActions(schedule) : []
+    if (page.kind === 'confirm-cancel') return ['confirm']
+    if (page.kind === 'choices') return choices
+    return []
+  })()
   const active = clamp(selected, items.length)
 
   useEffect(() => {
@@ -67,8 +99,16 @@ export function PluginSettings({
     if (key.name === 'escape' || key.name === 'esc') {
       key.preventDefault()
       if (page.kind === 'plugins') onClose()
-      else if (page.kind === 'settings') setPage({ kind: 'plugins' })
-      else setPage({ kind: 'settings', pluginId: page.pluginId })
+      else if (page.kind === 'settings' || page.kind === 'schedules') {
+        setPage({ kind: 'plugins' })
+      } else if (page.kind === 'schedule') {
+        setPage({ kind: 'schedules', pluginId: page.pluginId })
+      } else if (page.kind === 'confirm-cancel') {
+        setPage({ kind: 'schedule', pluginId: page.pluginId, scheduleId: page.scheduleId })
+      } else {
+        setPage({ kind: 'settings', pluginId: page.pluginId })
+      }
+      setMessage('')
       return
     }
     if (page.kind === 'edit' || saving) return
@@ -86,7 +126,44 @@ export function PluginSettings({
   function choose(): void {
     if (page.kind === 'plugins') {
       const selectedPlugin = plugins[active]
-      if (selectedPlugin) setPage({ kind: 'settings', pluginId: selectedPlugin.id })
+      if (!selectedPlugin) return
+      if (selectedPlugin.id === 'dispatcher') {
+        setMessage(selectedPlugin.enabled ? '' : 'Dispatcher is disabled. Enable it and restart.')
+        setPage({ kind: 'schedules', pluginId: selectedPlugin.id })
+      } else {
+        setPage({ kind: 'settings', pluginId: selectedPlugin.id })
+      }
+      return
+    }
+    if (page.kind === 'schedules') {
+      const selectedSchedule = schedules[active]
+      if (selectedSchedule) {
+        setMessage('')
+        setPage({
+          kind: 'schedule',
+          pluginId: page.pluginId,
+          scheduleId: selectedSchedule.id,
+        })
+      }
+      return
+    }
+    if (page.kind === 'schedule' && schedule) {
+      const action = scheduleActions(schedule)[active]
+      if (!action) return
+      if (action === 'cancel') {
+        setMessage('Future runs stop. An active conversation continues.')
+        setPage({
+          kind: 'confirm-cancel',
+          pluginId: page.pluginId,
+          scheduleId: schedule.id,
+        })
+      } else {
+        void changeSchedule(schedule.id, action)
+      }
+      return
+    }
+    if (page.kind === 'confirm-cancel' && schedule) {
+      void changeSchedule(schedule.id, 'cancel')
       return
     }
     if (page.kind === 'settings') {
@@ -125,6 +202,25 @@ export function PluginSettings({
     }
   }
 
+  async function changeSchedule(id: string, action: ScheduleAction): Promise<void> {
+    setSaving(true)
+    setMessage('')
+    try {
+      await onScheduleAction(id, action)
+      if (action === 'cancel') {
+        setMessage('Schedule cancelled.')
+        setPage({ kind: 'schedules', pluginId: 'dispatcher' })
+      } else {
+        setMessage(action === 'pause' ? 'Schedule paused.' : 'Schedule resumed.')
+        setPage({ kind: 'schedule', pluginId: 'dispatcher', scheduleId: id })
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Schedule update failed.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function submitDraft(): Promise<void> {
     if (!setting) return
     const value = parseSettingDraft(setting, draft)
@@ -152,80 +248,122 @@ export function PluginSettings({
     }
   }
 
-  const modalWidth = Math.max(36, Math.min(76, dimensions.width - 2))
-  const modalHeight = Math.max(16, Math.min(28, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - modalWidth) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - modalHeight) / 2))
-  const title = pageTitle(page, plugin, setting)
-  const listHeight = Math.max(3, modalHeight - 5)
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 76,
+    preferredHeight: 28,
+    minimumWidth: 36,
+    minimumHeight: 16,
+  })
+  const title = pageTitle(page, plugin, setting, schedule)
+  const emptyLabel =
+    page.kind === 'schedules'
+      ? plugin?.enabled
+        ? 'No schedules'
+        : 'Dispatcher is disabled'
+      : 'No plugin settings'
+  const listHeight = modalBodyRows(layout, 3)
   const start = windowStart(active, items.length, listHeight)
   const shown = items.slice(start, start + listHeight)
+  const footerError = message.includes('failed') || message.startsWith('Enter')
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 11,
-      }}
-    >
+    <ModalShell layout={layout}>
+      <ModalHeader title={title} />
       <box
         style={{
           backgroundColor: theme.surface,
-          flexDirection: 'column',
-          height: modalHeight,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width: modalWidth,
+          flexShrink: 0,
+          height: 1,
+          width: '100%',
         }}
-      >
-        <box style={{ flexDirection: 'row', justifyContent: 'space-between', height: 1 }}>
-          <text fg={theme.text}>{title}</text>
-          <text fg={theme.textFaint}>esc</text>
-        </box>
+      />
+      <ModalBody>
         {page.kind === 'edit' ? (
-          <box style={{ flexDirection: 'column', marginTop: 1 }}>
-            <text fg={theme.textMuted}>{setting?.description ?? ''}</text>
-            <input
-              focused
-              value={draft}
-              placeholder="Value"
-              onInput={setDraft}
-              onSubmit={() => void submitDraft()}
-              textColor={theme.text}
-              cursorColor={theme.paletteSelection}
-              backgroundColor={theme.surfaceRaised}
-              focusedBackgroundColor={theme.surfaceRaised}
-            />
+          <box
+            style={{
+              flexDirection: 'column',
+              flexGrow: 1,
+              minHeight: 0,
+              overflow: 'hidden',
+              width: '100%',
+            }}
+          >
+            <box style={{ flexGrow: 1, minHeight: 0, overflow: 'hidden', width: '100%' }}>
+              <text bg={theme.surface} fg={theme.textMuted} wrapMode="word" truncate>
+                {setting?.description ?? ''}
+              </text>
+            </box>
+            <box
+              style={{
+                backgroundColor: theme.surfaceRaised,
+                flexShrink: 0,
+                height: 1,
+                overflow: 'hidden',
+                width: '100%',
+              }}
+            >
+              <input
+                focused
+                value={draft}
+                placeholder="Value"
+                onInput={setDraft}
+                onSubmit={() => void submitDraft()}
+                textColor={theme.text}
+                cursorColor={theme.paletteSelection}
+                backgroundColor={theme.surfaceRaised}
+                focusedBackgroundColor={theme.surfaceRaised}
+              />
+            </box>
           </box>
         ) : (
-          <box style={{ flexDirection: 'column', flexGrow: 1, marginTop: 1 }}>
+          <box
+            style={{
+              flexDirection: 'column',
+              flexGrow: 1,
+              minHeight: 0,
+              overflow: 'hidden',
+              width: '100%',
+            }}
+          >
             {items.length === 0 ? (
-              <text fg={theme.textFaint}>No plugin settings</text>
+              <text bg={theme.surface} fg={theme.textFaint} wrapMode="none" truncate>
+                {emptyLabel}
+              </text>
             ) : (
               shown.map((item, index) => {
                 const marked = start + index === active
                 const row = rowText(page, item)
+                const background = marked ? theme.paletteSelection : theme.surface
                 return (
                   <box
                     key={row.key}
                     style={{
-                      backgroundColor: marked ? theme.paletteSelection : theme.surface,
+                      backgroundColor: background,
                       flexDirection: 'row',
+                      flexShrink: 0,
                       height: 1,
                       justifyContent: 'space-between',
+                      overflow: 'hidden',
                       paddingLeft: 1,
                       paddingRight: 1,
+                      width: '100%',
                     }}
                   >
-                    <text fg={marked ? theme.paletteSelectionText : theme.text}>{row.label}</text>
-                    <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
+                    <text
+                      bg={background}
+                      fg={marked ? theme.paletteSelectionText : theme.text}
+                      wrapMode="none"
+                      truncate
+                      style={{ flexGrow: 1, minWidth: 0 }}
+                    >
+                      {row.label}
+                    </text>
+                    <text
+                      bg={background}
+                      fg={marked ? theme.paletteSelectionText : theme.textFaint}
+                      wrapMode="none"
+                      truncate
+                    >
                       {row.detail}
                     </text>
                   </box>
@@ -234,17 +372,9 @@ export function PluginSettings({
             )}
           </box>
         )}
-        <text
-          fg={
-            message.includes('failed') || message.startsWith('Enter')
-              ? theme.error
-              : theme.textMuted
-          }
-        >
-          {saving ? 'Saving…' : message}
-        </text>
-      </box>
-    </box>
+      </ModalBody>
+      <ModalFooter error={footerError}>{saving ? 'Saving…' : message}</ModalFooter>
+    </ModalShell>
   )
 }
 
@@ -252,18 +382,34 @@ function pageTitle(
   page: Page,
   plugin?: PluginConfigDescriptor,
   setting?: PluginSettingDescriptor,
+  schedule?: DispatchSchedule,
 ): string {
   if (page.kind === 'plugins') return 'Plugin settings'
   if (page.kind === 'settings') return plugin?.id ?? 'Plugin settings'
+  if (page.kind === 'schedules') return 'Dispatcher schedules'
+  if (page.kind === 'schedule') return schedule?.name ?? schedule?.id ?? 'Schedule'
+  if (page.kind === 'confirm-cancel')
+    return `Cancel ${schedule?.name ?? schedule?.id ?? 'schedule'}`
   return setting?.label ?? 'Edit setting'
 }
 
-function rowText(
-  page: Page,
-  item: PluginConfigDescriptor | PluginSettingDescriptor | string,
-): { key: string; label: string; detail: string } {
+function rowText(page: Page, item: ListItem): { key: string; label: string; detail: string } {
   if (page.kind === 'plugins' && typeof item !== 'string' && 'settings' in item) {
     return { key: item.id, label: item.id, detail: item.enabled ? 'enabled' : 'disabled' }
+  }
+  if (page.kind === 'schedules' && typeof item !== 'string' && 'status' in item) {
+    return {
+      key: item.id,
+      label: item.name ?? item.id,
+      detail: scheduleDetail(item),
+    }
+  }
+  if (page.kind === 'schedule' && typeof item === 'string') {
+    const action = item as ScheduleAction
+    return { key: action, label: scheduleActionLabel(action), detail: '' }
+  }
+  if (page.kind === 'confirm-cancel') {
+    return { key: 'confirm', label: 'Confirm cancel', detail: '' }
   }
   if (page.kind === 'settings' && typeof item !== 'string' && 'key' in item) {
     return {

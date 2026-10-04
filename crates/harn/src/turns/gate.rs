@@ -287,7 +287,7 @@ fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
 fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
     if !matches!(
         name,
-        "fetch" | "write" | "create" | "edit" | "shell" | "process_start" | "agents"
+        "fetch" | "write" | "create" | "edit" | "shell" | "process_start" | "agents" | "dispatch"
     ) {
         return arguments.clone();
     }
@@ -540,6 +540,19 @@ mod tests {
         assert_eq!(
             argument_json("fetch", &arguments),
             r#"{"url":"https://example.com/path"}"#
+        );
+    }
+
+    #[test]
+    fn dispatcher_arguments_redact_the_prompt() {
+        let arguments = serde_json::json!({
+            "id": "review",
+            "prompt": "private request",
+            "wake_at_ms": 1_760_000_000_000_u64
+        });
+        assert_eq!(
+            argument_json("dispatch", &arguments),
+            r#"{"id":"review","prompt":"[REDACTED]","wake_at_ms":1760000000000}"#
         );
     }
 

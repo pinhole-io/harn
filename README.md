@@ -236,7 +236,7 @@ Connection values, provider keys, and other sensitive values stay in the environ
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -245,7 +245,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]` | Ids in call order. `agents` and `porque` require `sessions`. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -279,7 +279,7 @@ cargo run -p harn --features porque -- server
 Add `porque` after `sessions` in the plugin list:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "porque", "user-input", "processes", "agents"]
+plugins = ["tools-core", "fetch", "sessions", "porque", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin runs Porque migrations during server startup. Startup fails if the database is unavailable.
@@ -314,17 +314,57 @@ Changing the embedding model or vector dimensions requires a Qdrant re-index.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
+
+## Dispatcher
+
+The default `dispatcher` plugin starts work in a new visible conversation.
+It requires the `sessions` plugin.
+The model can call `dispatch` to create work and `schedules` to list, pause, resume, or cancel it.
+The TUI **Plugin settings** panel lists schedules and provides the same management actions.
+
+Send JSON to `POST /v1/dispatch`:
+
+```json
+{
+  "id": "daily-review",
+  "name": "Daily review",
+  "prompt": "Review open work and propose the next action.",
+  "wake_at_ms": 1760000000000,
+  "rrule": "FREQ=DAILY;COUNT=10",
+  "timezone": "America/Los_Angeles"
+}
+```
+
+The `id` is an idempotency key.
+The same input returns the stored job.
+Different input with the same `id` returns a conflict.
+
+Omit all time fields to start now.
+Use `wake_at_ms` alone for a one-shot job.
+Use `interval_ms` for a fixed interval of at least 60 seconds.
+Use `rrule` for an RFC 5545 rule with `COUNT` or `UNTIL`.
+The `wake_at_ms` value is the recurrence start.
+The default time zone is `UTC`.
+
+Each occurrence creates a new conversation and starts an unattended turn.
+Harn stores at most 1,024 jobs in `<session-root>/.dispatcher/jobs.json`.
+The store uses mode `0600` on Unix.
+
+Harn advances a recurring job before it starts the conversation.
+This prevents a restart from starting the same occurrence twice.
+Harn coalesces missed recurring occurrences into one run.
+An interrupted one-shot job becomes failed after restart.
 
 ## Fetch
 
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents"]
+plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 256 KiB. The tool does not send request headers or URL credentials.
@@ -407,8 +447,14 @@ All routes are on the loopback listener.
 | `GET` | `/v1/conversations/{id}` | `ConversationSnapshot` |
 | `GET` | `/v1/conversations/{id}/events?after=N` | Conversation event stream |
 | `POST` | `/v1/conversations/{id}/command` | Targeted `UiCommand`, response `CommandAck` |
+| `POST` | `/v1/dispatch` | JSON immediate or scheduled dispatch |
+| `GET` | `/v1/schedules` | JSON schedule list |
+| `POST` | `/v1/schedules/{id}/pause` | Pause one scheduled job |
+| `POST` | `/v1/schedules/{id}/resume` | Resume one paused job |
+| `DELETE` | `/v1/schedules/{id}` | Delete one job |
 
 Command and info bodies use `Content-Type: application/x-protobuf`. The event stream requires `Accept: application/x-harn-events`.
+Dispatcher routes use `Content-Type: application/json`.
 
 Each event frame is 4 little-endian length bytes plus one `AgentEventEnvelope`. The payload cap is 1 MiB. `after` asks for frames with a sequence greater than that value.
 

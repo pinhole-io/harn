@@ -35,6 +35,7 @@ import { useSlash } from '../features/commands/useSlash'
 import { useMention } from '../features/mentions/useMention'
 import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
+import type { DispatchSchedule, ScheduleAction } from '../features/plugins/schedules'
 import { type ConfigView, ConversationTurnState, SubAgentState } from '../gen/harn_pb'
 import type { HerdrReporter } from '../platform/herdr'
 import { debug, debugEnabled, info, warn } from '../platform/log'
@@ -59,6 +60,7 @@ import {
   isAbort,
   listConversations,
   listModels,
+  listSchedules,
   queuePrompt,
   resumeAgent,
   setModel,
@@ -66,6 +68,7 @@ import {
   steerPrompt,
   submit,
   updatePluginSetting,
+  updateSchedule,
 } from '../transport'
 
 function paint(): Promise<void> {
@@ -110,6 +113,32 @@ const MAX_CACHED_CONVERSATIONS = 32
 
 export function isTurnCancelKey(name: string): boolean {
   return name === 'escape' || name === 'esc'
+}
+
+export type ActiveOverlay =
+  | 'question'
+  | 'clear'
+  | 'branching'
+  | 'branch-summary'
+  | 'branch'
+  | 'tree'
+  | 'conversations'
+  | 'plugins'
+  | 'models'
+
+export function activeOverlay(overlays: Record<ActiveOverlay, boolean>): ActiveOverlay | null {
+  const priority: readonly ActiveOverlay[] = [
+    'question',
+    'clear',
+    'branching',
+    'branch-summary',
+    'branch',
+    'tree',
+    'conversations',
+    'plugins',
+    'models',
+  ]
+  return priority.find((overlay) => overlays[overlay]) ?? null
 }
 
 function Fps() {
@@ -169,6 +198,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
   const [pluginConfig, setPluginConfig] = useState<{
     view: ConfigView
     models: string[]
+    schedules: DispatchSchedule[]
   } | null>(null)
   const [picker, setPicker] = useState<
     | { page: 'commands' }
@@ -788,10 +818,15 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     const gen = openGen.current
     listing.current = true
     void Promise.all([fetchConfig(url), listModels(url).catch(() => null)])
-      .then(([view, catalog]) => {
+      .then(async ([view, catalog]) => {
+        if (gen !== openGen.current) return
+        const dispatcherEnabled = view.plugins.some(
+          (plugin) => plugin.id === 'dispatcher' && plugin.enabled,
+        )
+        const schedules = dispatcherEnabled ? await listSchedules(url) : []
         if (gen !== openGen.current) return
         setPicker(null)
-        setPluginConfig({ view, models: catalog?.models ?? [] })
+        setPluginConfig({ view, models: catalog?.models ?? [], schedules })
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'plugin settings failed'
@@ -811,6 +846,12 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
     const view = await fetchConfig(url)
     setPluginConfig((current) => (current ? { ...current, view } : null))
+  }
+
+  async function changeSchedule(id: string, action: ScheduleAction): Promise<void> {
+    await updateSchedule(url, id, action)
+    const schedules = await listSchedules(url)
+    setPluginConfig((current) => (current ? { ...current, schedules } : null))
   }
 
   function openModels(fromCommands: boolean): void {
@@ -1252,6 +1293,17 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
   const empty = session.lines.length === 0
   const placeholder = session.busy && last?.role === 'user'
   const streaming = session.busy && (session.sawDelta || last?.role === 'reasoning')
+  const visibleOverlay = activeOverlay({
+    question: question !== null,
+    clear: clearPrompt || clearing,
+    branching,
+    'branch-summary': pendingBranch !== null,
+    branch: branch !== null,
+    tree: tree !== null,
+    conversations: conversationPicker,
+    plugins: pluginConfig !== null,
+    models: picker !== null,
+  })
   return (
     <box
       style={{
@@ -1292,7 +1344,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           selected={mention.selected}
         />
       ) : null}
-      {picker ? (
+      {visibleOverlay === 'models' && picker ? (
         <ModelPicker
           current={modelName}
           enabled={enabled}
@@ -1318,15 +1370,17 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           onToggleEnabled={toggleModel}
         />
       ) : null}
-      {pluginConfig ? (
+      {visibleOverlay === 'plugins' && pluginConfig ? (
         <PluginSettings
           view={pluginConfig.view}
           models={pluginConfig.models}
+          schedules={pluginConfig.schedules}
           onClose={() => setPluginConfig(null)}
           onSave={savePluginSetting}
+          onScheduleAction={changeSchedule}
         />
       ) : null}
-      {conversationPicker ? (
+      {visibleOverlay === 'conversations' && conversationPicker ? (
         <ConversationPicker
           summaries={summaries}
           currentId={conversationId}
@@ -1337,7 +1391,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           }}
         />
       ) : null}
-      {branch ? (
+      {visibleOverlay === 'branch' && branch ? (
         <BranchPicker
           title="Branch"
           choices={branch}
@@ -1347,7 +1401,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           }}
         />
       ) : null}
-      {tree ? (
+      {visibleOverlay === 'tree' && tree ? (
         <BranchPicker
           title="Conversation tree"
           choices={tree}
@@ -1357,7 +1411,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           }}
         />
       ) : null}
-      {pendingBranch ? (
+      {visibleOverlay === 'branch-summary' && pendingBranch ? (
         <BranchSummaryPicker
           onClose={() => setPendingBranch(null)}
           onSelect={(summarize) => {
@@ -1365,8 +1419,8 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           }}
         />
       ) : null}
-      {branching ? <BranchingModal summarize={summarizingBranch} /> : null}
-      {clearPrompt || clearing ? (
+      {visibleOverlay === 'branching' ? <BranchingModal summarize={summarizingBranch} /> : null}
+      {visibleOverlay === 'clear' ? (
         <ClearConversationsPrompt
           clearing={clearing}
           onCancel={() => setClearPrompt(false)}
@@ -1375,7 +1429,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           }}
         />
       ) : null}
-      {question ? (
+      {visibleOverlay === 'question' && question ? (
         question.kind === 'approval' ? (
           <ApprovalPrompt
             key={question.requestId}

@@ -141,6 +141,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
     let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
     let agents = state.agent_coordinator.clone();
+    let dispatcher = state.dispatcher_coordinator.clone();
     let app = super::routes::router(state);
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -168,6 +169,9 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         force.cancel();
         if let Some(agents) = agents {
             agents.shutdown().await;
+        }
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.shutdown().await;
         }
         hub.cancel_active().await;
         if tokio::signal::ctrl_c().await.is_err() {

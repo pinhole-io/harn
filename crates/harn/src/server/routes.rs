@@ -448,6 +448,7 @@ async fn create_conversation(
                 "internal" => v1::ConversationVisibility::Internal as i32,
                 _ => v1::ConversationVisibility::User as i32,
             },
+            origin: v1::ConversationOrigin::User as i32,
         }
         .encode_to_vec(),
     )

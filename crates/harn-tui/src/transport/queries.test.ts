@@ -18,7 +18,9 @@ import {
   fetchConfig,
   fetchConversation,
   listConversations,
+  listSchedules,
   updatePluginSetting,
+  updateSchedule,
 } from './queries'
 
 test('conversation queries decode responses', async () => {
@@ -92,6 +94,46 @@ test('plugin config queries decode and encode typed values', async () => {
     expect(update.pluginId).toBe('porque')
     expect(update.key).toBe('consolidation_enabled')
     expect(update.value?.value).toEqual({ case: 'boolean', value: true })
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('schedule queries use JSON management routes', async () => {
+  const scheduled = {
+    id: 'daily-review',
+    name: 'Daily review',
+    status: 'scheduled',
+    schedule: { kind: 'interval', start_ms: 1_760_000_000_000, interval_ms: 60_000 },
+    next_run_at_ms: 1_760_000_000_000,
+    last_started_at_ms: null,
+    last_conversation_id: null,
+    last_error: null,
+  }
+  const calls: Array<{ method: string; path: string }> = []
+  const previous = globalThis.fetch
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    calls.push({ method: request.method, path: new URL(request.url).pathname })
+    return Response.json(request.method === 'GET' ? { schedules: [scheduled] } : scheduled)
+  }) as typeof fetch
+  try {
+    await expect(listSchedules('http://localhost:3000')).resolves.toHaveLength(1)
+    await expect(
+      updateSchedule('http://localhost:3000', 'daily-review', 'pause'),
+    ).resolves.toMatchObject({ id: 'daily-review', status: 'scheduled' })
+    await expect(
+      updateSchedule('http://localhost:3000', 'daily-review', 'resume'),
+    ).resolves.toMatchObject({ id: 'daily-review' })
+    await expect(
+      updateSchedule('http://localhost:3000', 'daily-review', 'cancel'),
+    ).resolves.toMatchObject({ id: 'daily-review' })
+    expect(calls).toEqual([
+      { method: 'GET', path: '/v1/schedules' },
+      { method: 'POST', path: '/v1/schedules/daily-review/pause' },
+      { method: 'POST', path: '/v1/schedules/daily-review/resume' },
+      { method: 'DELETE', path: '/v1/schedules/daily-review' },
+    ])
   } finally {
     globalThis.fetch = previous
   }

@@ -6,16 +6,12 @@ import type { InputQuestion } from '../../features/chat'
 import { clampIndex } from '../../features/models/models'
 import type { QuestionAnswer } from '../../features/questions/types'
 import { theme } from '../../rendering/theme'
+import { calculateModalLayout, ModalShell, type TerminalDimensions } from './ModalShell'
 
 export type QuestionPromptProps = {
   question: InputQuestion
   onAnswer: (answer: QuestionAnswer) => void
   onCancel: () => void
-}
-
-type TerminalDimensions = {
-  width: number
-  height: number
 }
 
 type QuestionPromptLayout = {
@@ -28,54 +24,66 @@ type QuestionPromptLayout = {
 }
 
 function wrappedRows(text: string, width: number): number {
-  const words = text.trim().split(/\s+/)
-  let rows = 1
-  let used = 0
+  const lineWidth = Math.max(1, width)
+  let rows = 0
 
-  for (const word of words) {
-    let remaining = Array.from(word).length
-    if (used > 0 && used + 1 + remaining <= width) {
-      used += 1 + remaining
-      continue
+  for (const line of text.split('\n')) {
+    const words = line.trim().split(/\s+/).filter(Boolean)
+    let lineRows = 1
+    let used = 0
+
+    for (const word of words) {
+      let remaining = Bun.stringWidth(word)
+      if (used > 0 && used + 1 + remaining <= lineWidth) {
+        used += 1 + remaining
+        continue
+      }
+      if (used > 0) {
+        lineRows += 1
+        used = 0
+      }
+      while (remaining > lineWidth) {
+        lineRows += 1
+        remaining -= lineWidth
+      }
+      used = remaining
     }
-    if (used > 0) {
-      rows += 1
-      used = 0
-    }
-    while (remaining > width) {
-      rows += 1
-      remaining -= width
-    }
-    used = remaining
+    rows += lineRows
   }
 
-  return rows
+  return Math.max(1, rows)
 }
 
 export function questionPromptLayout(
   question: InputQuestion,
   dimensions: TerminalDimensions,
 ): QuestionPromptLayout {
-  const width = Math.max(1, Math.min(80, dimensions.width - 2))
-  const contentWidth = Math.max(1, width - 4)
+  const widthLayout = calculateModalLayout(dimensions, {
+    preferredWidth: 80,
+    preferredHeight: 1,
+  })
+  const contentWidth = Math.max(1, widthLayout.contentWidth)
   const promptRows = wrappedRows(question.prompt, contentWidth)
   const optionCount =
     question.kind === 'select' ? question.options.length : question.kind === 'approval' ? 4 : 2
   const desiredBodyRows = question.kind === 'text' ? 4 : Math.min(5, optionCount)
   const minimumHeight = question.kind === 'text' ? 9 : 8
-  const maximumHeight = Math.max(1, Math.min(16, dimensions.height - 2))
-  const height = Math.min(maximumHeight, Math.max(minimumHeight, promptRows + desiredBodyRows + 4))
-  const promptHeight = Math.min(promptRows, Math.max(1, height - 5))
-  const bodyHeight = Math.max(1, height - promptHeight - 4)
+  const layout = calculateModalLayout(dimensions, {
+    preferredWidth: 80,
+    preferredHeight: Math.min(16, promptRows + desiredBodyRows + 4),
+    minimumHeight,
+  })
+  const promptHeight = Math.min(promptRows, Math.max(0, layout.contentHeight - 1))
+  const bodyHeight = Math.max(0, layout.contentHeight - promptHeight)
   const listHeight = question.kind === 'text' ? bodyHeight : Math.min(optionCount, bodyHeight)
 
   return {
-    width,
-    height,
+    width: layout.width,
+    height: layout.height,
     promptHeight,
     listHeight,
-    left: Math.max(0, Math.floor((dimensions.width - width) / 2)),
-    top: Math.max(0, Math.floor((dimensions.height - height) / 2)),
+    left: layout.left,
+    top: layout.top,
   }
 }
 
@@ -104,6 +112,14 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
     question,
     dimensions,
   )
+  const layout = {
+    width,
+    height,
+    left,
+    top,
+    contentWidth: Math.max(0, width - 4),
+    contentHeight: Math.max(0, height - 4),
+  }
   const start = Math.max(
     0,
     Math.min(active - Math.floor(listHeight / 2), options.length - listHeight),
@@ -158,81 +174,70 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
   }
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 3,
-      }}
-    >
-      <box
-        style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
-        }}
-      >
-        <box style={{ flexShrink: 0, height: promptHeight, width: '100%' }}>
-          <text fg={theme.text} wrapMode="word" truncate>
-            {question.prompt}
-          </text>
-        </box>
-        {question.kind === 'text' ? (
-          <textarea
-            ref={area}
-            focused
-            placeholder="Type an answer"
-            placeholderColor={theme.textFaint}
-            textColor={theme.text}
-            focusedTextColor={theme.text}
-            cursorColor={theme.accent}
-            wrapMode="word"
-            style={{
-              flexShrink: 0,
-              width: '100%',
-              height: listHeight,
-              minHeight: 1,
-            }}
-            keyBindings={[
-              { name: 'return', action: 'submit' },
-              { name: 'enter', action: 'submit' },
-              { name: 'kpenter', action: 'submit' },
-              { name: 'linefeed', action: 'submit' },
-              { name: 'return', shift: true, action: 'newline' },
-              { name: 'enter', shift: true, action: 'newline' },
-              { name: 'kpenter', shift: true, action: 'newline' },
-              { name: 'linefeed', shift: true, action: 'newline' },
-            ]}
-            onSubmit={submitText}
-          />
-        ) : (
-          shown.map((option, index) => {
-            const row = start + index
-            const marked = row === active
-            return (
+    <ModalShell layout={layout}>
+      <box style={{ flexShrink: 0, height: promptHeight, overflow: 'hidden', width: '100%' }}>
+        <text bg={theme.surface} fg={theme.text} wrapMode="word" truncate>
+          {question.prompt}
+        </text>
+      </box>
+      {question.kind === 'text' ? (
+        <textarea
+          ref={area}
+          focused
+          placeholder="Type an answer"
+          placeholderColor={theme.textFaint}
+          textColor={theme.text}
+          focusedTextColor={theme.text}
+          cursorColor={theme.accent}
+          wrapMode="word"
+          style={{
+            flexShrink: 0,
+            width: '100%',
+            height: listHeight,
+            minHeight: 0,
+          }}
+          keyBindings={[
+            { name: 'return', action: 'submit' },
+            { name: 'enter', action: 'submit' },
+            { name: 'kpenter', action: 'submit' },
+            { name: 'linefeed', action: 'submit' },
+            { name: 'return', shift: true, action: 'newline' },
+            { name: 'enter', shift: true, action: 'newline' },
+            { name: 'kpenter', shift: true, action: 'newline' },
+            { name: 'linefeed', shift: true, action: 'newline' },
+          ]}
+          onSubmit={submitText}
+        />
+      ) : (
+        shown.map((option, index) => {
+          const row = start + index
+          const marked = row === active
+          const background = marked ? theme.paletteSelection : theme.surface
+          return (
+            <box
+              key={option.value}
+              style={{
+                backgroundColor: background,
+                flexShrink: 0,
+                height: 1,
+                overflow: 'hidden',
+                paddingLeft: 1,
+                paddingRight: 1,
+                width: '100%',
+              }}
+            >
               <text
-                key={option.value}
-                fg={marked ? theme.accent : theme.text}
+                bg={background}
+                fg={marked ? theme.paletteSelectionText : theme.text}
                 wrapMode="none"
                 truncate
               >
                 {`${marked ? '> ' : '  '}${option.label}`}
               </text>
-            )
-          })
-        )}
-      </box>
-    </box>
+            </box>
+          )
+        })
+      )}
+    </ModalShell>
   )
 }

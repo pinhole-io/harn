@@ -44,6 +44,29 @@ impl ConversationVisibility {
     }
 }
 
+/// Origin identifies how a visible conversation started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConversationOrigin {
+    User,
+    Dispatcher,
+}
+
+impl ConversationOrigin {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Dispatcher => "dispatcher",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "dispatcher" => Self::Dispatcher,
+            _ => Self::User,
+        }
+    }
+}
+
 /// One stored conversation entry. The header is not an entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -100,6 +123,7 @@ pub(super) struct Header {
     pub(super) cwd: String,
     pub(super) parent_session: Option<String>,
     pub(super) visibility: ConversationVisibility,
+    pub(super) origin: ConversationOrigin,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +142,8 @@ pub(super) enum JsonLine {
         parent_session: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visibility: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     Message {
         id: String,
@@ -256,6 +282,7 @@ impl Header {
             cwd: self.cwd.clone(),
             parent_session: self.parent_session.clone(),
             visibility: Some(self.visibility.as_str().to_string()),
+            origin: Some(self.origin.as_str().to_string()),
         }
     }
 }
@@ -600,6 +627,7 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
             cwd,
             parent_session,
             visibility,
+            origin,
         } if (matches!(version, 1 | 2 | SESSION_VERSION)) && !id.is_empty() && !cwd.is_empty() => {
             Ok(Header {
                 version: SESSION_VERSION,
@@ -611,6 +639,10 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
                     .as_deref()
                     .map(ConversationVisibility::parse)
                     .unwrap_or(ConversationVisibility::User),
+                origin: origin
+                    .as_deref()
+                    .map(ConversationOrigin::parse)
+                    .unwrap_or(ConversationOrigin::User),
             })
         }
         _ => Err(()),
