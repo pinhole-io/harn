@@ -176,13 +176,22 @@ fn gateway_model_is_converted_for_the_distillation_client() {
     );
     let resolved = match registry.resolve_settings(&file) {
         Ok(resolved) => resolved,
-        Err(error) => panic!("resolve legacy embedding settings: {}", error.message),
+        Err(error) => panic!("resolve providerless embedding settings: {}", error.message),
     };
     let overrides = match external_agent_overrides(&resolved) {
         Ok(overrides) => overrides,
-        Err(error) => panic!("convert legacy embedding settings: {error}"),
+        Err(error) => panic!("convert providerless embedding settings: {error}"),
     };
     assert_eq!(overrides.embedding_model, "openai:text-embedding-3-small");
+
+    let Some(settings) = file.get_mut("porque") else {
+        panic!("porque file settings are missing");
+    };
+    settings.insert(
+        "embedding_model".to_string(),
+        PluginSettingValue::Text("openai:embedding:text-embedding-3-small".to_string()),
+    );
+    assert!(registry.resolve_settings(&file).is_err());
 }
 
 #[tokio::test]

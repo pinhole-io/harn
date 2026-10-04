@@ -817,11 +817,11 @@ mod tests {
                 provider: Some("openai"),
                 capability: Some(PluginModelCapability::Embedding),
             },
-            default: PluginSettingDefault::Text("openai:embedding:text-embedding-test"),
+            default: PluginSettingDefault::Text("openai:text-embedding-test"),
             environment: &[],
         };
         let resolved = ResolvedPluginSetting {
-            value: PluginSettingValue::Text("openai:embedding:text-embedding-test".to_string()),
+            value: PluginSettingValue::Text("openai:text-embedding-test".to_string()),
             source: PluginSettingSource::Default,
         };
 

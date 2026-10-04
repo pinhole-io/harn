@@ -66,12 +66,12 @@ pub(crate) enum PluginSettingKind {
     Model {
         /// Restrict the catalog to one provider. `None` permits all providers.
         provider: Option<&'static str>,
-        /// Require an explicit task tag. `None` accepts only untagged models.
+        /// Restrict the catalog to models with this capability.
         capability: Option<PluginModelCapability>,
     },
 }
 
-/// An explicit task supported by a catalog model reference.
+/// A model capability used to filter the gateway catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PluginModelCapability {
     Embedding,
@@ -186,18 +186,12 @@ pub(crate) fn validate_value(
             );
             let actual_capability = model_capability(value);
             let valid_capability = match capability {
-                Some(expected) if actual_capability == Some(expected) => true,
-                Some(PluginModelCapability::Embedding)
-                    if provider == Some("openai") && actual_capability.is_none() =>
-                {
-                    true
-                }
+                Some(expected) => actual_capability == Some(expected),
                 None => actual_capability.is_none(),
-                _ => false,
             };
             value.len() <= 256
                 && valid_reference
-                && valid_model_capability_tag(value)
+                && !has_legacy_capability_tag(value)
                 && valid_capability
         }
         _ => false,
@@ -314,21 +308,20 @@ fn valid_model_reference(value: &str) -> bool {
 }
 
 fn model_capability(value: &str) -> Option<PluginModelCapability> {
-    let (_, model) = value.split_once(':')?;
-    model
-        .strip_prefix("embedding:")
-        .filter(|model| !model.is_empty())
-        .map(|_| PluginModelCapability::Embedding)
+    let model = value
+        .split_once(':')
+        .map_or(value, |(_, provider_model)| provider_model)
+        .to_ascii_lowercase();
+    (model.starts_with("embedding-")
+        || model.contains("-embedding-")
+        || model.ends_with("-embedding"))
+    .then_some(PluginModelCapability::Embedding)
 }
 
-fn valid_model_capability_tag(value: &str) -> bool {
-    let Some((_, model)) = value.split_once(':') else {
-        return true;
-    };
-    match model.strip_prefix("embedding:") {
-        Some(model) => valid_model_value(model) && !model.contains('*'),
-        None => true,
-    }
+fn has_legacy_capability_tag(value: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(_, model)| model.starts_with("embedding:"))
 }
 
 fn valid_model_provider(provider: &str) -> bool {
@@ -466,6 +459,13 @@ mod tests {
         assert!(
             validate_value(
                 &any_model,
+                &PluginSettingValue::Text("openai:text-embedding-3-small".to_string())
+            )
+            .is_err()
+        );
+        assert!(
+            validate_value(
+                &any_model,
                 &PluginSettingValue::Text("openai:embedding:text-embedding-3-small".to_string())
             )
             .is_err()
@@ -475,19 +475,26 @@ mod tests {
                 provider: Some("openai"),
                 capability: Some(PluginModelCapability::Embedding),
             },
-            default: PluginSettingDefault::Text("openai:embedding:text-embedding-3-small"),
+            default: PluginSettingDefault::Text("openai:text-embedding-3-small"),
             ..specs[3]
         };
         assert!(validate_specs(&[embedding_model]).is_ok());
-        for legacy in ["text-embedding-3-small", "openai:text-embedding-3-small"] {
+        for model in ["text-embedding-3-small", "openai:text-embedding-3-small"] {
             assert!(
                 validate_value(
                     &embedding_model,
-                    &PluginSettingValue::Text(legacy.to_string())
+                    &PluginSettingValue::Text(model.to_string())
                 )
                 .is_ok()
             );
         }
+        assert!(
+            validate_value(
+                &embedding_model,
+                &PluginSettingValue::Text("openai:embedding:text-embedding-3-small".to_string())
+            )
+            .is_err()
+        );
         assert!(
             validate_value(
                 &embedding_model,

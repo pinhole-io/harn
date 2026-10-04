@@ -114,8 +114,5 @@ test('embedding settings use embedding models for their provider', () => {
     'openrouter:embedding:text-embedding-3-small',
   ]
 
-  expect(settingChoices(setting, models)).toEqual([
-    'openai:text-embedding-3-small',
-    'openai:embedding:text-embedding-3-small',
-  ])
+  expect(settingChoices(setting, models)).toEqual(['openai:text-embedding-3-small'])
 })

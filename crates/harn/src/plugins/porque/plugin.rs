@@ -327,8 +327,8 @@ fn embedding_model_setting(
     settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
 ) -> Result<String, &'static str> {
     let value = text_setting(settings, "embedding_model")?;
-    if let Some(model) = value.strip_prefix("openai:embedding:") {
-        return Ok(format!("openai:{model}"));
+    if value.starts_with("openai:embedding:") {
+        return Err("porque embedding model is invalid");
     }
     if value.starts_with("openai:") {
         return Ok(value);

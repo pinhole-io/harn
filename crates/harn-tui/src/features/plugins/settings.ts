@@ -16,6 +16,7 @@ export function settingChoices(
   const requiresEmbedding = setting.modelCapability === PluginModelCapability.EMBEDDING
   const prefix = setting.modelProvider ? `${setting.modelProvider}:` : ''
   return models.filter((model) => {
+    if (!isStandardModelReference(model)) return false
     const embedding = isEmbeddingModel(model)
     return (
       embedding === requiresEmbedding &&
@@ -24,14 +25,17 @@ export function settingChoices(
   })
 }
 
+function isStandardModelReference(model: string): boolean {
+  const separator = model.indexOf(':')
+  if (separator <= 0) return false
+  const providerModel = model.slice(separator + 1)
+  return providerModel.length > 0 && !providerModel.includes(':') && !providerModel.includes('*')
+}
+
 function isEmbeddingModel(model: string): boolean {
   const separator = model.indexOf(':')
   if (separator <= 0) return false
   const providerModel = model.slice(separator + 1).toLowerCase()
-  if (providerModel.includes('*')) return false
-  if (providerModel.startsWith('embedding:') && providerModel.length > 'embedding:'.length) {
-    return true
-  }
   return (
     providerModel.startsWith('embedding-') ||
     providerModel.includes('-embedding-') ||
