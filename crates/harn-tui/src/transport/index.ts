@@ -21,8 +21,10 @@ export { encodeFrame, FrameDecoder, MAX_FRAME_LEN } from './frame'
 export {
   clearConversations,
   createConversation,
+  fetchConfig,
   fetchConversation,
   fetchInfo,
   listConversations,
   listModels,
+  updatePluginSetting,
 } from './queries'

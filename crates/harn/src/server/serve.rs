@@ -31,6 +31,9 @@ pub enum ServeError {
     /// The config named a plugin the catalog cannot enable.
     #[error("plugin list is invalid: {0}")]
     Plugins(String),
+    /// The persistent config layer could not be opened.
+    #[error("config is unavailable: {0}")]
+    Config(String),
     /// An enabled plugin could not initialize its backend.
     #[error("failed to start plugin {plugin}: {reason}")]
     PluginStart {
@@ -63,11 +66,78 @@ pub async fn serve(
     max_tool_rounds: u32,
     capabilities: &crate::config::CapabilityConfig,
 ) -> Result<(), ServeError> {
+    let plugin_settings = crate::turns::PluginSettings::new();
+    serve_inner(ServeConfig {
+        addr,
+        model,
+        plugin_ids,
+        thinking,
+        max_tool_rounds,
+        capabilities,
+        plugin_settings: &plugin_settings,
+        config_store: None,
+    })
+    .await
+}
+
+/// Serve with the complete loaded configuration and a writable file layer.
+pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
+    let store = match config.file_store() {
+        Ok(store) => Some(Arc::new(store)),
+        Err(crate::ConfigError::PathUnavailable) => None,
+        Err(error) => {
+            return Err(ServeError::Config(crate::fault::safe_error(&error)));
+        }
+    };
+    serve_inner(ServeConfig {
+        addr: config.listen,
+        model: &config.model,
+        plugin_ids: &config.plugins,
+        thinking: &config.thinking,
+        max_tool_rounds: config.max_tool_rounds,
+        capabilities: &config.capabilities,
+        plugin_settings: &config.plugin_settings,
+        config_store: store,
+    })
+    .await
+}
+
+struct ServeConfig<'a> {
+    addr: SocketAddr,
+    model: &'a str,
+    plugin_ids: &'a [String],
+    thinking: &'a str,
+    max_tool_rounds: u32,
+    capabilities: &'a crate::config::CapabilityConfig,
+    plugin_settings: &'a crate::turns::PluginSettings,
+    config_store: Option<Arc<crate::config::ConfigFileStore>>,
+}
+
+async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
+    let ServeConfig {
+        addr,
+        model,
+        plugin_ids,
+        thinking,
+        max_tool_rounds,
+        capabilities,
+        plugin_settings,
+        config_store,
+    } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
         return Err(ServeError::NotLoopback);
     }
-    let state = boot_with_model(model, plugin_ids, thinking, max_tool_rounds, capabilities).await?;
+    let state = boot_with_model(
+        model,
+        plugin_ids,
+        thinking,
+        max_tool_rounds,
+        capabilities,
+        plugin_settings,
+        config_store,
+    )
+    .await?;
     let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
     let agents = state.agent_coordinator.clone();

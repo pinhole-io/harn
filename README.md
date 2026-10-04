@@ -206,6 +206,9 @@ Search order for the file:
 3. `~/.config/harn/config.toml`
 
 The file is at most 64 KiB. Unknown keys are rejected.
+The TUI `/config` page writes registered plugin settings to this file.
+Restart Harn after a plugin setting changes.
+Connection values, provider keys, and other sensitive values stay in the environment.
 
 ```toml
 listen = "127.0.0.1:4097"
@@ -261,6 +264,23 @@ Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin ru
 The plugin retrieves memory before each model call. It persists the user and assistant messages after the model call. Harn remains the model and tool owner, so the plugin does not use Porque's internal turn completer. When `OPENAI_API_KEY` is set, Porque uses its LLM only to extract facts and patterns from the completed turn.
 
 Redis, Qdrant, Graphiti, and their Porque environment variables remain optional. A retrieval or persistence failure disables memory for that turn. It does not prevent Harn from committing the conversation history.
+
+Porque exposes its behavior and model choices through `/config`:
+
+```toml
+[plugin_settings.porque]
+consolidation_enabled = false
+graphiti_ingest_enabled = true
+graphiti_max_facts = 10
+graphiti_read_timeout_ms = 5000
+graphiti_ingest_timeout_ms = 15000
+openai_model = "gpt-4o-mini"
+embedding_model = "text-embedding-3-small"
+embedder_kind = "openai"
+jev_model = "typesafe:jev-latest"
+```
+
+Database, Redis, Qdrant, Graphiti URL, OpenAI key, and TypeSafe key values remain environment-only.
 
 ## User input
 

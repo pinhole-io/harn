@@ -13,6 +13,7 @@ mod manager;
 mod model;
 mod plugin;
 mod session;
+mod settings;
 mod stream;
 
 pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
@@ -34,10 +35,14 @@ pub(crate) use model::SuperGlueCompleter;
 #[cfg(all(test, feature = "porque"))]
 pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
-    Hook, MAX_PLUGINS, PluginContext, PluginRouter, SessionHandle, TurnError, TurnPlugin,
-    catalog_with, valid_plugin_id,
+    Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter, SessionHandle, TurnError,
+    TurnPlugin, catalog_with, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
+pub(crate) use settings::{
+    PluginSettingDefault, PluginSettingKind, PluginSettingSource, PluginSettingSpec,
+    PluginSettingValue, PluginSettings, ResolvedPluginSetting, ResolvedPluginSettings,
+};
 pub(crate) use stream::{InputPiece, PieceLane, StreamPiece, ToolPiece};
 
 #[cfg(test)]

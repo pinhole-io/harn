@@ -1,18 +1,24 @@
 import { expect, test } from 'bun:test'
-import { create, toBinary } from '@bufbuild/protobuf'
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 
 import {
+  ConfigUpdateResultSchema,
+  ConfigViewSchema,
   ConversationListSchema,
   ConversationRefSchema,
   ConversationSnapshotSchema,
   ConversationSummarySchema,
   ConversationVisibility,
+  PluginConfigDescriptorSchema,
+  PluginSettingUpdateSchema,
 } from '../gen/harn_pb'
 import {
   clearConversations,
   createConversation,
+  fetchConfig,
   fetchConversation,
   listConversations,
+  updatePluginSetting,
 } from './queries'
 
 test('conversation queries decode responses', async () => {
@@ -56,6 +62,36 @@ test('conversation queries decode responses', async () => {
     await expect(createConversation('http://localhost:3000')).resolves.toEqual(ref)
     await expect(clearConversations('http://localhost:3000')).resolves.toBeUndefined()
     await expect(fetchConversation('http://localhost:3000', 'abc')).resolves.toEqual(snapshot)
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('plugin config queries decode and encode typed values', async () => {
+  const view = create(ConfigViewSchema, {
+    plugins: [create(PluginConfigDescriptorSchema, { id: 'porque', enabled: true })],
+  })
+  const result = create(ConfigUpdateResultSchema, { saved: true, restartRequired: true })
+  const previous = globalThis.fetch
+  let updateBody = new Uint8Array()
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    if (request.method === 'GET') return new Response(toBinary(ConfigViewSchema, view))
+    updateBody = new Uint8Array(await request.arrayBuffer())
+    return new Response(toBinary(ConfigUpdateResultSchema, result))
+  }) as typeof fetch
+  try {
+    await expect(fetchConfig('http://localhost:3000')).resolves.toEqual(view)
+    await expect(
+      updatePluginSetting('http://localhost:3000', 'porque', 'consolidation_enabled', {
+        case: 'boolean',
+        value: true,
+      }),
+    ).resolves.toEqual(result)
+    const update = fromBinary(PluginSettingUpdateSchema, updateBody)
+    expect(update.pluginId).toBe('porque')
+    expect(update.key).toBe('consolidation_enabled')
+    expect(update.value?.value).toEqual({ case: 'boolean', value: true })
   } finally {
     globalThis.fetch = previous
   }

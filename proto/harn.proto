@@ -171,6 +171,64 @@ message ModelList {
   repeated string models = 1;
 }
 
+enum PluginSettingType {
+  PLUGIN_SETTING_TYPE_UNSPECIFIED = 0;
+  PLUGIN_SETTING_TYPE_BOOLEAN = 1;
+  PLUGIN_SETTING_TYPE_INTEGER = 2;
+  PLUGIN_SETTING_TYPE_TEXT = 3;
+  PLUGIN_SETTING_TYPE_CHOICE = 4;
+}
+
+enum PluginSettingSource {
+  PLUGIN_SETTING_SOURCE_UNSPECIFIED = 0;
+  PLUGIN_SETTING_SOURCE_DEFAULT = 1;
+  PLUGIN_SETTING_SOURCE_FILE = 2;
+  PLUGIN_SETTING_SOURCE_ENVIRONMENT = 3;
+}
+
+message PluginSettingValue {
+  oneof value {
+    bool boolean = 1;
+    sint64 integer = 2;
+    string text = 3;
+  }
+}
+
+message PluginSettingDescriptor {
+  string key = 1;
+  string label = 2;
+  string description = 3;
+  PluginSettingType type = 4;
+  PluginSettingValue value = 5;
+  PluginSettingSource source = 6;
+  sint64 minimum = 7;
+  sint64 maximum = 8;
+  uint64 max_bytes = 9;
+  repeated string choices = 10;
+  bool allow_empty = 11;
+}
+
+message PluginConfigDescriptor {
+  string id = 1;
+  bool enabled = 2;
+  repeated PluginSettingDescriptor settings = 3;
+}
+
+message ConfigView {
+  repeated PluginConfigDescriptor plugins = 1;
+}
+
+message PluginSettingUpdate {
+  string plugin_id = 1;
+  string key = 2;
+  PluginSettingValue value = 3;
+}
+
+message ConfigUpdateResult {
+  bool saved = 1;
+  bool restart_required = 2;
+}
+
 message SubAgentCancel {
   string agent_id = 1;
 }

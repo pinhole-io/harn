@@ -96,6 +96,34 @@ fn runtime_plugin(turns: &Arc<MockPorqueTurns>) -> Arc<dyn TurnPlugin> {
     }
 }
 
+#[test]
+fn settings_expose_behavior_and_models_without_connections_or_authentication() {
+    let plugin = Porque::new(None);
+    let keys: Vec<&str> = plugin
+        .settings()
+        .iter()
+        .map(|setting| setting.key)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "consolidation_enabled",
+            "graphiti_ingest_enabled",
+            "graphiti_max_facts",
+            "graphiti_read_timeout_ms",
+            "graphiti_ingest_timeout_ms",
+            "openai_model",
+            "embedding_model",
+            "embedder_kind",
+            "jev_model",
+        ]
+    );
+    assert!(
+        keys.iter()
+            .all(|key| !key.contains("url") && !key.contains("key") && !key.contains("database"))
+    );
+}
+
 #[tokio::test]
 async fn injects_context_and_persists_the_matching_packet() {
     let turns = Arc::new(MockPorqueTurns::default());

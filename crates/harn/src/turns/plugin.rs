@@ -19,6 +19,11 @@ use crate::plugins::user_input::InputBroker;
 use crate::prompting::{PromptContext, PromptSlots};
 use crate::server::state::AppState;
 
+use super::settings::{
+    PluginSettingError, PluginSettingSpec, PluginSettings, ResolvedPluginSettings, resolve_setting,
+    validate_specs, validate_value,
+};
+
 /// Shared handle for the session owned by the sessions plugin.
 pub(crate) type SessionHandle = Arc<std::sync::Mutex<Session>>;
 
@@ -186,6 +191,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
     /// Stable name used in the config list and in logs.
     fn id(&self) -> &'static str;
 
+    /// Typed, non-sensitive settings this plugin exposes through `/config`.
+    fn settings(&self) -> &'static [PluginSettingSpec] {
+        &[]
+    }
+
     /// Tools this plugin adds. The default adds none.
     ///
     /// Boot wraps each tool so [`Hook::BeforeTool`] runs before the tool.
@@ -237,6 +247,7 @@ const INVALID_PLUGIN: &str = "invalid plugin";
 const DUPLICATE_PLUGIN: &str = "duplicate plugin";
 const UNKNOWN_PLUGIN: &str = "unknown plugin";
 const TOO_MANY_PLUGINS: &str = "too many plugins";
+const INVALID_PLUGIN_SETTINGS: &str = "invalid plugin settings";
 
 /// Failure while registering or enabling a plugin. `message` is static.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,8 +310,18 @@ impl PluginRegistry {
                 message: DUPLICATE_PLUGIN,
             });
         }
+        if validate_specs(plugin.settings()).is_err() {
+            return Err(PluginError {
+                message: INVALID_PLUGIN_SETTINGS,
+            });
+        }
         self.plugins.push(plugin);
         Ok(())
+    }
+
+    /// Registered plugins in catalog order.
+    pub(crate) fn plugins(&self) -> &[Arc<dyn TurnPlugin>] {
+        &self.plugins
     }
 
     /// Ids in registration order.
@@ -338,6 +359,69 @@ impl PluginRegistry {
             selected.push(Arc::clone(plugin));
         }
         Ok(selected)
+    }
+
+    /// Validate file values and resolve defaults, file values, and environment overrides.
+    pub(crate) fn resolve_settings(
+        &self,
+        file: &PluginSettings,
+    ) -> Result<ResolvedPluginSettings, PluginSettingError> {
+        for (plugin_id, values) in file {
+            let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id() == plugin_id) else {
+                return Err(PluginSettingError {
+                    message: "unknown plugin settings",
+                });
+            };
+            for (key, value) in values {
+                let Some(spec) = plugin.settings().iter().find(|spec| spec.key == key) else {
+                    return Err(PluginSettingError {
+                        message: "unknown plugin setting",
+                    });
+                };
+                validate_value(spec, value)?;
+            }
+        }
+
+        let mut resolved = ResolvedPluginSettings::new();
+        for plugin in &self.plugins {
+            let file_values = file.get(plugin.id());
+            let mut values = std::collections::BTreeMap::new();
+            for spec in plugin.settings() {
+                values.insert(
+                    spec.key.to_string(),
+                    resolve_setting(
+                        spec,
+                        file_values.and_then(|settings| settings.get(spec.key)),
+                    )?,
+                );
+            }
+            resolved.insert(plugin.id().to_string(), values);
+        }
+        Ok(resolved)
+    }
+
+    /// Find one registered setting and validate an updated file value.
+    pub(crate) fn validate_setting(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: &super::settings::PluginSettingValue,
+    ) -> Result<(), PluginSettingError> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id() == plugin_id)
+            .ok_or(PluginSettingError {
+                message: "unknown plugin settings",
+            })?;
+        let spec = plugin
+            .settings()
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or(PluginSettingError {
+                message: "unknown plugin setting",
+            })?;
+        validate_value(spec, value)
     }
 }
 
@@ -481,6 +565,7 @@ mod tests {
         TurnPrep, catalog, plugin_report, run_hook, run_prompt,
     };
     use crate::prompting::{PromptBuilder, PromptSlot};
+    use crate::turns::{PluginSettingDefault, PluginSettingKind, PluginSettingSpec};
 
     struct Named(&'static str);
 
@@ -503,6 +588,36 @@ mod tests {
             slots: &'a mut PromptSlots,
         ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
             Box::pin(async move { slots.add(PromptSlot::DynamicPlugin, self.0) })
+        }
+    }
+
+    struct InvalidSettings;
+
+    impl TurnPlugin for InvalidSettings {
+        fn id(&self) -> &'static str {
+            "invalid-settings"
+        }
+
+        fn settings(&self) -> &'static [PluginSettingSpec] {
+            const SETTINGS: &[PluginSettingSpec] = &[
+                PluginSettingSpec {
+                    key: "same",
+                    label: "Same",
+                    description: "",
+                    kind: PluginSettingKind::Boolean,
+                    default: PluginSettingDefault::Boolean(false),
+                    environment: &[],
+                },
+                PluginSettingSpec {
+                    key: "same",
+                    label: "Duplicate",
+                    description: "",
+                    kind: PluginSettingKind::Boolean,
+                    default: PluginSettingDefault::Boolean(false),
+                    environment: &[],
+                },
+            ];
+            SETTINGS
         }
     }
 
@@ -563,6 +678,17 @@ mod tests {
                 .map(|_| ()),
             Err(PluginError {
                 message: "duplicate plugin"
+            })
+        );
+    }
+
+    #[test]
+    fn registration_rejects_invalid_setting_schemas() {
+        let mut registry = PluginRegistry::new();
+        assert_eq!(
+            registry.register(Arc::new(InvalidSettings)),
+            Err(PluginError {
+                message: "invalid plugin settings"
             })
         );
     }

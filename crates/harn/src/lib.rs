@@ -27,7 +27,7 @@ pub use client::{
     post_conversation_submit, post_fork, post_hello, post_new_session, post_ping, post_send,
     post_submit,
 };
-pub use server::{BindError, ServeError, parse_bind, serve};
+pub use server::{BindError, ServeError, parse_bind, serve, serve_config};
 pub(crate) use utilities::fault;
 pub use utilities::observe::init_tracing;
 

@@ -57,6 +57,12 @@ export function commandItems(
       description: 'choose a conversation',
     },
     {
+      id: 'plugin-settings',
+      category: 'Suggested',
+      label: 'Plugin settings',
+      description: 'configure registered plugins',
+    },
+    {
       id: 'enabled-models',
       category: 'Suggested',
       label: 'Enabled models',

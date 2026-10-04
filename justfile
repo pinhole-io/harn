@@ -5,10 +5,7 @@ export REDIS_URL := env_var_or_default("REDIS_URL", "redis://127.0.0.1:6379/")
 export QDRANT_URL := env_var_or_default("QDRANT_URL", "http://127.0.0.1:6334")
 export QDRANT_COLLECTION := env_var_or_default("QDRANT_COLLECTION", "porque_mem")
 export QDRANT_DIMS := env_var_or_default("QDRANT_DIMS", "1536")
-export PORQUE_EMBEDDER := env_var_or_default("PORQUE_EMBEDDER", "openai")
-export PORQUE_EMBEDDING_MODEL := env_var_or_default("PORQUE_EMBEDDING_MODEL", "text-embedding-3-small")
 export PORQUE_GRAPHITI_URL := env_var_or_default("PORQUE_GRAPHITI_URL", "http://127.0.0.1:8000")
-export PORQUE_GRAPHITI_INGEST_ENABLED := env_var_or_default("PORQUE_GRAPHITI_INGEST_ENABLED", "true")
 
 # Start the server, wait until it is listening, then open the TUI
 default: porque-infra tui-setup

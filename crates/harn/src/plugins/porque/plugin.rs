@@ -8,11 +8,105 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
-use crate::turns::{Hook, TurnError, TurnPlugin};
+use crate::turns::{
+    Hook, PluginSettingDefault, PluginSettingKind, PluginSettingSpec, TurnError, TurnPlugin,
+};
 
 pub(crate) const ID: &str = "porque";
 
 const MAX_PORQUE_PROMPT_BYTES: usize = 64 * 1024;
+const EMBEDDER_OPTIONS: &[&str] = &["openai", "lexical"];
+pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
+    PluginSettingSpec {
+        key: "consolidation_enabled",
+        label: "Consolidation",
+        description: "Run background memory consolidation.",
+        kind: PluginSettingKind::Boolean,
+        default: PluginSettingDefault::Boolean(false),
+        environment: &["PORQUE_CONSOLIDATION_ENABLED"],
+    },
+    PluginSettingSpec {
+        key: "graphiti_ingest_enabled",
+        label: "Graphiti ingest",
+        description: "Send distilled facts to Graphiti.",
+        kind: PluginSettingKind::Boolean,
+        default: PluginSettingDefault::Boolean(true),
+        environment: &["PORQUE_GRAPHITI_INGEST_ENABLED"],
+    },
+    PluginSettingSpec {
+        key: "graphiti_max_facts",
+        label: "Graphiti fact limit",
+        description: "Maximum Graphiti facts added to one turn.",
+        kind: PluginSettingKind::Integer { min: 1, max: 1000 },
+        default: PluginSettingDefault::Integer(10),
+        environment: &["PORQUE_GRAPHITI_MAX_FACTS"],
+    },
+    PluginSettingSpec {
+        key: "graphiti_read_timeout_ms",
+        label: "Graphiti read timeout",
+        description: "Graphiti read timeout in milliseconds.",
+        kind: PluginSettingKind::Integer {
+            min: 100,
+            max: 120_000,
+        },
+        default: PluginSettingDefault::Integer(5000),
+        environment: &["PORQUE_GRAPHITI_TIMEOUT_MS"],
+    },
+    PluginSettingSpec {
+        key: "graphiti_ingest_timeout_ms",
+        label: "Graphiti ingest timeout",
+        description: "Graphiti ingest timeout in milliseconds.",
+        kind: PluginSettingKind::Integer {
+            min: 100,
+            max: 300_000,
+        },
+        default: PluginSettingDefault::Integer(15_000),
+        environment: &["PORQUE_GRAPHITI_INGEST_TIMEOUT_MS"],
+    },
+    PluginSettingSpec {
+        key: "openai_model",
+        label: "Distillation model",
+        description: "Model used to distill turns into memories.",
+        kind: PluginSettingKind::Text {
+            max_bytes: 256,
+            allow_empty: false,
+        },
+        default: PluginSettingDefault::Text("gpt-4o-mini"),
+        environment: &["PORQUE_OPENAI_MODEL", "OPENAI_MODEL"],
+    },
+    PluginSettingSpec {
+        key: "embedding_model",
+        label: "Embedding model",
+        description: "Model used to embed memory and retrieval text.",
+        kind: PluginSettingKind::Text {
+            max_bytes: 256,
+            allow_empty: false,
+        },
+        default: PluginSettingDefault::Text("text-embedding-3-small"),
+        environment: &["PORQUE_EMBEDDING_MODEL"],
+    },
+    PluginSettingSpec {
+        key: "embedder_kind",
+        label: "Embedder",
+        description: "Semantic or lexical memory retrieval.",
+        kind: PluginSettingKind::Choice {
+            options: EMBEDDER_OPTIONS,
+        },
+        default: PluginSettingDefault::Text("openai"),
+        environment: &["PORQUE_EMBEDDER"],
+    },
+    PluginSettingSpec {
+        key: "jev_model",
+        label: "JEV model",
+        description: "TypeSafe model used for structured judgments. Empty disables JEV.",
+        kind: PluginSettingKind::Text {
+            max_bytes: 256,
+            allow_empty: true,
+        },
+        default: PluginSettingDefault::Text("typesafe:jev-latest"),
+        environment: &["PORQUE_JEV_MODEL"],
+    },
+];
 const HARN_PORQUE_NAMESPACE: Uuid = Uuid::from_bytes([
     0x09, 0xf9, 0xb6, 0xdf, 0x19, 0xa2, 0x52, 0x84, 0x8f, 0xea, 0x3d, 0x23, 0x80, 0xda, 0xe4, 0x97,
 ]);
@@ -157,9 +251,74 @@ impl Porque {
     }
 }
 
+pub(crate) fn external_agent_overrides(
+    settings: &crate::turns::ResolvedPluginSettings,
+) -> Result<porque::config::ExternalAgentOverrides, &'static str> {
+    let settings = settings.get(ID).ok_or("porque settings are missing")?;
+    Ok(porque::config::ExternalAgentOverrides {
+        consolidation_enabled: boolean_setting(settings, "consolidation_enabled")?,
+        graphiti_ingest_enabled: boolean_setting(settings, "graphiti_ingest_enabled")?,
+        graphiti_max_facts: usize_setting(settings, "graphiti_max_facts")?,
+        graphiti_read_timeout_ms: u64_setting(settings, "graphiti_read_timeout_ms")?,
+        graphiti_ingest_timeout_ms: u64_setting(settings, "graphiti_ingest_timeout_ms")?,
+        openai_model: text_setting(settings, "openai_model")?,
+        embedding_model: text_setting(settings, "embedding_model")?,
+        embedder_kind: text_setting(settings, "embedder_kind")?,
+        jev_model: text_setting(settings, "jev_model")?,
+    })
+}
+
+fn boolean_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+    key: &str,
+) -> Result<bool, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(crate::turns::PluginSettingValue::Boolean(value)) => Ok(*value),
+        _ => Err("porque boolean setting is invalid"),
+    }
+}
+
+fn usize_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+    key: &str,
+) -> Result<usize, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(crate::turns::PluginSettingValue::Integer(value)) => {
+            usize::try_from(*value).map_err(|_| "porque integer setting is invalid")
+        }
+        _ => Err("porque integer setting is invalid"),
+    }
+}
+
+fn u64_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+    key: &str,
+) -> Result<u64, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(crate::turns::PluginSettingValue::Integer(value)) => {
+            u64::try_from(*value).map_err(|_| "porque integer setting is invalid")
+        }
+        _ => Err("porque integer setting is invalid"),
+    }
+}
+
+fn text_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+    key: &str,
+) -> Result<String, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(crate::turns::PluginSettingValue::Text(value)) => Ok(value.clone()),
+        _ => Err("porque text setting is invalid"),
+    }
+}
+
 impl TurnPlugin for Porque {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    fn settings(&self) -> &'static [PluginSettingSpec] {
+        SETTINGS
     }
 
     fn for_runtime(&self, parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {

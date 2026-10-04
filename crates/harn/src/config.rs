@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::turns::{PolicyDecision, Rule};
 
+mod store;
+pub(crate) use store::ConfigFileStore;
+
 /// Default model. A name with no provider prefix uses OpenAI.
 pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
 
@@ -44,6 +47,10 @@ pub struct Config {
     pub max_tool_rounds: u32,
     /// Rules for model-triggered tool capabilities.
     pub capabilities: CapabilityConfig,
+    /// Non-sensitive plugin values loaded from `config.toml`.
+    pub(crate) plugin_settings: crate::turns::PluginSettings,
+    /// File that owns the persistent layer.
+    pub(crate) file_path: Option<PathBuf>,
 }
 
 /// Capability rules applied before a model-triggered tool runs.
@@ -111,26 +118,40 @@ pub enum ConfigError {
     /// Capability rules are malformed or exceed their limits.
     #[error("invalid capability rules")]
     InvalidCapabilities,
+    /// No file location is available for persistent settings.
+    #[error("config file path is unavailable")]
+    PathUnavailable,
+    /// A config update could not be persisted.
+    #[error("failed to write config: {0}")]
+    Write(String),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     listen: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     plugins: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_tool_rounds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<FileCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_settings: Option<crate::turns::PluginSettings>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct FileCapabilities {
     rules: Vec<FileCapabilityRule>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct FileCapabilityRule {
     tool: String,
@@ -166,6 +187,8 @@ impl Default for Config {
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             capabilities: CapabilityConfig::default(),
+            plugin_settings: crate::turns::PluginSettings::new(),
+            file_path: None,
         }
     }
 }
@@ -192,7 +215,7 @@ impl Config {
         let plugins_env = env_nonempty("HARN_PLUGINS");
         let thinking_env = env_nonempty("HARN_THINKING");
         let tool_rounds_env = env_nonempty("HARN_MAX_TOOL_ROUNDS");
-        from_layers(Layers {
+        let mut config = from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
             model_env: model_env.as_deref(),
@@ -202,7 +225,15 @@ impl Config {
             plugins_env: plugins_env.as_deref(),
             thinking_env: thinking_env.as_deref(),
             tool_rounds_env: tool_rounds_env.as_deref(),
-        })
+        })?;
+        config.file_path = path;
+        Ok(config)
+    }
+
+    /// Load a synchronized writer for the file layer.
+    pub(crate) fn file_store(&self) -> Result<ConfigFileStore, ConfigError> {
+        let path = self.file_path.clone().ok_or(ConfigError::PathUnavailable)?;
+        ConfigFileStore::load(path)
     }
 }
 
@@ -250,6 +281,9 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     }
     if let Some(capabilities) = file.capabilities {
         config.capabilities = parse_capabilities(capabilities)?;
+    }
+    if let Some(plugin_settings) = file.plugin_settings {
+        config.plugin_settings = plugin_settings;
     }
     Ok(())
 }
@@ -629,6 +663,28 @@ mod tests {
             Err(err) => panic!("empty plugins: {err}"),
         };
         assert!(config.plugins.is_empty());
+    }
+
+    #[test]
+    fn plugin_settings_load_from_the_file_layer() {
+        let config = match from_layers(layers(Some(
+            "[plugin_settings.porque]\nconsolidation_enabled = true\ngraphiti_max_facts = 12\n",
+        ))) {
+            Ok(config) => config,
+            Err(error) => panic!("plugin settings: {error}"),
+        };
+        let porque = match config.plugin_settings.get("porque") {
+            Some(settings) => settings,
+            None => panic!("porque settings are missing"),
+        };
+        assert_eq!(
+            porque.get("consolidation_enabled"),
+            Some(&crate::turns::PluginSettingValue::Boolean(true))
+        );
+        assert_eq!(
+            porque.get("graphiti_max_facts"),
+            Some(&crate::turns::PluginSettingValue::Integer(12))
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use harn::{
     examples::chat::{chat, run_query},
     fetch_info, fetch_session, follow_events, init_tracing, parse_meta, plugin_report, post_branch,
     post_cancel, post_compact, post_fork, post_hello, post_new_session, post_ping, post_send,
-    post_submit, serve,
+    post_submit, serve_config,
 };
 
 #[derive(Parser)]
@@ -253,15 +253,7 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
                 port,
                 model: model.as_deref(),
             })?;
-            serve(
-                config.listen,
-                &config.model,
-                &config.plugins,
-                &config.thinking,
-                config.max_tool_rounds,
-                &config.capabilities,
-            )
-            .await?;
+            serve_config(&config).await?;
             Ok(())
         }
         Command::Plugins => {

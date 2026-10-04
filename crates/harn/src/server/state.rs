@@ -7,8 +7,9 @@ use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
-    ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, SuperGlueCompleter,
-    ToolSelection, TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected,
+    ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, PluginRegistry,
+    PluginSettings, SuperGlueCompleter, ToolSelection, TurnHub, TurnHubConfig, TurnPlugin,
+    registry_from_selected,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -20,6 +21,8 @@ pub(crate) struct AppState {
     pub(crate) hub: Arc<TurnHub>,
     pub(crate) conversations: Arc<ConversationManager>,
     pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(crate) plugin_registry: Arc<PluginRegistry>,
+    pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
     pub(crate) agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
@@ -49,6 +52,8 @@ pub(crate) async fn boot_with_model(
     thinking: &str,
     max_tool_rounds: u32,
     capabilities: &crate::config::CapabilityConfig,
+    plugin_settings: &PluginSettings,
+    config_store: Option<Arc<crate::config::ConfigFileStore>>,
 ) -> Result<AppState, ServeError> {
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -60,13 +65,22 @@ pub(crate) async fn boot_with_model(
     let context = crate::turns::PluginContext::from_environment();
     #[cfg(feature = "porque")]
     let mut context = context;
+    let metadata_registry = crate::turns::catalog_with(&context)
+        .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    let resolved_settings = metadata_registry
+        .resolve_settings(plugin_settings)
+        .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
+    #[cfg(not(feature = "porque"))]
+    let _ = &resolved_settings;
     #[cfg(feature = "porque")]
     if plugin_ids
         .iter()
         .any(|plugin| plugin == crate::plugins::porque::ID)
     {
-        let config =
-            porque::config::PorqueConfig::from_env_for_external_agent().map_err(|error| {
+        let overrides = crate::plugins::porque::external_agent_overrides(&resolved_settings)
+            .map_err(|reason| ServeError::Plugins(reason.to_string()))?;
+        let config = porque::config::PorqueConfig::from_env_for_external_agent_with(overrides)
+            .map_err(|error| {
                 let error = crate::fault::safe_error(&error);
                 tracing::warn!(
                     plugin = crate::plugins::porque::ID,
@@ -92,8 +106,11 @@ pub(crate) async fn boot_with_model(
         })?;
         context.porque = Some(Arc::new(porque));
     }
-    let plugins = crate::turns::catalog_with(&context)
-        .map_err(|err| ServeError::Plugins(err.message.to_string()))?
+    let plugin_registry = Arc::new(
+        crate::turns::catalog_with(&context)
+            .map_err(|err| ServeError::Plugins(err.message.to_string()))?,
+    );
+    let plugins = plugin_registry
         .enable(plugin_ids)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     boot_with_shared(
@@ -106,6 +123,8 @@ pub(crate) async fn boot_with_model(
             max_tool_rounds,
             capabilities,
             agent_coordinator: Some(Arc::clone(&context.agents)),
+            plugin_registry,
+            config_store,
         },
     )
     .await
@@ -119,6 +138,7 @@ pub(crate) async fn boot_with(
     model: Arc<std::sync::Mutex<String>>,
     thinking: Arc<std::sync::Mutex<String>>,
 ) -> Result<AppState, ServeError> {
+    let plugin_registry = registry_for_plugins(&plugins)?;
     boot_with_shared(
         completer,
         plugins,
@@ -129,6 +149,8 @@ pub(crate) async fn boot_with(
             max_tool_rounds: crate::config::DEFAULT_MAX_TOOL_ROUNDS,
             capabilities: &crate::config::CapabilityConfig::default(),
             agent_coordinator: None,
+            plugin_registry,
+            config_store: None,
         },
     )
     .await
@@ -146,6 +168,8 @@ async fn boot_with_shared(
         max_tool_rounds,
         capabilities,
         agent_coordinator,
+        plugin_registry,
+        config_store,
     } = extras;
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -219,6 +243,8 @@ async fn boot_with_shared(
         hub,
         conversations,
         plugins: enabled_plugins,
+        plugin_registry,
+        config_store,
         agent_coordinator,
         shutdown: CancellationToken::new(),
     })
@@ -228,6 +254,21 @@ struct BootExtras<'a> {
     max_tool_rounds: u32,
     capabilities: &'a crate::config::CapabilityConfig,
     agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    plugin_registry: Arc<PluginRegistry>,
+    config_store: Option<Arc<crate::config::ConfigFileStore>>,
+}
+
+#[cfg(test)]
+fn registry_for_plugins(
+    plugins: &[Arc<dyn TurnPlugin>],
+) -> Result<Arc<PluginRegistry>, ServeError> {
+    let mut registry = PluginRegistry::new();
+    for plugin in plugins {
+        registry
+            .register(Arc::clone(plugin))
+            .map_err(|error| ServeError::Plugins(error.message.to_string()))?;
+    }
+    Ok(Arc::new(registry))
 }
 
 fn new_server_id() -> String {

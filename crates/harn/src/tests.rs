@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use harn_protocol::v1::{CommandAck, ServerInfo, SessionSnapshot, UiCommand};
+use harn_protocol::v1::{
+    self, CommandAck, ConfigUpdateResult, ConfigView, PluginSettingUpdate, PluginSettingValue,
+    ServerInfo, SessionSnapshot, UiCommand,
+};
 use harn_protocol::{
     FrameDecoder, fork_command, hello_command, new_session_command, set_model_command,
     submit_command,
@@ -19,7 +22,10 @@ use crate::server::ServeError;
 use crate::server::log::CommandOutcome;
 use crate::server::routes::router;
 use crate::server::state::{boot_state, boot_with};
-use crate::turns::{Completer, CompleterError, ModelReply, StreamPiece};
+use crate::turns::{
+    Completer, CompleterError, ModelReply, PluginSettingDefault, PluginSettingKind,
+    PluginSettingSpec, StreamPiece, TurnPlugin,
+};
 
 fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     match result {
@@ -70,6 +76,18 @@ fn delete(path: &str) -> Request<Body> {
 fn post(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
     match Request::builder()
         .method("POST")
+        .uri(path)
+        .header("content-type", content_type)
+        .body(Body::from(body))
+    {
+        Ok(request) => request,
+        Err(err) => panic!("request: {err}"),
+    }
+}
+
+fn put(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
+    match Request::builder()
+        .method("PUT")
         .uri(path)
         .header("content-type", content_type)
         .body(Body::from(body))
@@ -358,6 +376,135 @@ impl Completer for Echo {
             })
         })
     }
+}
+
+const CONFIGURABLE_SETTINGS: &[PluginSettingSpec] = &[PluginSettingSpec {
+    key: "enabled",
+    label: "Enabled",
+    description: "Enable test behavior.",
+    kind: PluginSettingKind::Boolean,
+    default: PluginSettingDefault::Boolean(false),
+    environment: &[],
+}];
+
+struct Configurable;
+
+impl TurnPlugin for Configurable {
+    fn id(&self) -> &'static str {
+        "configurable"
+    }
+
+    fn settings(&self) -> &'static [PluginSettingSpec] {
+        CONFIGURABLE_SETTINGS
+    }
+}
+
+#[tokio::test]
+async fn config_route_lists_and_persists_registered_plugin_settings() {
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let plugin: Arc<dyn TurnPlugin> = Arc::new(Configurable);
+    let mut state =
+        match boot_with(Arc::new(Echo), vec![plugin], Arc::clone(&model), thinking).await {
+            Ok(state) => state,
+            Err(error) => panic!("boot configurable plugin: {error}"),
+        };
+    let directory = std::env::temp_dir().join(format!(
+        "harn-config-route-{}-{}",
+        std::process::id(),
+        unique_test_suffix()
+    ));
+    let path = directory.join("config.toml");
+    let store = match crate::config::ConfigFileStore::load(path.clone()) {
+        Ok(store) => store,
+        Err(error) => panic!("config store: {error}"),
+    };
+    state.config_store = Some(Arc::new(store));
+    let app = router(state);
+
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = match ConfigView::decode(body.as_slice()) {
+        Ok(view) => view,
+        Err(error) => panic!("decode config view: {error}"),
+    };
+    assert_eq!(view.plugins.len(), 1);
+    assert_eq!(view.plugins[0].id, "configurable");
+    assert_eq!(view.plugins[0].settings.len(), 1);
+
+    let update = PluginSettingUpdate {
+        plugin_id: "configurable".to_string(),
+        key: "enabled".to_string(),
+        value: Some(PluginSettingValue {
+            value: Some(v1::plugin_setting_value::Value::Boolean(true)),
+        }),
+    };
+    let (status, body) = call(
+        &app,
+        put(
+            "/v1/config",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            update.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = match ConfigUpdateResult::decode(body.as_slice()) {
+        Ok(result) => result,
+        Err(error) => panic!("decode config result: {error}"),
+    };
+    assert!(result.saved);
+    assert!(result.restart_required);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read persisted config: {error}"),
+    };
+    assert!(text.contains("[plugin_settings.configurable]"));
+    assert!(text.contains("enabled = true"));
+
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = match ConfigView::decode(body.as_slice()) {
+        Ok(view) => view,
+        Err(error) => panic!("decode updated config view: {error}"),
+    };
+    assert_eq!(
+        view.plugins[0].settings[0].source,
+        v1::PluginSettingSource::File as i32
+    );
+
+    let invalid = PluginSettingUpdate {
+        plugin_id: "configurable".to_string(),
+        key: "unknown".to_string(),
+        value: Some(PluginSettingValue {
+            value: Some(v1::plugin_setting_value::Value::Boolean(true)),
+        }),
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            invalid.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    if let Err(error) = std::fs::remove_dir_all(directory) {
+        panic!("remove config route directory: {error}");
+    }
+}
+
+fn unique_test_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
 }
 
 #[tokio::test]

@@ -1,6 +1,10 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 
 import {
+  type ConfigUpdateResult,
+  ConfigUpdateResultSchema,
+  type ConfigView,
+  ConfigViewSchema,
   type ConversationList,
   ConversationListSchema,
   type ConversationRef,
@@ -11,6 +15,9 @@ import {
   CreateConversationSchema,
   type ModelList,
   ModelListSchema,
+  PluginSettingUpdateSchema,
+  type PluginSettingValue,
+  PluginSettingValueSchema,
   type ServerInfo,
   ServerInfoSchema,
 } from '../gen/harn_pb'
@@ -26,6 +33,35 @@ export async function fetchInfo(baseUrl: string, signal?: AbortSignal): Promise<
 export async function listModels(baseUrl: string, signal?: AbortSignal): Promise<ModelList> {
   const bytes = await request(baseUrl, '/v1/models', { method: 'GET', signal })
   return fromBinary(ModelListSchema, bytes)
+}
+
+export async function fetchConfig(baseUrl: string, signal?: AbortSignal): Promise<ConfigView> {
+  const bytes = await request(baseUrl, '/v1/config', { method: 'GET', signal })
+  return fromBinary(ConfigViewSchema, bytes)
+}
+
+export async function updatePluginSetting(
+  baseUrl: string,
+  pluginId: string,
+  key: string,
+  value: PluginSettingValue['value'],
+  signal?: AbortSignal,
+): Promise<ConfigUpdateResult> {
+  const body = toBinary(
+    PluginSettingUpdateSchema,
+    create(PluginSettingUpdateSchema, {
+      pluginId,
+      key,
+      value: create(PluginSettingValueSchema, { value }),
+    }),
+  )
+  const bytes = await request(baseUrl, '/v1/config', {
+    method: 'PUT',
+    headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
+    body,
+    signal,
+  })
+  return fromBinary(ConfigUpdateResultSchema, bytes)
 }
 
 export async function listConversations(

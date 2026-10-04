@@ -8,4 +8,4 @@ mod serve;
 pub(crate) mod state;
 
 pub use bind::{BindError, parse_bind};
-pub use serve::{ServeError, serve};
+pub use serve::{ServeError, serve, serve_config};

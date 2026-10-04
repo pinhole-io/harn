@@ -8,6 +8,7 @@ import { BranchSummaryPicker } from '../components/overlays/BranchSummaryPicker'
 import { ClearConversationsPrompt } from '../components/overlays/ClearConversationsPrompt'
 import { ConversationPicker } from '../components/overlays/ConversationPicker'
 import { ModelPicker } from '../components/overlays/ModelPicker'
+import { PluginSettings } from '../components/overlays/PluginSettings'
 import { QuestionPrompt } from '../components/overlays/QuestionPrompt'
 import { SlashPanel } from '../components/panels/SlashPanel'
 import { subAgentLabel } from '../components/panels/SubAgents'
@@ -34,7 +35,7 @@ import { useSlash } from '../features/commands/useSlash'
 import { useMention } from '../features/mentions/useMention'
 import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
-import { ConversationTurnState, SubAgentState } from '../gen/harn_pb'
+import { type ConfigView, ConversationTurnState, SubAgentState } from '../gen/harn_pb'
 import { debug, debugEnabled, info, warn } from '../platform/log'
 import { EMPTY_PROMPT, fpsLabel } from '../rendering/labels'
 import { theme } from '../rendering/theme'
@@ -50,6 +51,7 @@ import {
   compactSession,
   createConversation,
   EventStream,
+  fetchConfig,
   fetchConversation,
   fetchInfo,
   forkSession,
@@ -62,6 +64,7 @@ import {
   setThinking,
   steerPrompt,
   submit,
+  updatePluginSetting,
 } from '../transport'
 
 function paint(): Promise<void> {
@@ -154,6 +157,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [modelName, setModelName] = useState('')
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
+  const [pluginConfig, setPluginConfig] = useState<ConfigView | null>(null)
   const [picker, setPicker] = useState<
     | { page: 'commands' }
     | { page: 'models'; models: string[]; fromCommands: boolean }
@@ -209,6 +213,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     busy: false,
     pickerOpen:
       picker !== null ||
+      pluginConfig !== null ||
       conversationPicker ||
       clearPrompt ||
       branch !== null ||
@@ -250,6 +255,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const mention = useMention(
     session.busy ||
       picker !== null ||
+      pluginConfig !== null ||
       conversationPicker ||
       clearPrompt ||
       branch !== null ||
@@ -734,6 +740,35 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   function openCommands(): void {
     if (pickerRef.current) return
     setPicker({ page: 'commands' })
+  }
+
+  function openPluginSettings(): void {
+    if (listing.current) return
+    const gen = openGen.current
+    listing.current = true
+    void fetchConfig(url)
+      .then((config) => {
+        if (gen !== openGen.current) return
+        setPicker(null)
+        setPluginConfig(config)
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof ClientError ? err.message : 'plugin settings failed'
+        setSession((current) => failTurn(current, message))
+      })
+      .finally(() => {
+        listing.current = false
+      })
+  }
+
+  async function savePluginSetting(
+    pluginId: string,
+    key: string,
+    value: Parameters<typeof updatePluginSetting>[3],
+  ): Promise<void> {
+    const result = await updatePluginSetting(url, pluginId, key, value)
+    if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
+    setPluginConfig(await fetchConfig(url))
   }
 
   function openModels(fromCommands: boolean): void {
@@ -1227,6 +1262,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
           onClose={closePicker}
           onOpenEnabled={openEnabled}
           onOpenModels={() => openModels(true)}
+          onOpenPluginSettings={openPluginSettings}
           onOpenReasoning={openReasoning}
           onOpenConversations={() => {
             closePicker()
@@ -1238,6 +1274,13 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
             applyThinking(level)
           }}
           onToggleEnabled={toggleModel}
+        />
+      ) : null}
+      {pluginConfig ? (
+        <PluginSettings
+          view={pluginConfig}
+          onClose={() => setPluginConfig(null)}
+          onSave={savePluginSetting}
         />
       ) : null}
       {conversationPicker ? (
@@ -1310,6 +1353,7 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
         busy={session.busy}
         blocked={
           picker !== null ||
+          pluginConfig !== null ||
           conversationPicker ||
           clearPrompt ||
           clearing ||
