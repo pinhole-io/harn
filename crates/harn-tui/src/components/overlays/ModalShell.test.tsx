@@ -77,3 +77,28 @@ test('the shared shell keeps header, body, and footer on separate rows', async (
     act(() => view.renderer.destroy())
   }
 })
+
+test('the shell clips children when the terminal cannot fit modal content', async () => {
+  const layout = calculateModalLayout(
+    { width: 5, height: 4 },
+    {
+      preferredWidth: 32,
+      preferredHeight: 8,
+      minimumWidth: 1,
+      minimumHeight: 1,
+    },
+  )
+  const view = await testRender(
+    <ModalShell layout={layout}>
+      <ModalHeader title="E" />
+    </ModalShell>,
+    { width: 5, height: 4 },
+  )
+
+  try {
+    await view.flush()
+    expect(view.captureCharFrame()).not.toContain('E')
+  } finally {
+    act(() => view.renderer.destroy())
+  }
+})

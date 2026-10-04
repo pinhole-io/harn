@@ -445,7 +445,7 @@ pub(crate) fn catalog_with(context: &PluginContext) -> Result<PluginRegistry, Pl
 
 fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
-        Arc::new(crate::tools_core::ToolsCore::from_env()),
+        Arc::new(crate::plugins::tools_core::ToolsCore::from_env()),
         Arc::new(crate::plugins::fetch::Fetch::new()),
         Arc::new(crate::plugins::sessions::Sessions::new(
             context.session_root.clone(),

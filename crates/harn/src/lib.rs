@@ -13,9 +13,6 @@ mod server;
 mod turns;
 mod utilities;
 
-#[path = "plugins/tools-core/mod.rs"]
-mod tools_core;
-
 pub use config::{CliOverrides, Config, ConfigError};
 pub use turns::{PluginReport, PluginStatus, plugin_report};
 

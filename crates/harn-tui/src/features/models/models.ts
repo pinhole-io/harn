@@ -63,6 +63,12 @@ export function commandItems(
       description: 'choose a conversation',
     },
     {
+      id: 'tool-approvals',
+      category: 'Permissions',
+      label: 'Tool approvals',
+      description: 'skip or require prompts',
+    },
+    {
       id: 'plugin-settings',
       category: 'Plugins',
       label: 'Plugin settings',

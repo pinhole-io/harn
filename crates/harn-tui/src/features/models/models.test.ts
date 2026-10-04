@@ -38,8 +38,13 @@ test('the command page offers switch model', () => {
     'Model',
     'Model',
     'Session',
+    'Permissions',
     'Plugins',
   ])
+  expect(items.find((item) => item.id === 'tool-approvals')).toMatchObject({
+    category: 'Permissions',
+    label: 'Tool approvals',
+  })
   expect(commandItems('', ['openai:luna'], 'none')[2]?.description).toBe('1')
   expect(filterModels(items, 'switch model')).toHaveLength(1)
   expect(filterModels(items, 'missing')).toHaveLength(0)
@@ -52,7 +57,7 @@ test('commands keep sections until search starts', () => {
     paletteRows(empty)
       .filter((row) => row.kind === 'header')
       .map((row) => row.category),
-  ).toEqual(['Model', 'Session', 'Plugins'])
+  ).toEqual(['Model', 'Session', 'Permissions', 'Plugins'])
   const searched = filterPalette(items, 'switch', true)
   expect(searched.every((item) => item.category === 'Suggested')).toBe(true)
   expect(paletteRows(searched)).toEqual([

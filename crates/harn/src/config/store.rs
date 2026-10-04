@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{ConfigError, FileConfig, MAX_CONFIG_BYTES, read_config_text};
+use super::{ConfigError, FileCapabilities, FileConfig, MAX_CONFIG_BYTES, read_config_text};
 use crate::turns::{PluginRegistry, PluginSettingValue, PluginSettings};
 
 /// Synchronized owner of the mutable file layer.
@@ -36,6 +36,30 @@ impl ConfigFileStore {
         Ok(file.plugin_settings.clone().unwrap_or_default())
     }
 
+    pub(crate) fn skip_approvals(&self) -> Result<bool, ConfigError> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
+        Ok(file
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.skip_approvals))
+    }
+
+    pub(crate) fn set_skip_approvals(&self, value: bool) -> Result<(), ConfigError> {
+        self.update(|next| {
+            let capabilities = next.capabilities.get_or_insert_with(|| FileCapabilities {
+                rules: Vec::new(),
+                skip_approvals: false,
+            });
+            capabilities.skip_approvals = value;
+            if capabilities.rules.is_empty() && !capabilities.skip_approvals {
+                next.capabilities = None;
+            }
+        })
+    }
+
     pub(crate) fn set_plugin_setting(
         &self,
         registry: &PluginRegistry,
@@ -46,16 +70,22 @@ impl ConfigFileStore {
         registry
             .validate_setting(plugin_id, key, &value)
             .map_err(|error| ConfigError::Invalid(error.message.to_string()))?;
+        self.update(|next| {
+            next.plugin_settings
+                .get_or_insert_with(PluginSettings::new)
+                .entry(plugin_id.to_string())
+                .or_default()
+                .insert(key.to_string(), value);
+        })
+    }
+
+    fn update(&self, change: impl FnOnce(&mut FileConfig)) -> Result<(), ConfigError> {
         let mut file = self
             .file
             .lock()
             .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
         let mut next = file.clone();
-        next.plugin_settings
-            .get_or_insert_with(PluginSettings::new)
-            .entry(plugin_id.to_string())
-            .or_default()
-            .insert(key.to_string(), value);
+        change(&mut next);
         let text = toml::to_string_pretty(&next)
             .map_err(|error| ConfigError::Write(crate::fault::safe_error(&error)))?;
         if text.len() > MAX_CONFIG_BYTES {
@@ -207,6 +237,67 @@ mod tests {
             };
             assert_eq!(mode, 0o600);
         }
+        if let Err(error) = std::fs::remove_dir_all(directory) {
+            panic!("remove temp config directory: {error}");
+        }
+    }
+
+    #[test]
+    fn skip_approvals_round_trips_and_keeps_rules() {
+        let directory = std::env::temp_dir().join(format!(
+            "harn-config-skip-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            panic!("create temp config directory: {error}");
+        }
+        let path = directory.join("config.toml");
+        let initial =
+            "[[capabilities.rules]]\ntool = \"write\"\nresource = \"*\"\ndecision = \"deny\"\n";
+        if let Err(error) = std::fs::write(&path, initial) {
+            panic!("write initial config: {error}");
+        }
+        let store = match ConfigFileStore::load(path.clone()) {
+            Ok(store) => store,
+            Err(error) => panic!("load config store: {error}"),
+        };
+        assert_eq!(store.skip_approvals(), Ok(false));
+
+        if let Err(error) = store.set_skip_approvals(true) {
+            panic!("enable skip approvals: {error}");
+        }
+        assert_eq!(store.skip_approvals(), Ok(true));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read config: {error}"),
+        };
+        let reloaded = match crate::config::from_layers(crate::config::Layers {
+            file: Some(&text),
+            listen_env: None,
+            model_env: None,
+            host: None,
+            port: None,
+            model: None,
+            plugins_env: None,
+            thinking_env: None,
+            tool_rounds_env: None,
+        }) {
+            Ok(config) => config,
+            Err(error) => panic!("reload config: {error}"),
+        };
+        assert!(reloaded.capabilities.skip_approvals);
+        assert_eq!(reloaded.capabilities.rules.len(), 1);
+
+        if let Err(error) = store.set_skip_approvals(false) {
+            panic!("disable skip approvals: {error}");
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read config: {error}"),
+        };
+        assert!(!text.contains("skip_approvals"));
+        assert!(text.contains("decision = \"deny\""));
         if let Err(error) = std::fs::remove_dir_all(directory) {
             panic!("remove temp config directory: {error}");
         }

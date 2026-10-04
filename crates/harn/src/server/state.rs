@@ -188,10 +188,13 @@ async fn boot_with_shared(
     let log = Arc::new(Mutex::new(log));
     let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log)));
     let workspace = crate::prompting::workspace_root();
-    let approval_policy = Arc::new(ApprovalPolicy::with_rules(
-        &workspace,
-        crate::config::capability_rules(capabilities),
-    ));
+    let mut approval_policy =
+        ApprovalPolicy::with_rules(&workspace, crate::config::capability_rules(capabilities));
+    if capabilities.skip_approvals {
+        tracing::warn!("tool approvals are disabled by config");
+        approval_policy = approval_policy.skipping_approvals();
+    }
+    let approval_policy = Arc::new(approval_policy);
     let tools = registry_from_selected(
         &plugins,
         Arc::clone(&bus),

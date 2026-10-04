@@ -4,8 +4,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use harn_protocol::v1::{
-    self, CommandAck, ConfigUpdateResult, ConfigView, PluginSettingUpdate, PluginSettingValue,
-    ServerInfo, SessionSnapshot, UiCommand,
+    self, CommandAck, ConfigUpdateResult, ConfigView, CoreConfigUpdate, PluginSettingUpdate,
+    PluginSettingValue, ServerInfo, SessionSnapshot, UiCommand,
 };
 use harn_protocol::{
     FrameDecoder, fork_command, hello_command, new_session_command, set_model_command,
@@ -497,6 +497,74 @@ async fn config_route_lists_and_persists_registered_plugin_settings() {
 
     if let Err(error) = std::fs::remove_dir_all(directory) {
         panic!("remove config route directory: {error}");
+    }
+}
+
+#[tokio::test]
+async fn core_config_route_persists_skip_approvals() {
+    let mut state = match boot_state().await {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "harn-core-config-route-{}-{}",
+        std::process::id(),
+        unique_test_suffix()
+    ));
+    let path = directory.join("config.toml");
+    let store = match crate::config::ConfigFileStore::load(path.clone()) {
+        Ok(store) => store,
+        Err(error) => panic!("config store: {error}"),
+    };
+    state.config_store = Some(Arc::new(store));
+    let app = router(state);
+
+    let core = |body: Vec<u8>| match ConfigView::decode(body.as_slice()) {
+        Ok(view) => view.core.map(|core| core.skip_approvals),
+        Err(error) => panic!("decode config view: {error}"),
+    };
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(core(body), Some(false));
+
+    let update = CoreConfigUpdate {
+        skip_approvals: Some(true),
+    };
+    let (status, body) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            update.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = match ConfigUpdateResult::decode(body.as_slice()) {
+        Ok(result) => result,
+        Err(error) => panic!("decode config result: {error}"),
+    };
+    assert!(result.saved);
+    assert!(result.restart_required);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read persisted config: {error}"),
+    };
+    assert!(text.contains("skip_approvals = true"));
+
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(core(body), Some(true));
+
+    let (status, _) = call(
+        &app,
+        put("/v1/config/core", "application/json", b"{}".to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    if let Err(error) = std::fs::remove_dir_all(directory) {
+        panic!("remove core config route directory: {error}");
     }
 }
 

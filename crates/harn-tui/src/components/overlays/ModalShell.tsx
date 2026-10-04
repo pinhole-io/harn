@@ -78,6 +78,10 @@ export function ModalShell({ layout, children }: { layout: ModalLayout; children
           flexDirection: 'column',
           height: layout.height,
           left: layout.left,
+          maxHeight: layout.height,
+          maxWidth: layout.width,
+          minHeight: 0,
+          minWidth: 0,
           overflow: 'hidden',
           padding: 1,
           position: 'absolute',
@@ -85,7 +89,20 @@ export function ModalShell({ layout, children }: { layout: ModalLayout; children
           width: layout.width,
         }}
       >
-        {children}
+        <box
+          style={{
+            flexDirection: 'column',
+            height: layout.contentHeight,
+            maxHeight: layout.contentHeight,
+            maxWidth: layout.contentWidth,
+            minHeight: 0,
+            minWidth: 0,
+            overflow: 'hidden',
+            width: layout.contentWidth,
+          }}
+        >
+          {layout.contentWidth > 0 && layout.contentHeight > 0 ? children : null}
+        </box>
       </box>
     </box>
   )

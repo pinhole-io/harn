@@ -5,7 +5,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use futures_util::stream::{self, Stream};
 use harn_protocol::v1::{self, ServerInfo, UiCommand};
 use harn_protocol::{
@@ -40,6 +40,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/models", get(models))
         .route("/v1/config", get(config_view).put(update_config))
+        .route("/v1/config/core", put(update_core_config))
         .route("/v1/events", get(events))
         .route("/v1/command", post(command))
         .route(
@@ -104,12 +105,12 @@ async fn models() -> Response {
 }
 
 async fn config_view(State(state): State<AppState>) -> Response {
-    let file = match &state.config_store {
-        Some(store) => match store.plugin_settings() {
-            Ok(settings) => settings,
-            Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
+    let (file, skip_approvals) = match &state.config_store {
+        Some(store) => match (store.plugin_settings(), store.skip_approvals()) {
+            (Ok(settings), Ok(skip_approvals)) => (settings, skip_approvals),
+            _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
         },
-        None => crate::turns::PluginSettings::new(),
+        None => (crate::turns::PluginSettings::new(), false),
     };
     let resolved = match state.plugin_registry.resolve_settings(&file) {
         Ok(settings) => settings,
@@ -140,7 +141,51 @@ async fn config_view(State(state): State<AppState>) -> Response {
             }
         })
         .collect();
-    protobuf(v1::ConfigView { plugins }.encode_to_vec())
+    protobuf(
+        v1::ConfigView {
+            plugins,
+            core: Some(v1::CoreConfig { skip_approvals }),
+        }
+        .encode_to_vec(),
+    )
+}
+
+async fn update_core_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let request = match decode_message::<v1::CoreConfigUpdate>(&body) {
+        Ok(request) => request,
+        Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+    };
+    let Some(store) = &state.config_store else {
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file is unavailable",
+        );
+    };
+    if let Some(skip_approvals) = request.skip_approvals {
+        if let Err(error) = store.set_skip_approvals(skip_approvals) {
+            return match error {
+                crate::ConfigError::TooLarge => {
+                    text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
+                }
+                _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+            };
+        }
+        tracing::warn!(skip_approvals, "tool approval setting saved");
+    }
+    protobuf(
+        v1::ConfigUpdateResult {
+            saved: true,
+            restart_required: true,
+        }
+        .encode_to_vec(),
+    )
 }
 
 async fn update_config(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {

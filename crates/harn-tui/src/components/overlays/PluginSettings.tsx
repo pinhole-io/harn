@@ -34,6 +34,8 @@ import {
 
 type Page =
   | { kind: 'plugins' }
+  | { kind: 'core' }
+  | { kind: 'confirm-skip-approvals' }
   | { kind: 'settings'; pluginId: string }
   | { kind: 'schedules'; pluginId: string }
   | { kind: 'schedule'; pluginId: string; scheduleId: string }
@@ -43,19 +45,28 @@ type Page =
 
 type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSchedule | string
 
+const CORE = 'core'
+const SKIP_APPROVALS = 'skip_approvals'
+const SKIP_APPROVALS_WARNING =
+  'Every tool call runs without a prompt and ignores deny rules. The sandbox and path limits still apply.'
+
 export function PluginSettings({
   view,
   models,
   schedules,
+  initialPage = 'plugins',
   onClose,
   onSave,
+  onSaveSkipApprovals,
   onScheduleAction,
 }: {
   view: ConfigView
   models: readonly string[]
   schedules: readonly DispatchSchedule[]
+  initialPage?: 'plugins' | 'core'
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
+  onSaveSkipApprovals: (skipApprovals: boolean) => Promise<void>
   onScheduleAction: (id: string, action: ScheduleAction) => Promise<void>
 }) {
   const dimensions = useTerminalDimensions()
@@ -63,13 +74,14 @@ export function PluginSettings({
     () => view.plugins.filter((plugin) => plugin.settings.length > 0 || plugin.id === 'dispatcher'),
     [view],
   )
-  const [page, setPage] = useState<Page>({ kind: 'plugins' })
+  const topItems: readonly ListItem[] = useMemo(() => [CORE, ...plugins], [plugins])
+  const skipApprovals = view.core?.skipApprovals ?? false
+  const [page, setPage] = useState<Page>({ kind: initialPage })
   const [selected, setSelected] = useState(0)
   const [draft, setDraft] = useState('')
   const [message, setMessage] = useState('')
   const [saving, setSaving] = useState(false)
-  const plugin =
-    page.kind === 'plugins' ? undefined : plugins.find((item) => item.id === page.pluginId)
+  const plugin = 'pluginId' in page ? plugins.find((item) => item.id === page.pluginId) : undefined
   const setting =
     page.kind === 'choices' || page.kind === 'edit'
       ? plugin?.settings.find((item) => item.key === page.settingKey)
@@ -80,7 +92,9 @@ export function PluginSettings({
       : undefined
   const choices = setting ? settingChoices(setting, models) : []
   const items: readonly ListItem[] = (() => {
-    if (page.kind === 'plugins') return plugins
+    if (page.kind === 'plugins') return topItems
+    if (page.kind === 'core') return [SKIP_APPROVALS]
+    if (page.kind === 'confirm-skip-approvals') return ['confirm']
     if (page.kind === 'settings') return plugin?.settings ?? []
     if (page.kind === 'schedules') return schedules
     if (page.kind === 'schedule') return schedule ? scheduleActions(schedule) : []
@@ -99,8 +113,10 @@ export function PluginSettings({
     if (key.name === 'escape' || key.name === 'esc') {
       key.preventDefault()
       if (page.kind === 'plugins') onClose()
-      else if (page.kind === 'settings' || page.kind === 'schedules') {
+      else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
         setPage({ kind: 'plugins' })
+      } else if (page.kind === 'confirm-skip-approvals') {
+        setPage({ kind: 'core' })
       } else if (page.kind === 'schedule') {
         setPage({ kind: 'schedules', pluginId: page.pluginId })
       } else if (page.kind === 'confirm-cancel') {
@@ -125,7 +141,13 @@ export function PluginSettings({
 
   function choose(): void {
     if (page.kind === 'plugins') {
-      const selectedPlugin = plugins[active]
+      const selectedItem = topItems[active]
+      if (selectedItem === CORE) {
+        setMessage('')
+        setPage({ kind: 'core' })
+        return
+      }
+      const selectedPlugin = plugins.find((item) => item === selectedItem)
       if (!selectedPlugin) return
       if (selectedPlugin.id === 'dispatcher') {
         setMessage(selectedPlugin.enabled ? '' : 'Dispatcher is disabled. Enable it and restart.')
@@ -133,6 +155,19 @@ export function PluginSettings({
       } else {
         setPage({ kind: 'settings', pluginId: selectedPlugin.id })
       }
+      return
+    }
+    if (page.kind === 'core') {
+      if (skipApprovals) {
+        void saveSkipApprovals(false)
+      } else {
+        setMessage(SKIP_APPROVALS_WARNING)
+        setPage({ kind: 'confirm-skip-approvals' })
+      }
+      return
+    }
+    if (page.kind === 'confirm-skip-approvals') {
+      void saveSkipApprovals(true)
       return
     }
     if (page.kind === 'schedules') {
@@ -216,6 +251,20 @@ export function PluginSettings({
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Schedule update failed.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveSkipApprovals(value: boolean): Promise<void> {
+    setSaving(true)
+    setMessage('')
+    try {
+      await onSaveSkipApprovals(value)
+      setMessage('Saved. Restart Harn to apply this setting.')
+      setPage({ kind: 'core' })
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Setting save failed.')
     } finally {
       setSaving(false)
     }
@@ -332,7 +381,7 @@ export function PluginSettings({
             ) : (
               shown.map((item, index) => {
                 const marked = start + index === active
-                const row = rowText(page, item)
+                const row = rowText(page, item, skipApprovals)
                 const background = marked ? theme.paletteSelection : theme.surface
                 return (
                   <box
@@ -384,7 +433,9 @@ function pageTitle(
   setting?: PluginSettingDescriptor,
   schedule?: DispatchSchedule,
 ): string {
-  if (page.kind === 'plugins') return 'Plugin settings'
+  if (page.kind === 'plugins') return 'Settings'
+  if (page.kind === 'core') return 'Core settings'
+  if (page.kind === 'confirm-skip-approvals') return 'Skip tool approvals?'
   if (page.kind === 'settings') return plugin?.id ?? 'Plugin settings'
   if (page.kind === 'schedules') return 'Dispatcher schedules'
   if (page.kind === 'schedule') return schedule?.name ?? schedule?.id ?? 'Schedule'
@@ -393,7 +444,24 @@ function pageTitle(
   return setting?.label ?? 'Edit setting'
 }
 
-function rowText(page: Page, item: ListItem): { key: string; label: string; detail: string } {
+function rowText(
+  page: Page,
+  item: ListItem,
+  skipApprovals: boolean,
+): { key: string; label: string; detail: string } {
+  if (page.kind === 'plugins' && item === CORE) {
+    return { key: CORE, label: CORE, detail: 'server' }
+  }
+  if (page.kind === 'core') {
+    return {
+      key: SKIP_APPROVALS,
+      label: 'Skip tool approvals',
+      detail: skipApprovals ? 'on · file' : 'off',
+    }
+  }
+  if (page.kind === 'confirm-skip-approvals') {
+    return { key: 'confirm', label: 'Turn on: skip tool approvals', detail: '' }
+  }
   if (page.kind === 'plugins' && typeof item !== 'string' && 'settings' in item) {
     return { key: item.id, label: item.id, detail: item.enabled ? 'enabled' : 'disabled' }
   }

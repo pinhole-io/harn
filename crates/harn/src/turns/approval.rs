@@ -36,6 +36,7 @@ pub(crate) struct ApprovalPolicy {
     rules: Arc<Vec<Rule>>,
     project: Arc<ProjectStore>,
     safe_defaults: bool,
+    skip_approvals: bool,
 }
 
 impl ApprovalPolicy {
@@ -54,7 +55,14 @@ impl ApprovalPolicy {
             project: Arc::new(ProjectStore::new(&workspace)),
             rules: Arc::new(rules),
             safe_defaults: true,
+            skip_approvals: false,
         }
+    }
+
+    /// Allow every tool call. Rules, saved decisions, and prompts are ignored.
+    pub(crate) fn skipping_approvals(mut self) -> Self {
+        self.skip_approvals = true;
+        self
     }
 
     #[cfg(test)]
@@ -93,6 +101,9 @@ impl ApprovalGate {
         tool: &str,
         arguments: &serde_json::Value,
     ) -> Result<(), &'static str> {
+        if self.policy.skip_approvals {
+            return Ok(());
+        }
         let capability = Capability {
             tool: tool.to_string(),
             resource: resource(tool, arguments),
@@ -415,6 +426,30 @@ mod tests {
             )
             .await,
             Err("tool requires approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_approvals_allow_unattended_mutations_and_override_deny() {
+        let deny = Rule {
+            tool: "*".to_string(),
+            resource: "*".to_string(),
+            decision: PolicyDecision::Deny,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![deny]).skipping_approvals();
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check(
+                "write",
+                &serde_json::json!({"path": "note.txt", "content": "x"})
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            gate.check("shell", &serde_json::json!({"command": "ls"}))
+                .await,
+            Ok(())
         );
     }
 

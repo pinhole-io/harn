@@ -251,6 +251,28 @@ max_tool_rounds = 10000
 
 Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
+### Skip tool approvals
+
+**Warning:** This setting lets the model run every tool without a prompt. This includes shell, file writes, processes, and fetch. Capability rules, including `deny` rules, are ignored.
+
+```toml
+[capabilities]
+skip_approvals = true
+```
+
+- The setting applies to interactive turns and unattended turns (CLI `run`, agents, dispatcher).
+- Bubblewrap and workspace path containment still apply.
+- The server logs a warning at boot when the setting is on.
+
+To change the setting from the TUI:
+
+1. Open `/config`.
+2. Select **Permissions → Tool approvals**, then **Skip tool approvals**.
+3. Confirm to turn it on. Select it again to turn it off.
+4. Restart Harn to apply the change.
+
+The TUI writes the setting with `PUT /v1/config/core`.
+
 | Variable | Overrides |
 | --- | --- |
 | `HARN_LISTEN` | `listen` |

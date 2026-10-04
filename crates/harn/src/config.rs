@@ -58,6 +58,9 @@ pub struct Config {
 pub struct CapabilityConfig {
     /// Ordered rules. The last matching rule wins.
     pub rules: Vec<CapabilityRule>,
+    /// Allow every tool call without rules or prompts, in interactive and unattended turns.
+    /// Path containment and the sandbox still apply.
+    pub skip_approvals: bool,
 }
 
 /// One bounded capability rule.
@@ -148,7 +151,10 @@ struct FileConfig {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct FileCapabilities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rules: Vec<FileCapabilityRule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip_approvals: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -177,7 +183,7 @@ impl Default for Config {
             listen: DEFAULT_LISTEN,
             model: DEFAULT_MODEL.to_string(),
             plugins: vec![
-                crate::tools_core::ID.to_string(),
+                crate::plugins::tools_core::ID.to_string(),
                 crate::plugins::fetch::ID.to_string(),
                 "sessions".to_string(),
                 "user-input".to_string(),
@@ -309,7 +315,10 @@ fn parse_capabilities(value: FileCapabilities) -> Result<CapabilityConfig, Confi
             decision: rule.decision,
         });
     }
-    Ok(CapabilityConfig { rules })
+    Ok(CapabilityConfig {
+        rules,
+        skip_approvals: value.skip_approvals,
+    })
 }
 
 pub(crate) fn capability_rules(config: &CapabilityConfig) -> Vec<Rule> {
@@ -762,6 +771,17 @@ mod tests {
             Err(err) => panic!("porque with sessions: {err}"),
         };
         assert_eq!(config.plugins, ["sessions", "porque"]);
+    }
+
+    #[test]
+    fn skip_approvals_loads_without_rules() {
+        let config = match from_layers(layers(Some("[capabilities]\nskip_approvals = true\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("skip approvals: {err}"),
+        };
+        assert!(config.capabilities.skip_approvals);
+        assert!(config.capabilities.rules.is_empty());
+        assert!(!Config::default().capabilities.skip_approvals);
     }
 
     #[test]

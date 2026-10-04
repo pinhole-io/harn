@@ -27,6 +27,7 @@ export {
   listConversations,
   listModels,
   listSchedules,
+  updateCoreConfig,
   updatePluginSetting,
   updateSchedule,
 } from './queries'

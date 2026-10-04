@@ -7,5 +7,5 @@ pub(crate) mod fetch;
 pub(crate) mod porque;
 pub(crate) mod processes;
 pub(crate) mod sessions;
-#[path = "user-input/mod.rs"]
+pub(crate) mod tools_core;
 pub(crate) mod user_input;

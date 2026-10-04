@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::registry::ProcessRegistry;
-use crate::tools_core::required_str;
+use crate::plugins::tools_core::required_str;
 use crate::turns::TurnPlugin;
 use harn_sandbox::ProcessSnapshot;
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};

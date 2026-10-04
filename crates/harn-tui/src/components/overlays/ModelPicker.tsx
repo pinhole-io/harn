@@ -33,6 +33,7 @@ export function ModelPicker({
   onOpenEnabled,
   onOpenModels,
   onOpenPluginSettings,
+  onOpenToolApprovals,
   onOpenReasoning,
   onOpenConversations,
   onSelect,
@@ -50,6 +51,7 @@ export function ModelPicker({
   onOpenEnabled: () => void
   onOpenModels: () => void
   onOpenPluginSettings: () => void
+  onOpenToolApprovals: () => void
   onOpenReasoning: () => void
   onOpenConversations: () => void
   onSelect: (id: string) => void
@@ -101,6 +103,7 @@ export function ModelPicker({
       else if (item.id === 'switch-reasoning') onOpenReasoning()
       else if (item.id === 'switch-conversation') onOpenConversations()
       else if (item.id === 'plugin-settings') onOpenPluginSettings()
+      else if (item.id === 'tool-approvals') onOpenToolApprovals()
       else onOpenModels()
       return
     }

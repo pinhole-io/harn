@@ -245,6 +245,8 @@ pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
     let policy = read_only_policy(&control.dir, 1024 * 1024)?;
     let result = run_read_only(&policy, &control.target, LIST_CMD).await?;
     match result.exit_code {
+        // `find` returns 1 when it cannot read one entry. The listing is still
+        // usable, so accept 1 and parse what the walk produced.
         Some(0 | 1) => Ok(parse_listing(&result.stdout)),
         Some(2) => Err("not found".to_string()),
         Some(3) => Err("not a directory".to_string()),

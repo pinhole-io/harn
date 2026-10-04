@@ -9,6 +9,7 @@ import {
   ConversationSnapshotSchema,
   ConversationSummarySchema,
   ConversationVisibility,
+  CoreConfigUpdateSchema,
   PluginConfigDescriptorSchema,
   PluginSettingUpdateSchema,
 } from '../gen/harn_pb'
@@ -19,6 +20,7 @@ import {
   fetchConversation,
   listConversations,
   listSchedules,
+  updateCoreConfig,
   updatePluginSetting,
   updateSchedule,
 } from './queries'
@@ -94,6 +96,28 @@ test('plugin config queries decode and encode typed values', async () => {
     expect(update.pluginId).toBe('porque')
     expect(update.key).toBe('consolidation_enabled')
     expect(update.value?.value).toEqual({ case: 'boolean', value: true })
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('core config query puts skip approvals to the core route', async () => {
+  const result = create(ConfigUpdateResultSchema, { saved: true, restartRequired: true })
+  const previous = globalThis.fetch
+  let path = ''
+  let updateBody = new Uint8Array()
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    path = `${request.method} ${new URL(request.url).pathname}`
+    updateBody = new Uint8Array(await request.arrayBuffer())
+    return new Response(toBinary(ConfigUpdateResultSchema, result))
+  }) as typeof fetch
+  try {
+    await expect(
+      updateCoreConfig('http://localhost:3000', { skipApprovals: true }),
+    ).resolves.toEqual(result)
+    expect(path).toBe('PUT /v1/config/core')
+    expect(fromBinary(CoreConfigUpdateSchema, updateBody).skipApprovals).toBe(true)
   } finally {
     globalThis.fetch = previous
   }

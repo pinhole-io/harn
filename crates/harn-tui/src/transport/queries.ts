@@ -17,6 +17,7 @@ import {
   type ConversationSnapshot,
   ConversationSnapshotSchema,
   ConversationVisibility,
+  CoreConfigUpdateSchema,
   CreateConversationSchema,
   type ModelList,
   ModelListSchema,
@@ -62,6 +63,21 @@ export async function updatePluginSetting(
     }),
   )
   const bytes = await request(baseUrl, '/v1/config', {
+    method: 'PUT',
+    headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
+    body,
+    signal,
+  })
+  return fromBinary(ConfigUpdateResultSchema, bytes)
+}
+
+export async function updateCoreConfig(
+  baseUrl: string,
+  update: { skipApprovals?: boolean },
+  signal?: AbortSignal,
+): Promise<ConfigUpdateResult> {
+  const body = toBinary(CoreConfigUpdateSchema, create(CoreConfigUpdateSchema, update))
+  const bytes = await request(baseUrl, '/v1/config/core', {
     method: 'PUT',
     headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
     body,

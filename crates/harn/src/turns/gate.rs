@@ -697,7 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_tool_name_fails() {
-        let core = crate::tools_core::ToolsCore::new(std::path::PathBuf::from("."));
+        let core = crate::plugins::tools_core::ToolsCore::new(std::path::PathBuf::from("."));
         let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(core), Arc::new(AlsoRead)];
         match registry_from(&plugins, test_bus()).await {
             Ok(_) => panic!("duplicate tool was accepted"),

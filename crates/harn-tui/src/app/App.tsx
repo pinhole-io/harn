@@ -67,6 +67,7 @@ import {
   setThinking,
   steerPrompt,
   submit,
+  updateCoreConfig,
   updatePluginSetting,
   updateSchedule,
 } from '../transport'
@@ -199,6 +200,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     view: ConfigView
     models: string[]
     schedules: DispatchSchedule[]
+    initialPage: 'plugins' | 'core'
   } | null>(null)
   const [picker, setPicker] = useState<
     | { page: 'commands' }
@@ -813,7 +815,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     setPicker({ page: 'commands' })
   }
 
-  function openPluginSettings(): void {
+  function openPluginSettings(initialPage: 'plugins' | 'core' = 'plugins'): void {
     if (listing.current) return
     const gen = openGen.current
     listing.current = true
@@ -826,7 +828,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         const schedules = dispatcherEnabled ? await listSchedules(url) : []
         if (gen !== openGen.current) return
         setPicker(null)
-        setPluginConfig({ view, models: catalog?.models ?? [], schedules })
+        setPluginConfig({ view, models: catalog?.models ?? [], schedules, initialPage })
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'plugin settings failed'
@@ -843,6 +845,13 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     value: Parameters<typeof updatePluginSetting>[3],
   ): Promise<void> {
     const result = await updatePluginSetting(url, pluginId, key, value)
+    if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
+    const view = await fetchConfig(url)
+    setPluginConfig((current) => (current ? { ...current, view } : null))
+  }
+
+  async function saveSkipApprovals(skipApprovals: boolean): Promise<void> {
+    const result = await updateCoreConfig(url, { skipApprovals })
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
     const view = await fetchConfig(url)
     setPluginConfig((current) => (current ? { ...current, view } : null))
@@ -1356,7 +1365,8 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           onClose={closePicker}
           onOpenEnabled={openEnabled}
           onOpenModels={() => openModels(true)}
-          onOpenPluginSettings={openPluginSettings}
+          onOpenPluginSettings={() => openPluginSettings()}
+          onOpenToolApprovals={() => openPluginSettings('core')}
           onOpenReasoning={openReasoning}
           onOpenConversations={() => {
             closePicker()
@@ -1375,8 +1385,10 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           view={pluginConfig.view}
           models={pluginConfig.models}
           schedules={pluginConfig.schedules}
+          initialPage={pluginConfig.initialPage}
           onClose={() => setPluginConfig(null)}
           onSave={savePluginSetting}
+          onSaveSkipApprovals={saveSkipApprovals}
           onScheduleAction={changeSchedule}
         />
       ) : null}

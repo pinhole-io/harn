@@ -35,6 +35,7 @@ test('model and plugin overlays use the shared header and body structure', async
       onOpenEnabled={() => undefined}
       onOpenModels={() => undefined}
       onOpenPluginSettings={() => undefined}
+      onOpenToolApprovals={() => undefined}
       onOpenReasoning={() => undefined}
       onOpenConversations={() => undefined}
       onSelect={() => undefined}
@@ -49,14 +50,35 @@ test('model and plugin overlays use the shared header and body structure', async
       schedules={[]}
       onClose={() => undefined}
       onSave={async () => undefined}
+      onSaveSkipApprovals={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
 
   expect(model).toContain('Commands')
   expect(model).toContain('Search')
-  expect(plugins).toContain('Plugin settings')
-  expect(plugins).toContain('No plugin settings')
+  expect(plugins).toContain('Settings')
+  expect(plugins).toContain('core')
+  expect(plugins).toContain('server')
+})
+
+test('tool approvals open on the core settings page', async () => {
+  const core = await capture(
+    <PluginSettings
+      view={create(ConfigViewSchema, { core: { skipApprovals: true } })}
+      models={[]}
+      schedules={[]}
+      initialPage="core"
+      onClose={() => undefined}
+      onSave={async () => undefined}
+      onSaveSkipApprovals={async () => undefined}
+      onScheduleAction={async () => undefined}
+    />,
+  )
+
+  expect(core).toContain('Core settings')
+  expect(core).toContain('Skip tool approvals')
+  expect(core).toContain('on · file')
 })
 
 test('prompt and progress overlays fit their shared shells', async () => {

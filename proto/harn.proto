@@ -222,8 +222,20 @@ message PluginConfigDescriptor {
   repeated PluginSettingDescriptor settings = 3;
 }
 
+// Server settings that no plugin owns. Values come from the config file.
+message CoreConfig {
+  // Every tool call runs without approval rules or prompts.
+  bool skip_approvals = 1;
+}
+
 message ConfigView {
   repeated PluginConfigDescriptor plugins = 1;
+  CoreConfig core = 2;
+}
+
+// Change core settings. An unset field keeps its saved value.
+message CoreConfigUpdate {
+  optional bool skip_approvals = 1;
 }
 
 message PluginSettingUpdate {
