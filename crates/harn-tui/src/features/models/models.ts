@@ -39,36 +39,47 @@ export function commandItems(
   return [
     {
       id: 'switch-model',
-      category: 'Suggested',
+      category: 'Model',
       label: 'Switch model',
       description: model || undefined,
       shortcut: 'tab',
     },
     {
       id: 'switch-reasoning',
-      category: 'Suggested',
+      category: 'Model',
       label: 'Switch reasoning',
       description: level,
     },
     {
+      id: 'enabled-models',
+      category: 'Model',
+      label: 'Enabled models',
+      description: enabledLabel(enabled),
+    },
+    {
       id: 'switch-conversation',
-      category: 'Suggested',
+      category: 'Session',
       label: 'Switch conversation',
       description: 'choose a conversation',
     },
     {
       id: 'plugin-settings',
-      category: 'Suggested',
+      category: 'Plugins',
       label: 'Plugin settings',
       description: 'configure registered plugins',
     },
-    {
-      id: 'enabled-models',
-      category: 'Suggested',
-      label: 'Enabled models',
-      description: enabledLabel(enabled),
-    },
   ]
+}
+
+/** Filter items. On the commands page, matches collapse into Suggested. */
+export function filterPalette(
+  items: readonly ModelItem[],
+  query: string,
+  collapseSuggested: boolean,
+): ModelItem[] {
+  const filtered = filterModels(items, query)
+  if (!collapseSuggested || !query.trim()) return filtered
+  return filtered.map((item) => ({ ...item, category: 'Suggested' }))
 }
 
 export function reasoningItems(levels: readonly string[], current: string): ModelItem[] {

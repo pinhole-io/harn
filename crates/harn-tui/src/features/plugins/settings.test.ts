@@ -2,12 +2,19 @@ import { expect, test } from 'bun:test'
 import { create } from '@bufbuild/protobuf'
 
 import {
+  PluginModelCapability,
   PluginSettingDescriptorSchema,
   PluginSettingSource,
   PluginSettingType,
   PluginSettingValueSchema,
 } from '../../gen/harn_pb'
-import { parseSettingDraft, settingDisplay, settingSource, toggledValue } from './settings'
+import {
+  parseSettingDraft,
+  settingChoices,
+  settingDisplay,
+  settingSource,
+  toggledValue,
+} from './settings'
 
 test('boolean settings toggle and show their source', () => {
   const setting = create(PluginSettingDescriptorSchema, {
@@ -52,4 +59,57 @@ test('choice drafts reject values outside the descriptor', () => {
 
   expect(parseSettingDraft(setting, 'two')).toEqual({ case: 'text', value: 'two' })
   expect(parseSettingDraft(setting, 'three')).toBe('Select one listed value.')
+})
+
+test('model settings use gateway choices for their provider', () => {
+  const setting = create(PluginSettingDescriptorSchema, {
+    key: 'model',
+    label: 'Model',
+    type: PluginSettingType.MODEL,
+    modelProvider: 'openai',
+  })
+
+  expect(
+    settingChoices(setting, [
+      'openai:gpt-one',
+      'anthropic:claude',
+      'openai:gpt-two',
+      'openai:embedding:text-embedding-3-small',
+      'openai:',
+    ]),
+  ).toEqual(['openai:gpt-one', 'openai:gpt-two'])
+})
+
+test('model settings without a provider use the full gateway catalog', () => {
+  const setting = create(PluginSettingDescriptorSchema, {
+    key: 'model',
+    label: 'Model',
+    type: PluginSettingType.MODEL,
+  })
+  const models = [
+    'openai:gpt-one',
+    'deepseek:deepseek-chat',
+    'openai:embedding:text-embedding-3-small',
+  ]
+
+  expect(settingChoices(setting, models)).toEqual(['openai:gpt-one', 'deepseek:deepseek-chat'])
+})
+
+test('embedding settings use only tagged models for their provider', () => {
+  const setting = create(PluginSettingDescriptorSchema, {
+    key: 'embedding_model',
+    label: 'Embedding model',
+    type: PluginSettingType.MODEL,
+    modelProvider: 'openai',
+    modelCapability: PluginModelCapability.EMBEDDING,
+  })
+  const models = [
+    'openai:gpt-one',
+    'openai:embedding:text-embedding-3-small',
+    'openai:embedding:',
+    'openai:embedding:*',
+    'openrouter:embedding:text-embedding-3-small',
+  ]
+
+  expect(settingChoices(setting, models)).toEqual(['openai:embedding:text-embedding-3-small'])
 })

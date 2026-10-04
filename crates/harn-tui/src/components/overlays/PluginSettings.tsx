@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   parseSettingDraft,
   type SettingValue,
+  settingChoices,
   settingDisplay,
   settingSource,
   settingValue,
@@ -24,10 +25,12 @@ type Page =
 
 export function PluginSettings({
   view,
+  models,
   onClose,
   onSave,
 }: {
   view: ConfigView
+  models: readonly string[]
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
 }) {
@@ -44,13 +47,14 @@ export function PluginSettings({
     page.kind === 'choices' || page.kind === 'edit'
       ? plugin?.settings.find((item) => item.key === page.settingKey)
       : undefined
+  const choices = setting ? settingChoices(setting, models) : []
   const items =
     page.kind === 'plugins'
       ? plugins
       : page.kind === 'settings'
         ? (plugin?.settings ?? [])
         : page.kind === 'choices'
-          ? (setting?.choices ?? [])
+          ? choices
           : []
   const active = clamp(selected, items.length)
 
@@ -91,10 +95,17 @@ export function PluginSettings({
       if (selectedSetting.type === PluginSettingType.BOOLEAN) {
         const value = toggledValue(selectedSetting)
         if (value) void save(selectedSetting, value)
-      } else if (selectedSetting.type === PluginSettingType.CHOICE) {
+      } else if (
+        selectedSetting.type === PluginSettingType.CHOICE ||
+        selectedSetting.type === PluginSettingType.MODEL
+      ) {
+        const selectedChoices = settingChoices(selectedSetting, models)
+        if (selectedSetting.type === PluginSettingType.MODEL && selectedChoices.length === 0) {
+          setMessage('Model catalog unavailable.')
+          return
+        }
         const current = settingValue(selectedSetting)
-        const choiceIndex =
-          current.case === 'text' ? selectedSetting.choices.indexOf(current.value) : -1
+        const choiceIndex = current.case === 'text' ? selectedChoices.indexOf(current.value) : -1
         setSelected(Math.max(0, choiceIndex))
         setPage({
           kind: 'choices',
@@ -109,7 +120,7 @@ export function PluginSettings({
       return
     }
     if (page.kind === 'choices' && setting) {
-      const choice = setting.choices[active]
+      const choice = choices[active]
       if (choice !== undefined) void save(setting, { case: 'text', value: choice })
     }
   }

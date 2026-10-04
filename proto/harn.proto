@@ -177,6 +177,12 @@ enum PluginSettingType {
   PLUGIN_SETTING_TYPE_INTEGER = 2;
   PLUGIN_SETTING_TYPE_TEXT = 3;
   PLUGIN_SETTING_TYPE_CHOICE = 4;
+  PLUGIN_SETTING_TYPE_MODEL = 5;
+}
+
+enum PluginModelCapability {
+  PLUGIN_MODEL_CAPABILITY_UNSPECIFIED = 0;
+  PLUGIN_MODEL_CAPABILITY_EMBEDDING = 1;
 }
 
 enum PluginSettingSource {
@@ -206,6 +212,8 @@ message PluginSettingDescriptor {
   uint64 max_bytes = 9;
   repeated string choices = 10;
   bool allow_empty = 11;
+  string model_provider = 12;
+  PluginModelCapability model_capability = 13;
 }
 
 message PluginConfigDescriptor {

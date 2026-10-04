@@ -39,9 +39,13 @@ pub(crate) use plugin::{
     TurnPlugin, catalog_with, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
+#[cfg(any(test, feature = "porque"))]
+pub(crate) use settings::PluginSettingDefault;
+#[cfg(feature = "porque")]
+pub(crate) use settings::ResolvedPluginSettings;
 pub(crate) use settings::{
-    PluginSettingDefault, PluginSettingKind, PluginSettingSource, PluginSettingSpec,
-    PluginSettingValue, PluginSettings, ResolvedPluginSetting, ResolvedPluginSettings,
+    PluginModelCapability, PluginSettingKind, PluginSettingSource, PluginSettingSpec,
+    PluginSettingValue, PluginSettings, ResolvedPluginSetting,
 };
 pub(crate) use stream::{InputPiece, PieceLane, StreamPiece, ToolPiece};
 

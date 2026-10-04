@@ -1,4 +1,5 @@
 import {
+  PluginModelCapability,
   type PluginSettingDescriptor,
   PluginSettingSource,
   PluginSettingType,
@@ -6,6 +7,33 @@ import {
 } from '../../gen/harn_pb'
 
 export type SettingValue = PluginSettingValue['value']
+
+export function settingChoices(
+  setting: PluginSettingDescriptor,
+  models: readonly string[],
+): string[] {
+  if (setting.type !== PluginSettingType.MODEL) return [...setting.choices]
+  const requiresEmbedding = setting.modelCapability === PluginModelCapability.EMBEDDING
+  const prefix = setting.modelProvider ? `${setting.modelProvider}:` : ''
+  return models.filter((model) => {
+    const embedding = isEmbeddingModel(model)
+    return (
+      embedding === requiresEmbedding &&
+      (!prefix || (model.startsWith(prefix) && model.length > prefix.length))
+    )
+  })
+}
+
+function isEmbeddingModel(model: string): boolean {
+  const separator = model.indexOf(':')
+  if (separator <= 0) return false
+  const taggedModel = model.slice(separator + 1)
+  return (
+    taggedModel.startsWith('embedding:') &&
+    taggedModel.length > 'embedding:'.length &&
+    !taggedModel.includes('*')
+  )
+}
 
 export function settingValue(setting: PluginSettingDescriptor): SettingValue {
   return setting.value?.value ?? { case: undefined }

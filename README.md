@@ -274,13 +274,17 @@ graphiti_ingest_enabled = true
 graphiti_max_facts = 10
 graphiti_read_timeout_ms = 5000
 graphiti_ingest_timeout_ms = 15000
-openai_model = "gpt-4o-mini"
-embedding_model = "text-embedding-3-small"
+openai_model = "openai:gpt-4o-mini"
+embedding_model = "openai:embedding:text-embedding-3-small"
 embedder_kind = "openai"
 jev_model = "typesafe:jev-latest"
 ```
 
 Database, Redis, Qdrant, Graphiti URL, OpenAI key, and TypeSafe key values remain environment-only.
+The model controls use the existing Harn gateway model catalog. The embedding
+control shows only explicitly tagged `provider:embedding:model` entries.
+
+Changing the embedding model or vector dimensions requires a Qdrant re-index.
 
 ## User input
 

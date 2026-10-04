@@ -5,7 +5,7 @@ import {
   clampIndex,
   commandItems,
   enabledItems,
-  filterModels,
+  filterPalette,
   modelItems,
   paletteRows,
   reasoningItems,
@@ -62,7 +62,10 @@ export function ModelPicker({
     if (page === 'reasoning') return reasoningItems(reasoningChoices(current), thinking)
     return modelItems(models, current)
   }, [current, enabled, models, page, thinking])
-  const visible = useMemo(() => filterModels(items, query), [items, query])
+  const visible = useMemo(
+    () => filterPalette(items, query, page === 'commands'),
+    [items, page, query],
+  )
   const rows = useMemo(() => paletteRows(visible), [visible])
   const active = clampIndex(selected, visible.length)
   const modalWidth = Math.max(24, Math.min(64, dimensions.width - 2))

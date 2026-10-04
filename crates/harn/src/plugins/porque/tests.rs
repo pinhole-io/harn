@@ -5,10 +5,12 @@ use uuid::Uuid;
 
 use super::plugin::{
     Porque, PorqueFuture, PorqueTurns, PorqueTurnsError, PreparedTurn, bounded_prompt,
-    porque_session_id,
+    external_agent_overrides, porque_session_id,
 };
 use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
-use crate::turns::{Hook, TurnDone, TurnPlugin};
+use crate::turns::{
+    Hook, PluginRegistry, PluginSettingValue, PluginSettings, TurnDone, TurnPlugin,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PersistedTurn {
@@ -121,6 +123,71 @@ fn settings_expose_behavior_and_models_without_connections_or_authentication() {
     assert!(
         keys.iter()
             .all(|key| !key.contains("url") && !key.contains("key") && !key.contains("database"))
+    );
+}
+
+#[test]
+fn gateway_model_is_converted_for_the_distillation_client() {
+    let mut registry = PluginRegistry::new();
+    if let Err(error) = registry.register(Arc::new(Porque::new(None))) {
+        panic!("register porque: {}", error.message);
+    }
+    let mut file = PluginSettings::new();
+    file.entry("porque".to_string()).or_default().insert(
+        "openai_model".to_string(),
+        PluginSettingValue::Text("openai:gpt-4o-mini".to_string()),
+    );
+    let resolved = match registry.resolve_settings(&file) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("resolve porque settings: {}", error.message),
+    };
+    let overrides = match external_agent_overrides(&resolved) {
+        Ok(overrides) => overrides,
+        Err(error) => panic!("convert porque settings: {error}"),
+    };
+
+    assert_eq!(overrides.openai_model, "gpt-4o-mini");
+    assert_eq!(
+        overrides.embedding_model,
+        "openai:embedding:text-embedding-3-small"
+    );
+    assert_eq!(overrides.jev_model, "typesafe:jev-latest");
+
+    let Some(settings) = file.get_mut("porque") else {
+        panic!("porque file settings are missing");
+    };
+    settings.insert(
+        "openai_model".to_string(),
+        PluginSettingValue::Text("deepseek:deepseek-chat".to_string()),
+    );
+    let resolved = match registry.resolve_settings(&file) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("resolve deepseek settings: {}", error.message),
+    };
+    let overrides = match external_agent_overrides(&resolved) {
+        Ok(overrides) => overrides,
+        Err(error) => panic!("convert deepseek settings: {error}"),
+    };
+    assert_eq!(overrides.openai_model, "deepseek:deepseek-chat");
+
+    let Some(settings) = file.get_mut("porque") else {
+        panic!("porque file settings are missing");
+    };
+    settings.insert(
+        "embedding_model".to_string(),
+        PluginSettingValue::Text("text-embedding-3-small".to_string()),
+    );
+    let resolved = match registry.resolve_settings(&file) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("resolve legacy embedding settings: {}", error.message),
+    };
+    let overrides = match external_agent_overrides(&resolved) {
+        Ok(overrides) => overrides,
+        Err(error) => panic!("convert legacy embedding settings: {error}"),
+    };
+    assert_eq!(
+        overrides.embedding_model,
+        "openai:embedding:text-embedding-3-small"
     );
 }
 

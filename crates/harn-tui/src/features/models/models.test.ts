@@ -5,6 +5,7 @@ import {
   commandItems,
   enabledItems,
   filterModels,
+  filterPalette,
   modelItems,
   paletteRows,
   toggleEnabled,
@@ -15,24 +16,64 @@ test('the command page offers switch model', () => {
   const items = commandItems('openai:luna', null, 'high')
   expect(items[0]).toEqual({
     id: 'switch-model',
-    category: 'Suggested',
+    category: 'Model',
     label: 'Switch model',
     description: 'openai:luna',
     shortcut: 'tab',
   })
   expect(items[1]).toMatchObject({
     id: 'switch-reasoning',
+    category: 'Model',
     label: 'Switch reasoning',
     description: 'high',
   })
-  expect(items[4]).toMatchObject({
+  expect(items[2]).toMatchObject({
     id: 'enabled-models',
+    category: 'Model',
     label: 'Enabled models',
     description: 'all',
   })
-  expect(commandItems('', ['openai:luna'], 'none')[4]?.description).toBe('1')
+  expect(items.map((item) => item.category)).toEqual([
+    'Model',
+    'Model',
+    'Model',
+    'Session',
+    'Plugins',
+  ])
+  expect(commandItems('', ['openai:luna'], 'none')[2]?.description).toBe('1')
   expect(filterModels(items, 'switch model')).toHaveLength(1)
   expect(filterModels(items, 'missing')).toHaveLength(0)
+})
+
+test('commands keep sections until search starts', () => {
+  const items = commandItems('openai:luna', null, 'high')
+  const empty = filterPalette(items, '', true)
+  expect(paletteRows(empty).filter((row) => row.kind === 'header').map((row) => row.category)).toEqual([
+    'Model',
+    'Session',
+    'Plugins',
+  ])
+  const searched = filterPalette(items, 'switch', true)
+  expect(searched.every((item) => item.category === 'Suggested')).toBe(true)
+  expect(paletteRows(searched)).toEqual([
+    { kind: 'header', category: 'Suggested' },
+    {
+      kind: 'item',
+      index: 0,
+      item: expect.objectContaining({ id: 'switch-model', category: 'Suggested' }),
+    },
+    {
+      kind: 'item',
+      index: 1,
+      item: expect.objectContaining({ id: 'switch-reasoning', category: 'Suggested' }),
+    },
+    {
+      kind: 'item',
+      index: 2,
+      item: expect.objectContaining({ id: 'switch-conversation', category: 'Suggested' }),
+    },
+  ])
+  expect(filterPalette(items, 'switch', false)[0]?.category).toBe('Model')
 })
 
 test('enabled models limit the switch list', () => {

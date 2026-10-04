@@ -157,7 +157,10 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   const [modelName, setModelName] = useState('')
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
-  const [pluginConfig, setPluginConfig] = useState<ConfigView | null>(null)
+  const [pluginConfig, setPluginConfig] = useState<{
+    view: ConfigView
+    models: string[]
+  } | null>(null)
   const [picker, setPicker] = useState<
     | { page: 'commands' }
     | { page: 'models'; models: string[]; fromCommands: boolean }
@@ -746,11 +749,11 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
     if (listing.current) return
     const gen = openGen.current
     listing.current = true
-    void fetchConfig(url)
-      .then((config) => {
+    void Promise.all([fetchConfig(url), listModels(url).catch(() => null)])
+      .then(([view, catalog]) => {
         if (gen !== openGen.current) return
         setPicker(null)
-        setPluginConfig(config)
+        setPluginConfig({ view, models: catalog?.models ?? [] })
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'plugin settings failed'
@@ -768,7 +771,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   ): Promise<void> {
     const result = await updatePluginSetting(url, pluginId, key, value)
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
-    setPluginConfig(await fetchConfig(url))
+    const view = await fetchConfig(url)
+    setPluginConfig((current) => (current ? { ...current, view } : null))
   }
 
   function openModels(fromCommands: boolean): void {
@@ -1278,7 +1282,8 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
       ) : null}
       {pluginConfig ? (
         <PluginSettings
-          view={pluginConfig}
+          view={pluginConfig.view}
+          models={pluginConfig.models}
           onClose={() => setPluginConfig(null)}
           onSave={savePluginSetting}
         />

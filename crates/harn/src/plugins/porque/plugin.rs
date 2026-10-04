@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{
-    Hook, PluginSettingDefault, PluginSettingKind, PluginSettingSpec, TurnError, TurnPlugin,
+    Hook, PluginModelCapability, PluginSettingDefault, PluginSettingKind, PluginSettingSpec,
+    TurnError, TurnPlugin,
 };
 
 pub(crate) const ID: &str = "porque";
@@ -67,22 +68,22 @@ pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
         key: "openai_model",
         label: "Distillation model",
         description: "Model used to distill turns into memories.",
-        kind: PluginSettingKind::Text {
-            max_bytes: 256,
-            allow_empty: false,
+        kind: PluginSettingKind::Model {
+            provider: None,
+            capability: None,
         },
-        default: PluginSettingDefault::Text("gpt-4o-mini"),
+        default: PluginSettingDefault::Text("openai:gpt-4o-mini"),
         environment: &["PORQUE_OPENAI_MODEL", "OPENAI_MODEL"],
     },
     PluginSettingSpec {
         key: "embedding_model",
         label: "Embedding model",
         description: "Model used to embed memory and retrieval text.",
-        kind: PluginSettingKind::Text {
-            max_bytes: 256,
-            allow_empty: false,
+        kind: PluginSettingKind::Model {
+            provider: Some("openai"),
+            capability: Some(PluginModelCapability::Embedding),
         },
-        default: PluginSettingDefault::Text("text-embedding-3-small"),
+        default: PluginSettingDefault::Text("openai:embedding:text-embedding-3-small"),
         environment: &["PORQUE_EMBEDDING_MODEL"],
     },
     PluginSettingSpec {
@@ -98,10 +99,10 @@ pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
     PluginSettingSpec {
         key: "jev_model",
         label: "JEV model",
-        description: "TypeSafe model used for structured judgments. Empty disables JEV.",
-        kind: PluginSettingKind::Text {
-            max_bytes: 256,
-            allow_empty: true,
+        description: "TypeSafe model used for structured judgments.",
+        kind: PluginSettingKind::Model {
+            provider: Some("typesafe"),
+            capability: None,
         },
         default: PluginSettingDefault::Text("typesafe:jev-latest"),
         environment: &["PORQUE_JEV_MODEL"],
@@ -261,8 +262,8 @@ pub(crate) fn external_agent_overrides(
         graphiti_max_facts: usize_setting(settings, "graphiti_max_facts")?,
         graphiti_read_timeout_ms: u64_setting(settings, "graphiti_read_timeout_ms")?,
         graphiti_ingest_timeout_ms: u64_setting(settings, "graphiti_ingest_timeout_ms")?,
-        openai_model: text_setting(settings, "openai_model")?,
-        embedding_model: text_setting(settings, "embedding_model")?,
+        openai_model: openai_model_setting(settings)?,
+        embedding_model: embedding_model_setting(settings)?,
         embedder_kind: text_setting(settings, "embedder_kind")?,
         jev_model: text_setting(settings, "jev_model")?,
     })
@@ -310,6 +311,32 @@ fn text_setting(
         Some(crate::turns::PluginSettingValue::Text(value)) => Ok(value.clone()),
         _ => Err("porque text setting is invalid"),
     }
+}
+
+fn openai_model_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+) -> Result<String, &'static str> {
+    let value = text_setting(settings, "openai_model")?;
+    Ok(value
+        .strip_prefix("openai:")
+        .unwrap_or(value.as_str())
+        .to_string())
+}
+
+fn embedding_model_setting(
+    settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
+) -> Result<String, &'static str> {
+    let value = text_setting(settings, "embedding_model")?;
+    if value.starts_with("openai:embedding:") {
+        return Ok(value);
+    }
+    if let Some(model) = value.strip_prefix("openai:") {
+        return Ok(format!("openai:embedding:{model}"));
+    }
+    if !value.contains(':') {
+        return Ok(format!("openai:embedding:{value}"));
+    }
+    Err("porque embedding model is invalid")
 }
 
 impl TurnPlugin for Porque {

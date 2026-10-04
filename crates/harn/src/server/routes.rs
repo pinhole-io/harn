@@ -198,10 +198,26 @@ fn setting_descriptor(
     spec: &crate::turns::PluginSettingSpec,
     resolved: &crate::turns::ResolvedPluginSetting,
 ) -> v1::PluginSettingDescriptor {
-    let (setting_type, minimum, maximum, max_bytes, choices, allow_empty) = match spec.kind {
-        crate::turns::PluginSettingKind::Boolean => {
-            (v1::PluginSettingType::Boolean, 0, 0, 0, Vec::new(), false)
-        }
+    let (
+        setting_type,
+        minimum,
+        maximum,
+        max_bytes,
+        choices,
+        allow_empty,
+        model_provider,
+        model_capability,
+    ) = match spec.kind {
+        crate::turns::PluginSettingKind::Boolean => (
+            v1::PluginSettingType::Boolean,
+            0,
+            0,
+            0,
+            Vec::new(),
+            false,
+            "",
+            v1::PluginModelCapability::Unspecified,
+        ),
         crate::turns::PluginSettingKind::Integer { min, max } => (
             v1::PluginSettingType::Integer,
             min,
@@ -209,6 +225,8 @@ fn setting_descriptor(
             0,
             Vec::new(),
             false,
+            "",
+            v1::PluginModelCapability::Unspecified,
         ),
         crate::turns::PluginSettingKind::Text {
             max_bytes,
@@ -220,6 +238,8 @@ fn setting_descriptor(
             u64::try_from(max_bytes).unwrap_or(u64::MAX),
             Vec::new(),
             allow_empty,
+            "",
+            v1::PluginModelCapability::Unspecified,
         ),
         crate::turns::PluginSettingKind::Choice { options } => (
             v1::PluginSettingType::Choice,
@@ -228,6 +248,26 @@ fn setting_descriptor(
             0,
             options.iter().map(|option| (*option).to_string()).collect(),
             false,
+            "",
+            v1::PluginModelCapability::Unspecified,
+        ),
+        crate::turns::PluginSettingKind::Model {
+            provider,
+            capability,
+        } => (
+            v1::PluginSettingType::Model,
+            0,
+            0,
+            0,
+            Vec::new(),
+            false,
+            provider.unwrap_or_default(),
+            match capability {
+                Some(crate::turns::PluginModelCapability::Embedding) => {
+                    v1::PluginModelCapability::Embedding
+                }
+                None => v1::PluginModelCapability::Unspecified,
+            },
         ),
     };
     let value = match &resolved.value {
@@ -258,6 +298,8 @@ fn setting_descriptor(
         max_bytes,
         choices,
         allow_empty,
+        model_provider: model_provider.to_string(),
+        model_capability: model_capability as i32,
     }
 }
 
@@ -728,7 +770,11 @@ fn parse_include_internal(query: Option<&str>) -> Result<bool, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_after;
+    use super::{parse_after, setting_descriptor};
+    use crate::turns::{
+        PluginModelCapability, PluginSettingDefault, PluginSettingKind, PluginSettingSource,
+        PluginSettingSpec, PluginSettingValue, ResolvedPluginSetting,
+    };
 
     #[test]
     fn missing_after_is_zero() {
@@ -759,5 +805,37 @@ mod tests {
         assert_eq!(parse_after(Some("after=nope")), Err(()));
         assert_eq!(parse_after(Some("after=-1")), Err(()));
         assert_eq!(parse_after(Some(&"a".repeat(65))), Err(()));
+    }
+
+    #[test]
+    fn model_setting_describes_its_gateway_provider_and_capability() {
+        let spec = PluginSettingSpec {
+            key: "model",
+            label: "Model",
+            description: "",
+            kind: PluginSettingKind::Model {
+                provider: Some("openai"),
+                capability: Some(PluginModelCapability::Embedding),
+            },
+            default: PluginSettingDefault::Text("openai:embedding:text-embedding-test"),
+            environment: &[],
+        };
+        let resolved = ResolvedPluginSetting {
+            value: PluginSettingValue::Text("openai:embedding:text-embedding-test".to_string()),
+            source: PluginSettingSource::Default,
+        };
+
+        let descriptor = setting_descriptor(&spec, &resolved);
+
+        assert_eq!(
+            descriptor.r#type,
+            harn_protocol::v1::PluginSettingType::Model as i32
+        );
+        assert_eq!(descriptor.model_provider, "openai");
+        assert_eq!(
+            descriptor.model_capability,
+            harn_protocol::v1::PluginModelCapability::Embedding as i32
+        );
+        assert!(descriptor.choices.is_empty());
     }
 }

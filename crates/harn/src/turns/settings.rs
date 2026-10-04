@@ -19,6 +19,10 @@ pub(crate) enum PluginSettingValue {
 
 /// Static default for one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(test), not(feature = "porque")),
+    expect(dead_code, reason = "setting schemas are supplied by optional plugins")
+)]
 pub(crate) enum PluginSettingDefault {
     Boolean(bool),
     Integer(i64),
@@ -37,11 +41,40 @@ impl PluginSettingDefault {
 
 /// Input control and validation rules for one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(test), not(feature = "porque")),
+    expect(dead_code, reason = "setting schemas are supplied by optional plugins")
+)]
 pub(crate) enum PluginSettingKind {
     Boolean,
-    Integer { min: i64, max: i64 },
-    Text { max_bytes: usize, allow_empty: bool },
-    Choice { options: &'static [&'static str] },
+    Integer {
+        min: i64,
+        max: i64,
+    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "text settings remain part of the plugin contract")
+    )]
+    Text {
+        max_bytes: usize,
+        allow_empty: bool,
+    },
+    Choice {
+        options: &'static [&'static str],
+    },
+    /// Model reference selected from the Harn gateway catalog.
+    Model {
+        /// Restrict the catalog to one provider. `None` permits all providers.
+        provider: Option<&'static str>,
+        /// Require an explicit task tag. `None` accepts only untagged models.
+        capability: Option<PluginModelCapability>,
+    },
+}
+
+/// An explicit task supported by a catalog model reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginModelCapability {
+    Embedding,
 }
 
 /// Static metadata supplied when a plugin is registered.
@@ -132,6 +165,41 @@ pub(crate) fn validate_value(
         (PluginSettingKind::Choice { options }, PluginSettingValue::Text(value)) => {
             options.contains(&value.as_str())
         }
+        (
+            PluginSettingKind::Model {
+                provider,
+                capability,
+            },
+            PluginSettingValue::Text(value),
+        ) => {
+            let valid_reference = provider.map_or_else(
+                || valid_model_reference(value),
+                |provider| {
+                    let prefix = format!("{provider}:");
+                    value
+                        .strip_prefix(&prefix)
+                        .or_else(|| {
+                            (provider == "openai" && !value.contains(':')).then_some(value.as_str())
+                        })
+                        .is_some_and(valid_model_value)
+                },
+            );
+            let actual_capability = model_capability(value);
+            let valid_capability = match capability {
+                Some(expected) if actual_capability == Some(expected) => true,
+                Some(PluginModelCapability::Embedding)
+                    if provider == Some("openai") && actual_capability.is_none() =>
+                {
+                    true
+                }
+                None => actual_capability.is_none(),
+                _ => false,
+            };
+            value.len() <= 256
+                && valid_reference
+                && valid_model_capability_tag(value)
+                && valid_capability
+        }
         _ => false,
     };
     if valid {
@@ -197,9 +265,9 @@ fn parse_environment_value(
                 .parse()
                 .map_err(|_| PluginSettingError::new("invalid plugin setting environment value"))?,
         ),
-        PluginSettingKind::Text { .. } | PluginSettingKind::Choice { .. } => {
-            PluginSettingValue::Text(value.to_string())
-        }
+        PluginSettingKind::Text { .. }
+        | PluginSettingKind::Choice { .. }
+        | PluginSettingKind::Model { .. } => PluginSettingValue::Text(value.to_string()),
     };
     validate_value(spec, &parsed)?;
     Ok(parsed)
@@ -222,8 +290,53 @@ fn validate_kind(kind: PluginSettingKind) -> Result<(), PluginSettingError> {
         {
             Ok(())
         }
+        PluginSettingKind::Model { provider: None, .. } => Ok(()),
+        PluginSettingKind::Model {
+            provider: Some(provider),
+            ..
+        } if valid_model_provider(provider) => Ok(()),
         _ => Err(PluginSettingError::new("invalid plugin setting schema")),
     }
+}
+
+fn valid_model_value(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn valid_model_reference(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((provider, model)) => valid_model_provider(provider) && valid_model_value(model),
+        None => valid_model_value(value),
+    }
+}
+
+fn model_capability(value: &str) -> Option<PluginModelCapability> {
+    let (_, model) = value.split_once(':')?;
+    model
+        .strip_prefix("embedding:")
+        .filter(|model| !model.is_empty())
+        .map(|_| PluginModelCapability::Embedding)
+}
+
+fn valid_model_capability_tag(value: &str) -> bool {
+    let Some((_, model)) = value.split_once(':') else {
+        return true;
+    };
+    match model.strip_prefix("embedding:") {
+        Some(model) => valid_model_value(model) && !model.contains('*'),
+        None => true,
+    }
+}
+
+fn valid_model_provider(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider.len() <= 32
+        && provider
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn valid_key(value: &str) -> bool {
@@ -245,8 +358,9 @@ fn valid_environment_name(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginSettingDefault, PluginSettingKind, PluginSettingSource, PluginSettingSpec,
-        PluginSettingValue, resolve_setting_with, validate_specs, validate_value,
+        PluginModelCapability, PluginSettingDefault, PluginSettingKind, PluginSettingSource,
+        PluginSettingSpec, PluginSettingValue, resolve_setting_with, validate_specs,
+        validate_value,
     };
 
     const CHOICES: &[&str] = &["one", "two"];
@@ -289,6 +403,17 @@ mod tests {
                 default: PluginSettingDefault::Text("harn"),
                 environment: &[],
             },
+            PluginSettingSpec {
+                key: "model",
+                label: "Model",
+                description: "",
+                kind: PluginSettingKind::Model {
+                    provider: Some("openai"),
+                    capability: None,
+                },
+                default: PluginSettingDefault::Text("openai:gpt-test"),
+                environment: &[],
+            },
             SPEC,
         ];
 
@@ -298,6 +423,75 @@ mod tests {
             validate_value(
                 &specs[2],
                 &PluginSettingValue::Text("too-long!".to_string())
+            )
+            .is_err()
+        );
+        assert!(
+            validate_value(
+                &specs[3],
+                &PluginSettingValue::Text("openai:gpt-other".to_string())
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value(
+                &specs[3],
+                &PluginSettingValue::Text("gpt-legacy".to_string())
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value(
+                &specs[3],
+                &PluginSettingValue::Text("anthropic:claude".to_string())
+            )
+            .is_err()
+        );
+        let any_model = PluginSettingSpec {
+            kind: PluginSettingKind::Model {
+                provider: None,
+                capability: None,
+            },
+            default: PluginSettingDefault::Text("deepseek:deepseek-chat"),
+            ..specs[3]
+        };
+        assert!(validate_specs(&[any_model]).is_ok());
+        assert!(
+            validate_value(
+                &any_model,
+                &PluginSettingValue::Text("deepseek:deepseek-chat".to_string())
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_value(
+                &any_model,
+                &PluginSettingValue::Text("openai:embedding:text-embedding-3-small".to_string())
+            )
+            .is_err()
+        );
+        let embedding_model = PluginSettingSpec {
+            kind: PluginSettingKind::Model {
+                provider: Some("openai"),
+                capability: Some(PluginModelCapability::Embedding),
+            },
+            default: PluginSettingDefault::Text("openai:embedding:text-embedding-3-small"),
+            ..specs[3]
+        };
+        assert!(validate_specs(&[embedding_model]).is_ok());
+        for legacy in ["text-embedding-3-small", "openai:text-embedding-3-small"] {
+            assert!(
+                validate_value(
+                    &embedding_model,
+                    &PluginSettingValue::Text(legacy.to_string())
+                )
+                .is_ok()
+            );
+        }
+        assert!(
+            validate_value(
+                &embedding_model,
+                &PluginSettingValue::Text("openai:embedding:*".to_string())
             )
             .is_err()
         );
