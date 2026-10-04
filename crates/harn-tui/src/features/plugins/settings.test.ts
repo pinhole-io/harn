@@ -74,6 +74,7 @@ test('model settings use gateway choices for their provider', () => {
       'openai:gpt-one',
       'anthropic:claude',
       'openai:gpt-two',
+      'openai:text-embedding-3-small',
       'openai:embedding:text-embedding-3-small',
       'openai:',
     ]),
@@ -89,13 +90,14 @@ test('model settings without a provider use the full gateway catalog', () => {
   const models = [
     'openai:gpt-one',
     'deepseek:deepseek-chat',
+    'openai:text-embedding-3-small',
     'openai:embedding:text-embedding-3-small',
   ]
 
   expect(settingChoices(setting, models)).toEqual(['openai:gpt-one', 'deepseek:deepseek-chat'])
 })
 
-test('embedding settings use only tagged models for their provider', () => {
+test('embedding settings use embedding models for their provider', () => {
   const setting = create(PluginSettingDescriptorSchema, {
     key: 'embedding_model',
     label: 'Embedding model',
@@ -105,11 +107,15 @@ test('embedding settings use only tagged models for their provider', () => {
   })
   const models = [
     'openai:gpt-one',
+    'openai:text-embedding-3-small',
     'openai:embedding:text-embedding-3-small',
     'openai:embedding:',
     'openai:embedding:*',
     'openrouter:embedding:text-embedding-3-small',
   ]
 
-  expect(settingChoices(setting, models)).toEqual(['openai:embedding:text-embedding-3-small'])
+  expect(settingChoices(setting, models)).toEqual([
+    'openai:text-embedding-3-small',
+    'openai:embedding:text-embedding-3-small',
+  ])
 })

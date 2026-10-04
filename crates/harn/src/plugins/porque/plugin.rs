@@ -83,7 +83,7 @@ pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
             provider: Some("openai"),
             capability: Some(PluginModelCapability::Embedding),
         },
-        default: PluginSettingDefault::Text("openai:embedding:text-embedding-3-small"),
+        default: PluginSettingDefault::Text("openai:text-embedding-3-small"),
         environment: &["PORQUE_EMBEDDING_MODEL"],
     },
     PluginSettingSpec {
@@ -327,14 +327,14 @@ fn embedding_model_setting(
     settings: &std::collections::BTreeMap<String, crate::turns::ResolvedPluginSetting>,
 ) -> Result<String, &'static str> {
     let value = text_setting(settings, "embedding_model")?;
-    if value.starts_with("openai:embedding:") {
+    if let Some(model) = value.strip_prefix("openai:embedding:") {
+        return Ok(format!("openai:{model}"));
+    }
+    if value.starts_with("openai:") {
         return Ok(value);
     }
-    if let Some(model) = value.strip_prefix("openai:") {
-        return Ok(format!("openai:embedding:{model}"));
-    }
     if !value.contains(':') {
-        return Ok(format!("openai:embedding:{value}"));
+        return Ok(format!("openai:{value}"));
     }
     Err("porque embedding model is invalid")
 }

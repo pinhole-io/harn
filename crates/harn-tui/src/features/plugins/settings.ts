@@ -27,11 +27,15 @@ export function settingChoices(
 function isEmbeddingModel(model: string): boolean {
   const separator = model.indexOf(':')
   if (separator <= 0) return false
-  const taggedModel = model.slice(separator + 1)
+  const providerModel = model.slice(separator + 1).toLowerCase()
+  if (providerModel.includes('*')) return false
+  if (providerModel.startsWith('embedding:') && providerModel.length > 'embedding:'.length) {
+    return true
+  }
   return (
-    taggedModel.startsWith('embedding:') &&
-    taggedModel.length > 'embedding:'.length &&
-    !taggedModel.includes('*')
+    providerModel.startsWith('embedding-') ||
+    providerModel.includes('-embedding-') ||
+    providerModel.endsWith('-embedding')
   )
 }
 

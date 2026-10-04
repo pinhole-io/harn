@@ -147,10 +147,7 @@ fn gateway_model_is_converted_for_the_distillation_client() {
     };
 
     assert_eq!(overrides.openai_model, "gpt-4o-mini");
-    assert_eq!(
-        overrides.embedding_model,
-        "openai:embedding:text-embedding-3-small"
-    );
+    assert_eq!(overrides.embedding_model, "openai:text-embedding-3-small");
     assert_eq!(overrides.jev_model, "typesafe:jev-latest");
 
     let Some(settings) = file.get_mut("porque") else {
@@ -185,10 +182,7 @@ fn gateway_model_is_converted_for_the_distillation_client() {
         Ok(overrides) => overrides,
         Err(error) => panic!("convert legacy embedding settings: {error}"),
     };
-    assert_eq!(
-        overrides.embedding_model,
-        "openai:embedding:text-embedding-3-small"
-    );
+    assert_eq!(overrides.embedding_model, "openai:text-embedding-3-small");
 }
 
 #[tokio::test]
