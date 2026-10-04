@@ -87,6 +87,29 @@ bun run dev -- --url http://127.0.0.1:4097
 
 `bun run start` runs the client once. `bun run dev` watches files and regenerates protobuf first.
 
+## Run inside Herdr
+
+The TUI reports `idle`, `working`, and `blocked` states when it runs in a Herdr pane.
+Herdr can then show notifications and wait for Harn without reading the screen.
+
+Install `harn` on `PATH` so Herdr can restore the selected conversation:
+
+```bash
+cargo install --path crates/harn
+```
+
+Herdr `0.9.2` or later restores the conversation with `harn tui --conversation <id>`.
+Earlier Herdr versions still receive lifecycle state.
+
+Link the local launcher plugin from the Harn repository root:
+
+```bash
+herdr plugin link "$PWD/crates/harn-tui/herdr"
+```
+
+The plugin adds an **Open Harn TUI** workspace action and a split-pane entrypoint.
+Start the Harn server before you use either launcher. The plugin does not start the server.
+
 Slash commands in the composer:
 
 | Command | Effect |

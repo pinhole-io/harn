@@ -2,22 +2,25 @@ import { createCliRenderer } from '@opentui/core'
 import { createRoot } from '@opentui/react'
 import { App } from './app/App'
 import { parseArgs } from './platform/args'
+import { HerdrReporter } from './platform/herdr'
 import { info, openLog, warn } from './platform/log'
 import { enableCodeHighlight } from './rendering/codeHighlight'
 import { TARGET_FPS } from './rendering/frameRate'
 
 async function main(): Promise<void> {
-  let url: string
+  let args: ReturnType<typeof parseArgs>
   try {
-    url = parseArgs(process.argv.slice(2)).url
+    args = parseArgs(process.argv.slice(2))
   } catch (err) {
     const message = err instanceof Error ? err.message : 'invalid arguments'
     process.stderr.write(`${message}\n`)
     process.exitCode = 1
     return
   }
+  const { conversation, url } = args
   openLog()
   info('start', { url })
+  const herdr = new HerdrReporter()
   try {
     await enableCodeHighlight()
   } catch (err) {
@@ -36,9 +39,10 @@ async function main(): Promise<void> {
     targetFps: TARGET_FPS,
   })
   let quitting = false
-  const quit = () => {
+  const quit = (exitCode = 0, errorMessage?: string) => {
     if (quitting) return
     quitting = true
+    const released = herdr.release()
     try {
       renderer.disableKittyKeyboard()
     } catch {
@@ -49,21 +53,30 @@ async function main(): Promise<void> {
     const finish = () => {
       if (left) return
       left = true
+      if (errorMessage) process.stderr.write(`${errorMessage}\n`)
       process.stdout.write('', () => {
-        process.exit(0)
+        process.exit(exitCode)
       })
       setTimeout(() => {
-        process.exit(0)
+        process.exit(exitCode)
       }, 200)
     }
     const timer = setTimeout(finish, 1000)
-    void restored.then(() => {
+    void Promise.all([restored, released]).then(() => {
       clearTimeout(timer)
       finish()
     })
   }
   process.on('SIGINT', quit)
-  createRoot(renderer).render(<App url={url} onQuit={quit} />)
+  createRoot(renderer).render(
+    <App
+      url={url}
+      herdr={herdr}
+      initialConversation={conversation}
+      onFatal={(message) => quit(1, message)}
+      onQuit={quit}
+    />,
+  )
 }
 
 main().catch((err: unknown) => {

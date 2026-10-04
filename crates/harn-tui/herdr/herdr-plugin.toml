@@ -1,0 +1,18 @@
+id = "harn.tui"
+name = "Harn TUI"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Run the Harn agent TUI in a Herdr pane"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "open"
+title = "Open Harn TUI"
+contexts = ["workspace"]
+command = ["bun", "run", "launch.ts"]
+
+[[panes]]
+id = "tui"
+title = "Harn"
+placement = "split"
+command = ["bun", "run", "launch.ts"]

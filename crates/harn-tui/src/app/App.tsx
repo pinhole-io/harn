@@ -36,6 +36,7 @@ import { useMention } from '../features/mentions/useMention'
 import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
 import { type ConfigView, ConversationTurnState, SubAgentState } from '../gen/harn_pb'
+import type { HerdrReporter } from '../platform/herdr'
 import { debug, debugEnabled, info, warn } from '../platform/log'
 import { EMPTY_PROMPT, fpsLabel } from '../rendering/labels'
 import { theme } from '../rendering/theme'
@@ -143,7 +144,15 @@ function Fps() {
   )
 }
 
-export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
+interface AppProps {
+  url: string
+  herdr: HerdrReporter
+  initialConversation?: string
+  onFatal: (message: string) => void
+  onQuit: () => void
+}
+
+export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppProps) {
   const [session, setSession] = useState<Session>(emptySession)
   const [conversationId, setConversationId] = useState('')
   const [summaries, setSummaries] = useState<
@@ -212,6 +221,19 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
   useEffect(() => {
     if (conversationIdRef.current) cacheSession(conversationIdRef.current, session)
   }, [session])
+  useEffect(() => {
+    const blocked = question !== null
+    void herdr.report({
+      state: blocked ? 'blocked' : session.busy ? 'working' : 'idle',
+      conversationId: conversationId || undefined,
+      message: blocked
+        ? question.kind === 'approval'
+          ? 'Approval required'
+          : 'Input required'
+        : undefined,
+      url,
+    })
+  }, [conversationId, herdr, question, session.busy, url])
   const slash = useSlash({
     busy: false,
     pickerOpen:
@@ -564,16 +586,32 @@ export function App({ url, onQuit }: { url: string; onQuit: () => void }) {
             const list = await listConversations(url)
             if (!alive) return
             setSummaries(list.conversations)
-            let selected = list.conversations[0]?.id
+            if (
+              initialConversation &&
+              !list.conversations.some((item) => item.id === initialConversation)
+            ) {
+              onFatal(`conversation not found: ${initialConversation}`)
+              return
+            }
+            let selected = initialConversation ?? list.conversations[0]?.id
             if (!selected) {
               selected = (await createConversation(url)).id
               await refreshConversations()
             }
             await selectConversation(selected)
           } catch {
-            if (alive) setSession((current) => failTurn(current, 'conversation not loaded'))
+            if (!alive) return
+            if (initialConversation) {
+              onFatal(`conversation not loaded: ${initialConversation}`)
+            } else {
+              setSession((current) => failTurn(current, 'conversation not loaded'))
+            }
           }
         } else {
+          if (initialConversation) {
+            onFatal('conversation sessions are disabled')
+            return
+          }
           snapshotRef.current = null
           setSession(emptySession())
         }
