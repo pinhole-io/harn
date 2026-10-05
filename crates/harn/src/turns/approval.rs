@@ -140,8 +140,8 @@ impl ApprovalGate {
             },
             |rule| rule.decision,
         );
-        let configured = if !self.interactive
-            && exact_unattended_rule
+        let credential_resource = capability.resource.starts_with("credential://");
+        let configured = if ((!self.interactive && exact_unattended_rule) || credential_resource)
             && configured == PolicyDecision::Allow
             && configured_rule.is_none_or(|rule| {
                 rule.tool != capability.tool || rule.resource != capability.resource
@@ -558,6 +558,29 @@ mod tests {
                 None,
                 false,
                 true,
+            )
+            .await,
+            Err("tool requires approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_resource_rejects_a_wildcard_allow_rule() {
+        let allow = Rule {
+            tool: "*".to_string(),
+            resource: "*".to_string(),
+            decision: PolicyDecision::Allow,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![allow]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "agentic_crawl",
+                &serde_json::json!({"credential": "github"}),
+                Some("credential://github/https://github.com"),
+                None,
+                false,
+                false,
             )
             .await,
             Err("tool requires approval")

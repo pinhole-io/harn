@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use super::approval::ApprovalGate;
 #[cfg(test)]
-use super::approval::ApprovalPolicy;
+use super::approval::{ApprovalPolicy, PolicyDecision, Rule};
 use super::plugin::{
     ApprovalResourceProjector, AuditArgumentProjector, Hook, PluginError, ToolNotice, ToolPoint,
     ToolRequest, TurnPlugin, notify_tool, run_hook,
@@ -412,6 +412,8 @@ fn invoke_reason(err: &ToolInvokeError) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "charlotte")]
+    use std::fs;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -429,8 +431,57 @@ mod tests {
         Arc::new(ToolBus::new(Arc::new(Mutex::new(EventLog::new()))))
     }
 
+    #[cfg(feature = "charlotte")]
+    fn test_credential_lockbox() -> (
+        std::path::PathBuf,
+        lockbox::Lockbox,
+        lockbox::MemoryProvider,
+    ) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let directory = std::env::temp_dir().join(format!(
+            "harn-gate-lockbox-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(fs::create_dir_all(&directory).is_ok());
+        let path = directory.join("credentials.toml");
+        assert!(
+            fs::write(
+                &path,
+                r#"
+[[profile]]
+alias = "example-login"
+provider = "onepassword"
+origins = ["https://example.com"]
+[profile.fields]
+password = "password-ref"
+"#,
+            )
+            .is_ok()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).is_ok());
+        }
+        let provider = lockbox::MemoryProvider::new();
+        provider.insert("password-ref", "marker-password");
+        let mut providers = lockbox::ProviderRegistry::new();
+        assert!(providers.register(Arc::new(provider.clone())).is_ok());
+        let Ok(lockbox) = lockbox::Lockbox::load(&path, providers) else {
+            panic!("load test lockbox");
+        };
+        (directory, lockbox, provider)
+    }
+
     struct HitTool {
         hits: Arc<AtomicUsize>,
+    }
+
+    #[cfg(feature = "charlotte")]
+    struct LockboxTool {
+        lockbox: lockbox::Lockbox,
     }
 
     #[async_trait::async_trait]
@@ -445,6 +496,26 @@ mod tests {
         ) -> Result<serde_json::Value, ToolInvokeError> {
             self.hits.fetch_add(1, Ordering::SeqCst);
             Ok(serde_json::json!({"ok": true}))
+        }
+    }
+
+    #[cfg(feature = "charlotte")]
+    #[async_trait::async_trait]
+    impl Tool for LockboxTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("credential_probe", serde_json::json!({"type": "object"}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, ToolInvokeError> {
+            let resolved = self
+                .lockbox
+                .resolve("example-login", "https://example.com/login")
+                .await
+                .map_err(|_| ToolInvokeError::handler("credential unavailable", None))?;
+            Ok(serde_json::json!({"fields": resolved.fields.len()}))
         }
     }
 
@@ -817,6 +888,97 @@ mod tests {
             Ok(_) => panic!("duplicate tool was accepted"),
             Err(err) => assert_eq!(err, PluginError::duplicate()),
         }
+    }
+
+    #[tokio::test]
+    async fn approval_denial_skips_the_credential_delegate() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let approval = ApprovalPolicy::with_rules(
+            std::path::Path::new("."),
+            vec![Rule {
+                tool: "ping".to_string(),
+                resource: "credential://example/https://example.com".to_string(),
+                decision: PolicyDecision::Deny,
+            }],
+        )
+        .gate(
+            Arc::new(crate::plugins::user_input::InputBroker::new()),
+            false,
+        );
+        let gated = GatedTool {
+            inner: Arc::new(HitTool {
+                hits: Arc::clone(&hits),
+            }),
+            plugins: Vec::new(),
+            bus: test_bus(),
+            approval: Arc::new(approval),
+            approval_resource: Some(Arc::new(|_| {
+                "credential://example/https://example.com".to_string()
+            })),
+            approval_detail: None,
+            skip_approvals_allowed: false,
+            exact_unattended_rule: true,
+            audit_arguments: None,
+        };
+
+        assert!(
+            gated
+                .call(serde_json::json!({"credential": "example"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "charlotte")]
+    #[tokio::test]
+    async fn approval_denial_prevents_memory_provider_reads_and_event_leaks() {
+        let (directory, lockbox, provider) = test_credential_lockbox();
+        let approval = ApprovalPolicy::with_rules(
+            std::path::Path::new("."),
+            vec![Rule {
+                tool: "credential_probe".to_string(),
+                resource: "credential://example-login/https://example.com".to_string(),
+                decision: PolicyDecision::Deny,
+            }],
+        )
+        .gate(
+            Arc::new(crate::plugins::user_input::InputBroker::new()),
+            false,
+        );
+        let bus = test_bus();
+        bus.set_command("credential-test").await;
+        let gated = GatedTool {
+            inner: Arc::new(LockboxTool { lockbox }),
+            plugins: Vec::new(),
+            bus: Arc::clone(&bus),
+            approval: Arc::new(approval),
+            approval_resource: Some(Arc::new(|_| {
+                "credential://example-login/https://example.com".to_string()
+            })),
+            approval_detail: None,
+            skip_approvals_allowed: false,
+            exact_unattended_rule: true,
+            audit_arguments: Some(Arc::new(
+                |arguments| serde_json::json!({"credential": arguments["credential"]}),
+            )),
+        };
+
+        assert!(
+            gated
+                .call(serde_json::json!({"credential": "example-login"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(provider.read_count(), 0);
+        let events = bus.log.lock().await.subscribe(0).replay;
+        assert!(!events.is_empty());
+        assert!(
+            events
+                .iter()
+                .all(|event| !String::from_utf8_lossy(&event.frame).contains("marker-password"))
+        );
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

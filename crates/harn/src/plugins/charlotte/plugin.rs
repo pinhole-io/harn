@@ -8,9 +8,13 @@ use std::time::Duration;
 
 use charlotte::{
     BrowserBackendKind, BrowserConfig, BrowserHost, BrowserHostConfig, CharlotteTool,
-    CharlotteToolLimits, CharlotteToolSet, RegisteredCharlotteTool, SearchBackendKind,
-    SearchConfig, ToolLlmContext, ToolRuntimeContext, UrlPolicy, charlotte_tool_specs,
+    CharlotteToolLimits, CharlotteToolSet, RegisteredCharlotteTool, ResolvedCredential,
+    SearchBackendKind, SearchConfig, ToolLlmContext, ToolRuntimeContext, UrlPolicy,
+    charlotte_tool_specs,
 };
+use lockbox::providers::OnePasswordCli;
+use lockbox::{Lockbox, ProviderRegistry};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use superglue::chat::ChatOptions;
 use superglue::guardrails::GuardrailRegistry;
@@ -38,7 +42,8 @@ const READY_PROMPT: &str = "\
 - Use `agentic_crawl` on a direct result URL from `web_search`.
 - Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
 - Do not put secrets in a search query, URL, goal, or extraction schema.
-- Put user-supplied form values only in `agentic_crawl.inputs`.";
+- Put non-secret form values in `agentic_crawl.inputs`.
+- Use a listed `credential` profile for passwords or other secrets.";
 const ENABLE_HEADED_BROWSER: &str = "enable_headed_browser";
 const SELECTED_TOOLS: &[CharlotteTool] = &[CharlotteTool::WebSearch, CharlotteTool::AgenticCrawl];
 
@@ -138,6 +143,8 @@ pub(crate) struct Charlotte {
     search: SearchConfig,
     limits: CharlotteToolLimits,
     http: Option<HttpClient>,
+    lockbox: Option<Arc<Lockbox>>,
+    ready_prompt: String,
 }
 
 impl Charlotte {
@@ -148,6 +155,8 @@ impl Charlotte {
             search: SearchConfig::default(),
             limits: CharlotteToolLimits::default(),
             http: None,
+            lockbox: None,
+            ready_prompt: READY_PROMPT.to_string(),
         }
     }
 
@@ -197,6 +206,8 @@ impl Charlotte {
             respect_robots: bool_setting(settings, "respect_robots")?,
         };
         let cdp_endpoint = bounded_environment("OBSCURA_CDP_URL", 4_096)?.map(Into::into);
+        let lockbox = load_lockbox()?;
+        let ready_prompt = ready_prompt(lockbox.as_deref());
         let host = BrowserHost::start(BrowserHostConfig {
             backend,
             browser: browser.clone(),
@@ -212,6 +223,8 @@ impl Charlotte {
             search,
             limits,
             http: Some(http),
+            lockbox,
+            ready_prompt,
         })
     }
 }
@@ -249,6 +262,7 @@ impl TurnPlugin for Charlotte {
             let runtime_context = Arc::new(HarnToolRuntimeContext::new(
                 Arc::clone(&context.tool_state),
                 http.clone(),
+                self.lockbox.clone(),
             ));
             let backend = Arc::new(BrowserCharlotteBackend {
                 host: host.clone(),
@@ -270,9 +284,11 @@ impl TurnPlugin for Charlotte {
                     activation: Arc::clone(&activation),
                 }))
             }));
-            Ok(Some(
-                Arc::new(CharlotteRuntime { activation, tools }) as Arc<dyn TurnPlugin>
-            ))
+            Ok(Some(Arc::new(CharlotteRuntime {
+                activation,
+                tools,
+                ready_prompt: self.ready_prompt.clone(),
+            }) as Arc<dyn TurnPlugin>))
         })
     }
 
@@ -296,6 +312,7 @@ impl TurnPlugin for CharlotteNoop {
 struct CharlotteRuntime {
     activation: Arc<CharlotteActivation>,
     tools: Vec<PluginTool>,
+    ready_prompt: String,
 }
 
 impl TurnPlugin for CharlotteRuntime {
@@ -315,7 +332,7 @@ impl TurnPlugin for CharlotteRuntime {
         Box::pin(async move {
             let prompt = match self.activation.status() {
                 ActivationStatus::Disabled | ActivationStatus::Starting => ACTIVATION_PROMPT,
-                ActivationStatus::Ready => READY_PROMPT,
+                ActivationStatus::Ready => self.ready_prompt.as_str(),
                 ActivationStatus::Disabling | ActivationStatus::Closed => return Ok(()),
             };
             slots.add(PromptSlot::StablePlugin, prompt)
@@ -704,16 +721,12 @@ fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
             }));
         }
         "agentic_crawl" => {
-            registration.approval_resource = Some(Arc::new(|arguments| {
-                arguments
-                    .get("seed_url")
-                    .and_then(Value::as_str)
-                    .and_then(sanitized_web_origin)
-                    .unwrap_or_else(|| "tool://default".to_string())
-            }));
-            registration.approval_detail =
-                Some("This tool can browse and interact with one public web origin.");
+            registration.approval_resource = Some(Arc::new(agentic_approval_resource));
+            registration.approval_detail = Some(
+                "This tool can browse one public web origin and can use the named credential profile.",
+            );
             registration.audit_arguments = Some(Arc::new(agentic_audit_arguments));
+            registration.exact_unattended_rule = true;
         }
         _ => {}
     }
@@ -728,6 +741,7 @@ fn agentic_audit_arguments(arguments: &Value) -> Value {
             "max_steps",
             "same_origin_only",
             "respect_robots",
+            "credential",
         ],
     );
     if let Some(origin) = arguments
@@ -739,6 +753,27 @@ fn agentic_audit_arguments(arguments: &Value) -> Value {
         projected.insert("seed_origin".to_string(), Value::String(origin));
     }
     projected
+}
+
+fn agentic_approval_resource(arguments: &Value) -> String {
+    let origin = arguments
+        .get("seed_url")
+        .and_then(Value::as_str)
+        .and_then(sanitized_web_origin)
+        .unwrap_or_else(|| "tool://default".to_string());
+    let Some(raw_alias) = arguments.get("credential") else {
+        return origin;
+    };
+    let Some(alias) = raw_alias.as_str().filter(|alias| {
+        !alias.is_empty()
+            && alias.len() <= 32
+            && alias
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    }) else {
+        return "credential://invalid".to_string();
+    };
+    format!("credential://{alias}/{origin}")
 }
 
 fn project_keys(arguments: &Value, keys: &[&str]) -> Value {
@@ -761,13 +796,8 @@ fn sanitized_web_origin(value: &str) -> Option<String> {
     {
         return None;
     }
-    let host = parsed.host_str()?;
-    let mut origin = format!("{}://{}", parsed.scheme(), host);
-    if let Some(port) = parsed.port() {
-        origin.push(':');
-        origin.push_str(&port.to_string());
-    }
-    Some(origin)
+    parsed.host_str()?;
+    Some(parsed.origin().ascii_serialization())
 }
 
 fn activation_result() -> Value {
@@ -798,15 +828,17 @@ struct HarnToolRuntimeContext {
     http: HttpClient,
     hooks: Arc<HookRegistry>,
     guardrails: Arc<GuardrailRegistry>,
+    lockbox: Option<Arc<Lockbox>>,
 }
 
 impl HarnToolRuntimeContext {
-    fn new(state: Arc<RuntimeToolState>, http: HttpClient) -> Self {
+    fn new(state: Arc<RuntimeToolState>, http: HttpClient, lockbox: Option<Arc<Lockbox>>) -> Self {
         Self {
             state,
             http,
             hooks: Arc::new(HookRegistry::new()),
             guardrails: Arc::new(GuardrailRegistry::new()),
+            lockbox,
         }
     }
 }
@@ -836,6 +868,49 @@ impl ToolRuntimeContext for HarnToolRuntimeContext {
             }
         })
     }
+
+    fn resolve_credential<'a>(
+        &'a self,
+        alias: &'a str,
+        seed_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedCredential, ToolInvokeError>> + Send + 'a>>
+    {
+        Box::pin(resolve_lockbox_credential(
+            self.lockbox.as_deref(),
+            alias,
+            seed_url,
+        ))
+    }
+}
+
+async fn resolve_lockbox_credential(
+    lockbox: Option<&Lockbox>,
+    alias: &str,
+    seed_url: &str,
+) -> Result<ResolvedCredential, ToolInvokeError> {
+    let lockbox = lockbox.ok_or_else(credential_unavailable)?;
+    let requested_origin = sanitized_web_origin(seed_url).ok_or_else(credential_unavailable)?;
+    let resolved = lockbox
+        .resolve(alias, seed_url)
+        .await
+        .map_err(|_| credential_unavailable())?;
+    Ok(ResolvedCredential {
+        origins: vec![requested_origin],
+        inputs: resolved
+            .fields
+            .into_iter()
+            .map(|(name, value)| {
+                charlotte::CrawlInput::new(name.to_string(), value.expose_secret().to_string())
+            })
+            .collect(),
+    })
+}
+
+fn credential_unavailable() -> ToolInvokeError {
+    ToolInvokeError::handler(
+        "credentials are unavailable",
+        Some("credential_unavailable".to_string()),
+    )
 }
 
 fn text_setting<'a>(
@@ -892,6 +967,44 @@ fn parse_allowlist(value: &str) -> Result<Vec<String>, &'static str> {
     Ok(hosts)
 }
 
+fn load_lockbox() -> Result<Option<Arc<Lockbox>>, &'static str> {
+    let Some(path) = bounded_environment("CHARLOTTE_CREDENTIALS_FILE", 4_096)? else {
+        return Ok(None);
+    };
+    let mut providers = ProviderRegistry::new();
+    providers
+        .register(Arc::new(OnePasswordCli::default()))
+        .map_err(|_| "Charlotte credential provider is unavailable")?;
+    let path = PathBuf::from(path);
+    let lockbox =
+        Lockbox::load(&path, providers).map_err(|_| "Charlotte credential profiles are invalid")?;
+    Ok(Some(Arc::new(lockbox)))
+}
+
+fn ready_prompt(lockbox: Option<&Lockbox>) -> String {
+    let mut prompt = READY_PROMPT.to_string();
+    let Some(lockbox) = lockbox else {
+        return prompt;
+    };
+    let aliases = lockbox.aliases();
+    if aliases.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n- Available credential profiles:");
+    for summary in aliases {
+        prompt.push_str("\n  - `");
+        prompt.push_str(summary.alias.as_str());
+        prompt.push_str("`: ");
+        for (index, origin) in summary.origins.iter().enumerate() {
+            if index > 0 {
+                prompt.push_str(", ");
+            }
+            prompt.push_str(origin.as_str());
+        }
+    }
+    prompt
+}
+
 fn bounded_environment(name: &str, max_bytes: usize) -> Result<Option<String>, &'static str> {
     match std::env::var(name) {
         Ok(value) if value.trim().is_empty() => Ok(None),
@@ -906,13 +1019,56 @@ fn bounded_environment(name: &str, max_bytes: usize) -> Result<Option<String>, &
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::prompting::PromptBuilder;
+    use lockbox::MemoryProvider;
 
     use super::*;
 
     struct FakeWebTool;
+
+    fn test_lockbox() -> (PathBuf, Lockbox, MemoryProvider) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let directory = std::env::temp_dir().join(format!(
+            "harn-lockbox-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(fs::create_dir_all(&directory).is_ok());
+        let path = directory.join("credentials.toml");
+        assert!(
+            fs::write(
+                &path,
+                r#"
+[[profile]]
+alias = "example-login"
+provider = "onepassword"
+origins = ["https://example.com", "https://accounts.example.com"]
+[profile.fields]
+password = "password-ref"
+username = "username-ref"
+"#,
+            )
+            .is_ok()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).is_ok());
+        }
+        let provider = MemoryProvider::new();
+        provider.insert("password-ref", "marker-password");
+        provider.insert("username-ref", "marker-user");
+        let mut providers = ProviderRegistry::new();
+        assert!(providers.register(Arc::new(provider.clone())).is_ok());
+        let Ok(lockbox) = Lockbox::load(&path, providers) else {
+            panic!("load test lockbox");
+        };
+        (directory, lockbox, provider)
+    }
 
     #[async_trait::async_trait]
     impl Tool for FakeWebTool {
@@ -1088,6 +1244,7 @@ mod tests {
         let runtime = CharlotteRuntime {
             activation: Arc::clone(&activation),
             tools: Vec::new(),
+            ready_prompt: READY_PROMPT.to_string(),
         };
 
         assert!(activation.activate().await.is_ok());
@@ -1107,6 +1264,7 @@ mod tests {
         let runtime = CharlotteRuntime {
             activation: Arc::clone(&activation),
             tools: Vec::new(),
+            ready_prompt: READY_PROMPT.to_string(),
         };
         let context = PromptContext {
             user_text: "research",
@@ -1179,6 +1337,7 @@ mod tests {
         }
 
         let registration = charlotte_registration(Arc::new(AgenticTool));
+        assert!(registration.exact_unattended_rule);
         let arguments = json!({
             "seed_url": "https://example.com/private?token=marker",
             "goal": "marker goal",
@@ -1196,6 +1355,75 @@ mod tests {
         assert_eq!(resource, "https://example.com");
         assert!(audit.contains("\"max_pages\":4"));
         assert!(!audit.contains("marker"));
+
+        let credential_arguments = json!({
+            "seed_url": "https://example.com/login?token=marker",
+            "goal": "sign in",
+            "credential": "example-login"
+        });
+        assert_eq!(
+            resource_projector(&credential_arguments),
+            "credential://example-login/https://example.com"
+        );
+        let credential_audit = audit_projector(&credential_arguments).to_string();
+        assert!(credential_audit.contains("example-login"));
+        assert!(!credential_audit.contains("marker"));
+    }
+
+    #[tokio::test]
+    async fn lockbox_resolution_checks_origin_before_reading_values() {
+        let (directory, lockbox, provider) = test_lockbox();
+        assert!(
+            resolve_lockbox_credential(
+                Some(&lockbox),
+                "example-login",
+                "https://wrong.example/login"
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(provider.read_count(), 0);
+
+        let resolved = resolve_lockbox_credential(
+            Some(&lockbox),
+            "example-login",
+            "https://example.com/login",
+        )
+        .await;
+        let Ok(resolved) = resolved else {
+            panic!("resolve test credential");
+        };
+        assert_eq!(resolved.origins, vec!["https://example.com"]);
+        assert_eq!(resolved.inputs.len(), 2);
+        let debug = format!("{resolved:?}");
+        assert!(!debug.contains("marker-user"));
+        assert!(!debug.contains("marker-password"));
+        assert_eq!(provider.read_count(), 2);
+
+        let dotted = resolve_lockbox_credential(
+            Some(&lockbox),
+            "example-login",
+            "https://example.com./login",
+        )
+        .await;
+        let Ok(dotted) = dotted else {
+            panic!("resolve trailing-dot credential");
+        };
+        assert_eq!(dotted.origins, vec!["https://example.com."]);
+        assert_eq!(provider.read_count(), 4);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn ready_prompt_shows_aliases_without_provider_metadata() {
+        let (directory, lockbox, _) = test_lockbox();
+        let prompt = ready_prompt(Some(&lockbox));
+        assert!(prompt.contains("`example-login`:"));
+        assert!(prompt.contains("https://example.com"));
+        assert!(prompt.contains("https://accounts.example.com"));
+        assert!(!prompt.contains("password-ref"));
+        assert!(!prompt.contains("onepassword"));
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

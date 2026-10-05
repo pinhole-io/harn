@@ -370,11 +370,47 @@ Keep connection values in the environment:
 - `CHARLOTTE_SEARXNG_URL`
 - `OBSCURA_CDP_URL`
 - `CHARLOTTE_STORAGE_STATE_PATH`
+- `CHARLOTTE_CREDENTIALS_FILE`
 - Provider keys that SuperGlue uses
 
 Harn forces private-address blocking. It removes URL credentials, queries, fragments, search queries, goals, form inputs, and extraction schemas from approvals and events.
 
 Interactive activation asks for approval by default. The `skip_approvals` setting cannot bypass Charlotte tools.
+
+### 1Password credentials
+
+Charlotte can use origin-bound profiles from [`lockbox`](../lockbox). Install the
+`op` CLI. Enable **Integrate with 1Password CLI** in the 1Password desktop app.
+
+Create a private profile file:
+
+```toml
+[[profile]]
+alias = "github"
+provider = "onepassword"
+origins = ["https://github.com"]
+
+[profile.fields]
+username = "op://Agents/GitHub/username"
+password = "op://Agents/GitHub/password"
+```
+
+```bash
+chmod 600 ~/.config/harn/credentials.toml
+export CHARLOTTE_CREDENTIALS_FILE="$HOME/.config/harn/credentials.toml"
+```
+
+Restart Harn. The Charlotte prompt lists only the alias and its allowed origins.
+The model passes `credential = "github"` to `agentic_crawl`. Harn asks for
+approval before `lockbox` reads any value.
+
+Do not put secrets in `inputs`. Use `inputs` only for non-secret form values.
+Each credential call stays on its approved seed origin. This rule also applies
+when a profile lists more than one origin. Charlotte checks the origin in the
+same browser operation that types the value.
+
+Use a dedicated 1Password vault for agent credentials. An approved website can
+read values after Charlotte types them into its page.
 
 Unattended activation requires the following exact rule:
 
@@ -393,9 +429,15 @@ decision = "allow"
 tool = "agentic_crawl"
 resource = "https://example.com"
 decision = "allow"
+
+[[capabilities.rules]]
+tool = "agentic_crawl"
+resource = "credential://github/https://github.com"
+decision = "allow"
 ```
 
-Later web calls require their own rules. Saved project approvals can also apply to those calls.
+Later web calls require their own rules. Credential resources always require an
+exact rule. A wildcard rule cannot approve them.
 
 Harn creates no page or conversation context before activation. Each activated primary conversation gets one isolated context.
 

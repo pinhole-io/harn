@@ -10,7 +10,7 @@ description = "Harn server and command-line client"
 [features]
 default = []
 porque = ["dep:porque", "dep:uuid"]
-charlotte = ["dep:charlotte"]
+charlotte = ["dep:charlotte", "dep:lockbox", "dep:secrecy"]
 
 [lints]
 workspace = true
@@ -30,10 +30,12 @@ porque = { path = "../../../porque", default-features = false, features = ["qdra
 superglue = { path = "../../../superglue", default-features = false }
 notepad = { path = "../../../notepad", default-features = false, features = ["superglue"] }
 charlotte = { path = "../../../charlotte", default-features = false, features = ["harn"], optional = true }
+lockbox = { path = "../../../lockbox", optional = true }
 reqwest = { workspace = true }
 rrule = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
+secrecy = { version = "0.10", optional = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
@@ -44,4 +46,5 @@ uuid = { version = "1", features = ["v5"], optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1"
+lockbox = { path = "../../../lockbox", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

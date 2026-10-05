@@ -1258,11 +1258,13 @@ dependencies = [
  "http-body-util",
  "imagesize",
  "jiff",
+ "lockbox",
  "notepad",
  "porque",
  "prost",
  "reqwest",
  "rrule",
+ "secrecy 0.10.3",
  "serde",
  "serde_json",
  "superglue",
@@ -1915,6 +1917,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "lockbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "secrecy 0.10.3",
+ "serde",
+ "thiserror",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "url",
 ]
 
 [[package]]
