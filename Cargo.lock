@@ -726,6 +726,9 @@ name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_builder"
@@ -1255,6 +1258,7 @@ dependencies = [
  "http-body-util",
  "imagesize",
  "jiff",
+ "notepad",
  "porque",
  "prost",
  "reqwest",
@@ -2120,6 +2124,23 @@ name = "nonzero_ext"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
+
+[[package]]
+name = "notepad"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
+ "superglue",
+ "thiserror",
+ "time",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "nu-ansi-term"

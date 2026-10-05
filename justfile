@@ -5,7 +5,7 @@ export REDIS_URL := env_var_or_default("REDIS_URL", "redis://127.0.0.1:6379/")
 export QDRANT_URL := env_var_or_default("QDRANT_URL", "http://127.0.0.1:6334")
 export QDRANT_COLLECTION := env_var_or_default("QDRANT_COLLECTION", "porque_mem")
 export QDRANT_DIMS := env_var_or_default("QDRANT_DIMS", "1536")
-export PORQUE_GRAPHITI_URL := env_var_or_default("PORQUE_GRAPHITI_URL", "http://127.0.0.1:8000")
+export PORQUE_GRAPHITI_URL := env_var_or_default("PORQUE_GRAPHITI_URL", "http://127.0.0.1:18000")
 
 # Start the server, wait until it is listening, then open the TUI
 default: porque-infra tui-setup

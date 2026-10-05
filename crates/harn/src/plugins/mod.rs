@@ -5,6 +5,7 @@ pub(crate) mod agents;
 pub(crate) mod charlotte;
 pub(crate) mod dispatcher;
 pub(crate) mod fetch;
+pub(crate) mod plan;
 #[cfg(feature = "porque")]
 pub(crate) mod porque;
 pub(crate) mod processes;

@@ -620,6 +620,11 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
         Arc::new(crate::plugins::tools_core::ToolsCore::from_env()),
         Arc::new(crate::plugins::fetch::Fetch::new()),
+        Arc::new(crate::plugins::plan::Plans::new(
+            crate::prompting::harn_home()
+                .join("plans")
+                .join("registry.json"),
+        )),
         Arc::new(crate::plugins::sessions::Sessions::new(
             context.session_root.clone(),
             context.workspace.clone(),
@@ -878,7 +883,7 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        let mut expected = vec!["tools-core", "fetch", "sessions"];
+        let mut expected = vec!["tools-core", "fetch", "plan", "sessions"];
         #[cfg(feature = "porque")]
         expected.push("porque");
         #[cfg(feature = "charlotte")]

@@ -216,7 +216,9 @@ impl ApprovalGate {
 
 fn default_decision(tool: &str) -> PolicyDecision {
     match tool {
-        "read" | "ls" | "process_list" | "process_status" | "ask_user" => PolicyDecision::Allow,
+        "read" | "ls" | "process_list" | "process_status" | "ask_user" | "plan" => {
+            PolicyDecision::Allow
+        }
         _ => PolicyDecision::Ask,
     }
 }
@@ -230,6 +232,7 @@ fn approval_detail(tool: &str) -> String {
         "write" | "create" | "edit" | "delete" => {
             "This tool can change workspace files.".to_string()
         }
+        "plan" => "This tool can create and update saved implementation plans.".to_string(),
         _ => "This tool is not in the default read-only set.".to_string(),
     }
 }
@@ -444,6 +447,11 @@ mod tests {
         let gate = policy.gate(Arc::new(InputBroker::new()), false);
         assert_eq!(
             gate.check("read", &serde_json::json!({"path": "note.txt"}))
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            gate.check("plan", &serde_json::json!({"action": "list"}))
                 .await,
             Ok(())
         );

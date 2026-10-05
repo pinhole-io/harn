@@ -238,7 +238,7 @@ Connection values, provider keys, and other sensitive values stay in the environ
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 thinking = "none"
 max_tool_rounds = 10000
 ```
@@ -247,7 +247,7 @@ max_tool_rounds = 10000
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
 
@@ -305,7 +305,7 @@ cargo run -p harn --features porque -- server
 Add `porque` after `sessions` in the plugin list:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "porque", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "sessions", "porque", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin runs Porque migrations during server startup. Startup fails if the database is unavailable.
@@ -348,7 +348,7 @@ cargo run -p harn --features charlotte -- server
 Enable the plugin:
 
 ```toml
-plugins = ["tools-core", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher"]
 
 [plugin_settings.charlotte]
 browser_backend = "playwright"
@@ -409,7 +409,7 @@ Server shutdown closes conversation contexts before it closes the browser host.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
@@ -459,10 +459,20 @@ An interrupted one-shot job becomes failed after restart.
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 256 KiB. The tool does not send request headers or URL credentials.
+
+## Plans
+
+The default `plan` plugin adds notepad's `plan` tool.
+
+The model can list, read, commit, and update saved implementation plans.
+
+Harn stores the registry at `$HARN_HOME/plans/registry.json`.
+
+The tool does not write workspace files. Default approval allows it.
 
 ## Background processes
 

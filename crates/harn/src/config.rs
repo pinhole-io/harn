@@ -185,6 +185,7 @@ impl Default for Config {
             plugins: vec![
                 crate::plugins::tools_core::ID.to_string(),
                 crate::plugins::fetch::ID.to_string(),
+                crate::plugins::plan::ID.to_string(),
                 "sessions".to_string(),
                 "user-input".to_string(),
                 crate::plugins::processes::ID.to_string(),
@@ -591,6 +592,7 @@ mod tests {
             [
                 "tools-core",
                 "fetch",
+                "plan",
                 "sessions",
                 "user-input",
                 "processes",
