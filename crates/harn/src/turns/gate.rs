@@ -17,7 +17,8 @@ use super::approval::ApprovalGate;
 #[cfg(test)]
 use super::approval::ApprovalPolicy;
 use super::plugin::{
-    Hook, PluginError, ToolNotice, ToolPoint, ToolRequest, TurnPlugin, notify_tool, run_hook,
+    ApprovalResourceProjector, AuditArgumentProjector, Hook, PluginError, ToolNotice, ToolPoint,
+    ToolRequest, TurnPlugin, notify_tool, run_hook,
 };
 use super::{PieceLane, StreamPiece, ToolPiece};
 use crate::server::log::{EventLog, SOURCE_SERVER};
@@ -146,7 +147,8 @@ pub(crate) async fn registry_from_selected(
 ) -> Result<ToolRegistry, PluginError> {
     let registry = ToolRegistry::new();
     for plugin in plugins {
-        for tool in plugin.tools() {
+        for registration in plugin.tool_registrations() {
+            let tool = registration.tool;
             let name = tool.spec().name;
             let selected = match &selection {
                 ToolSelection::All => true,
@@ -161,8 +163,17 @@ pub(crate) async fn registry_from_selected(
                 plugins: plugins.to_vec(),
                 bus: Arc::clone(&bus),
                 approval: Arc::clone(&approval),
+                approval_resource: registration.approval_resource,
+                approval_detail: registration.approval_detail,
+                skip_approvals_allowed: registration.skip_approvals_allowed,
+                exact_unattended_rule: registration.exact_unattended_rule,
+                audit_arguments: registration.audit_arguments,
             });
-            if registry.register(gated).await.is_err() {
+            if registry
+                .register_with_policy(gated, registration.retry_policy)
+                .await
+                .is_err()
+            {
                 tracing::warn!("duplicate tool");
                 return Err(PluginError::duplicate());
             }
@@ -176,12 +187,21 @@ struct GatedTool {
     plugins: Vec<Arc<dyn TurnPlugin>>,
     bus: Arc<ToolBus>,
     approval: Arc<ApprovalGate>,
+    approval_resource: Option<ApprovalResourceProjector>,
+    approval_detail: Option<&'static str>,
+    skip_approvals_allowed: bool,
+    exact_unattended_rule: bool,
+    audit_arguments: Option<AuditArgumentProjector>,
 }
 
 #[async_trait::async_trait]
 impl Tool for GatedTool {
     fn spec(&self) -> ToolSpec {
         self.inner.spec()
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner.is_available()
     }
 
     fn context_policy(&self) -> superglue::tools::ToolContextPolicy {
@@ -200,7 +220,22 @@ impl Tool for GatedTool {
         };
         self.announce(&name, &arguments, ToolPoint::Call, false, "")
             .await;
-        if let Err(reason) = self.approval.check(&name, &arguments).await {
+        let approval_resource = self
+            .approval_resource
+            .as_ref()
+            .map(|project| project(&arguments));
+        if let Err(reason) = self
+            .approval
+            .check_with_policy(
+                &name,
+                &arguments,
+                approval_resource.as_deref(),
+                self.approval_detail,
+                self.skip_approvals_allowed,
+                self.exact_unattended_rule,
+            )
+            .await
+        {
             tracing::warn!(tool = %name, reason, "tool blocked");
             self.announce(&name, &arguments, ToolPoint::Blocked, false, reason)
                 .await;
@@ -258,7 +293,7 @@ impl GatedTool {
                 point,
                 ok,
                 error: error.to_string(),
-                arguments: argument_json(name, arguments),
+                arguments: argument_json(name, arguments, self.audit_arguments.as_deref()),
             })
             .await;
         let notice = ToolNotice {
@@ -275,8 +310,15 @@ impl GatedTool {
 
 const MAX_ARG_BYTES: usize = 512 * 1024;
 
-fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
-    let text = logged_arguments(name, arguments).to_string();
+fn argument_json(
+    name: &str,
+    arguments: &serde_json::Value,
+    projector: Option<&(dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync)>,
+) -> String {
+    let text = projector
+        .map(|project| project(arguments))
+        .unwrap_or_else(|| logged_arguments(name, arguments))
+        .to_string();
     if text.len() <= MAX_ARG_BYTES {
         text
     } else {
@@ -285,11 +327,8 @@ fn argument_json(name: &str, arguments: &serde_json::Value) -> String {
 }
 
 fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
-    if !matches!(
-        name,
-        "fetch" | "write" | "create" | "edit" | "shell" | "process_start" | "agents" | "dispatch"
-    ) {
-        return arguments.clone();
+    if !known_harn_tool(name) {
+        return serde_json::json!({"detail": "[REDACTED]"});
     }
     let Some(object) = arguments.as_object() else {
         return serde_json::json!({"detail": "[REDACTED]"});
@@ -317,6 +356,29 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
     logged
 }
 
+fn known_harn_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "ls"
+            | "write"
+            | "create"
+            | "edit"
+            | "delete"
+            | "shell"
+            | "fetch"
+            | "ask_user"
+            | "process_start"
+            | "process_list"
+            | "process_status"
+            | "process_stop"
+            | "process_restart"
+            | "agents"
+            | "dispatch"
+            | "schedules"
+    )
+}
+
 fn redact_fetch_url(raw_url: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw_url) else {
         return "[REDACTED]".to_string();
@@ -324,6 +386,7 @@ fn redact_fetch_url(raw_url: &str) -> String {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_query(None);
+    url.set_fragment(None);
     url.to_string()
 }
 
@@ -360,7 +423,7 @@ mod tests {
 
     use super::*;
     use crate::server::log::EventLog;
-    use crate::turns::plugin::{TurnError, TurnPlugin};
+    use crate::turns::plugin::{PluginTool, TurnError, TurnPlugin};
 
     fn test_bus() -> Arc<ToolBus> {
         Arc::new(ToolBus::new(Arc::new(Mutex::new(EventLog::new()))))
@@ -538,7 +601,7 @@ mod tests {
         let arguments =
             serde_json::json!({"url": "https://user:password@example.com/path?token=secret"});
         assert_eq!(
-            argument_json("fetch", &arguments),
+            argument_json("fetch", &arguments, None),
             r#"{"url":"https://example.com/path"}"#
         );
     }
@@ -551,7 +614,7 @@ mod tests {
             "wake_at_ms": 1_760_000_000_000_u64
         });
         assert_eq!(
-            argument_json("dispatch", &arguments),
+            argument_json("dispatch", &arguments, None),
             r#"{"id":"review","prompt":"[REDACTED]","wake_at_ms":1760000000000}"#
         );
     }
@@ -559,7 +622,58 @@ mod tests {
     #[test]
     fn other_tool_arguments_are_unchanged() {
         let arguments = serde_json::json!({"path": "note.txt"});
-        assert_eq!(argument_json("read", &arguments), r#"{"path":"note.txt"}"#);
+        assert_eq!(
+            argument_json("read", &arguments, None),
+            r#"{"path":"note.txt"}"#
+        );
+    }
+
+    #[test]
+    fn plugin_audit_projector_controls_stored_arguments() {
+        let arguments = serde_json::json!({
+            "secret": "marker secret",
+            "limit": 5
+        });
+        let projector = |arguments: &serde_json::Value| serde_json::json!({"limit": arguments.get("limit").cloned()});
+        let logged = argument_json("fake_addon_tool", &arguments, Some(&projector));
+        assert!(logged.contains("\"limit\":5"));
+        assert!(!logged.contains("marker"));
+    }
+
+    #[test]
+    fn unknown_tool_arguments_are_redacted() {
+        let arguments = serde_json::json!({"secret": "marker"});
+        assert_eq!(
+            argument_json("new_plugin_tool", &arguments, None),
+            r#"{"detail":"[REDACTED]"}"#
+        );
+    }
+
+    struct SkipPolicy;
+
+    impl TurnPlugin for SkipPolicy {
+        fn id(&self) -> &'static str {
+            "skip-policy"
+        }
+
+        fn tool_registrations(&self) -> Vec<PluginTool> {
+            let mut registration = PluginTool::new(Arc::new(FailTool));
+            registration.retry_policy = superglue::tools::ToolRetryPolicy {
+                on_error: superglue::tools::OnToolError::Skip,
+            };
+            vec![registration]
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_preserves_plugin_retry_policy() {
+        let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(SkipPolicy)];
+        let registry = registry_from(&plugins, test_bus()).await.expect("registry");
+        let (_, policy) = registry
+            .resolve_invocation("fail")
+            .await
+            .expect("registered tool");
+        assert_eq!(policy.on_error, superglue::tools::OnToolError::Skip);
     }
 
     #[tokio::test]
@@ -685,7 +799,7 @@ mod tests {
             };
             assert_eq!(tool.command_id, "cmd-1");
             assert_eq!(tool.name, "fail");
-            assert_eq!(tool.arguments, r#"{"path":"note.txt"}"#);
+            assert_eq!(tool.arguments, r#"{"detail":"[REDACTED]"}"#);
             assert!(tool.error.is_empty() || tool.error == "not found");
             phases.push(tool.phase);
         }

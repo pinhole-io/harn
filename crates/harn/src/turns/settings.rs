@@ -20,7 +20,7 @@ pub(crate) enum PluginSettingValue {
 /// Static default for one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    all(not(test), not(feature = "porque")),
+    all(not(test), not(feature = "porque"), not(feature = "charlotte")),
     expect(dead_code, reason = "setting schemas are supplied by optional plugins")
 )]
 pub(crate) enum PluginSettingDefault {
@@ -42,7 +42,7 @@ impl PluginSettingDefault {
 /// Input control and validation rules for one setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
-    all(not(test), not(feature = "porque")),
+    all(not(test), not(feature = "porque"), not(feature = "charlotte")),
     expect(dead_code, reason = "setting schemas are supplied by optional plugins")
 )]
 pub(crate) enum PluginSettingKind {
@@ -52,7 +52,7 @@ pub(crate) enum PluginSettingKind {
         max: i64,
     },
     #[cfg_attr(
-        not(test),
+        all(not(test), not(feature = "porque"), not(feature = "charlotte")),
         expect(dead_code, reason = "text settings remain part of the plugin contract")
     )]
     Text {
@@ -63,6 +63,10 @@ pub(crate) enum PluginSettingKind {
         options: &'static [&'static str],
     },
     /// Model reference selected from the Harn gateway catalog.
+    #[cfg_attr(
+        all(not(test), not(feature = "porque")),
+        expect(dead_code, reason = "model settings are supplied by Porque")
+    )]
     Model {
         /// Restrict the catalog to one provider. `None` permits all providers.
         provider: Option<&'static str>,

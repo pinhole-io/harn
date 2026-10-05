@@ -12,7 +12,10 @@ use tokio::sync::Mutex;
 use super::approval::ApprovalPolicy;
 use super::gate::{ToolBus, ToolSelection, registry_from_selected};
 use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, write_slot};
-use super::plugin::{ConversationHandle, SessionHandle, TurnPlugin, plugins_for_runtime};
+use super::plugin::{
+    ConversationHandle, RuntimePluginContext, RuntimeToolState, SessionHandle, TurnPlugin,
+    plugins_for_runtime,
+};
 use super::session::lock_session;
 use crate::plugins::agents::AgentCoordinator;
 use crate::plugins::sessions::{
@@ -63,6 +66,7 @@ pub(crate) struct ConversationManager {
     enabled: bool,
     durable: bool,
     runtimes: Mutex<HashMap<String, Arc<TurnHub>>>,
+    focused: Mutex<Option<String>>,
     fork_acks: Mutex<HashMap<String, v1::CommandAck>>,
     approval_policy: Arc<ApprovalPolicy>,
     agent_coordinator: Option<Arc<AgentCoordinator>>,
@@ -117,6 +121,7 @@ impl ConversationManager {
             enabled,
             durable,
             runtimes: Mutex::new(HashMap::new()),
+            focused: Mutex::new(None),
             fork_acks: Mutex::new(HashMap::new()),
             approval_policy,
             agent_coordinator,
@@ -191,6 +196,25 @@ impl ConversationManager {
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(id.to_string(), Arc::clone(&runtime));
         Ok(runtime)
+    }
+
+    /// Select one conversation and release focus-owned resources from the previous runtime.
+    pub(crate) async fn focus(&self, id: &str) -> Result<(), ConversationManagerError> {
+        let _ = self.runtime(id).await?;
+        let mut focused = self.focused.lock().await;
+        if focused.as_deref() == Some(id) {
+            return Ok(());
+        }
+        let previous = if let Some(previous_id) = focused.as_ref() {
+            self.runtimes.lock().await.get(previous_id).cloned()
+        } else {
+            None
+        };
+        if let Some(previous) = previous {
+            previous.focus_lost().await;
+        }
+        *focused = Some(id.to_string());
+        Ok(())
     }
 
     /// Create a durable internal runtime with a strict child profile.
@@ -522,8 +546,11 @@ impl ConversationManager {
             }
         }
         let mut deleted = 0;
+        let mut removed = Vec::new();
         for id in ids {
-            runtimes.remove(&id);
+            if let Some(runtime) = runtimes.remove(&id) {
+                removed.push(runtime);
+            }
             if self.durable
                 && Conversation::delete_by_id(&self.root, &self.cwd, &id)
                     .map_err(|_| ConversationManagerError::Build)?
@@ -531,7 +558,25 @@ impl ConversationManager {
                 deleted += 1;
             }
         }
+        drop(runtimes);
+        for runtime in removed {
+            runtime.shutdown().await;
+        }
         Ok(deleted)
+    }
+
+    /// Cancel and close every loaded conversation runtime.
+    pub(crate) async fn shutdown(&self) {
+        let runtimes = {
+            let mut runtimes = self.runtimes.lock().await;
+            runtimes
+                .drain()
+                .map(|(_, runtime)| runtime)
+                .collect::<Vec<_>>()
+        };
+        for runtime in runtimes {
+            runtime.shutdown().await;
+        }
     }
 
     async fn build_runtime(
@@ -561,12 +606,24 @@ impl ConversationManager {
                 })
                 .collect()
         };
+        let model = Arc::new(std::sync::Mutex::new(self.default_model()));
+        let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
+        let tool_state = Arc::new(RuntimeToolState::new(
+            Arc::clone(&model),
+            Arc::clone(&thinking),
+        ));
         let plugins = plugins_for_runtime(
             &self.plugins,
             Arc::clone(&input),
             PathBuf::from(&self.cwd),
-            &id,
-        );
+            &RuntimePluginContext {
+                parent_id: id.clone(),
+                primary_conversation: profile == RuntimeProfile::Primary,
+                tool_state: Arc::clone(&tool_state),
+            },
+        )
+        .await
+        .map_err(|_| ConversationManagerError::Build)?;
         let mut plugins = plugins;
         if profile != RuntimeProfile::Primary {
             plugins.push(Arc::new(ProfileInstructions(profile)));
@@ -578,14 +635,20 @@ impl ConversationManager {
                 ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
             }
         };
-        let tools = registry_from_selected(
+        let tools = match registry_from_selected(
             &plugins,
             Arc::clone(&bus),
             Arc::new(self.approval_policy.gate(Arc::clone(&input), true)),
             selection,
         )
         .await
-        .map_err(|_| ConversationManagerError::Build)?;
+        {
+            Ok(tools) => tools,
+            Err(_) => {
+                shutdown_plugins(&plugins).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
         let unattended_selection = match profile {
             RuntimeProfile::Primary => ToolSelection::AllExcept(&["ask_user"]),
             RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
@@ -593,16 +656,20 @@ impl ConversationManager {
                 ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
             }
         };
-        let unattended_tools = registry_from_selected(
+        let unattended_tools = match registry_from_selected(
             &plugins,
             Arc::clone(&bus),
             Arc::new(self.approval_policy.gate(Arc::clone(&input), false)),
             unattended_selection,
         )
         .await
-        .map_err(|_| ConversationManagerError::Build)?;
-        let model = Arc::new(std::sync::Mutex::new(self.default_model()));
-        let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
+        {
+            Ok(tools) => tools,
+            Err(_) => {
+                shutdown_plugins(&plugins).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
         let runtime = Arc::new(TurnHub::new_with_session(TurnHubConfig {
             log,
             completer: Arc::clone(&self.completer),
@@ -611,6 +678,7 @@ impl ConversationManager {
             unattended_tools,
             bus,
             input,
+            tool_state,
             slots: ModelSlots { model, thinking },
             pending,
             session: Some(session),
@@ -672,6 +740,12 @@ and do not ask the user; return a bounded result for the parent."
             };
             slots.add(PromptSlot::StablePlugin, text)
         })
+    }
+}
+
+async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
+    for plugin in plugins {
+        plugin.shutdown().await;
     }
 }
 

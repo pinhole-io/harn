@@ -10,6 +10,7 @@ description = "Harn server and command-line client"
 [features]
 default = []
 porque = ["dep:porque", "dep:uuid"]
+charlotte = ["dep:charlotte"]
 
 [lints]
 workspace = true
@@ -27,6 +28,7 @@ jiff = { workspace = true }
 prost = { workspace = true }
 porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"], optional = true }
 superglue = { path = "../../../superglue", default-features = false }
+charlotte = { path = "../../../charlotte", default-features = false, features = ["harn"], optional = true }
 reqwest = { workspace = true }
 rrule = { workspace = true }
 serde = { workspace = true }

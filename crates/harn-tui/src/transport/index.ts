@@ -24,6 +24,7 @@ export {
   fetchConfig,
   fetchConversation,
   fetchInfo,
+  focusConversation,
   listConversations,
   listModels,
   listSchedules,

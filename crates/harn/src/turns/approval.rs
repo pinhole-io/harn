@@ -96,40 +96,72 @@ struct Capability {
 }
 
 impl ApprovalGate {
+    #[cfg(test)]
     pub(crate) async fn check(
         &self,
         tool: &str,
         arguments: &serde_json::Value,
     ) -> Result<(), &'static str> {
-        if self.policy.skip_approvals {
+        self.check_with_policy(tool, arguments, None, None, true, false)
+            .await
+    }
+
+    pub(crate) async fn check_with_policy(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        projected_resource: Option<&str>,
+        projected_detail: Option<&'static str>,
+        skip_approvals_allowed: bool,
+        exact_unattended_rule: bool,
+    ) -> Result<(), &'static str> {
+        if self.policy.skip_approvals && skip_approvals_allowed {
             return Ok(());
         }
         let capability = Capability {
             tool: tool.to_string(),
-            resource: resource(tool, arguments),
+            resource: projected_resource
+                .map(bounded)
+                .unwrap_or_else(|| resource(tool, arguments)),
         };
-        let configured = self
+        let configured_rule = self
             .policy
             .rules
             .iter()
             .rev()
-            .find(|rule| matches_rule(rule, &capability))
-            .map(|rule| rule.decision)
-            .unwrap_or_else(|| {
+            .find(|rule| matches_rule(rule, &capability));
+        let configured = configured_rule.map_or_else(
+            || {
                 if self.policy.safe_defaults {
                     default_decision(tool)
                 } else {
                     PolicyDecision::Allow
                 }
-            });
+            },
+            |rule| rule.decision,
+        );
+        let configured = if !self.interactive
+            && exact_unattended_rule
+            && configured == PolicyDecision::Allow
+            && configured_rule.is_none_or(|rule| {
+                rule.tool != capability.tool || rule.resource != capability.resource
+            }) {
+            PolicyDecision::Ask
+        } else {
+            configured
+        };
         let decision = if configured == PolicyDecision::Ask {
-            self.session
-                .lock()
-                .await
-                .get(&capability)
-                .copied()
-                .or_else(|| self.policy.project.get(&capability))
-                .unwrap_or(PolicyDecision::Ask)
+            if !self.interactive && exact_unattended_rule {
+                PolicyDecision::Ask
+            } else {
+                self.session
+                    .lock()
+                    .await
+                    .get(&capability)
+                    .copied()
+                    .or_else(|| self.policy.project.get(&capability))
+                    .unwrap_or(PolicyDecision::Ask)
+            }
         } else {
             configured
         };
@@ -141,7 +173,9 @@ impl ApprovalGate {
                 let question = InputQuestion::Approval {
                     tool: capability.tool.clone(),
                     resources: vec![capability.resource.clone()],
-                    detail: approval_detail(tool),
+                    detail: projected_detail
+                        .map(str::to_string)
+                        .unwrap_or_else(|| approval_detail(tool)),
                 };
                 let answer = self
                     .input
@@ -450,6 +484,75 @@ mod tests {
             gate.check("shell", &serde_json::json!({"command": "ls"}))
                 .await,
             Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_can_prevent_skipped_approval_bypass() {
+        let deny = Rule {
+            tool: "fake_addon_tool".to_string(),
+            resource: "addon://network".to_string(),
+            decision: PolicyDecision::Deny,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![deny]).skipping_approvals();
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "fake_addon_tool",
+                &serde_json::json!({"secret": "marker"}),
+                Some("addon://network"),
+                Some("This fake tool can access the network."),
+                false,
+                false,
+            )
+            .await,
+            Err("tool denied by policy")
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_plugin_call_accepts_an_exact_rule() {
+        let allow = Rule {
+            tool: "activate_addon".to_string(),
+            resource: "addon://enabled".to_string(),
+            decision: PolicyDecision::Allow,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![allow]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "activate_addon",
+                &serde_json::json!({}),
+                Some("addon://enabled"),
+                None,
+                false,
+                true,
+            )
+            .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_plugin_call_rejects_a_wildcard_allow_rule() {
+        let allow = Rule {
+            tool: "*".to_string(),
+            resource: "*".to_string(),
+            decision: PolicyDecision::Allow,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![allow]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "activate_addon",
+                &serde_json::json!({}),
+                Some("addon://enabled"),
+                None,
+                false,
+                true,
+            )
+            .await,
+            Err("tool requires approval")
         );
     }
 

@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -399,6 +400,20 @@ impl TurnPlugin for Configurable {
     }
 }
 
+struct FocusCounter(Arc<AtomicUsize>);
+
+impl TurnPlugin for FocusCounter {
+    fn id(&self) -> &'static str {
+        "focus-counter"
+    }
+
+    fn focus_lost(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+}
+
 #[tokio::test]
 async fn config_route_lists_and_persists_registered_plugin_settings() {
     let model = Arc::new(std::sync::Mutex::new(
@@ -657,6 +672,70 @@ async fn submit_lands_in_the_session_snapshot() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn conversation_focus_notifies_the_previous_runtime() {
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let focus_losses = Arc::new(AtomicUsize::new(0));
+    let state = match boot_with(
+        Arc::new(Echo),
+        vec![
+            Arc::new(Sessions::memory("test")),
+            Arc::new(FocusCounter(Arc::clone(&focus_losses))),
+        ],
+        model,
+        thinking,
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(err) => panic!("boot: {err}"),
+    };
+    let app = router(state);
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (status, body) = call(
+            &app,
+            post(
+                "/v1/conversations",
+                harn_protocol::PROTOBUF_CONTENT_TYPE,
+                harn_protocol::v1::CreateConversation {
+                    visibility: harn_protocol::v1::ConversationVisibility::User as i32,
+                }
+                .encode_to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        ids.push(
+            must(
+                harn_protocol::v1::ConversationRef::decode(body.as_slice()),
+                "user conversation",
+            )
+            .id,
+        );
+    }
+
+    let first = format!("/v1/conversations/{}/focus", ids[0]);
+    let second = format!("/v1/conversations/{}/focus", ids[1]);
+    let (status, _) = call(&app, put(&first, "application/octet-stream", Vec::new())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(focus_losses.load(Ordering::SeqCst), 0);
+
+    let (status, _) = call(&app, put(&second, "application/octet-stream", Vec::new())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(focus_losses.load(Ordering::SeqCst), 1);
+
+    let (status, _) = call(&app, put(&second, "application/octet-stream", Vec::new())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(focus_losses.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

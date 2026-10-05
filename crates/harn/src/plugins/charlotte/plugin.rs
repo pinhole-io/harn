@@ -1,0 +1,1249 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+
+use charlotte::{
+    BrowserBackendKind, BrowserConfig, BrowserHost, BrowserHostConfig, CharlotteTool,
+    CharlotteToolLimits, CharlotteToolSet, RegisteredCharlotteTool, SearchBackendKind,
+    SearchConfig, ToolLlmContext, ToolRuntimeContext, UrlPolicy, charlotte_tool_specs,
+};
+use serde_json::{Value, json};
+use superglue::chat::ChatOptions;
+use superglue::guardrails::GuardrailRegistry;
+use superglue::hooks::HookRegistry;
+use superglue::http::{ClientConfig, HttpClient};
+use superglue::providers::ProviderCredentials;
+use superglue::tools::{OnToolError, Tool, ToolInvokeError, ToolRetryPolicy, ToolSpec};
+use tokio::sync::{Mutex, watch};
+
+use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
+use crate::turns::{
+    PluginSettingDefault, PluginSettingKind, PluginSettingSpec, PluginSettingValue, PluginTool,
+    ResolvedPluginSetting, RuntimePluginContext, RuntimeToolState, TurnError, TurnPlugin,
+};
+
+pub(crate) const ID: &str = "charlotte";
+
+const ACTIVATION_PROMPT: &str = "\
+## Charlotte web tools
+Use `enable_headed_browser` when the task needs live public-web research or browser interaction.
+This opens one visible browser window for this conversation.";
+const READY_PROMPT: &str = "\
+## Charlotte web tools
+- Use `web_search` for bounded public-web result snippets.
+- Use `agentic_crawl` on a direct result URL from `web_search`.
+- Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
+- Do not put secrets in a search query, URL, goal, or extraction schema.
+- Put user-supplied form values only in `agentic_crawl.inputs`.";
+const ENABLE_HEADED_BROWSER: &str = "enable_headed_browser";
+const SELECTED_TOOLS: &[CharlotteTool] = &[CharlotteTool::WebSearch, CharlotteTool::AgenticCrawl];
+
+const SETTINGS: &[PluginSettingSpec] = &[
+    PluginSettingSpec {
+        key: "browser_backend",
+        label: "Browser backend",
+        description: "Browser process backend for Charlotte.",
+        kind: PluginSettingKind::Choice {
+            options: &["playwright", "obscura-cdp"],
+        },
+        default: PluginSettingDefault::Text("playwright"),
+        environment: &["CHARLOTTE_BROWSER_BACKEND"],
+    },
+    PluginSettingSpec {
+        key: "search_backend",
+        label: "Search backend",
+        description: "Search service used by web_search.",
+        kind: PluginSettingKind::Choice {
+            options: &["searxng", "browser"],
+        },
+        default: PluginSettingDefault::Text("searxng"),
+        environment: &["CHARLOTTE_SEARCH_BACKEND"],
+    },
+    PluginSettingSpec {
+        key: "respect_robots",
+        label: "Respect robots.txt",
+        description: "Require agentic_crawl to obey robots.txt.",
+        kind: PluginSettingKind::Boolean,
+        default: PluginSettingDefault::Boolean(true),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "host_allowlist",
+        label: "Allowed public hosts",
+        description: "Optional comma-separated host suffixes.",
+        kind: PluginSettingKind::Text {
+            max_bytes: 2_048,
+            allow_empty: true,
+        },
+        default: PluginSettingDefault::Text(""),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "headless",
+        label: "Headless browser",
+        description: "Compatibility setting. Charlotte requires a visible browser window.",
+        kind: PluginSettingKind::Boolean,
+        default: PluginSettingDefault::Boolean(false),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "max_search_results",
+        label: "Maximum search results",
+        description: "Maximum rows returned by web_search.",
+        kind: PluginSettingKind::Integer { min: 1, max: 20 },
+        default: PluginSettingDefault::Integer(8),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "max_crawl_pages",
+        label: "Maximum crawl pages",
+        description: "Maximum pages retained by agentic_crawl.",
+        kind: PluginSettingKind::Integer { min: 1, max: 50 },
+        default: PluginSettingDefault::Integer(50),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "max_crawl_steps",
+        label: "Maximum crawl steps",
+        description: "Maximum browser actions for agentic_crawl.",
+        kind: PluginSettingKind::Integer { min: 1, max: 200 },
+        default: PluginSettingDefault::Integer(50),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "navigation_timeout_seconds",
+        label: "Navigation timeout",
+        description: "Maximum time for one browser navigation.",
+        kind: PluginSettingKind::Integer { min: 1, max: 120 },
+        default: PluginSettingDefault::Integer(30),
+        environment: &[],
+    },
+    PluginSettingSpec {
+        key: "crawl_timeout_seconds",
+        label: "Crawl timeout",
+        description: "Maximum wall time for one agentic_crawl call.",
+        kind: PluginSettingKind::Integer { min: 1, max: 300 },
+        default: PluginSettingDefault::Integer(180),
+        environment: &[],
+    },
+];
+
+pub(crate) struct Charlotte {
+    host: Option<BrowserHost>,
+    browser: BrowserConfig,
+    search: SearchConfig,
+    limits: CharlotteToolLimits,
+    http: Option<HttpClient>,
+}
+
+impl Charlotte {
+    pub(crate) fn metadata() -> Self {
+        Self {
+            host: None,
+            browser: BrowserConfig::default(),
+            search: SearchConfig::default(),
+            limits: CharlotteToolLimits::default(),
+            http: None,
+        }
+    }
+
+    pub(crate) async fn start(
+        settings: &BTreeMap<String, ResolvedPluginSetting>,
+    ) -> Result<Self, &'static str> {
+        let backend = match text_setting(settings, "browser_backend")? {
+            "playwright" => BrowserBackendKind::Playwright,
+            "obscura-cdp" => BrowserBackendKind::ObscuraCdp,
+            _ => return Err("Charlotte browser backend is invalid"),
+        };
+        let search_backend = match text_setting(settings, "search_backend")? {
+            "searxng" => SearchBackendKind::Searxng,
+            "browser" => SearchBackendKind::Browser,
+            _ => return Err("Charlotte search backend is invalid"),
+        };
+        let allow_host_suffixes = parse_allowlist(text_setting(settings, "host_allowlist")?)?;
+        if bool_setting(settings, "headless")? {
+            return Err("Charlotte headed activation does not support headless mode");
+        }
+        let mut browser = BrowserConfig {
+            headless: false,
+            navigation_timeout: Duration::from_secs(integer_setting(
+                settings,
+                "navigation_timeout_seconds",
+            )? as u64),
+            url_policy: UrlPolicy {
+                allow_host_suffixes,
+                block_private_ips: true,
+            },
+            ..BrowserConfig::default()
+        };
+        if let Some(path) = bounded_environment("CHARLOTTE_STORAGE_STATE_PATH", 4_096)? {
+            browser.storage_state_path = Some(PathBuf::from(path));
+        }
+
+        let search_url = bounded_environment("CHARLOTTE_SEARXNG_URL", 4_096)?
+            .unwrap_or_else(|| charlotte::search::DEFAULT_SEARXNG_URL.to_string());
+        let search = SearchConfig::new(search_backend, search_url, Duration::from_secs(1));
+        let limits = CharlotteToolLimits {
+            max_search_results: integer_setting(settings, "max_search_results")? as usize,
+            max_crawl_pages: integer_setting(settings, "max_crawl_pages")? as usize,
+            max_crawl_steps: integer_setting(settings, "max_crawl_steps")? as usize,
+            crawl_timeout: Duration::from_secs(
+                integer_setting(settings, "crawl_timeout_seconds")? as u64
+            ),
+            respect_robots: bool_setting(settings, "respect_robots")?,
+        };
+        let cdp_endpoint = bounded_environment("OBSCURA_CDP_URL", 4_096)?.map(Into::into);
+        let host = BrowserHost::start(BrowserHostConfig {
+            backend,
+            browser: browser.clone(),
+            cdp_endpoint,
+        })
+        .await
+        .map_err(|_| "Charlotte browser host is unavailable")?;
+        let http = HttpClient::new(ClientConfig::default())
+            .map_err(|_| "Charlotte HTTP client is unavailable")?;
+        Ok(Self {
+            host: Some(host),
+            browser,
+            search,
+            limits,
+            http: Some(http),
+        })
+    }
+}
+
+impl TurnPlugin for Charlotte {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn settings(&self) -> &'static [PluginSettingSpec] {
+        SETTINGS
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a RuntimePluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Arc<dyn TurnPlugin>>, TurnError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if !context.primary_conversation {
+                return Ok(Some(Arc::new(CharlotteNoop) as Arc<dyn TurnPlugin>));
+            }
+            let Some(host) = &self.host else {
+                return Ok(Some(Arc::new(CharlotteNoop) as Arc<dyn TurnPlugin>));
+            };
+            let Some(http) = &self.http else {
+                return Err(TurnError {
+                    message: "Charlotte HTTP client is unavailable",
+                });
+            };
+            let specs =
+                charlotte_tool_specs(SELECTED_TOOLS, &self.limits).map_err(|_| TurnError {
+                    message: "Charlotte tools are unavailable",
+                })?;
+            let runtime_context = Arc::new(HarnToolRuntimeContext::new(
+                Arc::clone(&context.tool_state),
+                http.clone(),
+            ));
+            let backend = Arc::new(BrowserCharlotteBackend {
+                host: host.clone(),
+                browser: self.browser.clone(),
+                search: self.search.clone(),
+                limits: self.limits.clone(),
+                http: http.clone(),
+                runtime_context,
+            });
+            let activation = Arc::new(CharlotteActivation::new(backend));
+            let mut tools = Vec::with_capacity(specs.len() + 1);
+            tools.push(activation_registration(Arc::new(EnableHeadedBrowserTool {
+                activation: Arc::clone(&activation),
+            })));
+            tools.extend(specs.into_iter().map(|spec| {
+                charlotte_registration(Arc::new(CharlotteDelegateTool {
+                    name: spec.name.clone(),
+                    spec,
+                    activation: Arc::clone(&activation),
+                }))
+            }));
+            Ok(Some(
+                Arc::new(CharlotteRuntime { activation, tools }) as Arc<dyn TurnPlugin>
+            ))
+        })
+    }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(host) = &self.host {
+                let _ = host.close().await;
+            }
+        })
+    }
+}
+
+struct CharlotteNoop;
+
+impl TurnPlugin for CharlotteNoop {
+    fn id(&self) -> &'static str {
+        ID
+    }
+}
+
+struct CharlotteRuntime {
+    activation: Arc<CharlotteActivation>,
+    tools: Vec<PluginTool>,
+}
+
+impl TurnPlugin for CharlotteRuntime {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn tool_registrations(&self) -> Vec<PluginTool> {
+        self.tools.clone()
+    }
+
+    fn contribute_prompt<'a>(
+        &'a self,
+        _context: &'a PromptContext<'_>,
+        slots: &'a mut PromptSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
+        Box::pin(async move {
+            let prompt = match self.activation.status() {
+                ActivationStatus::Disabled | ActivationStatus::Starting => ACTIVATION_PROMPT,
+                ActivationStatus::Ready => READY_PROMPT,
+                ActivationStatus::Disabling | ActivationStatus::Closed => return Ok(()),
+            };
+            slots.add(PromptSlot::StablePlugin, prompt)
+        })
+    }
+
+    fn focus_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.activation.disable().await;
+        })
+    }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.activation.close().await;
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ActivationStatus {
+    Disabled = 0,
+    Starting = 1,
+    Ready = 2,
+    Disabling = 3,
+    Closed = 4,
+}
+
+impl ActivationStatus {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Starting,
+            2 => Self::Ready,
+            3 => Self::Disabling,
+            4 => Self::Closed,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+enum ActivationLifecycle {
+    Disabled,
+    Starting,
+    Ready(Arc<dyn ActiveCharlotteTools>),
+    Disabling,
+    Closed,
+}
+
+struct ReadyCharlotteTools {
+    tool_set: CharlotteToolSet,
+    tools: BTreeMap<String, RegisteredCharlotteTool>,
+}
+
+#[async_trait::async_trait]
+trait ActiveCharlotteTools: Send + Sync {
+    fn tool(&self, name: &str) -> Option<Arc<dyn Tool>>;
+
+    async fn close(&self);
+}
+
+#[async_trait::async_trait]
+impl ActiveCharlotteTools for ReadyCharlotteTools {
+    fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools
+            .get(name)
+            .map(|registration| Arc::clone(&registration.tool))
+    }
+
+    async fn close(&self) {
+        let _ = self.tool_set.close().await;
+    }
+}
+
+#[async_trait::async_trait]
+trait CharlotteActivationBackend: Send + Sync {
+    async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError>;
+}
+
+struct BrowserCharlotteBackend {
+    host: BrowserHost,
+    browser: BrowserConfig,
+    search: SearchConfig,
+    limits: CharlotteToolLimits,
+    http: HttpClient,
+    runtime_context: Arc<dyn ToolRuntimeContext>,
+}
+
+#[async_trait::async_trait]
+impl CharlotteActivationBackend for BrowserCharlotteBackend {
+    async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError> {
+        let browser = self
+            .host
+            .open_session()
+            .await
+            .map_err(|_| activation_failed())?;
+        let cleanup = browser.clone();
+        let tool_set = CharlotteToolSet::build_with_limits(
+            browser,
+            &self.browser,
+            &self.search,
+            &self.http,
+            Some(Arc::clone(&self.runtime_context)),
+            SELECTED_TOOLS,
+            self.limits.clone(),
+        )
+        .map_err(|_| activation_failed());
+        let tool_set = match tool_set {
+            Ok(tool_set) => tool_set,
+            Err(error) => {
+                let _ = cleanup.close().await;
+                return Err(error);
+            }
+        };
+        let tools = tool_set
+            .tools()
+            .into_iter()
+            .map(|registration| (registration.tool.spec().name, registration))
+            .collect();
+        Ok(Arc::new(ReadyCharlotteTools { tool_set, tools }))
+    }
+}
+
+struct CharlotteActivation {
+    backend: Arc<dyn CharlotteActivationBackend>,
+    lifecycle: Mutex<ActivationLifecycle>,
+    status: AtomicU8,
+    changes: watch::Sender<u64>,
+}
+
+impl CharlotteActivation {
+    fn new(backend: Arc<dyn CharlotteActivationBackend>) -> Self {
+        let (changes, _) = watch::channel(0);
+        Self {
+            backend,
+            lifecycle: Mutex::new(ActivationLifecycle::Disabled),
+            status: AtomicU8::new(ActivationStatus::Disabled as u8),
+            changes,
+        }
+    }
+
+    fn status(&self) -> ActivationStatus {
+        ActivationStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    async fn activate(self: &Arc<Self>) -> Result<Value, ToolInvokeError> {
+        let mut changes = self.changes.subscribe();
+        let starts_activation = {
+            let mut lifecycle = self.lifecycle.lock().await;
+            match &*lifecycle {
+                ActivationLifecycle::Disabled => {
+                    *lifecycle = ActivationLifecycle::Starting;
+                    self.status
+                        .store(ActivationStatus::Starting as u8, Ordering::Release);
+                    true
+                }
+                ActivationLifecycle::Starting => false,
+                ActivationLifecycle::Ready(_) => return Ok(activation_result()),
+                ActivationLifecycle::Disabling => false,
+                ActivationLifecycle::Closed => return Err(activation_closed()),
+            }
+        };
+
+        if starts_activation {
+            let activation = Arc::clone(self);
+            tokio::spawn(async move {
+                activation.run_activation().await;
+            });
+        }
+
+        changes.changed().await.map_err(|_| activation_closed())?;
+        match self.status() {
+            ActivationStatus::Ready => Ok(activation_result()),
+            ActivationStatus::Closed => Err(activation_closed()),
+            ActivationStatus::Disabled
+            | ActivationStatus::Starting
+            | ActivationStatus::Disabling => Err(activation_failed()),
+        }
+    }
+
+    async fn run_activation(self: Arc<Self>) {
+        let initialized = self.backend.initialize().await;
+        let mut lifecycle = self.lifecycle.lock().await;
+        match initialized {
+            Ok(ready) => {
+                *lifecycle = ActivationLifecycle::Ready(ready);
+                self.status
+                    .store(ActivationStatus::Ready as u8, Ordering::Release);
+                self.signal_change();
+            }
+            Err(_) => {
+                *lifecycle = ActivationLifecycle::Disabled;
+                self.status
+                    .store(ActivationStatus::Disabled as u8, Ordering::Release);
+                self.signal_change();
+            }
+        }
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let tool = {
+            let lifecycle = self.lifecycle.lock().await;
+            let ActivationLifecycle::Ready(ready) = &*lifecycle else {
+                return Err(ToolInvokeError::UnknownTool {
+                    name: name.to_string(),
+                });
+            };
+            ready
+                .tool(name)
+                .ok_or_else(|| ToolInvokeError::UnknownTool {
+                    name: name.to_string(),
+                })?
+        };
+        tool.call(arguments).await
+    }
+
+    async fn disable(&self) {
+        loop {
+            let mut changes = self.changes.subscribe();
+            let ready = {
+                let mut lifecycle = self.lifecycle.lock().await;
+                match &*lifecycle {
+                    ActivationLifecycle::Starting | ActivationLifecycle::Disabling => None,
+                    ActivationLifecycle::Ready(ready) => {
+                        let ready = Arc::clone(ready);
+                        *lifecycle = ActivationLifecycle::Disabling;
+                        self.status
+                            .store(ActivationStatus::Disabling as u8, Ordering::Release);
+                        self.signal_change();
+                        Some(ready)
+                    }
+                    ActivationLifecycle::Disabled | ActivationLifecycle::Closed => return,
+                }
+            };
+            if let Some(ready) = ready {
+                ready.close().await;
+                let mut lifecycle = self.lifecycle.lock().await;
+                if matches!(*lifecycle, ActivationLifecycle::Disabling) {
+                    *lifecycle = ActivationLifecycle::Disabled;
+                    self.status
+                        .store(ActivationStatus::Disabled as u8, Ordering::Release);
+                    self.signal_change();
+                }
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn close(&self) {
+        loop {
+            let mut changes = self.changes.subscribe();
+            let ready = {
+                let mut lifecycle = self.lifecycle.lock().await;
+                match &*lifecycle {
+                    ActivationLifecycle::Starting | ActivationLifecycle::Disabling => None,
+                    ActivationLifecycle::Ready(ready) => {
+                        let ready = Arc::clone(ready);
+                        *lifecycle = ActivationLifecycle::Closed;
+                        self.status
+                            .store(ActivationStatus::Closed as u8, Ordering::Release);
+                        self.signal_change();
+                        Some(ready)
+                    }
+                    ActivationLifecycle::Disabled => {
+                        *lifecycle = ActivationLifecycle::Closed;
+                        self.status
+                            .store(ActivationStatus::Closed as u8, Ordering::Release);
+                        self.signal_change();
+                        return;
+                    }
+                    ActivationLifecycle::Closed => return,
+                }
+            };
+            if let Some(ready) = ready {
+                ready.close().await;
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn signal_change(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+struct EnableHeadedBrowserTool {
+    activation: Arc<CharlotteActivation>,
+}
+
+#[async_trait::async_trait]
+impl Tool for EnableHeadedBrowserTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: ENABLE_HEADED_BROWSER.to_string(),
+            description: Some(
+                "Open one visible, isolated browser context for this conversation. This reveals web_search and agentic_crawl."
+                    .to_string(),
+            ),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            static_tool: false,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        matches!(
+            self.activation.status(),
+            ActivationStatus::Disabled | ActivationStatus::Starting
+        )
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        if arguments
+            .as_object()
+            .is_none_or(|arguments| !arguments.is_empty())
+        {
+            return Err(ToolInvokeError::handler(
+                "headed browser activation arguments are invalid",
+                Some("invalid_arguments".to_string()),
+            ));
+        }
+        self.activation.activate().await
+    }
+}
+
+struct CharlotteDelegateTool {
+    name: String,
+    spec: ToolSpec,
+    activation: Arc<CharlotteActivation>,
+}
+
+#[async_trait::async_trait]
+impl Tool for CharlotteDelegateTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn is_available(&self) -> bool {
+        self.activation.status() == ActivationStatus::Ready
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        self.activation.call(&self.name, arguments).await
+    }
+}
+
+fn charlotte_retry_policy() -> ToolRetryPolicy {
+    ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    }
+}
+
+fn activation_registration(tool: Arc<dyn Tool>) -> PluginTool {
+    let mut registration = PluginTool::new(tool);
+    registration.retry_policy = charlotte_retry_policy();
+    registration.approval_resource = Some(Arc::new(|_| "browser://headed".to_string()));
+    registration.approval_detail =
+        Some("This tool opens one visible browser context for this conversation.");
+    registration.skip_approvals_allowed = false;
+    registration.exact_unattended_rule = true;
+    registration.audit_arguments = Some(Arc::new(|_| json!({})));
+    registration
+}
+
+fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
+    let name = tool.spec().name;
+    let mut registration = PluginTool::new(tool);
+    registration.retry_policy = charlotte_retry_policy();
+    registration.skip_approvals_allowed = false;
+    match name.as_str() {
+        "web_search" => {
+            registration.approval_resource = Some(Arc::new(|_| "search://public-web".to_string()));
+            registration.approval_detail = Some("This tool can search the public web.");
+            registration.audit_arguments = Some(Arc::new(|arguments| {
+                project_keys(arguments, &["max_results"])
+            }));
+        }
+        "agentic_crawl" => {
+            registration.approval_resource = Some(Arc::new(|arguments| {
+                arguments
+                    .get("seed_url")
+                    .and_then(Value::as_str)
+                    .and_then(sanitized_web_origin)
+                    .unwrap_or_else(|| "tool://default".to_string())
+            }));
+            registration.approval_detail =
+                Some("This tool can browse and interact with one public web origin.");
+            registration.audit_arguments = Some(Arc::new(agentic_audit_arguments));
+        }
+        _ => {}
+    }
+    registration
+}
+
+fn agentic_audit_arguments(arguments: &Value) -> Value {
+    let mut projected = project_keys(
+        arguments,
+        &[
+            "max_pages",
+            "max_steps",
+            "same_origin_only",
+            "respect_robots",
+        ],
+    );
+    if let Some(origin) = arguments
+        .get("seed_url")
+        .and_then(Value::as_str)
+        .and_then(sanitized_web_origin)
+        && let Some(projected) = projected.as_object_mut()
+    {
+        projected.insert("seed_origin".to_string(), Value::String(origin));
+    }
+    projected
+}
+
+fn project_keys(arguments: &Value, keys: &[&str]) -> Value {
+    let mut projected = serde_json::Map::new();
+    if let Some(arguments) = arguments.as_object() {
+        for key in keys {
+            if let Some(value) = arguments.get(*key) {
+                projected.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(projected)
+}
+
+fn sanitized_web_origin(value: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(value).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let mut origin = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+fn activation_result() -> Value {
+    json!({
+        "ok": true,
+        "status": "ready",
+        "available_tools": ["web_search", "agentic_crawl"],
+        "message": "The headed browser is ready. web_search and agentic_crawl are now available."
+    })
+}
+
+fn activation_failed() -> ToolInvokeError {
+    ToolInvokeError::handler(
+        "headed browser activation failed",
+        Some("browser_activation_failed".to_string()),
+    )
+}
+
+fn activation_closed() -> ToolInvokeError {
+    ToolInvokeError::handler(
+        "headed browser runtime is closed",
+        Some("browser_runtime_closed".to_string()),
+    )
+}
+
+struct HarnToolRuntimeContext {
+    state: Arc<RuntimeToolState>,
+    http: HttpClient,
+    hooks: Arc<HookRegistry>,
+    guardrails: Arc<GuardrailRegistry>,
+}
+
+impl HarnToolRuntimeContext {
+    fn new(state: Arc<RuntimeToolState>, http: HttpClient) -> Self {
+        Self {
+            state,
+            http,
+            hooks: Arc::new(HookRegistry::new()),
+            guardrails: Arc::new(GuardrailRegistry::new()),
+        }
+    }
+}
+
+impl ToolRuntimeContext for HarnToolRuntimeContext {
+    fn llm_context(&self) -> Result<Option<ToolLlmContext>, ToolInvokeError> {
+        let thinking = self.state.thinking();
+        let mut options = ChatOptions::new("https://api.openai.com", "", self.state.model());
+        options.provider_credentials = Some(Arc::new(ProviderCredentials::from_env()));
+        options.reasoning_effort = Some(thinking.clone());
+        options.extra_json = Some(serde_json::json!({ "reasoning_effort": thinking }));
+        options.cancel = self.state.cancellation();
+        Ok(Some(ToolLlmContext {
+            http: self.http.clone(),
+            hooks: Arc::clone(&self.hooks),
+            guardrails: Arc::clone(&self.guardrails),
+            options,
+        }))
+    }
+
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let cancellation = self.state.cancellation();
+        Box::pin(async move {
+            match cancellation {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+fn text_setting<'a>(
+    settings: &'a BTreeMap<String, ResolvedPluginSetting>,
+    key: &str,
+) -> Result<&'a str, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(PluginSettingValue::Text(value)) => Ok(value),
+        _ => Err("Charlotte setting is invalid"),
+    }
+}
+
+fn bool_setting(
+    settings: &BTreeMap<String, ResolvedPluginSetting>,
+    key: &str,
+) -> Result<bool, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(PluginSettingValue::Boolean(value)) => Ok(*value),
+        _ => Err("Charlotte setting is invalid"),
+    }
+}
+
+fn integer_setting(
+    settings: &BTreeMap<String, ResolvedPluginSetting>,
+    key: &str,
+) -> Result<i64, &'static str> {
+    match settings.get(key).map(|setting| &setting.value) {
+        Some(PluginSettingValue::Integer(value)) => Ok(*value),
+        _ => Err("Charlotte setting is invalid"),
+    }
+}
+
+fn parse_allowlist(value: &str) -> Result<Vec<String>, &'static str> {
+    let mut hosts = Vec::new();
+    for raw in value.split(',') {
+        let host = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        if hosts.len() >= 32
+            || host.len() > 253
+            || host.starts_with('-')
+            || host.ends_with('-')
+            || host.chars().any(|character| {
+                !character.is_ascii_alphanumeric() && character != '.' && character != '-'
+            })
+        {
+            return Err("Charlotte host allow-list is invalid");
+        }
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    Ok(hosts)
+}
+
+fn bounded_environment(name: &str, max_bytes: usize) -> Result<Option<String>, &'static str> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => Ok(None),
+        Ok(value) if value.len() <= max_bytes && !value.chars().any(char::is_control) => {
+            Ok(Some(value))
+        }
+        Ok(_) => Err("Charlotte environment setting is invalid"),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("Charlotte environment setting is invalid"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::prompting::PromptBuilder;
+
+    use super::*;
+
+    struct FakeWebTool;
+
+    #[async_trait::async_trait]
+    impl Tool for FakeWebTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("web_search", json!({"type": "object"}))
+        }
+
+        async fn call(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    struct FakeActiveTools {
+        closed: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ActiveCharlotteTools for FakeActiveTools {
+        fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+            (name == "web_search").then(|| Arc::new(FakeWebTool) as Arc<dyn Tool>)
+        }
+
+        async fn close(&self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeBackend {
+        attempts: Arc<AtomicUsize>,
+        failures: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    struct CountingBackend {
+        inner: BrowserCharlotteBackend,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CharlotteActivationBackend for CountingBackend {
+        async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.inner.initialize().await
+        }
+    }
+
+    struct NoLlmRuntime;
+
+    impl ToolRuntimeContext for NoLlmRuntime {
+        fn llm_context(&self) -> Result<Option<ToolLlmContext>, ToolInvokeError> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CharlotteActivationBackend for FakeBackend {
+        async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            let failed = self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+            if failed {
+                return Err(activation_failed());
+            }
+            Ok(Arc::new(FakeActiveTools {
+                closed: Arc::clone(&self.closed),
+            }))
+        }
+    }
+
+    fn fake_activation(
+        failures: usize,
+    ) -> (Arc<CharlotteActivation>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(FakeBackend {
+            attempts: Arc::clone(&attempts),
+            failures: Arc::new(AtomicUsize::new(failures)),
+            closed: Arc::clone(&closed),
+        });
+        (
+            Arc::new(CharlotteActivation::new(backend)),
+            attempts,
+            closed,
+        )
+    }
+
+    #[test]
+    fn allowlist_rejects_wildcards_and_bounds_hosts() {
+        assert!(parse_allowlist("example.com, docs.example.com").is_ok());
+        assert!(parse_allowlist("*.example.com").is_err());
+        assert!(parse_allowlist(&"a".repeat(254)).is_err());
+    }
+
+    #[test]
+    fn harn_profile_selects_exactly_two_tools() {
+        let names = SELECTED_TOOLS
+            .iter()
+            .map(|tool| tool.name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["web_search", "agentic_crawl"]);
+    }
+
+    #[tokio::test]
+    async fn activation_is_single_flight_and_changes_tool_availability() {
+        let (activation, attempts, closed) = fake_activation(0);
+        let registry = superglue::tools::ToolRegistry::new();
+        assert!(
+            registry
+                .register(Arc::new(EnableHeadedBrowserTool {
+                    activation: Arc::clone(&activation),
+                }))
+                .await
+                .is_ok()
+        );
+        assert!(
+            registry
+                .register(Arc::new(CharlotteDelegateTool {
+                    name: "web_search".to_string(),
+                    spec: ToolSpec::new("web_search", json!({"type": "object"})),
+                    activation: Arc::clone(&activation),
+                }))
+                .await
+                .is_ok()
+        );
+
+        assert_eq!(
+            registry
+                .list_specs()
+                .await
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>(),
+            [ENABLE_HEADED_BROWSER]
+        );
+        let (first, second) = tokio::join!(activation.activate(), activation.activate());
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry
+                .list_specs()
+                .await
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>(),
+            ["web_search"]
+        );
+
+        activation.close().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(registry.list_specs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_activation_rolls_back_and_can_retry() {
+        let (activation, attempts, _) = fake_activation(1);
+        assert!(activation.activate().await.is_err());
+        assert_eq!(activation.status(), ActivationStatus::Disabled);
+        assert!(activation.activate().await.is_ok());
+        assert_eq!(activation.status(), ActivationStatus::Ready);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        activation.close().await;
+    }
+
+    #[tokio::test]
+    async fn focus_loss_disables_the_context_and_allows_reactivation() {
+        let (activation, attempts, closed) = fake_activation(0);
+        let runtime = CharlotteRuntime {
+            activation: Arc::clone(&activation),
+            tools: Vec::new(),
+        };
+
+        assert!(activation.activate().await.is_ok());
+        runtime.focus_lost().await;
+        assert_eq!(activation.status(), ActivationStatus::Disabled);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        assert!(activation.activate().await.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        activation.close().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prompt_changes_after_activation() {
+        let (activation, _, _) = fake_activation(0);
+        let runtime = CharlotteRuntime {
+            activation: Arc::clone(&activation),
+            tools: Vec::new(),
+        };
+        let context = PromptContext {
+            user_text: "research",
+            system_note: "",
+            current_time: jiff::Timestamp::now(),
+        };
+        let mut initial_slots = PromptSlots::new();
+        assert!(
+            runtime
+                .contribute_prompt(&context, &mut initial_slots)
+                .await
+                .is_ok()
+        );
+        let Ok(initial) = PromptBuilder::new(context, initial_slots).build() else {
+            panic!("build initial prompt");
+        };
+        let initial = initial.joined();
+        assert!(initial.contains(ENABLE_HEADED_BROWSER));
+        assert!(!initial.contains("`web_search` for bounded"));
+
+        assert!(activation.activate().await.is_ok());
+        let context = PromptContext {
+            user_text: "research",
+            system_note: "",
+            current_time: jiff::Timestamp::now(),
+        };
+        let mut ready_slots = PromptSlots::new();
+        assert!(
+            runtime
+                .contribute_prompt(&context, &mut ready_slots)
+                .await
+                .is_ok()
+        );
+        let Ok(ready) = PromptBuilder::new(context, ready_slots).build() else {
+            panic!("build ready prompt");
+        };
+        let ready = ready.joined();
+        assert!(!ready.contains(ENABLE_HEADED_BROWSER));
+        assert!(ready.contains("`web_search` for bounded"));
+        activation.close().await;
+    }
+
+    #[test]
+    fn activation_policy_is_bounded_and_not_bypassable() {
+        let registration = activation_registration(Arc::new(FakeWebTool));
+        assert!(!registration.skip_approvals_allowed);
+        assert!(registration.exact_unattended_rule);
+        let Some(resource) = registration.approval_resource.as_ref() else {
+            panic!("missing approval resource");
+        };
+        let Some(audit) = registration.audit_arguments.as_ref() else {
+            panic!("missing audit projector");
+        };
+        assert_eq!(resource(&json!({"secret": "marker"})), "browser://headed");
+        assert_eq!(audit(&json!({"secret": "marker"})), json!({}));
+    }
+
+    #[test]
+    fn charlotte_policy_redacts_sensitive_arguments() {
+        struct AgenticTool;
+        #[async_trait::async_trait]
+        impl Tool for AgenticTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::new("agentic_crawl", json!({"type": "object"}))
+            }
+
+            async fn call(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+                Ok(json!({}))
+            }
+        }
+
+        let registration = charlotte_registration(Arc::new(AgenticTool));
+        let arguments = json!({
+            "seed_url": "https://example.com/private?token=marker",
+            "goal": "marker goal",
+            "inputs": {"password": "marker password"},
+            "max_pages": 4
+        });
+        let Some(resource_projector) = registration.approval_resource.as_ref() else {
+            panic!("missing approval resource");
+        };
+        let Some(audit_projector) = registration.audit_arguments.as_ref() else {
+            panic!("missing audit projector");
+        };
+        let resource = resource_projector(&arguments);
+        let audit = audit_projector(&arguments).to_string();
+        assert_eq!(resource, "https://example.com");
+        assert!(audit.contains("\"max_pages\":4"));
+        assert!(!audit.contains("marker"));
+    }
+
+    #[test]
+    fn compatibility_runtime_has_no_tools_or_shutdown_owner() {
+        let runtime = CharlotteNoop;
+        assert!(runtime.tool_registrations().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Playwright Chromium installation and a display"]
+    async fn headed_activation_opens_exactly_one_context() {
+        let browser = BrowserConfig {
+            headless: false,
+            ..BrowserConfig::default()
+        };
+        let Ok(host) = BrowserHost::start(BrowserHostConfig {
+            backend: BrowserBackendKind::Playwright,
+            browser: browser.clone(),
+            cdp_endpoint: None,
+        })
+        .await
+        else {
+            panic!("start headed browser host");
+        };
+        let Ok(http) = HttpClient::new(ClientConfig::default()) else {
+            panic!("build HTTP client");
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(CountingBackend {
+            inner: BrowserCharlotteBackend {
+                host: host.clone(),
+                browser,
+                search: SearchConfig::default(),
+                limits: CharlotteToolLimits::default(),
+                http,
+                runtime_context: Arc::new(NoLlmRuntime),
+            },
+            attempts: Arc::clone(&attempts),
+        });
+        let activation = Arc::new(CharlotteActivation::new(backend));
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let (first, second) = tokio::join!(activation.activate(), activation.activate());
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        activation.close().await;
+        assert!(host.close().await.is_ok());
+    }
+}

@@ -1,6 +1,8 @@
 //! Built-in server plugins.
 
 pub(crate) mod agents;
+#[cfg(feature = "charlotte")]
+pub(crate) mod charlotte;
 pub(crate) mod dispatcher;
 pub(crate) mod fetch;
 #[cfg(feature = "porque")]

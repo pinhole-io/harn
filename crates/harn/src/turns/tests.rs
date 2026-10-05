@@ -256,6 +256,16 @@ async fn hub_with_input(
             Ok(tools) => tools,
             Err(err) => panic!("unattended registry: {}", err.message),
         };
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let tool_state = Arc::new(super::RuntimeToolState::new(
+        Arc::clone(&model),
+        Arc::clone(&thinking),
+    ));
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log,
         completer,
@@ -264,15 +274,9 @@ async fn hub_with_input(
         unattended_tools,
         bus,
         input,
+        tool_state,
         pending: Vec::new(),
-        slots: ModelSlots {
-            model: Arc::new(std::sync::Mutex::new(
-                crate::config::DEFAULT_MODEL.to_string(),
-            )),
-            thinking: Arc::new(std::sync::Mutex::new(
-                crate::config::DEFAULT_THINKING.to_string(),
-            )),
-        },
+        slots: ModelSlots { model, thinking },
         session: None,
         max_tool_rounds: 10_000,
     }));

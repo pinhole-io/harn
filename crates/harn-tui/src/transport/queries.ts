@@ -30,7 +30,7 @@ import {
 import { CONVERSATION_SNAPSHOT_RESPONSE_LIMIT, PROTOBUF_CONTENT_TYPE } from './constants'
 import { ClientError } from './errors'
 import { request } from './request'
-import { conversationPath } from './urls'
+import { conversationFocusPath, conversationPath } from './urls'
 
 export async function fetchInfo(baseUrl: string, signal?: AbortSignal): Promise<ServerInfo> {
   const bytes = await request(baseUrl, '/v1/info', { method: 'GET', signal })
@@ -113,6 +113,14 @@ export async function createConversation(
 
 export async function clearConversations(baseUrl: string, signal?: AbortSignal): Promise<void> {
   await request(baseUrl, '/v1/conversations', { method: 'DELETE', signal })
+}
+
+export async function focusConversation(
+  baseUrl: string,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await request(baseUrl, conversationFocusPath(conversationId), { method: 'PUT', signal })
 }
 
 export async function listSchedules(

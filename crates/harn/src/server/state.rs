@@ -8,8 +8,8 @@ use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
     ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, PluginRegistry,
-    PluginSettings, SuperGlueCompleter, ToolSelection, TurnHub, TurnHubConfig, TurnPlugin,
-    registry_from_selected,
+    PluginSettings, RuntimePluginContext, RuntimeToolState, SuperGlueCompleter, ToolSelection,
+    TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected, start_plugins_for_runtime,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -28,6 +28,23 @@ pub(crate) struct AppState {
         Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
+}
+
+impl AppState {
+    /// Close conversation runtimes before server-owned plugin resources.
+    pub(crate) async fn shutdown_resources(&self) {
+        if let Some(agents) = &self.agent_coordinator {
+            agents.shutdown().await;
+        }
+        if let Some(dispatcher) = &self.dispatcher_coordinator {
+            dispatcher.shutdown().await;
+        }
+        self.hub.shutdown().await;
+        self.conversations.shutdown().await;
+        for plugin in &self.plugins {
+            plugin.shutdown().await;
+        }
+    }
 }
 
 /// Create state with the default model. Tests use this so they do not read a config file.
@@ -65,7 +82,7 @@ pub(crate) async fn boot_with_model(
         max_tool_rounds,
     )?;
     let context = crate::turns::PluginContext::from_environment();
-    #[cfg(feature = "porque")]
+    #[cfg(any(feature = "porque", feature = "charlotte"))]
     let mut context = context;
     let metadata_registry = crate::turns::catalog_with(&context)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
@@ -73,6 +90,7 @@ pub(crate) async fn boot_with_model(
         .resolve_settings(plugin_settings)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     #[cfg(not(feature = "porque"))]
+    #[cfg(not(feature = "charlotte"))]
     let _ = &resolved_settings;
     #[cfg(feature = "porque")]
     if plugin_ids
@@ -107,6 +125,22 @@ pub(crate) async fn boot_with_model(
             }
         })?;
         context.porque = Some(Arc::new(porque));
+    }
+    #[cfg(feature = "charlotte")]
+    if plugin_ids
+        .iter()
+        .any(|plugin| plugin == crate::plugins::charlotte::ID)
+    {
+        let settings = resolved_settings
+            .get(crate::plugins::charlotte::ID)
+            .ok_or_else(|| ServeError::Plugins("Charlotte settings are unavailable".to_string()))?;
+        let charlotte = crate::plugins::charlotte::Charlotte::start(settings)
+            .await
+            .map_err(|reason| ServeError::PluginStart {
+                plugin: crate::plugins::charlotte::ID,
+                reason,
+            })?;
+        context.charlotte = Arc::new(charlotte);
     }
     let plugin_registry = Arc::new(
         crate::turns::catalog_with(&context)
@@ -195,54 +229,100 @@ async fn boot_with_shared(
         approval_policy = approval_policy.skipping_approvals();
     }
     let approval_policy = Arc::new(approval_policy);
-    let tools = registry_from_selected(
+    let enabled_plugins = plugins.clone();
+    let tool_state = Arc::new(RuntimeToolState::new(
+        Arc::clone(&model),
+        Arc::clone(&thinking),
+    ));
+    let plugins = match start_plugins_for_runtime(
+        &plugins,
+        &RuntimePluginContext {
+            parent_id: server_id.clone(),
+            primary_conversation: false,
+            tool_state: Arc::clone(&tool_state),
+        },
+    )
+    .await
+    {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            shutdown_plugins(&enabled_plugins).await;
+            return Err(ServeError::Plugins(error.message.to_string()));
+        }
+    };
+    let tools = match registry_from_selected(
         &plugins,
         Arc::clone(&bus),
         Arc::new(approval_policy.gate(Arc::clone(&input), true)),
         ToolSelection::All,
     )
     .await
-    .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    let unattended_tools = registry_from_selected(
+    {
+        Ok(tools) => tools,
+        Err(error) => {
+            shutdown_plugins(&plugins).await;
+            shutdown_plugins(&enabled_plugins).await;
+            return Err(ServeError::Plugins(error.message.to_string()));
+        }
+    };
+    let unattended_tools = match registry_from_selected(
         &plugins,
         Arc::clone(&bus),
         Arc::new(approval_policy.gate(Arc::clone(&input), false)),
         ToolSelection::AllExcept(&["ask_user"]),
     )
     .await
-    .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
-    let enabled_plugins = plugins.clone();
+    {
+        Ok(tools) => tools,
+        Err(error) => {
+            shutdown_plugins(&plugins).await;
+            shutdown_plugins(&enabled_plugins).await;
+            return Err(ServeError::Plugins(error.message.to_string()));
+        }
+    };
     let initial = plugins.iter().find_map(|plugin| plugin.session());
-    let conversations = Arc::new(
-        ConversationManager::new(ConversationManagerConfig {
-            root: crate::plugins::sessions::session_root(),
-            cwd: crate::prompting::workspace_root()
-                .to_string_lossy()
-                .into_owned(),
-            completer: Arc::clone(&completer),
-            plugins: enabled_plugins.clone(),
-            model: Arc::clone(&model),
-            thinking: Arc::clone(&thinking),
-            initial,
-            approval_policy: Arc::clone(&approval_policy),
-            agent_coordinator: agent_coordinator.clone(),
-            max_tool_rounds,
-        })
-        .await?,
-    );
+    let conversations = match ConversationManager::new(ConversationManagerConfig {
+        root: crate::plugins::sessions::session_root(),
+        cwd: crate::prompting::workspace_root()
+            .to_string_lossy()
+            .into_owned(),
+        completer: Arc::clone(&completer),
+        plugins: enabled_plugins.clone(),
+        model: Arc::clone(&model),
+        thinking: Arc::clone(&thinking),
+        initial,
+        approval_policy: Arc::clone(&approval_policy),
+        agent_coordinator: agent_coordinator.clone(),
+        max_tool_rounds,
+    })
+    .await
+    {
+        Ok(conversations) => Arc::new(conversations),
+        Err(error) => {
+            shutdown_plugins(&plugins).await;
+            shutdown_plugins(&enabled_plugins).await;
+            return Err(error);
+        }
+    };
     if let Some(ref agent_coordinator) = agent_coordinator {
         agent_coordinator
             .set_manager(Arc::downgrade(&conversations))
             .await;
     }
     if let Some(ref dispatcher_coordinator) = dispatcher_coordinator {
-        dispatcher_coordinator
+        if dispatcher_coordinator
             .start(Arc::downgrade(&conversations))
             .await
-            .map_err(|_| ServeError::PluginStart {
+            .is_err()
+        {
+            conversations.shutdown().await;
+            shutdown_plugins(&plugins).await;
+            shutdown_plugins(&enabled_plugins).await;
+            return Err(ServeError::PluginStart {
                 plugin: crate::plugins::dispatcher::ID,
                 reason: "schedule store is unavailable",
-            })?;
+            });
+        }
     }
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log: Arc::clone(&log),
@@ -252,6 +332,7 @@ async fn boot_with_shared(
         unattended_tools,
         bus,
         input,
+        tool_state,
         pending: Vec::new(),
         slots: crate::turns::ModelSlots { model, thinking },
         session: None,
@@ -270,6 +351,12 @@ async fn boot_with_shared(
         dispatcher_coordinator,
         shutdown: CancellationToken::new(),
     })
+}
+
+async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
+    for plugin in plugins {
+        plugin.shutdown().await;
+    }
 }
 
 struct BootExtras<'a> {

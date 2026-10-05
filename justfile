@@ -11,12 +11,19 @@ export PORQUE_GRAPHITI_URL := env_var_or_default("PORQUE_GRAPHITI_URL", "http://
 default: porque-infra tui-setup
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cargo run -p harn {{plugin-feature-args}} -- server &
+	umask 077
+	harn_home="${HARN_HOME:-${HOME:-.}/.harn}"
+	log_dir="$harn_home/logs"
+	server_log="$log_dir/server.log"
+	mkdir -p "$log_dir"
+	: >"$server_log"
+	chmod 600 "$server_log"
+	cargo run -p harn {{plugin-feature-args}} -- server >>"$server_log" 2>&1 &
 	server_pid=$!
 	trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT INT TERM
 	while ! (echo >/dev/tcp/127.0.0.1/4097) >/dev/null 2>&1; do
 		if ! kill -0 "$server_pid" 2>/dev/null; then
-			echo "server exited before it was ready" >&2
+			echo "server exited before it was ready; see $server_log" >&2
 			exit 1
 		fi
 		sleep 0.2

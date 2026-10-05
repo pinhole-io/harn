@@ -12,8 +12,18 @@ use crate::plugins::sessions::{AssistantDraft, ToolDraft};
 use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
 use crate::server::log::SOURCE_SERVER;
 
+struct ActiveToolState<'a>(&'a super::plugin::RuntimeToolState);
+
+impl Drop for ActiveToolState<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl TurnHub {
     pub(super) async fn run_turn(&self, job: Job) {
+        self.tool_state.begin(job.cancel.clone());
+        let _tool_state = ActiveToolState(self.tool_state.as_ref());
         self.bus.set_command(&job.command_id).await;
         self.input
             .begin_turn(&job.command_id, job.cancel.clone())

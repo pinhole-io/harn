@@ -56,6 +56,7 @@ import {
   fetchConfig,
   fetchConversation,
   fetchInfo,
+  focusConversation,
   forkSession,
   isAbort,
   listConversations,
@@ -373,6 +374,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
       setConversationPicker(false)
       return
     }
+    await focusConversation(url, id)
     const cached = sessionsRef.current.get(id)
     setConversationId(id)
     conversationIdRef.current = id
@@ -1399,7 +1401,11 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           runningIds={new Set(runnersRef.current.keys())}
           onClose={() => setConversationPicker(false)}
           onSelect={(id) => {
-            void selectConversation(id)
+            void selectConversation(id).catch((err) => {
+              const message = err instanceof ClientError ? err.message : 'conversation unavailable'
+              setConversationPicker(false)
+              setSession((current) => failTurn(current, message))
+            })
           }}
         />
       ) : null}

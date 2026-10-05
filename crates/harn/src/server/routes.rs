@@ -54,6 +54,10 @@ pub(crate) fn router(state: AppState) -> Router {
             get(conversation_view),
         )
         .route(
+            "/v1/conversations/{conversation_id}/focus",
+            put(focus_conversation),
+        )
+        .route(
             "/v1/conversations/{conversation_id}/events",
             get(conversation_events),
         )
@@ -512,6 +516,16 @@ async fn conversation_view(
 ) -> Response {
     match state.conversations.snapshot(&conversation_id).await {
         Ok(snapshot) => protobuf(snapshot.encode_to_vec()),
+        Err(err) => conversation_error(err),
+    }
+}
+
+async fn focus_conversation(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> Response {
+    match state.conversations.focus(&conversation_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => conversation_error(err),
     }
 }

@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
+use tokio_util::sync::CancellationToken;
 
 use crate::plugins::sessions::{Session, StoredImage};
 use crate::plugins::user_input::InputBroker;
@@ -33,6 +34,121 @@ pub(crate) type ConversationHandle = SessionHandle;
 /// Routes contributed by one enabled plugin.
 pub(crate) type PluginRouter = Router<AppState>;
 
+/// Builds a non-sensitive capability resource from untrusted tool arguments.
+pub(crate) type ApprovalResourceProjector = Arc<dyn Fn(&serde_json::Value) -> String + Send + Sync>;
+
+/// Builds non-sensitive event arguments from untrusted tool arguments.
+pub(crate) type AuditArgumentProjector =
+    Arc<dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync>;
+
+/// One plugin tool and its SuperGlue error policy.
+#[derive(Clone)]
+pub(crate) struct PluginTool {
+    pub(crate) tool: Arc<dyn superglue::tools::Tool>,
+    pub(crate) retry_policy: superglue::tools::ToolRetryPolicy,
+    /// Build a bounded, non-sensitive approval resource from untrusted arguments.
+    pub(crate) approval_resource: Option<ApprovalResourceProjector>,
+    /// Explain the capability in an interactive approval request.
+    pub(crate) approval_detail: Option<&'static str>,
+    /// Permit the global `skip_approvals` setting to bypass this tool.
+    pub(crate) skip_approvals_allowed: bool,
+    /// Require an exact configured rule before unattended use.
+    pub(crate) exact_unattended_rule: bool,
+    /// Select the non-sensitive arguments stored in tool events.
+    pub(crate) audit_arguments: Option<AuditArgumentProjector>,
+}
+
+impl PluginTool {
+    pub(crate) fn new(tool: Arc<dyn superglue::tools::Tool>) -> Self {
+        Self {
+            tool,
+            retry_policy: superglue::tools::ToolRetryPolicy::default(),
+            approval_resource: None,
+            approval_detail: None,
+            skip_approvals_allowed: true,
+            exact_unattended_rule: false,
+            audit_arguments: None,
+        }
+    }
+}
+
+/// Model and cancellation state for one live conversation runtime.
+pub(crate) struct RuntimeToolState {
+    model: Arc<std::sync::Mutex<String>>,
+    thinking: Arc<std::sync::Mutex<String>>,
+    cancel: std::sync::Mutex<Option<CancellationToken>>,
+}
+
+impl RuntimeToolState {
+    pub(crate) fn new(
+        model: Arc<std::sync::Mutex<String>>,
+        thinking: Arc<std::sync::Mutex<String>>,
+    ) -> Self {
+        Self {
+            model,
+            thinking,
+            cancel: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "charlotte"),
+        expect(dead_code, reason = "Charlotte reads the active model")
+    )]
+    pub(crate) fn model(&self) -> String {
+        super::hub::read_slot(&self.model)
+    }
+
+    #[cfg_attr(
+        not(feature = "charlotte"),
+        expect(dead_code, reason = "Charlotte reads the active thinking level")
+    )]
+    pub(crate) fn thinking(&self) -> String {
+        super::hub::read_slot(&self.thinking)
+    }
+
+    #[cfg_attr(
+        not(feature = "charlotte"),
+        expect(dead_code, reason = "Charlotte reads turn cancellation")
+    )]
+    pub(crate) fn cancellation(&self) -> Option<CancellationToken> {
+        match self.cancel.lock() {
+            Ok(cancel) => cancel.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub(crate) fn begin(&self, cancel: CancellationToken) {
+        match self.cancel.lock() {
+            Ok(mut active) => *active = Some(cancel),
+            Err(poisoned) => *poisoned.into_inner() = Some(cancel),
+        }
+    }
+
+    pub(crate) fn end(&self) {
+        match self.cancel.lock() {
+            Ok(mut active) => *active = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+}
+
+/// Inputs for asynchronous per-conversation plugin construction.
+pub(crate) struct RuntimePluginContext {
+    pub(crate) parent_id: String,
+    /// True only for a primary conversation runtime, not the server compatibility runtime.
+    #[cfg_attr(
+        not(feature = "charlotte"),
+        expect(dead_code, reason = "Charlotte is primary-runtime only")
+    )]
+    pub(crate) primary_conversation: bool,
+    #[cfg_attr(
+        not(feature = "charlotte"),
+        expect(dead_code, reason = "Charlotte uses the active tool state")
+    )]
+    pub(crate) tool_state: Arc<RuntimeToolState>,
+}
+
 /// Server-owned inputs used while constructing built-in plugins.
 pub(crate) struct PluginContext {
     pub(crate) workspace: String,
@@ -40,6 +156,8 @@ pub(crate) struct PluginContext {
     pub(crate) input: Arc<InputBroker>,
     pub(crate) agents: Arc<crate::plugins::agents::AgentCoordinator>,
     pub(crate) dispatcher: Arc<crate::plugins::dispatcher::DispatcherCoordinator>,
+    #[cfg(feature = "charlotte")]
+    pub(crate) charlotte: Arc<crate::plugins::charlotte::Charlotte>,
     #[cfg(feature = "porque")]
     pub(crate) porque: Option<Arc<porque::AppState>>,
 }
@@ -48,29 +166,58 @@ pub(crate) struct PluginContext {
 ///
 /// The sessions plugin is replaced by the runtime-owned conversation handle.
 /// The user-input plugin gets a fresh broker so requests cannot cross runtimes.
-pub(crate) fn plugins_for_runtime(
+pub(crate) async fn plugins_for_runtime(
     plugins: &[Arc<dyn TurnPlugin>],
     input: Arc<InputBroker>,
     workspace: PathBuf,
-    parent_id: &str,
-) -> Vec<Arc<dyn TurnPlugin>> {
-    plugins
-        .iter()
-        .filter_map(|plugin| match plugin.id() {
-            "sessions" => None,
-            "user-input" => Some(
-                Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
-                    &input,
-                ))) as Arc<dyn TurnPlugin>,
-            ),
-            "processes" => Some(Arc::new(crate::plugins::processes::Processes::new(
-                workspace.clone(),
-            )) as Arc<dyn TurnPlugin>),
-            _ => plugin
-                .for_runtime(parent_id)
-                .or_else(|| Some(Arc::clone(plugin))),
-        })
-        .collect()
+    context: &RuntimePluginContext,
+) -> Result<Vec<Arc<dyn TurnPlugin>>, TurnError> {
+    let mut runtime_plugins: Vec<Arc<dyn TurnPlugin>> = Vec::with_capacity(plugins.len());
+    for plugin in plugins {
+        let runtime =
+            match plugin.id() {
+                "sessions" => None,
+                "user-input" => Some(Arc::new(crate::plugins::user_input::UserInput::new(
+                    Arc::clone(&input),
+                )) as Arc<dyn TurnPlugin>),
+                "processes" => Some(Arc::new(crate::plugins::processes::Processes::new(
+                    workspace.clone(),
+                )) as Arc<dyn TurnPlugin>),
+                _ => match plugin.start_runtime(context).await {
+                    Ok(runtime) => runtime.or_else(|| Some(Arc::clone(plugin))),
+                    Err(error) => {
+                        for runtime in runtime_plugins {
+                            runtime.shutdown().await;
+                        }
+                        return Err(error);
+                    }
+                },
+            };
+        if let Some(runtime) = runtime {
+            runtime_plugins.push(runtime);
+        }
+    }
+    Ok(runtime_plugins)
+}
+
+pub(crate) async fn start_plugins_for_runtime(
+    plugins: &[Arc<dyn TurnPlugin>],
+    context: &RuntimePluginContext,
+) -> Result<Vec<Arc<dyn TurnPlugin>>, TurnError> {
+    let mut runtime_plugins: Vec<Arc<dyn TurnPlugin>> = Vec::with_capacity(plugins.len());
+    for plugin in plugins {
+        let runtime = match plugin.start_runtime(context).await {
+            Ok(runtime) => runtime.unwrap_or_else(|| Arc::clone(plugin)),
+            Err(error) => {
+                for runtime in runtime_plugins {
+                    runtime.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
+        runtime_plugins.push(runtime);
+    }
+    Ok(runtime_plugins)
 }
 
 impl PluginContext {
@@ -86,6 +233,8 @@ impl PluginContext {
             dispatcher: crate::plugins::dispatcher::DispatcherCoordinator::new(
                 session_root.clone(),
             ),
+            #[cfg(feature = "charlotte")]
+            charlotte: Arc::new(crate::plugins::charlotte::Charlotte::metadata()),
             #[cfg(feature = "porque")]
             porque: None,
         }
@@ -207,6 +356,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
         Vec::new()
     }
 
+    /// Tools paired with their model-loop error policies.
+    fn tool_registrations(&self) -> Vec<PluginTool> {
+        self.tools().into_iter().map(PluginTool::new).collect()
+    }
+
     /// Return the session owned by this plugin, if it provides one.
     fn session(&self) -> Option<SessionHandle> {
         None
@@ -215,6 +369,25 @@ pub(crate) trait TurnPlugin: Send + Sync {
     /// Build runtime-local state for a conversation when the plugin needs it.
     fn for_runtime(&self, _parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {
         None
+    }
+
+    /// Build asynchronous runtime-local state.
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a RuntimePluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Arc<dyn TurnPlugin>>, TurnError>> + Send + 'a>>
+    {
+        Box::pin(async move { Ok(self.for_runtime(&context.parent_id)) })
+    }
+
+    /// Release resources that only belong to the focused conversation.
+    fn focus_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    /// Release resources owned by this plugin instance.
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
     }
 
     /// Add HTTP routes owned by this plugin.
@@ -456,6 +629,8 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     plugins.push(Arc::new(crate::plugins::porque::Porque::new(
         context.porque.clone(),
     )));
+    #[cfg(feature = "charlotte")]
+    plugins.push(Arc::clone(&context.charlotte) as Arc<dyn TurnPlugin>);
     plugins.extend([
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,
@@ -703,27 +878,12 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        #[cfg(not(feature = "porque"))]
-        let expected = vec![
-            "tools-core",
-            "fetch",
-            "sessions",
-            "user-input",
-            "processes",
-            "agents",
-            "dispatcher",
-        ];
+        let mut expected = vec!["tools-core", "fetch", "sessions"];
         #[cfg(feature = "porque")]
-        let expected = vec![
-            "tools-core",
-            "fetch",
-            "sessions",
-            "porque",
-            "user-input",
-            "processes",
-            "agents",
-            "dispatcher",
-        ];
+        expected.push("porque");
+        #[cfg(feature = "charlotte")]
+        expected.push("charlotte");
+        expected.extend(["user-input", "processes", "agents", "dispatcher"]);
 
         assert_eq!(
             report

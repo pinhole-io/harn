@@ -32,14 +32,17 @@ pub(crate) use manager::{
     valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
+#[cfg(feature = "charlotte")]
+pub(crate) use plugin::PluginTool;
 #[cfg(all(test, feature = "porque"))]
 pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
-    Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter, SessionHandle, TurnError,
-    TurnPlugin, catalog_with, valid_plugin_id,
+    Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter, RuntimePluginContext,
+    RuntimeToolState, SessionHandle, TurnError, TurnPlugin, catalog_with,
+    start_plugins_for_runtime, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
-#[cfg(any(test, feature = "porque"))]
+#[cfg(any(test, feature = "porque", feature = "charlotte"))]
 pub(crate) use settings::PluginSettingDefault;
 #[cfg(feature = "porque")]
 pub(crate) use settings::ResolvedPluginSettings;

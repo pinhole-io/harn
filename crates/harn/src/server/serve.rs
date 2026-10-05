@@ -138,6 +138,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         config_store,
     )
     .await?;
+    let cleanup = state.clone();
     let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
     let agents = state.agent_coordinator.clone();
@@ -147,6 +148,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         Ok(listener) => listener,
         Err(source) => {
             tracing::warn!("failed to bind");
+            cleanup.shutdown_resources().await;
             return Err(ServeError::Bind { addr, source });
         }
     };
@@ -154,6 +156,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         Ok(bound) => bound,
         Err(source) => {
             tracing::warn!("failed to bind");
+            cleanup.shutdown_resources().await;
             return Err(ServeError::Bind { addr, source });
         }
     };
@@ -194,6 +197,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         Ok(()) => tracing::info!("server stopped"),
         Err(err) => tracing::warn!(error = %err, "server stopped"),
     }
+    cleanup.shutdown_resources().await;
     result
 }
 

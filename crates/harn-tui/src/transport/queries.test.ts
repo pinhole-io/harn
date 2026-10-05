@@ -18,6 +18,7 @@ import {
   createConversation,
   fetchConfig,
   fetchConversation,
+  focusConversation,
   listConversations,
   listSchedules,
   updateCoreConfig,
@@ -57,6 +58,9 @@ test('conversation queries decode responses', async () => {
     if (request.method === 'DELETE' && request.url.endsWith('/v1/conversations')) {
       return new Response(null, { status: 204 })
     }
+    if (request.method === 'PUT' && request.url.endsWith('/v1/conversations/abc/focus')) {
+      return new Response(null, { status: 204 })
+    }
     return new Response(toBinary(ConversationSnapshotSchema, snapshot))
   }) as typeof fetch
   try {
@@ -65,6 +69,7 @@ test('conversation queries decode responses', async () => {
     )
     await expect(createConversation('http://localhost:3000')).resolves.toEqual(ref)
     await expect(clearConversations('http://localhost:3000')).resolves.toBeUndefined()
+    await expect(focusConversation('http://localhost:3000', 'abc')).resolves.toBeUndefined()
     await expect(fetchConversation('http://localhost:3000', 'abc')).resolves.toEqual(snapshot)
   } finally {
     globalThis.fetch = previous

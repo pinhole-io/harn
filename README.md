@@ -71,6 +71,8 @@ Set `HARN_WORKSPACE` to the directory tools and project rules use. An empty valu
 harn tui --url http://127.0.0.1:4097
 ```
 
+From the repository root, `just harn` starts the server and the TUI together. It writes server output to `$HARN_HOME/logs/server.log`, or `~/.harn/logs/server.log` by default. This prevents server logs from corrupting the TUI frame.
+
 You can also start the client from the package:
 
 ```bash
@@ -135,7 +137,7 @@ Use `conversation runtime` for the live state that serves one conversation.
 Use `client connection` for a client attachment.
 
 The conversation API uses one event stream per conversation.
-The server does not keep a global selected conversation.
+The TUI reports its selected conversation through the focus route. The server uses this signal only to release focus-owned plugin resources from the previous runtime.
 
 Internal conversations support backend work, such as classification.
 They persist with `visibility=internal` and stay hidden from normal listings.
@@ -165,7 +167,7 @@ The `agents` plugin adds one model-callable tool with these actions:
 
 Explorer has only `read` and `ls`. It cannot write files, run shell commands, fetch URLs, ask the user, or spawn children.
 
-Generic inherits the enabled parent tools except `agents` and `ask_user`. Its shell and process tools use the strict Sandy workspace sandbox.
+Generic inherits enabled parent tools except `agents` and `ask_user`. Primary-only plugins, such as Charlotte, do not start in child runtimes. Its shell and process tools use the strict Sandy workspace sandbox.
 
 Each parent can run at most four children. The server runs at most eight children. Each child has a 256-round tool limit and a 30-minute wall-clock limit.
 
@@ -253,7 +255,9 @@ Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
 ### Skip tool approvals
 
-**Warning:** This setting lets the model run every tool without a prompt. This includes shell, file writes, processes, and fetch. Capability rules, including `deny` rules, are ignored.
+**Warning:** This setting lets the model run most tools without a prompt. This includes shell, file writes, processes, and fetch.
+
+Charlotte tools never use this bypass. Unattended browser activation requires an exact capability rule. Charlotte's private-address guard also stays active.
 
 ```toml
 [capabilities]
@@ -330,6 +334,75 @@ The model controls use the existing Harn gateway model catalog. Porque accepts
 standard embedding IDs such as `openai:text-embedding-3-small`.
 
 Changing the embedding model or vector dimensions requires a Qdrant re-index.
+
+## Charlotte web tools
+
+The optional `charlotte` feature initially adds only `enable_headed_browser`.
+
+After approval, this tool opens one visible browser context. It then hides itself and reveals `web_search` plus `agentic_crawl` in the same turn.
+
+```bash
+cargo run -p harn --features charlotte -- server
+```
+
+Enable the plugin:
+
+```toml
+plugins = ["tools-core", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher"]
+
+[plugin_settings.charlotte]
+browser_backend = "playwright"
+search_backend = "searxng"
+respect_robots = true
+host_allowlist = ""
+headless = false
+max_search_results = 8
+max_crawl_pages = 50
+max_crawl_steps = 50
+navigation_timeout_seconds = 30
+crawl_timeout_seconds = 180
+```
+
+Install Chromium for the `playwright-rs` driver. Run SearXNG at `http://127.0.0.1:18088`, or set `search_backend = "browser"`.
+
+Keep connection values in the environment:
+
+- `CHARLOTTE_SEARXNG_URL`
+- `OBSCURA_CDP_URL`
+- `CHARLOTTE_STORAGE_STATE_PATH`
+- Provider keys that SuperGlue uses
+
+Harn forces private-address blocking. It removes URL credentials, queries, fragments, search queries, goals, form inputs, and extraction schemas from approvals and events.
+
+Interactive activation asks for approval by default. The `skip_approvals` setting cannot bypass Charlotte tools.
+
+Unattended activation requires the following exact rule:
+
+```toml
+[[capabilities.rules]]
+tool = "enable_headed_browser"
+resource = "browser://headed"
+decision = "allow"
+
+[[capabilities.rules]]
+tool = "web_search"
+resource = "search://public-web"
+decision = "allow"
+
+[[capabilities.rules]]
+tool = "agentic_crawl"
+resource = "https://example.com"
+decision = "allow"
+```
+
+Later web calls require their own rules. Saved project approvals can also apply to those calls.
+
+Harn creates no page or conversation context before activation. Each activated primary conversation gets one isolated context.
+
+Activation stays in memory. Restarts, forks, new conversations, Explorer runtimes, and Generic runtimes start disabled.
+Selecting or creating another conversation closes the previous headed context and resets its Charlotte runtime to disabled. Selecting that conversation again requires a new activation.
+
+Server shutdown closes conversation contexts before it closes the browser host.
 
 ## User input
 
@@ -467,6 +540,7 @@ All routes are on the loopback listener.
 | `GET` | `/v1/conversations` | Visible `ConversationList` |
 | `POST` | `/v1/conversations` | `CreateConversation`, response `ConversationRef` |
 | `GET` | `/v1/conversations/{id}` | `ConversationSnapshot` |
+| `PUT` | `/v1/conversations/{id}/focus` | Select a conversation and release focus-owned resources from the previous runtime |
 | `GET` | `/v1/conversations/{id}/events?after=N` | Conversation event stream |
 | `POST` | `/v1/conversations/{id}/command` | Targeted `UiCommand`, response `CommandAck` |
 | `POST` | `/v1/dispatch` | JSON immediate or scheduled dispatch |

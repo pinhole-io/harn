@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::completion::{Completer, ModelReply};
 use super::gate::ToolBus;
 use super::limits::COMPACT_FAILED;
-use super::plugin::{SessionHandle, TurnPlugin};
+use super::plugin::{RuntimeToolState, SessionHandle, TurnPlugin};
 use super::session::{apply_slots, lock_session};
 use crate::plugins::sessions::StoredImage;
 use crate::plugins::user_input::InputBroker;
@@ -98,6 +98,7 @@ pub(crate) struct TurnHub {
     pub(super) unattended_tools: superglue::tools::ToolRegistry,
     pub(super) bus: Arc<ToolBus>,
     pub(super) input: Arc<InputBroker>,
+    pub(super) tool_state: Arc<RuntimeToolState>,
     pub(super) steering: Arc<Mutex<VecDeque<super::plugin::TurnMessage>>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
     pub(super) model: Arc<std::sync::Mutex<String>>,
@@ -125,6 +126,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) unattended_tools: superglue::tools::ToolRegistry,
     pub(crate) bus: Arc<ToolBus>,
     pub(crate) input: Arc<InputBroker>,
+    pub(crate) tool_state: Arc<RuntimeToolState>,
     pub(crate) pending: Vec<PendingJob>,
     pub(crate) slots: ModelSlots,
     pub(crate) session: Option<SessionHandle>,
@@ -142,6 +144,7 @@ impl TurnHub {
             unattended_tools,
             bus,
             input,
+            tool_state,
             pending,
             slots,
             session: explicit_session,
@@ -176,12 +179,36 @@ impl TurnHub {
             unattended_tools,
             bus,
             input,
+            tool_state,
             steering: Arc::new(Mutex::new(VecDeque::new())),
             model,
             thinking,
             boot_model,
             boot_thinking,
             max_tool_rounds,
+        }
+    }
+
+    /// Cancel the active turn and close every runtime plugin.
+    pub(crate) async fn shutdown(&self) {
+        let plugins = {
+            let mut inner = self.inner.lock().await;
+            if let Some(active) = &inner.active {
+                active.cancel.cancel();
+            }
+            std::mem::take(&mut inner.plugins)
+        };
+        self.tool_state.end();
+        for plugin in plugins {
+            plugin.shutdown().await;
+        }
+    }
+
+    /// Notify runtime plugins that the client selected another conversation.
+    pub(crate) async fn focus_lost(&self) {
+        let plugins = self.inner.lock().await.plugins.clone();
+        for plugin in plugins {
+            plugin.focus_lost().await;
         }
     }
 

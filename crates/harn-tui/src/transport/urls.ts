@@ -6,6 +6,10 @@ export function conversationPath(conversationId: string): string {
   return `/v1/conversations/${encodeURIComponent(conversationId)}`
 }
 
+export function conversationFocusPath(conversationId: string): string {
+  return `${conversationPath(conversationId)}/focus`
+}
+
 export function conversationEventsPath(conversationId: string): string {
   return `${conversationPath(conversationId)}/events`
 }
