@@ -127,7 +127,14 @@ Slash commands in the composer:
 
 Session commands are available when the `sessions` plugin is enabled.
 
-A skill is a directory `~/.harn/skills/<id>/SKILL.md`. The id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt. `HARN_HOME` replaces `~/.harn`.
+A skill is a directory `<id>/SKILL.md`. The directory name and the file name match without case. The command id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt.
+
+| Directory | Role |
+| --- | --- |
+| `$HARN_HOME/skills`, or `~/.harn/skills` | User skills |
+| `<workspace>/.harn/skills` | Project skills |
+
+A project skill with the same id replaces the user skill. The workspace is the server workdir. `HARN_WORKSPACE` replaces it. An empty value uses the directory that started the server.
 
 ## Conversations
 

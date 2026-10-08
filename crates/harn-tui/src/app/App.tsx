@@ -279,6 +279,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
       pendingBranch !== null ||
       branching ||
       question !== null,
+    workspace,
     sessionsEnabled,
     onHelp: (text) => setSession((current) => localNotice(current, text)),
     onConfig: openCommands,

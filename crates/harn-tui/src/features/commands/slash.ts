@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { harnHome } from '../../platform/home'
@@ -96,6 +96,13 @@ export const BUILTIN_SKILLS: readonly SlashSkill[] = []
 
 export function skillsDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(harnHome(env), 'skills')
+}
+
+/** Project skills. Empty when the workspace is unknown. */
+export function projectSkillsDir(workspace: string): string {
+  const root = workspace.trim()
+  if (!root) return ''
+  return path.join(root, '.harn', 'skills')
 }
 
 /** The text after `/` when the draft is only a slash token. `null` when the panel stays closed. */
@@ -210,32 +217,64 @@ export function slashPending(draft: string): boolean {
   return /^\/\S+\s/.test(draft)
 }
 
+/**
+ * Built-ins, then `$HARN_HOME/skills`, then `<workspace>/.harn/skills`.
+ * A later file with the same id replaces the earlier one.
+ */
 export function loadSkills(
   env: NodeJS.ProcessEnv = process.env,
   builtins: readonly SlashSkill[] = BUILTIN_SKILLS,
+  workspace = '',
 ): SlashSkill[] {
   const byId = new Map<string, SlashSkill>()
   for (const skill of builtins) {
     const parsed = acceptSkill(skill.id, skill.description, skill.body)
     if (parsed) byId.set(parsed.id, parsed)
   }
-  let entries: { name: string; isDirectory: () => boolean }[]
+  loadSkillDir(byId, skillsDir(env))
+  const project = projectSkillsDir(workspace)
+  if (project) loadSkillDir(byId, project)
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+function loadSkillDir(byId: Map<string, SlashSkill>, dir: string): void {
+  let entries: { name: string; isDirectory: () => boolean; isSymbolicLink: () => boolean }[]
   try {
-    entries = readdirSync(skillsDir(env), { withFileTypes: true })
+    if (!lstatSync(dir).isDirectory()) return
+    entries = readdirSync(dir, { withFileTypes: true })
   } catch {
-    return [...byId.values()]
+    return
   }
   for (const entry of entries) {
-    if (byId.size >= MAX_SKILLS && !byId.has(entry.name.toLowerCase())) continue
-    if (!entry.isDirectory() || !validSkillId(entry.name)) continue
-    const file = path.join(skillsDir(env), entry.name, 'SKILL.md')
+    if (entry.isSymbolicLink()) continue
+    const id = entry.name.toLowerCase()
+    if (byId.size >= MAX_SKILLS && !byId.has(id)) continue
+    if (!entry.isDirectory() || !validSkillId(id)) continue
+    const file = findSkillFile(path.join(dir, entry.name))
+    if (!file) continue
     const text = readSkillFile(file)
     if (text === null) continue
-    const parsed = parseSkillFile(entry.name.toLowerCase(), text)
+    const parsed = parseSkillFile(id, text)
     if (!parsed) continue
     byId.set(parsed.id, parsed)
   }
-  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+/** `SKILL.md` in any case. An exact `SKILL.md` wins when both exist. */
+function findSkillFile(dir: string): string | null {
+  let entries: { name: string; isFile: () => boolean; isSymbolicLink: () => boolean }[]
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  let match = ''
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue
+    if (entry.name === 'SKILL.md') return path.join(dir, entry.name)
+    if (entry.name.toLowerCase() === 'skill.md') match = entry.name
+  }
+  return match ? path.join(dir, match) : null
 }
 
 function skillPrompt(skill: SlashSkill, args: string): string {
@@ -257,7 +296,7 @@ function validSkillId(value: string): boolean {
 
 function readSkillFile(file: string): string | null {
   try {
-    const meta = statSync(file)
+    const meta = lstatSync(file)
     if (!meta.isFile() || meta.size > MAX_FILE_BYTES || meta.size === 0) return null
     return readFileSync(file, 'utf8')
   } catch {

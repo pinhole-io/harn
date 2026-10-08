@@ -3,6 +3,7 @@ import { composerSize } from '../../rendering/labels'
 import { promptProblem } from '../chat'
 import { clampIndex } from '../models/models'
 import {
+  BUILTIN_SKILLS,
   helpText,
   loadSkills,
   resolveSlash,
@@ -17,6 +18,7 @@ import {
 type SlashHost = {
   busy: boolean
   pickerOpen: boolean
+  workspace: string
   sessionsEnabled: boolean
   onHelp: (text: string) => void
   onConfig: () => void
@@ -45,7 +47,9 @@ export function useSlash(host: SlashHost): {
 } {
   const [draft, setDraft] = useState('')
   const [held, setHeld] = useState<string | null>(null)
-  const [skills, setSkills] = useState<SlashSkill[]>(() => loadSkills())
+  const [skills, setSkills] = useState<SlashSkill[]>(() =>
+    loadSkills(process.env, BUILTIN_SKILLS, host.workspace),
+  )
   const [selected, setSelected] = useState(0)
   const hostRef = useRef(host)
   hostRef.current = host
@@ -69,8 +73,12 @@ export function useSlash(host: SlashHost): {
   }, [query])
 
   useEffect(() => {
+    setSkills(loadSkills(process.env, BUILTIN_SKILLS, host.workspace))
+  }, [host.workspace])
+
+  useEffect(() => {
     if (!open) return
-    setSkills(loadSkills())
+    setSkills(loadSkills(process.env, BUILTIN_SKILLS, hostRef.current.workspace))
   }, [open])
 
   function apply(action: SlashRun): void {
