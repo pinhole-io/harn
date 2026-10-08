@@ -333,7 +333,7 @@ graphiti_ingest_timeout_ms = 15000
 openai_model = "openai:gpt-4o-mini"
 embedding_model = "openai:text-embedding-3-small"
 embedder_kind = "openai"
-jev_model = "typesafe:jev-latest"
+system_one_model = "typesafe:jev-latest"
 ```
 
 Database, Redis, Qdrant, Graphiti URL, OpenAI key, and TypeSafe key values remain environment-only.

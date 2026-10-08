@@ -97,15 +97,15 @@ pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
         environment: &["PORQUE_EMBEDDER"],
     },
     PluginSettingSpec {
-        key: "jev_model",
-        label: "JEV model",
+        key: "system_one_model",
+        label: "System One model",
         description: "TypeSafe model used for structured judgments.",
         kind: PluginSettingKind::Model {
             provider: Some("typesafe"),
             capability: None,
         },
         default: PluginSettingDefault::Text("typesafe:jev-latest"),
-        environment: &["PORQUE_JEV_MODEL"],
+        environment: &["PORQUE_SYSTEM_ONE_MODEL"],
     },
 ];
 const HARN_PORQUE_NAMESPACE: Uuid = Uuid::from_bytes([
@@ -265,7 +265,7 @@ pub(crate) fn external_agent_overrides(
         openai_model: openai_model_setting(settings)?,
         embedding_model: embedding_model_setting(settings)?,
         embedder_kind: text_setting(settings, "embedder_kind")?,
-        jev_model: text_setting(settings, "jev_model")?,
+        system_one_model: text_setting(settings, "system_one_model")?,
     })
 }
 

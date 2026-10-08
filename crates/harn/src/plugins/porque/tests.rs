@@ -117,7 +117,7 @@ fn settings_expose_behavior_and_models_without_connections_or_authentication() {
             "openai_model",
             "embedding_model",
             "embedder_kind",
-            "jev_model",
+            "system_one_model",
         ]
     );
     assert!(
@@ -148,7 +148,7 @@ fn gateway_model_is_converted_for_the_distillation_client() {
 
     assert_eq!(overrides.openai_model, "gpt-4o-mini");
     assert_eq!(overrides.embedding_model, "openai:text-embedding-3-small");
-    assert_eq!(overrides.jev_model, "typesafe:jev-latest");
+    assert_eq!(overrides.system_one_model, "typesafe:jev-latest");
 
     let Some(settings) = file.get_mut("porque") else {
         panic!("porque file settings are missing");
