@@ -62,6 +62,72 @@ async fn plan_plugin_commits_and_lists() {
 }
 
 #[tokio::test]
+async fn plan_plugin_updates_and_deletes() {
+    let plugin = Plans::new(persist_path());
+    let tool = Arc::clone(&plugin.tool_registrations()[0].tool);
+
+    let committed = match tool
+        .call(json!({
+            "action": "commit",
+            "title": "Harn plan",
+            "overview": "Expose notepad plans",
+            "tasks": [{ "title": "Wire the plugin" }],
+            "verification": ["cargo test -p harn"]
+        }))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => panic!("commit: {error}"),
+    };
+    let plan_id = match committed.get("plan_id").and_then(|value| value.as_str()) {
+        Some(plan_id) => plan_id.to_string(),
+        None => panic!("commit missing plan_id"),
+    };
+
+    let updated = match tool
+        .call(json!({
+            "action": "update",
+            "plan_id": plan_id,
+            "title": "Harn plan revised"
+        }))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => panic!("update: {error}"),
+    };
+    assert_eq!(
+        updated.get("plan_id").and_then(|value| value.as_str()),
+        Some(plan_id.as_str())
+    );
+
+    let got = match tool
+        .call(json!({ "action": "get", "plan_id": plan_id }))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => panic!("get: {error}"),
+    };
+    assert_eq!(
+        got.get("title").and_then(|value| value.as_str()),
+        Some("Harn plan revised")
+    );
+
+    match tool
+        .call(json!({ "action": "delete", "plan_id": plan_id }))
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => panic!("delete: {error}"),
+    }
+
+    let listed = match tool.call(json!({ "action": "list" })).await {
+        Ok(value) => value,
+        Err(error) => panic!("list: {error}"),
+    };
+    assert_eq!(listed.get("count").and_then(|value| value.as_u64()), Some(0));
+}
+
+#[tokio::test]
 async fn plan_plugin_adds_stable_prompt() {
     let plugin = Plans::new(persist_path());
     let Ok(current_time) = "2026-10-05T17:00:00Z".parse::<Timestamp>() else {
@@ -85,8 +151,16 @@ async fn plan_plugin_adds_stable_prompt() {
         blocks
             .cached
             .iter()
-            .any(|block| block.contains("use the `plan` tool")),
+            .any(|block| block.contains("save it with the `plan` tool")),
         "stable prompt missing plan guidance: {:?}",
+        blocks.cached
+    );
+    assert!(
+        blocks
+            .cached
+            .iter()
+            .any(|block| block.contains("`update`") && block.contains("`delete`")),
+        "stable prompt missing update/delete guidance: {:?}",
         blocks.cached
     );
 }

@@ -24,6 +24,7 @@ pub(super) async fn run(
     root: &Path,
     arguments: &serde_json::Value,
     sandbox: harn_sandbox::SandboxType,
+    bins: &harn_sandbox::HostBins,
 ) -> Result<serde_json::Value, String> {
     let command = super::file::required_str(arguments, "command")?;
     if command.is_empty() || command.contains('\0') {
@@ -39,7 +40,7 @@ pub(super) async fn run(
     let finished = match sandbox {
         harn_sandbox::SandboxType::Off => host(&cwd, command).await?,
         harn_sandbox::SandboxType::Bubblewrap => {
-            let output = harn_sandbox::shell(&cwd, command).await?;
+            let output = harn_sandbox::shell(&cwd, command, bins).await?;
             Finished {
                 exit_code: output.exit_code,
                 stdout: output.stdout,

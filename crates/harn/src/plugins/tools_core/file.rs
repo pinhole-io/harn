@@ -21,6 +21,7 @@ pub(crate) struct FileTool {
     pub(crate) root: Arc<PathBuf>,
     pub(crate) kind: Kind,
     pub(crate) sandbox: harn_sandbox::SandboxType,
+    pub(crate) host_bins: harn_sandbox::HostBins,
 }
 
 #[async_trait::async_trait]
@@ -57,11 +58,7 @@ impl Tool for FileTool {
                 "Delete one file. A relative path starts at the workspace root.",
                 path_schema(),
             ),
-            Kind::Shell => (
-                "shell",
-                "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB.",
-                shell_schema(),
-            ),
+            Kind::Shell => ("shell", shell_description(&self.host_bins), shell_schema()),
         };
         ToolSpec::new(name, schema).with_description(description)
     }
@@ -81,12 +78,20 @@ impl Tool for FileTool {
             Kind::Create => write_file(&self.root, &arguments, true, self.sandbox).await,
             Kind::Edit => edit_file(&self.root, &arguments, self.sandbox).await,
             Kind::Delete => delete_file(&self.root, &arguments, self.sandbox).await,
-            Kind::Shell => shell::run(&self.root, &arguments, self.sandbox).await,
+            Kind::Shell => shell::run(&self.root, &arguments, self.sandbox, &self.host_bins).await,
         };
         Ok(match result {
             Ok(value) => value,
             Err(message) => serde_json::json!({"ok": false, "error": message}),
         })
+    }
+}
+
+fn shell_description(bins: &harn_sandbox::HostBins) -> &'static str {
+    if bins.allows("docker") {
+        "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB. One docker command can run on the host. docker allows version, ps, images, build, and run. run mounts only the workspace and sets the container network to none."
+    } else {
+        "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB."
     }
 }
 

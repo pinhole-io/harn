@@ -13,6 +13,44 @@ pub fn check_command(cwd: &Path, command: &str) -> Result<(), String> {
     check_script(cwd, command, 0)
 }
 
+/// Whether `words` is one destructive command. `words` are already split.
+pub(crate) fn command_wipes(cwd: &Path, words: &[String]) -> bool {
+    check_one(cwd, words, 0).is_err()
+}
+
+/// Words of `input` when it is one command and contains no substitution.
+pub(crate) fn single_command(input: &str) -> Option<Vec<String>> {
+    let parsed = parse(input);
+    if !parsed.nested.is_empty() || parsed.commands.len() != 1 {
+        return None;
+    }
+    parsed.commands.into_iter().next()
+}
+
+/// A file under canonical `cwd`. A symlink that leaves `cwd` is rejected.
+pub(crate) fn workspace_file(cwd: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '*' | '?' | '['))
+    {
+        return None;
+    }
+    if !matches!(classify(cwd, raw), Place::Inside) {
+        return None;
+    }
+    let located = locate(cwd, raw);
+    if located == cwd || !located.starts_with(cwd) {
+        return None;
+    }
+    match std::fs::canonicalize(&located) {
+        Ok(canon) if canon.starts_with(cwd) && canon != cwd && canon.is_file() => Some(canon),
+        Ok(_) => None,
+        Err(_) => Some(located),
+    }
+}
+
 fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return refused();

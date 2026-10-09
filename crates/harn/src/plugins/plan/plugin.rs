@@ -11,10 +11,12 @@ use crate::turns::{ApprovalResourceProjector, PluginTool, TurnPlugin};
 pub(crate) const ID: &str = "plan";
 
 const PLAN_PROMPT: &str = "\
-When the user asks for a plan, use the `plan` tool to keep track of it. \
-Investigate first, then `commit` a plan with title, overview, tasks, and verification. \
-Use `update_task`, `add_note`, and `set_status` as work progresses. \
-Do not keep the plan only in chat when the tool is available.";
+When you come up with a plan, save it with the `plan` tool. \
+Investigate first, then `commit` with title, overview, tasks, and verification. \
+Use `update` with the same public plan_id to rewrite title, overview, tasks, or other body fields in place. \
+Use `delete` to remove a plan the user no longer wants. \
+Update the saved plan with `update_task`, `add_note`, and `set_status` as the work moves. \
+Do not keep the plan only in the chat.";
 
 pub(crate) struct Plans {
     state: Arc<PlanToolState>,
@@ -51,7 +53,7 @@ impl TurnPlugin for Plans {
         registration.retry_policy = notepad::plan_tool_retry_policy();
         registration.approval_resource = Some(plan_action_resource());
         registration.approval_detail =
-            Some("This tool can create and update saved implementation plans.");
+            Some("This tool can create, update, and delete saved implementation plans.");
         vec![registration]
     }
 

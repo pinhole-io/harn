@@ -232,6 +232,7 @@ async fn shell_off_echoes_in_the_workspace() {
         root: Arc::new(dir.0.clone()),
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Off,
+        host_bins: harn_sandbox::HostBins::docker(),
     };
     let value = call(&tool, serde_json::json!({"command": "echo hello"})).await;
     assert_eq!(
@@ -282,6 +283,7 @@ async fn shell_off_refuses_a_workspace_wipe() {
         root: Arc::new(dir.0.clone()),
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Off,
+        host_bins: harn_sandbox::HostBins::docker(),
     };
     let wiped = call(&tool, serde_json::json!({"command": "rm -rf ."})).await;
     assert_error(&wiped, "destructive command");

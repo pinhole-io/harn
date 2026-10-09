@@ -11,12 +11,17 @@
 //! Network stays off. A write binds only the parent directory as writable.
 //! [`shell`] runs the caller command. Its working directory is the only writable root.
 //! A command that wipes `/` or the workspace is refused and does not start.
+//! One allowlisted `docker` command runs on the host when [`HostBins`] permits it.
+//! The Docker socket stays on the host. A refused `docker` command does not start.
 //!
 //! A loopback client can submit a prompt. The model can then call a tool that
 //! uses this crate. The worst input is a path, a body, or a shell command.
 //! A failure is a short string and does not include file contents.
 
 mod command;
+mod docker;
+
+pub use docker::HostBins;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,15 +166,31 @@ pub use command::check_command;
 /// The working directory is `cwd`, and that directory is the only writable
 /// root. Network stays off. A missing `bwrap` returns an error and does not
 /// run the command. A destructive command returns an error and does not run.
-pub async fn shell(cwd: &Path, command: &str) -> Result<ShellOutput, String> {
-    shell_when(WorkspaceBubblewrapSandbox.is_available(), cwd, command).await
+///
+/// When `bins` allows `docker`, one `docker` command with an allowlisted
+/// subcommand runs on the host. The sandbox does not receive the socket.
+/// `build` uses `cwd` as its context. `run` mounts only `cwd` and sets the
+/// container network to `none`. Any other `docker` form returns an error.
+pub async fn shell(cwd: &Path, command: &str, bins: &HostBins) -> Result<ShellOutput, String> {
+    shell_when(
+        WorkspaceBubblewrapSandbox.is_available(),
+        cwd,
+        command,
+        bins,
+    )
+    .await
 }
 
 /// Start one long-running shell command inside a fail-closed Bubblewrap sandbox.
 ///
 /// The process has no network, only `cwd` is writable, and the process
 /// namespace is required so stopping the handle also stops its descendants.
-pub async fn start_background(cwd: &Path, command: &str) -> Result<BackgroundProcess, String> {
+/// A `docker` command that `bins` would run on the host returns an error.
+pub async fn start_background(
+    cwd: &Path,
+    command: &str,
+    bins: &HostBins,
+) -> Result<BackgroundProcess, String> {
     if command.is_empty() || command.contains('\0') {
         return Err("invalid command".to_string());
     }
@@ -178,6 +199,11 @@ pub async fn start_background(cwd: &Path, command: &str) -> Result<BackgroundPro
         return Err("invalid path".to_string());
     }
     check_command(&cwd, command)?;
+    match docker::prepare(&cwd, command, bins) {
+        Ok(Some(_)) => return Err("docker background is refused".to_string()),
+        Ok(None) => {}
+        Err(error) => return Err(error),
+    }
     let policy = ExecPolicy {
         cwd: cwd.clone(),
         writable_roots: vec![cwd],
@@ -193,7 +219,12 @@ pub async fn start_background(cwd: &Path, command: &str) -> Result<BackgroundPro
         .map_err(background_error)
 }
 
-async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellOutput, String> {
+async fn shell_when(
+    available: bool,
+    cwd: &Path,
+    command: &str,
+    bins: &HostBins,
+) -> Result<ShellOutput, String> {
     if command.is_empty() || command.contains('\0') {
         return Err("invalid command".to_string());
     }
@@ -202,6 +233,18 @@ async fn shell_when(available: bool, cwd: &Path, command: &str) -> Result<ShellO
         return Err("invalid path".to_string());
     }
     check_command(&cwd, command)?;
+    if let Some(plan) = docker::prepare(&cwd, command, bins)? {
+        return docker::execute(
+            &cwd,
+            &plan,
+            Path::new("docker"),
+            docker::Limits {
+                timeout: TIMEOUT,
+                max_output: MAX_FILE_BYTES,
+            },
+        )
+        .await;
+    }
     gate(available)?;
     let policy = ExecPolicy {
         cwd: cwd.clone(),
@@ -628,7 +671,7 @@ mod tests {
     async fn closed_gate_does_not_run_the_command() {
         let dir = temp_dir();
         let marker = dir.0.join("ran");
-        let err = match shell_when(false, &dir.0, "touch ran").await {
+        let err = match shell_when(false, &dir.0, "touch ran", &HostBins::docker()).await {
             Ok(_) => panic!("shell ran with the gate closed"),
             Err(err) => err,
         };
@@ -643,7 +686,7 @@ mod tests {
         }
         let dir = temp_dir();
         let marker = dir.0.join("ran");
-        let err = match shell(&dir.0, "touch ran").await {
+        let err = match shell(&dir.0, "touch ran", &HostBins::docker()).await {
             Ok(_) => panic!("shell ran without bwrap"),
             Err(err) => err,
         };
@@ -657,7 +700,7 @@ mod tests {
             return;
         }
         let dir = temp_dir();
-        let output = match shell(&dir.0, "echo hello").await {
+        let output = match shell(&dir.0, "echo hello", &HostBins::docker()).await {
             Ok(output) => output,
             Err(err) => panic!("shell: {err}"),
         };
@@ -682,7 +725,7 @@ mod tests {
             Ok(()) => {}
             Err(error) => panic!("sibling: {error}"),
         }
-        let output = match shell(&workspace, "cat ../sibling.txt").await {
+        let output = match shell(&workspace, "cat ../sibling.txt", &HostBins::docker()).await {
             Ok(output) => output,
             Err(error) => panic!("shell: {error}"),
         };
@@ -698,11 +741,48 @@ mod tests {
             Ok(()) => {}
             Err(err) => panic!("fixture: {err}"),
         }
-        let err = match shell(&dir.0, "rm -rf --no-preserve-root /").await {
+        let err = match shell(&dir.0, "rm -rf --no-preserve-root /", &HostBins::docker()).await {
             Ok(_) => panic!("destructive command ran"),
             Err(err) => err,
         };
         assert_eq!(err, "destructive command");
         assert_eq!(read_text(&marker), "kept");
+    }
+
+    #[tokio::test]
+    async fn refused_docker_does_not_need_bubblewrap() {
+        let dir = temp_dir();
+        let err = match shell_when(
+            false,
+            &dir.0,
+            "docker run --privileged alpine",
+            &HostBins::docker(),
+        )
+        .await
+        {
+            Ok(_) => panic!("privileged docker ran"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "docker command refused");
+    }
+
+    #[tokio::test]
+    async fn disabled_docker_stays_behind_the_sandbox_gate() {
+        let dir = temp_dir();
+        let err = match shell_when(false, &dir.0, "docker version", &HostBins::none()).await {
+            Ok(_) => panic!("docker ran with the gate closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "sandbox unavailable");
+    }
+
+    #[tokio::test]
+    async fn docker_background_is_refused() {
+        let dir = temp_dir();
+        let err = match start_background(&dir.0, "docker version", &HostBins::docker()).await {
+            Ok(_) => panic!("docker background started"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "docker background is refused");
     }
 }

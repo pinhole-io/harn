@@ -12,6 +12,7 @@ const MAX_COMMAND_BYTES: usize = 16 * 1024;
 pub(crate) struct ProcessRegistry {
     entries: Arc<Mutex<HashMap<String, ProcessEntry>>>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    host_bins: harn_sandbox::HostBins,
 }
 
 struct ProcessEntry {
@@ -20,10 +21,11 @@ struct ProcessEntry {
 }
 
 impl ProcessRegistry {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(host_bins: harn_sandbox::HostBins) -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            host_bins,
         }
     }
 
@@ -37,7 +39,7 @@ impl ProcessRegistry {
         if entries.len() >= MAX_PROCESSES {
             return Err("process limit reached".to_string());
         }
-        let process = harn_sandbox::start_background(root, command).await?;
+        let process = harn_sandbox::start_background(root, command, &self.host_bins).await?;
         let id = self.new_id();
         let snapshot = process.snapshot();
         entries.insert(
@@ -71,7 +73,7 @@ impl ProcessRegistry {
             .process
             .clone();
         old.stop().await;
-        let process = harn_sandbox::start_background(root, &command).await?;
+        let process = harn_sandbox::start_background(root, &command, &self.host_bins).await?;
         let snapshot = process.snapshot();
         let entry = entries
             .get_mut(id)

@@ -12,4 +12,4 @@ workspace = true
 
 [dependencies]
 sandy = { path = "../../../sandy", default-features = false }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process"] }

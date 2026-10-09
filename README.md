@@ -12,6 +12,8 @@ The server accepts a loopback address only. A public bind fails before the socke
 
 File tools and background processes use bubblewrap. A missing namespace returns an error and leaves the target unchanged. Network stays off inside the sandbox. The sandbox binds the workspace and explicit runtime paths only. It never mounts the host root.
 
+`host_bins` names programs that one shell command may run on the host. `docker` is the only accepted name. The Docker socket stays on the host. Set `host_bins = []` to keep every command inside bubblewrap.
+
 Keep provider keys in the environment. Leave them out of `config.toml`, logs, and commits.
 
 ## Layout
@@ -248,6 +250,7 @@ model = "openai:gpt-6-luna"
 plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 thinking = "none"
 max_tool_rounds = 10000
+host_bins = ["docker"]
 ```
 
 | Key | Default | Notes |
@@ -257,6 +260,7 @@ max_tool_rounds = 10000
 | `plugins` | `["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
+| `host_bins` | `["docker"]` | Host programs for one shell command. Only `docker`. `[]` disables the broker |
 
 Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
@@ -291,6 +295,7 @@ The TUI writes the setting with `PUT /v1/config/core`.
 | `HARN_PLUGINS` | `plugins`, comma-separated |
 | `HARN_THINKING` | `thinking` |
 | `HARN_MAX_TOOL_ROUNDS` | `max_tool_rounds` |
+| `HARN_HOST_BINS` | `host_bins`, comma-separated. A blank value does not override the file |
 | `HARN_WORKSPACE` | Tool root and project rules directory |
 | `HARN_HOME` | User directory, default `~/.harn` |
 | `HARN_SESSION_DIR` | Session directory, replacing `$HARN_HOME/sessions` |
@@ -517,7 +522,10 @@ The tool can reach loopback and private-network addresses. Disable it if the mod
 
 The default `plan` plugin adds notepad's `plan` tool.
 
-The model can list, read, commit, and update saved implementation plans.
+The model can list, read, commit, update, and delete saved implementation plans.
+
+Use `update` to rewrite the plan body on the same public plan id.
+Use `delete` to remove a plan from the registry.
 
 Harn stores the registry at `$HARN_HOME/plans/registry.json`.
 
@@ -541,6 +549,7 @@ The command must pass the existing destructive-command check.
 
 The plugin always fails closed unless Bubblewrap supports both network and process namespaces.
 Only `HARN_WORKSPACE` is writable. The sandbox uses a clean environment and no network.
+A `docker` command that `host_bins` allows on the host is refused here. It does not start.
 The process id is not an operating-system PID.
 
 ## Rules

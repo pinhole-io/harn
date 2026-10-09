@@ -282,6 +282,7 @@ mod tests {
             plugins_env: None,
             thinking_env: None,
             tool_rounds_env: None,
+            host_bins_env: None,
         }) {
             Ok(config) => config,
             Err(error) => panic!("reload config: {error}"),

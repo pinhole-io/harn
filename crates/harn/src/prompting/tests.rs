@@ -70,8 +70,8 @@ fn core_context_stays_in_volatile_blocks() {
     };
 
     assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT]);
-    assert!(prompt.cached[0].contains("general-purpose agent"));
-    assert!(prompt.cached[0].contains("not a limit on your role"));
+    assert!(prompt.cached[0].contains("You are Harn, an agent."));
+    assert!(prompt.cached[0].contains("Be direct with the user."));
     assert!(prompt.volatile[0].contains("Current date and time:"));
     assert_eq!(prompt.volatile[1], "Session context.");
 }

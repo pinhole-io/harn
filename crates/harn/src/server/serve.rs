@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 
-use super::state::boot_with_model;
+use super::state::{ModelBoot, boot_with_model};
 
 /// Failure while starting or running the server.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +76,7 @@ pub async fn serve(
         capabilities,
         plugin_settings: &plugin_settings,
         config_store: None,
+        host_bins: harn_sandbox::HostBins::docker(),
     })
     .await
 }
@@ -89,6 +90,8 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
             return Err(ServeError::Config(crate::fault::safe_error(&error)));
         }
     };
+    let host_bins = harn_sandbox::HostBins::parse(config.host_bins.iter().map(String::as_str))
+        .map_err(|_| ServeError::Config("invalid host bin".to_string()))?;
     serve_inner(ServeConfig {
         addr: config.listen,
         model: &config.model,
@@ -98,6 +101,7 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         capabilities: &config.capabilities,
         plugin_settings: &config.plugin_settings,
         config_store: store,
+        host_bins,
     })
     .await
 }
@@ -111,6 +115,7 @@ struct ServeConfig<'a> {
     capabilities: &'a crate::config::CapabilityConfig,
     plugin_settings: &'a crate::turns::PluginSettings,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
+    host_bins: harn_sandbox::HostBins,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -123,12 +128,13 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         capabilities,
         plugin_settings,
         config_store,
+        host_bins,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
         return Err(ServeError::NotLoopback);
     }
-    let state = boot_with_model(
+    let state = boot_with_model(ModelBoot {
         model,
         plugin_ids,
         thinking,
@@ -136,7 +142,8 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         capabilities,
         plugin_settings,
         config_store,
-    )
+        host_bins,
+    })
     .await?;
     let cleanup = state.clone();
     let hub = Arc::clone(&state.hub);

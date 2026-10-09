@@ -232,7 +232,7 @@ fn approval_detail(tool: &str) -> String {
         "write" | "create" | "edit" | "delete" => {
             "This tool can change workspace files.".to_string()
         }
-        "plan" => "This tool can create and update saved implementation plans.".to_string(),
+        "plan" => "This tool can create, update, and delete saved implementation plans.".to_string(),
         _ => "This tool is not in the default read-only set.".to_string(),
     }
 }

@@ -45,6 +45,8 @@ pub struct Config {
     pub thinking: String,
     /// Maximum model calls in one turn, including tool follow-ups.
     pub max_tool_rounds: u32,
+    /// Host program names the sandbox broker may run. `docker` is the only name.
+    pub host_bins: Vec<String>,
     /// Rules for model-triggered tool capabilities.
     pub capabilities: CapabilityConfig,
     /// Non-sensitive plugin values loaded from `config.toml`.
@@ -118,6 +120,9 @@ pub enum ConfigError {
     /// The tool-round limit is zero or above the cap.
     #[error("invalid max tool rounds")]
     InvalidToolRounds,
+    /// A host program name is unknown, repeated, or not a base name.
+    #[error("invalid host bin")]
+    InvalidHostBin,
     /// Capability rules are malformed or exceed their limits.
     #[error("invalid capability rules")]
     InvalidCapabilities,
@@ -142,6 +147,8 @@ struct FileConfig {
     thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tool_rounds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_bins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<FileCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +182,7 @@ struct Layers<'a> {
     plugins_env: Option<&'a str>,
     thinking_env: Option<&'a str>,
     tool_rounds_env: Option<&'a str>,
+    host_bins_env: Option<&'a str>,
 }
 
 impl Default for Config {
@@ -194,6 +202,7 @@ impl Default for Config {
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            host_bins: vec!["docker".to_string()],
             capabilities: CapabilityConfig::default(),
             plugin_settings: crate::turns::PluginSettings::new(),
             file_path: None,
@@ -223,6 +232,7 @@ impl Config {
         let plugins_env = env_nonempty("HARN_PLUGINS");
         let thinking_env = env_nonempty("HARN_THINKING");
         let tool_rounds_env = env_nonempty("HARN_MAX_TOOL_ROUNDS");
+        let host_bins_env = env_nonempty("HARN_HOST_BINS");
         let mut config = from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
@@ -233,6 +243,7 @@ impl Config {
             plugins_env: plugins_env.as_deref(),
             thinking_env: thinking_env.as_deref(),
             tool_rounds_env: tool_rounds_env.as_deref(),
+            host_bins_env: host_bins_env.as_deref(),
         })?;
         config.file_path = path;
         Ok(config)
@@ -265,6 +276,9 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
     if let Some(value) = layers.tool_rounds_env {
         apply_tool_rounds(&mut config.max_tool_rounds, value, true)?;
     }
+    if let Some(value) = layers.host_bins_env {
+        apply_host_bin_list(&mut config.host_bins, value, true)?;
+    }
     apply_cli(&mut config, layers.host, layers.port, layers.model)?;
     Ok(config)
 }
@@ -286,6 +300,10 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     }
     if let Some(value) = file.max_tool_rounds {
         config.max_tool_rounds = valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
+    }
+    if let Some(names) = file.host_bins {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        set_host_bins(&mut config.host_bins, &refs)?;
     }
     if let Some(capabilities) = file.capabilities {
         config.capabilities = parse_capabilities(capabilities)?;
@@ -478,6 +496,32 @@ fn apply_plugin_list(
     set_plugins(slot, &ids)
 }
 
+fn apply_host_bin_list(
+    slot: &mut Vec<String>,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidHostBin);
+    }
+    let names: Vec<&str> = value.split(',').map(str::trim).collect();
+    if names.iter().any(|name| name.is_empty()) {
+        return Err(ConfigError::InvalidHostBin);
+    }
+    set_host_bins(slot, &names)
+}
+
+fn set_host_bins(slot: &mut Vec<String>, names: &[&str]) -> Result<(), ConfigError> {
+    let bins = harn_sandbox::HostBins::parse(names.iter().copied())
+        .map_err(|_| ConfigError::InvalidHostBin)?;
+    *slot = bins.names().to_vec();
+    Ok(())
+}
+
 fn set_plugins(slot: &mut Vec<String>, ids: &[String]) -> Result<(), ConfigError> {
     if ids.len() > crate::turns::MAX_PLUGINS {
         return Err(ConfigError::InvalidPlugin);
@@ -577,6 +621,7 @@ mod tests {
             plugins_env: None,
             thinking_env: None,
             tool_rounds_env: None,
+            host_bins_env: None,
         }
     }
 
@@ -676,6 +721,32 @@ mod tests {
             Err(err) => panic!("empty plugins: {err}"),
         };
         assert!(config.plugins.is_empty());
+    }
+
+    #[test]
+    fn host_bins_default_to_docker_and_reject_unknown_names() {
+        let config = match from_layers(layers(None)) {
+            Ok(config) => config,
+            Err(err) => panic!("defaults: {err}"),
+        };
+        assert_eq!(config.host_bins, ["docker"]);
+        let cleared = match from_layers(layers(Some("host_bins = []\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("empty host bins: {err}"),
+        };
+        assert!(cleared.host_bins.is_empty());
+        let err = match from_layers(layers(Some("host_bins = [\"sh\"]\n"))) {
+            Ok(_) => panic!("unknown host bin was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::InvalidHostBin);
+        let mut with_env = layers(Some("host_bins = []\n"));
+        with_env.host_bins_env = Some("docker");
+        let config = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("host bin env: {err}"),
+        };
+        assert_eq!(config.host_bins, ["docker"]);
     }
 
     #[test]

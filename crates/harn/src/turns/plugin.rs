@@ -160,6 +160,7 @@ pub(crate) struct PluginContext {
     pub(crate) charlotte: Arc<crate::plugins::charlotte::Charlotte>,
     #[cfg(feature = "porque")]
     pub(crate) porque: Option<Arc<porque::AppState>>,
+    pub(crate) host_bins: harn_sandbox::HostBins,
 }
 
 /// Build plugin state that is safe to share with one conversation runtime.
@@ -170,6 +171,7 @@ pub(crate) async fn plugins_for_runtime(
     plugins: &[Arc<dyn TurnPlugin>],
     input: Arc<InputBroker>,
     workspace: PathBuf,
+    host_bins: &harn_sandbox::HostBins,
     context: &RuntimePluginContext,
 ) -> Result<Vec<Arc<dyn TurnPlugin>>, TurnError> {
     let mut runtime_plugins: Vec<Arc<dyn TurnPlugin>> = Vec::with_capacity(plugins.len());
@@ -180,9 +182,12 @@ pub(crate) async fn plugins_for_runtime(
                 "user-input" => Some(Arc::new(crate::plugins::user_input::UserInput::new(
                     Arc::clone(&input),
                 )) as Arc<dyn TurnPlugin>),
-                "processes" => Some(Arc::new(crate::plugins::processes::Processes::new(
-                    workspace.clone(),
-                )) as Arc<dyn TurnPlugin>),
+                "processes" => Some(
+                    Arc::new(crate::plugins::processes::Processes::with_host_bins(
+                        workspace.clone(),
+                        host_bins.clone(),
+                    )) as Arc<dyn TurnPlugin>,
+                ),
                 _ => match plugin.start_runtime(context).await {
                     Ok(runtime) => runtime.or_else(|| Some(Arc::clone(plugin))),
                     Err(error) => {
@@ -237,6 +242,7 @@ impl PluginContext {
             charlotte: Arc::new(crate::plugins::charlotte::Charlotte::metadata()),
             #[cfg(feature = "porque")]
             porque: None,
+            host_bins: harn_sandbox::HostBins::docker(),
         }
     }
 }
@@ -618,7 +624,10 @@ pub(crate) fn catalog_with(context: &PluginContext) -> Result<PluginRegistry, Pl
 
 fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
-        Arc::new(crate::plugins::tools_core::ToolsCore::from_env()),
+        Arc::new(
+            crate::plugins::tools_core::ToolsCore::from_env()
+                .with_configured_bins(context.host_bins.clone()),
+        ),
         Arc::new(crate::plugins::fetch::Fetch::new()),
         Arc::new(crate::plugins::plan::Plans::new(
             crate::prompting::harn_home()
@@ -640,9 +649,10 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,
         ))) as Arc<dyn TurnPlugin>,
-        Arc::new(crate::plugins::processes::Processes::new(PathBuf::from(
-            &context.workspace,
-        ))) as Arc<dyn TurnPlugin>,
+        Arc::new(crate::plugins::processes::Processes::with_host_bins(
+            PathBuf::from(&context.workspace),
+            context.host_bins.clone(),
+        )) as Arc<dyn TurnPlugin>,
         Arc::new(crate::plugins::agents::Agents::new(Arc::clone(
             &context.agents,
         ))) as Arc<dyn TurnPlugin>,

@@ -71,6 +71,7 @@ pub(crate) struct ConversationManager {
     approval_policy: Arc<ApprovalPolicy>,
     agent_coordinator: Option<Arc<AgentCoordinator>>,
     max_tool_rounds: u32,
+    host_bins: harn_sandbox::HostBins,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +92,7 @@ pub(crate) struct ConversationManagerConfig {
     pub(crate) approval_policy: Arc<ApprovalPolicy>,
     pub(crate) agent_coordinator: Option<Arc<AgentCoordinator>>,
     pub(crate) max_tool_rounds: u32,
+    pub(crate) host_bins: harn_sandbox::HostBins,
 }
 
 impl ConversationManager {
@@ -107,6 +109,7 @@ impl ConversationManager {
             approval_policy,
             agent_coordinator,
             max_tool_rounds,
+            host_bins,
         } = config;
         let boot_thinking = read_slot(&thinking);
         let enabled = initial.is_some();
@@ -126,6 +129,7 @@ impl ConversationManager {
             approval_policy,
             agent_coordinator,
             max_tool_rounds,
+            host_bins,
         };
         if let Some(session) = initial {
             let id = conversation_id(&session);
@@ -616,6 +620,7 @@ impl ConversationManager {
             &self.plugins,
             Arc::clone(&input),
             PathBuf::from(&self.cwd),
+            &self.host_bins,
             &RuntimePluginContext {
                 parent_id: id.clone(),
                 primary_conversation: profile == RuntimeProfile::Primary,

@@ -7,7 +7,7 @@ fn process_plugin_exposes_lifecycle_tools() {
         Ok(root) => root,
         Err(error) => panic!("cwd: {error}"),
     };
-    let plugin = Processes::new(root);
+    let plugin = Processes::with_host_bins(root, harn_sandbox::HostBins::docker());
     let mut names: Vec<String> = plugin.tools().iter().map(|tool| tool.spec().name).collect();
     names.sort_unstable();
     assert_eq!(
@@ -28,7 +28,7 @@ async fn unknown_process_returns_a_bounded_error() {
         Ok(root) => root,
         Err(error) => panic!("cwd: {error}"),
     };
-    let plugin = Processes::new(root);
+    let plugin = Processes::with_host_bins(root, harn_sandbox::HostBins::docker());
     let Some(tool) = plugin
         .tools()
         .into_iter()
@@ -55,7 +55,7 @@ async fn process_list_returns_the_conversation_registry() {
         Ok(root) => root,
         Err(error) => panic!("cwd: {error}"),
     };
-    let plugin = Processes::new(root);
+    let plugin = Processes::with_host_bins(root, harn_sandbox::HostBins::docker());
     let Some(tool) = plugin
         .tools()
         .into_iter()
@@ -76,8 +76,8 @@ async fn registries_are_isolated_and_lifecycle_calls_are_serialized() {
         Ok(root) => root,
         Err(error) => panic!("cwd: {error}"),
     };
-    let left = super::registry::ProcessRegistry::new();
-    let right = super::registry::ProcessRegistry::new();
+    let left = super::registry::ProcessRegistry::new(harn_sandbox::HostBins::docker());
+    let right = super::registry::ProcessRegistry::new(harn_sandbox::HostBins::docker());
     let left_id = match left.start(&root, "sleep 30").await {
         Ok((id, _)) => id,
         Err(error) if error == "sandbox unavailable" => return,
@@ -113,7 +113,7 @@ async fn registry_enforces_the_process_limit() {
         Ok(root) => root,
         Err(error) => panic!("cwd: {error}"),
     };
-    let registry = super::registry::ProcessRegistry::new();
+    let registry = super::registry::ProcessRegistry::new(harn_sandbox::HostBins::docker());
     for _ in 0..super::registry::MAX_PROCESSES {
         match registry.start(&root, "true").await {
             Ok(_) => {}

@@ -64,16 +64,30 @@ pub(crate) async fn boot_state() -> Result<AppState, ServeError> {
     boot_with(Arc::new(completer), Vec::new(), model, thinking).await
 }
 
+/// Inputs for [`boot_with_model`].
+pub(crate) struct ModelBoot<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) plugin_ids: &'a [String],
+    pub(crate) thinking: &'a str,
+    pub(crate) max_tool_rounds: u32,
+    pub(crate) capabilities: &'a crate::config::CapabilityConfig,
+    pub(crate) plugin_settings: &'a PluginSettings,
+    pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
+    pub(crate) host_bins: harn_sandbox::HostBins,
+}
+
 /// Boot the production completer with `model` and the enabled plugin ids.
-pub(crate) async fn boot_with_model(
-    model: &str,
-    plugin_ids: &[String],
-    thinking: &str,
-    max_tool_rounds: u32,
-    capabilities: &crate::config::CapabilityConfig,
-    plugin_settings: &PluginSettings,
-    config_store: Option<Arc<crate::config::ConfigFileStore>>,
-) -> Result<AppState, ServeError> {
+pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, ServeError> {
+    let ModelBoot {
+        model,
+        plugin_ids,
+        thinking,
+        max_tool_rounds,
+        capabilities,
+        plugin_settings,
+        config_store,
+        host_bins,
+    } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
     let completer = SuperGlueCompleter::new(
@@ -81,9 +95,8 @@ pub(crate) async fn boot_with_model(
         Arc::clone(&thinking_slot),
         max_tool_rounds,
     )?;
-    let context = crate::turns::PluginContext::from_environment();
-    #[cfg(any(feature = "porque", feature = "charlotte"))]
-    let mut context = context;
+    let mut context = crate::turns::PluginContext::from_environment();
+    context.host_bins = host_bins;
     let metadata_registry = crate::turns::catalog_with(&context)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     let resolved_settings = metadata_registry
@@ -166,6 +179,7 @@ pub(crate) async fn boot_with_model(
             dispatcher_coordinator,
             plugin_registry,
             config_store,
+            host_bins: context.host_bins.clone(),
         },
     )
     .await
@@ -193,6 +207,7 @@ pub(crate) async fn boot_with(
             dispatcher_coordinator: None,
             plugin_registry,
             config_store: None,
+            host_bins: harn_sandbox::HostBins::docker(),
         },
     )
     .await
@@ -213,6 +228,7 @@ async fn boot_with_shared(
         dispatcher_coordinator,
         plugin_registry,
         config_store,
+        host_bins,
     } = extras;
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
@@ -294,6 +310,7 @@ async fn boot_with_shared(
         approval_policy: Arc::clone(&approval_policy),
         agent_coordinator: agent_coordinator.clone(),
         max_tool_rounds,
+        host_bins,
     })
     .await
     {
@@ -366,6 +383,7 @@ struct BootExtras<'a> {
     dispatcher_coordinator: Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
     plugin_registry: Arc<PluginRegistry>,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
+    host_bins: harn_sandbox::HostBins,
 }
 
 #[cfg(test)]

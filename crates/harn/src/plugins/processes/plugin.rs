@@ -15,10 +15,10 @@ pub(crate) struct Processes {
 }
 
 impl Processes {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub(crate) fn with_host_bins(root: PathBuf, host_bins: harn_sandbox::HostBins) -> Self {
         Self {
             root: Arc::new(root),
-            registry: ProcessRegistry::new(),
+            registry: ProcessRegistry::new(host_bins),
         }
     }
 }

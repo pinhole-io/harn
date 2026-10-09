@@ -345,13 +345,20 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
             serde_json::Value::String(redact_fetch_url(raw_url)),
         );
     }
-    for key in ["content", "old_string", "new_string", "command", "prompt"] {
+    for key in ["content", "old_string", "new_string", "prompt"] {
         if logged_object.contains_key(key) {
             logged_object.insert(
                 key.to_string(),
                 serde_json::Value::String("[REDACTED]".to_string()),
             );
         }
+    }
+    if let Some(value) = object.get("command") {
+        let command = match value.as_str() {
+            Some(command) => crate::utilities::redact::redact_command(command),
+            None => "[REDACTED]".to_string(),
+        };
+        logged_object.insert("command".to_string(), serde_json::Value::String(command));
     }
     logged
 }
@@ -675,6 +682,28 @@ password = "password-ref"
             argument_json("fetch", &arguments, None),
             r#"{"url":"https://example.com/path"}"#
         );
+    }
+
+    #[test]
+    fn shell_command_stays_visible() {
+        let arguments = serde_json::json!({"command": "git status"});
+        assert_eq!(
+            argument_json("shell", &arguments, None),
+            r#"{"command":"git status"}"#
+        );
+    }
+
+    #[test]
+    fn shell_command_redacts_env_values_and_pii() {
+        let arguments = serde_json::json!({
+            "command": "export API_KEY=supersecret curl https://example.com ada@example.com"
+        });
+        let logged = argument_json("shell", &arguments, None);
+        assert!(logged.contains("curl"));
+        assert!(logged.contains("https://example.com"));
+        assert!(!logged.contains("supersecret"));
+        assert!(!logged.contains("ada@example.com"));
+        assert!(logged.contains("[REDACTED]"));
     }
 
     #[test]

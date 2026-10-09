@@ -11,12 +11,18 @@ pub(crate) const ID: &str = "tools-core";
 /// Built-in file tools. The default config enables this plugin.
 pub(crate) struct ToolsCore {
     root: Arc<PathBuf>,
+    host_bins: harn_sandbox::HostBins,
 }
 
 impl ToolsCore {
     pub(crate) fn new(root: PathBuf) -> Self {
+        Self::with_host_bins(root, harn_sandbox::HostBins::docker())
+    }
+
+    pub(crate) fn with_host_bins(root: PathBuf, host_bins: harn_sandbox::HostBins) -> Self {
         Self {
             root: Arc::new(root),
+            host_bins,
         }
     }
 
@@ -27,6 +33,11 @@ impl ToolsCore {
             _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
         Self::new(root)
+    }
+
+    pub(crate) fn with_configured_bins(mut self, host_bins: harn_sandbox::HostBins) -> Self {
+        self.host_bins = host_bins;
+        self
     }
 }
 
@@ -53,6 +64,7 @@ impl TurnPlugin for ToolsCore {
                 root: Arc::clone(&self.root),
                 kind,
                 sandbox,
+                host_bins: self.host_bins.clone(),
             }) as Arc<dyn Tool>
         })
         .collect()
