@@ -42,6 +42,10 @@ import { debug, debugEnabled, info, warn } from '../platform/log'
 import { EMPTY_PROMPT, fpsLabel } from '../rendering/labels'
 import { theme } from '../rendering/theme'
 import { readEnabledModels, writeEnabledModels } from '../storage/enabledModels'
+import {
+  readConversationFocus,
+  writeConversationFocus,
+} from '../storage/conversation'
 import { choiceToSend, keptModel, readSelection, writeSelection } from '../storage/selection'
 import {
   answerQuestion,
@@ -248,6 +252,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
   const listing = useRef(false)
   const openGen = useRef(0)
   const [workspace, setWorkspace] = useState('')
+  const workspaceRef = useRef('')
   const [branch, setBranch] = useState<BranchChoice[] | null>(null)
   const [tree, setTree] = useState<BranchChoice[] | null>(null)
   const [pendingBranch, setPendingBranch] = useState<BranchChoice | null>(null)
@@ -402,6 +407,14 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     const cached = sessionsRef.current.get(id)
     setConversationId(id)
     conversationIdRef.current = id
+    const focusedWorkspace = workspaceRef.current.trim()
+    if (focusedWorkspace) {
+      try {
+        writeConversationFocus({ workspace: focusedWorkspace, conversationId: id })
+      } catch {
+        // Keep the in-memory focus when the file cannot be written.
+      }
+    }
     setConversationPicker(false)
     setBranch(null)
     setTree(null)
@@ -638,7 +651,10 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         }
         setSessionsEnabled(server.sessionsEnabled)
         sessionsEnabledRef.current = server.sessionsEnabled
-        if (server.workspace.trim()) setWorkspace(server.workspace)
+        if (server.workspace.trim()) {
+          workspaceRef.current = server.workspace.trim()
+          setWorkspace(server.workspace)
+        }
         if (server.sessionsEnabled) {
           try {
             const list = await listConversations(url)
@@ -651,7 +667,17 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
               onFatal(`conversation not found: ${initialConversation}`)
               return
             }
-            let selected = initialConversation ?? list.conversations[0]?.id
+            const workspace = server.workspace.trim()
+            const savedFocus = readConversationFocus()
+            const savedId =
+              savedFocus && savedFocus.workspace === workspace
+                ? savedFocus.conversationId
+                : undefined
+            const savedOk =
+              savedId !== undefined &&
+              list.conversations.some((item) => item.id === savedId)
+            let selected =
+              initialConversation ?? (savedOk ? savedId : undefined) ?? list.conversations[0]?.id
             if (!selected) {
               selected = (await createConversation(url)).id
               await refreshConversations()

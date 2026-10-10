@@ -376,25 +376,33 @@ fn a_long_tail_is_the_kept_cut() {
 }
 
 #[test]
-fn measured_prompt_tokens_before_compaction_do_not_block_budget() {
+fn tool_inflated_prompt_tokens_do_not_force_compact() {
     let mut session = Session::memory("/work");
-    must(session.append_user("old"), "user");
-    let mut fat = assistant("old reply");
-    fat.prompt_tokens = Some(53_000);
-    must(session.append_assistant(fat), "assistant");
-    let keep = must(session.append_user("keep"), "user");
-    must(session.append_assistant(assistant("stay")), "assistant");
+    must(session.append_user("keep the plan"), "user");
     must(
-        session.append_compaction("summarized older turns", Some(&keep), 53_000),
-        "compact",
+        session.append_assistant(assistant("plan DY1E7F31 details")),
+        "assistant",
     );
+    must(session.append_user("stack is up"), "user");
+    let mut fat = assistant("worked through tools");
+    fat.prompt_tokens = Some(60_787);
+    must(session.append_assistant(fat), "assistant");
+    must(session.append_user("cont"), "user");
     let budget = crate::turns::ModelBudget {
         context_tokens: 64_000,
         output_reserve: 16_384,
     };
     assert!(
         !session.over_budget(budget),
-        "stale measured tokens must not keep the session over budget after compact"
+        "in-turn tool prompt sizes must not mark a small projection over budget"
+    );
+    let projection = session.projection();
+    assert!(
+        projection
+            .messages
+            .iter()
+            .any(|message| message.text.contains("plan DY1E7F31")),
+        "history should still be in the model projection"
     );
 }
 

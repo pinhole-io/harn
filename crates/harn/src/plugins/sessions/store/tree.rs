@@ -179,41 +179,16 @@ impl Session {
     }
 
     fn context_tokens(&self) -> u32 {
+        // Use the durable projection only. Assistant `prompt_tokens` include
+        // in-turn tool traffic that never re-enters the next request, and that
+        // inflation was forcing compaction that wiped visible history.
         let projection = self.projection();
         let mut tokens = estimate_tokens(&projection.system_note);
         for message in &projection.messages {
             tokens = tokens.saturating_add(estimate_tokens(&message.text));
             tokens = tokens.saturating_add(message.images.iter().map(image_tokens).sum::<u32>());
         }
-        let measured = self.latest_prompt_tokens();
-        tokens.max(measured.unwrap_or(0))
-    }
-
-    fn latest_prompt_tokens(&self) -> Option<u32> {
-        let path = self.walk(self.leaf_id.as_deref());
-        let current_model = latest_model(&path);
-        // Prompt sizes recorded before a compaction describe the old, larger
-        // context. Ignore them so auto-compact can finish.
-        let after_compact = path
-            .iter()
-            .rposition(|entry| matches!(entry.body, Body::Compaction { .. }))
-            .map_or(0, |index| index + 1);
-        path.iter().enumerate().rev().find_map(|(index, entry)| {
-            if index < after_compact {
-                return None;
-            }
-            if let Body::Assistant {
-                model,
-                prompt_tokens,
-                ..
-            } = &entry.body
-                && model.as_ref() == current_model.as_ref()
-            {
-                *prompt_tokens
-            } else {
-                None
-            }
-        })
+        tokens
     }
 }
 
