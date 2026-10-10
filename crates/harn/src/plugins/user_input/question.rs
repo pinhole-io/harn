@@ -3,7 +3,10 @@ use harn_protocol::v1;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_ANSWER_BYTES: usize = 16 * 1024;
 const MAX_OPTION_COUNT: usize = 64;
-const MAX_OPTION_BYTES: usize = 128;
+/// Machine key for a select choice. Keep short.
+const MAX_OPTION_VALUE_BYTES: usize = 256;
+/// Human label for a select choice. Models often write a short paragraph here.
+const MAX_OPTION_LABEL_BYTES: usize = 4 * 1024;
 const INVALID_INPUT: &str = "invalid input";
 
 pub(crate) enum InputQuestion {
@@ -170,8 +173,8 @@ fn parse_options(value: Option<&serde_json::Value>) -> Result<Vec<InputOption>, 
             .get("label")
             .and_then(serde_json::Value::as_str)
             .ok_or(INVALID_INPUT)?;
-        valid_text(value, MAX_OPTION_BYTES)?;
-        valid_text(label, MAX_OPTION_BYTES)?;
+        valid_text(value, MAX_OPTION_VALUE_BYTES)?;
+        valid_text(label, MAX_OPTION_LABEL_BYTES)?;
         if seen.iter().any(|item| item == value) {
             return Err(INVALID_INPUT);
         }

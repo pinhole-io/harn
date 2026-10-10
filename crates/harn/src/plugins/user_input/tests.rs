@@ -53,6 +53,20 @@ fn rejects_invalid_options() {
     );
 }
 
+#[test]
+fn accepts_long_select_labels() {
+    let label = "Display only — just the plugin's visible name (Plugin Name header, admin menu, readme title). Zero risk. No folder, file, namespace, or stored-key changes.";
+    assert!(label.len() > 128);
+    assert!(matches!(
+        parse_question(&serde_json::json!({
+            "prompt": "How far should the rename go?",
+            "kind": "select",
+            "options": [{"value": "display_only", "label": label}]
+        })),
+        Ok(InputQuestion::Select { .. })
+    ));
+}
+
 #[tokio::test]
 async fn answer_releases_the_waiting_tool() {
     let broker = Arc::new(InputBroker::new());
