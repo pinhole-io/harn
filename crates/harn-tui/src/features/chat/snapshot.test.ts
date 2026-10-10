@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import type { SessionSnapshot } from '../../gen/harn_pb'
+import { type SessionSnapshot, ToolPhase } from '../../gen/harn_pb'
 import { activeEntries, branchChoices, sessionFromSnapshot, treeChoices } from './snapshot'
 
 describe('session snapshot', () => {
@@ -27,6 +27,29 @@ describe('session snapshot', () => {
     } as SessionSnapshot
 
     expect(sessionFromSnapshot(snapshot).lines.map((line) => line.text)).toEqual(['one', 'first'])
+  })
+
+  test('tool call and result collapse to one transcript line', () => {
+    const snapshot = {
+      id: 's',
+      version: 1,
+      cwd: '/work',
+      parentSession: '',
+      leafId: 'tr',
+      entries: [
+        userEntry('u1', '', 'open browser'),
+        toolEntry('tc', 'u1', 'enable_headed_browser', ToolPhase.CALL, true, '', '{}'),
+        toolEntry('tr', 'tc', 'enable_headed_browser', ToolPhase.RESULT, true, '', '{}'),
+      ],
+    } as SessionSnapshot
+    const session = sessionFromSnapshot(snapshot)
+    expect(session.lines).toHaveLength(2)
+    expect(session.lines[0]).toMatchObject({ role: 'user', text: 'open browser' })
+    expect(session.lines[1]).toMatchObject({
+      role: 'tool',
+      toolName: 'enable_headed_browser',
+      toolState: 'ok',
+    })
   })
 
   test('the active path drops a side branch and keeps every user choice', () => {
@@ -80,6 +103,26 @@ function assistantEntry(id: string, parentId: string, text: string, reasoning: s
     body: {
       case: 'assistant' as const,
       value: { text, model: '', thinking: '', reasoning },
+    },
+  }
+}
+
+function toolEntry(
+  id: string,
+  parentId: string,
+  name: string,
+  phase: ToolPhase,
+  ok: boolean,
+  error: string,
+  args: string,
+) {
+  return {
+    id,
+    parentId,
+    timestamp: '',
+    body: {
+      case: 'tool' as const,
+      value: { name, phase, ok, error, arguments: args },
     },
   }
 }

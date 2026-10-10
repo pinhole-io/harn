@@ -78,6 +78,41 @@ export function toolLine(
   }
 }
 
+export type ToolView = {
+  name: string
+  detail: string
+  state: ToolState
+  diff?: string
+}
+
+/** Fold a tool result into the open call with the same name. */
+export function mergeToolView(lines: Line[], view: ToolView, now = Date.now()): Line[] {
+  const next = [...lines]
+  if (view.state !== 'run') {
+    for (let index = next.length - 1; index >= 0; index -= 1) {
+      const line = next[index]
+      if (!line) break
+      if (line.role === 'user') break
+      if (line.role === 'tool' && line.toolState === 'run' && line.toolName === view.name) {
+        const elapsed =
+          line.toolStarted === undefined ? undefined : Math.max(0, now - line.toolStarted)
+        next[index] = toolLine(
+          view.name,
+          line.text,
+          view.state,
+          view.detail,
+          line.toolStarted,
+          elapsed,
+          line.toolDiff ?? view.diff,
+        )
+        return next
+      }
+    }
+  }
+  next.push(toolLine(view.name, view.detail, view.state, '', now, undefined, view.diff))
+  return next
+}
+
 export function sanitizeToolDetail(value: string): string {
   const cleaned = value
     .replace(/[\u0000-\u001f\u007f]/g, ' ')

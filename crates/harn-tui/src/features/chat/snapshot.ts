@@ -1,7 +1,7 @@
 import { type SessionEntry, type SessionSnapshot, type SubAgentSummary } from '../../gen/harn_pb'
 import { imageDisplayText } from '../attachments'
 import { toolView } from './events'
-import { toolLine } from './tools'
+import { mergeToolView } from './tools'
 import type { BranchChoice, Line, Session, UsageCounts } from './types'
 
 /** Entries from the root to the current leaf. */
@@ -26,7 +26,7 @@ export function sessionFromSnapshot(
   snapshot: SessionSnapshot,
   agents: readonly SubAgentSummary[] = [],
 ): Session {
-  const lines: Line[] = []
+  let lines: Line[] = []
   let usage: UsageCounts | null = null
   for (const entry of activeEntries(snapshot)) {
     const body = entry.body
@@ -44,7 +44,7 @@ export function sessionFromSnapshot(
     } else if (body.case === 'tool') {
       const view = toolView(body.value)
       if (view.kind === 'tool') {
-        lines.push(toolLine(view.name, view.detail, view.state, '', undefined, undefined, view.diff))
+        lines = mergeToolView(lines, view, 0)
       }
     } else if (body.case === 'compaction') {
       lines.push({ role: 'assistant', text: `Summary: ${body.value.summary}` })

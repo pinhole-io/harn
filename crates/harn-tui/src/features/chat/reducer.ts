@@ -1,5 +1,5 @@
 import { plain } from './text'
-import { toolLine } from './tools'
+import { mergeToolView } from './tools'
 import type { Line, Role, Session, UsageCounts, View } from './types'
 
 export function beginTurn(session: Session, text: string): Session {
@@ -46,30 +46,13 @@ export function applyView(
     return { session: { ...session, lines }, done: false }
   }
   if (view.kind === 'tool') {
-    const lines = [...session.lines]
-    if (view.state !== 'run') {
-      for (let index = lines.length - 1; index >= 0; index -= 1) {
-        const line = lines[index]
-        if (!line) break
-        if (line.role === 'user') break
-        if (line.role === 'tool' && line.toolState === 'run' && line.toolName === view.name) {
-          const elapsed =
-            line.toolStarted === undefined ? undefined : Math.max(0, now - line.toolStarted)
-          lines[index] = toolLine(
-            view.name,
-            line.text,
-            view.state,
-            view.detail,
-            line.toolStarted,
-            elapsed,
-            line.toolDiff,
-          )
-          return { session: { ...session, lines }, done: false }
-        }
-      }
+    return {
+      session: {
+        ...session,
+        lines: mergeToolView(session.lines, view, now),
+      },
+      done: false,
     }
-    lines.push(toolLine(view.name, view.detail, view.state, '', now, undefined, view.diff))
-    return { session: { ...session, lines }, done: false }
   }
   if (view.kind === 'question') return { session, done: false }
   if (view.kind === 'subAgent') {

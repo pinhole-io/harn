@@ -13,8 +13,8 @@ use crate::turns::{Hook, TurnError, TurnPlugin};
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
 Use profile `explorer` for read-only investigation and `generic` for tasks \
 that may use the parent's approved tools. Spawn accepts one `tasks` array \
-with one to four labeled tasks. Child agents cannot spawn agents or ask the \
-user directly.";
+with one to four labeled tasks. Wait accepts `id` or `ids` (array or JSON \
+array string). Child agents cannot spawn agents or ask the user directly.";
 
 pub(crate) struct Agents {
     coordinator: Arc<AgentCoordinator>,
@@ -112,7 +112,18 @@ impl Tool for AgentsTool {
                         "type": "string",
                         "enum": ["spawn", "list", "status", "wait", "cancel", "resume"]
                     },
-                    "id": {"type": "string", "maxLength": 128},
+                    "id": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": "One agent id for status, wait, cancel, or resume."
+                    },
+                    "ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {"type": "string", "maxLength": 128},
+                        "description": "One or more agent ids for wait (or a JSON array string)."
+                    },
                     "label": {
                         "type": "string",
                         "minLength": 1,
@@ -185,13 +196,22 @@ impl Tool for AgentsTool {
                 Ok(public_record(&record))
             }
             "wait" => {
-                let id = required_string(&arguments, "id")?;
-                let record = self
-                    .coordinator
-                    .wait(&self.parent_id, id)
-                    .await
-                    .map_err(invalid)?;
-                Ok(public_record(&record))
+                let ids = agent_ids(&arguments)?;
+                let mut records = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    records.push(
+                        self.coordinator
+                            .wait(&self.parent_id, id)
+                            .await
+                            .map_err(invalid)?,
+                    );
+                }
+                if records.len() == 1 {
+                    return Ok(public_record(&records[0]));
+                }
+                Ok(json!({
+                    "agents": records.iter().map(public_record).collect::<Vec<_>>()
+                }))
             }
             "cancel" => {
                 let id = required_string(&arguments, "id")?;
@@ -265,6 +285,43 @@ fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolI
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("required agent field is missing"))
+}
+
+/// Resolve `id` or `ids` for wait. Accepts a JSON array string when models stringify it.
+fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
+    if let Some(id) = arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        if arguments.get("ids").is_some() {
+            return Err(invalid("use id or ids, not both"));
+        }
+        return Ok(vec![id.to_string()]);
+    }
+    let Some(raw) = arguments.get("ids") else {
+        return Err(invalid("id or ids is required"));
+    };
+    let values = match raw {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => items,
+            _ => return Err(invalid("ids must be an array of agent ids")),
+        },
+        _ => return Err(invalid("ids must be an array of agent ids")),
+    };
+    if values.is_empty() || values.len() > 16 {
+        return Err(invalid("wait requires one to sixteen agent ids"));
+    }
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values {
+        let id = value
+            .as_str()
+            .filter(|item| !item.is_empty() && item.len() <= 128)
+            .ok_or_else(|| invalid("ids must be an array of agent ids"))?;
+        ids.push(id.to_string());
+    }
+    Ok(ids)
 }
 
 fn invalid(message: &str) -> ToolInvokeError {
@@ -344,5 +401,23 @@ mod tests {
         });
 
         assert!(spawn_tasks(&arguments).is_err());
+    }
+
+    #[test]
+    fn wait_accepts_id_or_ids_array_or_json_string() {
+        assert_eq!(
+            agent_ids(&json!({"id": "agent-1"})).expect("id"),
+            vec!["agent-1".to_string()]
+        );
+        assert_eq!(
+            agent_ids(&json!({"ids": ["a", "b", "c"]})).expect("ids"),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            agent_ids(&json!({"ids": "[\"a\", \"b\"]"})).expect("ids string"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(agent_ids(&json!({})).is_err());
+        assert!(agent_ids(&json!({"id": "a", "ids": ["b"]})).is_err());
     }
 }
