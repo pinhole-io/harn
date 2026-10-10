@@ -535,15 +535,16 @@ async fn core_config_route_persists_skip_approvals() {
     let app = router(state);
 
     let core = |body: Vec<u8>| match ConfigView::decode(body.as_slice()) {
-        Ok(view) => view.core.map(|core| core.skip_approvals),
+        Ok(view) => view.core.map(|core| (core.skip_approvals, core.shell_host)),
         Err(error) => panic!("decode config view: {error}"),
     };
     let (status, body) = call(&app, get("/v1/config")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(core(body), Some(false));
+    assert_eq!(core(body), Some((false, false)));
 
     let update = CoreConfigUpdate {
         skip_approvals: Some(true),
+        shell_host: None,
     };
     let (status, body) = call(
         &app,
@@ -566,10 +567,36 @@ async fn core_config_route_persists_skip_approvals() {
         Err(error) => panic!("read persisted config: {error}"),
     };
     assert!(text.contains("skip_approvals = true"));
+    assert!(!text.contains("shell_host"));
 
     let (status, body) = call(&app, get("/v1/config")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(core(body), Some(true));
+    assert_eq!(core(body), Some((true, false)));
+
+    let update = CoreConfigUpdate {
+        skip_approvals: None,
+        shell_host: Some(true),
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            update.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read persisted config: {error}"),
+    };
+    assert!(text.contains("skip_approvals = true"));
+    assert!(text.contains("shell_host = true"));
+
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(core(body), Some((true, true)));
 
     let (status, _) = call(
         &app,

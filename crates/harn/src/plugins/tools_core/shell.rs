@@ -1,9 +1,11 @@
 //! Run one shell command in the workspace root.
 //!
 //! `Off` runs `sh -c` on the host and inherits the process environment.
+//! `Host` also runs `sh -c` on the host and inherits the process environment.
+//! A destructive `Host` command is gated by approval before this module runs.
 //! `Bubblewrap` runs the same command inside Sandy with a clean environment
 //! and no network. A missing `bwrap` does not run the command.
-//! A destructive command is refused before either path starts.
+//! A destructive command is refused before `Off` or `Bubblewrap` starts.
 
 use std::io::Read;
 use std::path::Path;
@@ -36,9 +38,16 @@ pub(super) async fn run(
     if !cwd.is_dir() {
         return Err("invalid path".to_string());
     }
-    harn_sandbox::check_command(&cwd, command)?;
+    match sandbox {
+        harn_sandbox::SandboxType::Off | harn_sandbox::SandboxType::Bubblewrap => {
+            harn_sandbox::check_command(&cwd, command)?;
+        }
+        harn_sandbox::SandboxType::Host => {}
+    }
     let finished = match sandbox {
-        harn_sandbox::SandboxType::Off => host(&cwd, command).await?,
+        harn_sandbox::SandboxType::Off | harn_sandbox::SandboxType::Host => {
+            host(&cwd, command).await?
+        }
         harn_sandbox::SandboxType::Bubblewrap => {
             let output = harn_sandbox::shell(&cwd, command, bins).await?;
             Finished {

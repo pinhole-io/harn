@@ -104,6 +104,7 @@ async fn list_one(
                 .collect();
             (entries, listing.truncated)
         }
+        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     };
     Ok(json!({
         "ok": true,

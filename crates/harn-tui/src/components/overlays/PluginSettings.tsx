@@ -36,6 +36,7 @@ type Page =
   | { kind: 'plugins' }
   | { kind: 'core' }
   | { kind: 'confirm-skip-approvals' }
+  | { kind: 'confirm-shell-host' }
   | { kind: 'settings'; pluginId: string }
   | { kind: 'schedules'; pluginId: string }
   | { kind: 'schedule'; pluginId: string; scheduleId: string }
@@ -47,8 +48,11 @@ type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSched
 
 const CORE = 'core'
 const SKIP_APPROVALS = 'skip_approvals'
+const SHELL_HOST = 'shell_host'
 const SKIP_APPROVALS_WARNING =
   'Every tool call runs without a prompt and ignores deny rules. The sandbox and path limits still apply.'
+const SHELL_HOST_WARNING =
+  'Shell commands run as your user with your environment. A destructive command asks unless skip tool approvals is on.'
 
 export function PluginSettings({
   view,
@@ -58,6 +62,7 @@ export function PluginSettings({
   onClose,
   onSave,
   onSaveSkipApprovals,
+  onSaveShellHost,
   onScheduleAction,
 }: {
   view: ConfigView
@@ -67,6 +72,7 @@ export function PluginSettings({
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
   onSaveSkipApprovals: (skipApprovals: boolean) => Promise<void>
+  onSaveShellHost: (shellHost: boolean) => Promise<void>
   onScheduleAction: (id: string, action: ScheduleAction) => Promise<void>
 }) {
   const dimensions = useTerminalDimensions()
@@ -76,6 +82,7 @@ export function PluginSettings({
   )
   const topItems: readonly ListItem[] = useMemo(() => [CORE, ...plugins], [plugins])
   const skipApprovals = view.core?.skipApprovals ?? false
+  const shellHost = view.core?.shellHost ?? false
   const [page, setPage] = useState<Page>({ kind: initialPage })
   const [selected, setSelected] = useState(0)
   const [draft, setDraft] = useState('')
@@ -93,8 +100,10 @@ export function PluginSettings({
   const choices = setting ? settingChoices(setting, models) : []
   const items: readonly ListItem[] = (() => {
     if (page.kind === 'plugins') return topItems
-    if (page.kind === 'core') return [SKIP_APPROVALS]
-    if (page.kind === 'confirm-skip-approvals') return ['confirm']
+    if (page.kind === 'core') return [SKIP_APPROVALS, SHELL_HOST]
+    if (page.kind === 'confirm-skip-approvals' || page.kind === 'confirm-shell-host') {
+      return ['confirm']
+    }
     if (page.kind === 'settings') return plugin?.settings ?? []
     if (page.kind === 'schedules') return schedules
     if (page.kind === 'schedule') return schedule ? scheduleActions(schedule) : []
@@ -115,7 +124,7 @@ export function PluginSettings({
       if (page.kind === 'plugins') onClose()
       else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
         setPage({ kind: 'plugins' })
-      } else if (page.kind === 'confirm-skip-approvals') {
+      } else if (page.kind === 'confirm-skip-approvals' || page.kind === 'confirm-shell-host') {
         setPage({ kind: 'core' })
       } else if (page.kind === 'schedule') {
         setPage({ kind: 'schedules', pluginId: page.pluginId })
@@ -158,16 +167,32 @@ export function PluginSettings({
       return
     }
     if (page.kind === 'core') {
-      if (skipApprovals) {
-        void saveSkipApprovals(false)
-      } else {
-        setMessage(SKIP_APPROVALS_WARNING)
-        setPage({ kind: 'confirm-skip-approvals' })
+      const selectedItem = items[active]
+      if (selectedItem === SKIP_APPROVALS) {
+        if (skipApprovals) {
+          void saveSkipApprovals(false)
+        } else {
+          setMessage(SKIP_APPROVALS_WARNING)
+          setPage({ kind: 'confirm-skip-approvals' })
+        }
+        return
+      }
+      if (selectedItem === SHELL_HOST) {
+        if (shellHost) {
+          void saveShellHost(false)
+        } else {
+          setMessage(SHELL_HOST_WARNING)
+          setPage({ kind: 'confirm-shell-host' })
+        }
       }
       return
     }
     if (page.kind === 'confirm-skip-approvals') {
       void saveSkipApprovals(true)
+      return
+    }
+    if (page.kind === 'confirm-shell-host') {
+      void saveShellHost(true)
       return
     }
     if (page.kind === 'schedules') {
@@ -261,6 +286,20 @@ export function PluginSettings({
     setMessage('')
     try {
       await onSaveSkipApprovals(value)
+      setMessage('Saved. Restart Harn to apply this setting.')
+      setPage({ kind: 'core' })
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Setting save failed.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveShellHost(value: boolean): Promise<void> {
+    setSaving(true)
+    setMessage('')
+    try {
+      await onSaveShellHost(value)
       setMessage('Saved. Restart Harn to apply this setting.')
       setPage({ kind: 'core' })
     } catch (error) {
@@ -381,7 +420,7 @@ export function PluginSettings({
             ) : (
               shown.map((item, index) => {
                 const marked = start + index === active
-                const row = rowText(page, item, skipApprovals)
+                const row = rowText(page, item, skipApprovals, shellHost)
                 const background = marked ? theme.paletteSelection : theme.surface
                 return (
                   <box
@@ -436,6 +475,7 @@ function pageTitle(
   if (page.kind === 'plugins') return 'Settings'
   if (page.kind === 'core') return 'Core settings'
   if (page.kind === 'confirm-skip-approvals') return 'Skip tool approvals?'
+  if (page.kind === 'confirm-shell-host') return 'Enable host shell?'
   if (page.kind === 'settings') return plugin?.id ?? 'Plugin settings'
   if (page.kind === 'schedules') return 'Dispatcher schedules'
   if (page.kind === 'schedule') return schedule?.name ?? schedule?.id ?? 'Schedule'
@@ -448,11 +488,19 @@ function rowText(
   page: Page,
   item: ListItem,
   skipApprovals: boolean,
+  shellHost: boolean,
 ): { key: string; label: string; detail: string } {
   if (page.kind === 'plugins' && item === CORE) {
     return { key: CORE, label: CORE, detail: 'server' }
   }
   if (page.kind === 'core') {
+    if (item === SHELL_HOST) {
+      return {
+        key: SHELL_HOST,
+        label: 'Host shell',
+        detail: shellHost ? 'on · file' : 'off',
+      }
+    }
     return {
       key: SKIP_APPROVALS,
       label: 'Skip tool approvals',
@@ -461,6 +509,9 @@ function rowText(
   }
   if (page.kind === 'confirm-skip-approvals') {
     return { key: 'confirm', label: 'Turn on: skip tool approvals', detail: '' }
+  }
+  if (page.kind === 'confirm-shell-host') {
+    return { key: 'confirm', label: 'Turn on: host shell', detail: '' }
   }
   if (page.kind === 'plugins' && typeof item !== 'string' && 'settings' in item) {
     return { key: item.id, label: item.id, detail: item.enabled ? 'enabled' : 'disabled' }

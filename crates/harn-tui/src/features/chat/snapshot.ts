@@ -43,7 +43,9 @@ export function sessionFromSnapshot(
       }
     } else if (body.case === 'tool') {
       const view = toolView(body.value)
-      if (view.kind === 'tool') lines.push(toolLine(view.name, view.detail, view.state, ''))
+      if (view.kind === 'tool') {
+        lines.push(toolLine(view.name, view.detail, view.state, '', undefined, undefined, view.diff))
+      }
     } else if (body.case === 'compaction') {
       lines.push({ role: 'assistant', text: `Summary: ${body.value.summary}` })
     } else if (body.case === 'branchSummary' && body.value.summary) {

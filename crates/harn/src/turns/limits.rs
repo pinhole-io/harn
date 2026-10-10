@@ -4,6 +4,8 @@ pub(super) const MAX_IMAGE_BYTES: usize = 900 * 1024;
 pub(super) const MAX_IMAGE_PIXELS: usize = 16_000_000;
 pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024;
 pub(super) const DELTA_CHARS: usize = 32;
+/// Flush a short pending delta when the model pauses (for example before a tool call).
+pub(super) const DELTA_IDLE_MS: u64 = 48;
 pub(super) const COMPACT_PASSES: usize = 4;
 pub(super) const SUMMARY_SYSTEM: &str = "Summarize the earlier conversation. Keep decisions, names, and open work. Reply with the summary only.";
 

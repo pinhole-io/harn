@@ -21,7 +21,10 @@ pub(crate) const DEFAULT_THINKING: &str = "none";
 /// Default tool rounds. Matches the SuperGlue default.
 pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10000;
 
-/// Upper bound for `max_tool_rounds`. Zero is rejected.
+/// Default ToolLoop lane budget for the built-in chat workflow.
+pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
+
+/// Upper bound for `max_tool_rounds` and `tool_loop_rounds`. Zero is rejected.
 const MAX_TOOL_ROUNDS_LIMIT: u32 = 10000;
 
 const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -45,8 +48,12 @@ pub struct Config {
     pub thinking: String,
     /// Maximum model calls in one turn, including tool follow-ups.
     pub max_tool_rounds: u32,
+    /// Tool rounds allowed in the chat ToolLoop lane.
+    pub tool_loop_rounds: u32,
     /// Host program names the sandbox broker may run. `docker` is the only name.
     pub host_bins: Vec<String>,
+    /// Run the shell tool as the server user. Destructive commands still ask.
+    pub shell_host: bool,
     /// Rules for model-triggered tool capabilities.
     pub capabilities: CapabilityConfig,
     /// Non-sensitive plugin values loaded from `config.toml`.
@@ -120,9 +127,15 @@ pub enum ConfigError {
     /// The tool-round limit is zero or above the cap.
     #[error("invalid max tool rounds")]
     InvalidToolRounds,
+    /// The ToolLoop lane budget is zero or above the cap.
+    #[error("invalid tool loop rounds")]
+    InvalidToolLoopRounds,
     /// A host program name is unknown, repeated, or not a base name.
     #[error("invalid host bin")]
     InvalidHostBin,
+    /// `shell_host` is not a boolean value.
+    #[error("invalid shell host")]
+    InvalidShellHost,
     /// Capability rules are malformed or exceed their limits.
     #[error("invalid capability rules")]
     InvalidCapabilities,
@@ -148,7 +161,11 @@ struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tool_rounds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_loop_rounds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     host_bins: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_host: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<FileCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,7 +199,9 @@ struct Layers<'a> {
     plugins_env: Option<&'a str>,
     thinking_env: Option<&'a str>,
     tool_rounds_env: Option<&'a str>,
+    tool_loop_rounds_env: Option<&'a str>,
     host_bins_env: Option<&'a str>,
+    shell_host_env: Option<&'a str>,
 }
 
 impl Default for Config {
@@ -202,7 +221,9 @@ impl Default for Config {
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            tool_loop_rounds: DEFAULT_TOOL_LOOP_ROUNDS,
             host_bins: vec!["docker".to_string()],
+            shell_host: false,
             capabilities: CapabilityConfig::default(),
             plugin_settings: crate::turns::PluginSettings::new(),
             file_path: None,
@@ -232,7 +253,9 @@ impl Config {
         let plugins_env = env_nonempty("HARN_PLUGINS");
         let thinking_env = env_nonempty("HARN_THINKING");
         let tool_rounds_env = env_nonempty("HARN_MAX_TOOL_ROUNDS");
+        let tool_loop_rounds_env = env_nonempty("HARN_TOOL_LOOP_ROUNDS");
         let host_bins_env = env_nonempty("HARN_HOST_BINS");
+        let shell_host_env = env_nonempty("HARN_SHELL_HOST");
         let mut config = from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
@@ -243,7 +266,9 @@ impl Config {
             plugins_env: plugins_env.as_deref(),
             thinking_env: thinking_env.as_deref(),
             tool_rounds_env: tool_rounds_env.as_deref(),
+            tool_loop_rounds_env: tool_loop_rounds_env.as_deref(),
             host_bins_env: host_bins_env.as_deref(),
+            shell_host_env: shell_host_env.as_deref(),
         })?;
         config.file_path = path;
         Ok(config)
@@ -276,8 +301,14 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
     if let Some(value) = layers.tool_rounds_env {
         apply_tool_rounds(&mut config.max_tool_rounds, value, true)?;
     }
+    if let Some(value) = layers.tool_loop_rounds_env {
+        apply_tool_loop_rounds(&mut config.tool_loop_rounds, value, true)?;
+    }
     if let Some(value) = layers.host_bins_env {
         apply_host_bin_list(&mut config.host_bins, value, true)?;
+    }
+    if let Some(value) = layers.shell_host_env {
+        apply_shell_host(&mut config.shell_host, value)?;
     }
     apply_cli(&mut config, layers.host, layers.port, layers.model)?;
     Ok(config)
@@ -301,9 +332,16 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     if let Some(value) = file.max_tool_rounds {
         config.max_tool_rounds = valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
     }
+    if let Some(value) = file.tool_loop_rounds {
+        config.tool_loop_rounds =
+            valid_tool_rounds(value).ok_or(ConfigError::InvalidToolLoopRounds)?;
+    }
     if let Some(names) = file.host_bins {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         set_host_bins(&mut config.host_bins, &refs)?;
+    }
+    if let Some(value) = file.shell_host {
+        config.shell_host = value;
     }
     if let Some(capabilities) = file.capabilities {
         config.capabilities = parse_capabilities(capabilities)?;
@@ -455,6 +493,25 @@ fn apply_tool_rounds(
     Ok(())
 }
 
+fn apply_tool_loop_rounds(
+    slot: &mut u32,
+    value: &str,
+    empty_means_unset: bool,
+) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        if empty_means_unset {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidToolLoopRounds);
+    }
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| ConfigError::InvalidToolLoopRounds)?;
+    *slot = valid_tool_rounds(parsed).ok_or(ConfigError::InvalidToolLoopRounds)?;
+    Ok(())
+}
+
 fn valid_tool_rounds(value: u64) -> Option<u32> {
     let rounds = u32::try_from(value).ok()?;
     if rounds == 0 || rounds > MAX_TOOL_ROUNDS_LIMIT {
@@ -494,6 +551,20 @@ fn apply_plugin_list(
         .map(|piece| piece.trim().to_string())
         .collect();
     set_plugins(slot, &ids)
+}
+
+fn apply_shell_host(slot: &mut bool, value: &str) -> Result<(), ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => {
+            *slot = true;
+            Ok(())
+        }
+        "false" | "0" | "no" => {
+            *slot = false;
+            Ok(())
+        }
+        _ => Err(ConfigError::InvalidShellHost),
+    }
 }
 
 fn apply_host_bin_list(
@@ -621,7 +692,9 @@ mod tests {
             plugins_env: None,
             thinking_env: None,
             tool_rounds_env: None,
+            tool_loop_rounds_env: None,
             host_bins_env: None,
+            shell_host_env: None,
         }
     }
 
@@ -647,6 +720,7 @@ mod tests {
         );
         assert_eq!(config.thinking, "none");
         assert_eq!(config.max_tool_rounds, 10000);
+        assert_eq!(config.tool_loop_rounds, 250);
         assert_eq!(config.url(), "http://127.0.0.1:4097");
     }
 
@@ -706,6 +780,36 @@ mod tests {
     }
 
     #[test]
+    fn tool_loop_rounds_file_then_env() {
+        let file_only = match from_layers(layers(Some("tool_loop_rounds = 16\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("tool loop rounds file: {err}"),
+        };
+        assert_eq!(file_only.tool_loop_rounds, 16);
+        let mut with_env = layers(Some("tool_loop_rounds = 16\n"));
+        with_env.tool_loop_rounds_env = Some("32");
+        let config = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("tool loop rounds env: {err}"),
+        };
+        assert_eq!(config.tool_loop_rounds, 32);
+    }
+
+    #[test]
+    fn tool_loop_rounds_outside_the_range_are_invalid() {
+        let zero = match from_layers(layers(Some("tool_loop_rounds = 0\n"))) {
+            Ok(_) => panic!("zero tool loop rounds were accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(zero, ConfigError::InvalidToolLoopRounds);
+        let high = match from_layers(layers(Some("tool_loop_rounds = 10001\n"))) {
+            Ok(_) => panic!("high tool loop rounds were accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(high, ConfigError::InvalidToolLoopRounds);
+    }
+
+    #[test]
     fn unknown_thinking_level_is_invalid() {
         let err = match from_layers(layers(Some("thinking = \"maxed\"\n"))) {
             Ok(_) => panic!("unknown thinking level was accepted"),
@@ -747,6 +851,36 @@ mod tests {
             Err(err) => panic!("host bin env: {err}"),
         };
         assert_eq!(config.host_bins, ["docker"]);
+    }
+
+    #[test]
+    fn shell_host_defaults_off_and_env_turns_it_on() {
+        let config = match from_layers(layers(None)) {
+            Ok(config) => config,
+            Err(err) => panic!("defaults: {err}"),
+        };
+        assert!(!config.shell_host);
+        let from_file = match from_layers(layers(Some("shell_host = true\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("file shell host: {err}"),
+        };
+        assert!(from_file.shell_host);
+        let mut with_env = layers(Some("shell_host = false\n"));
+        with_env.shell_host_env = Some("true");
+        let from_env = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("env shell host: {err}"),
+        };
+        assert!(from_env.shell_host);
+        let err = match from_layers({
+            let mut layers = layers(None);
+            layers.shell_host_env = Some("maybe");
+            layers
+        }) {
+            Ok(_) => panic!("invalid shell host accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err, ConfigError::InvalidShellHost);
     }
 
     #[test]

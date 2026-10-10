@@ -333,8 +333,17 @@ impl TurnHub {
                     log.rejection(&command.command_id, "too many commands"),
                 );
             }
-            if inner.active.is_some() || !inner.pending.is_empty() {
+            if inner.active.is_some() {
                 return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
+            }
+            // A live submit wins over orphaned queued prompts. Those queues can
+            // remain after the TUI detached, and would otherwise block forever.
+            while let Some(pending) = inner.pending.pop_front() {
+                if let Some(session) = inner.session.as_ref() {
+                    let _ = lock_session(session).finish_pending(&pending.command_id, true);
+                }
+                let _ =
+                    log.append_stored(SOURCE_SERVER, prompt_cancelled_event(&pending.command_id));
             }
             if let Some(session) = inner.session.as_ref()
                 && let Err(err) =

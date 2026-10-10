@@ -6,7 +6,7 @@ use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 const TOOL_NAME: &str = "fetch";
 const MAX_URL_BYTES: usize = 8 * 1024;
-pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CONTENT_TYPE_BYTES: usize = 256;
 const MAX_REDIRECTS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);

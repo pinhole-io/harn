@@ -124,7 +124,10 @@ async fn plan_plugin_updates_and_deletes() {
         Ok(value) => value,
         Err(error) => panic!("list: {error}"),
     };
-    assert_eq!(listed.get("count").and_then(|value| value.as_u64()), Some(0));
+    assert_eq!(
+        listed.get("count").and_then(|value| value.as_u64()),
+        Some(0)
+    );
 }
 
 #[tokio::test]

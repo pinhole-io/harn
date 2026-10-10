@@ -10,7 +10,9 @@ use harn_protocol::{
 };
 use tokio::sync::{Mutex, Notify, broadcast};
 
-use super::limits::{INVALID_MODEL, INVALID_THINKING, TURN_CANCELLED, TURN_IN_PROGRESS};
+use super::limits::{
+    DELTA_IDLE_MS, INVALID_MODEL, INVALID_THINKING, TURN_CANCELLED, TURN_IN_PROGRESS,
+};
 use super::plugin::{Hook, TurnError};
 use super::*;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
@@ -22,11 +24,28 @@ struct Script {
     system: Arc<Mutex<String>>,
 }
 
+fn chooser_messages(request: &CompletionRequest<'_>) -> bool {
+    request
+        .messages
+        .iter()
+        .any(|message| super::is_chooser_prompt(&message.text))
+}
+
+const CHOOSER_FALLBACK: &str = r#"{"workflow_id":"chat"}"#;
+
 impl Completer for Script {
     fn complete<'a>(
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: CHOOSER_FALLBACK.to_string(),
+                    usage: None,
+                })
+            });
+        }
         let CompletionRequest { prompt, lane, .. } = request;
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
@@ -51,6 +70,35 @@ impl Completer for Script {
     }
 }
 
+/// Pushes a short reply, then pauses so the idle flush can publish it.
+struct PauseAfterText;
+
+impl Completer for PauseAfterText {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: CHOOSER_FALLBACK.to_string(),
+                    usage: None,
+                })
+            });
+        }
+        let CompletionRequest { lane, .. } = request;
+        Box::pin(async move {
+            lane.push(StreamPiece::Text("hi".to_string()));
+            tokio::time::sleep(std::time::Duration::from_millis(DELTA_IDLE_MS.saturating_mul(4)))
+                .await;
+            Ok(ModelReply {
+                text: "hi".to_string(),
+                usage: None,
+            })
+        })
+    }
+}
+
 struct Gate {
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -61,6 +109,14 @@ impl Completer for Gate {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: CHOOSER_FALLBACK.to_string(),
+                    usage: None,
+                })
+            });
+        }
         let CompletionRequest { cancel, lane, .. } = request;
         let entered = Arc::clone(&self.entered);
         let release = Arc::clone(&self.release);
@@ -115,6 +171,14 @@ impl Completer for Steps {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
         let CompletionRequest { tools, lane, .. } = request;
         Box::pin(async move {
             lane.push(StreamPiece::Reasoning("Think".to_string()));
@@ -139,6 +203,14 @@ impl Completer for AskInput {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
         let CompletionRequest { tools, lane, .. } = request;
         Box::pin(async move {
             let answer = tools
@@ -225,18 +297,28 @@ async fn hub(
     completer: Arc<dyn Completer>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
 ) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
-    hub_with_input(
+    hub_with_options(
         completer,
         plugins,
         Arc::new(crate::plugins::user_input::InputBroker::new()),
+        false,
     )
     .await
 }
 
 async fn hub_with_input(
     completer: Arc<dyn Completer>,
+    plugins: Vec<Arc<dyn TurnPlugin>>,
+    input: Arc<crate::plugins::user_input::InputBroker>,
+) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
+    hub_with_options(completer, plugins, input, false).await
+}
+
+async fn hub_with_options(
+    completer: Arc<dyn Completer>,
     mut plugins: Vec<Arc<dyn TurnPlugin>>,
     input: Arc<crate::plugins::user_input::InputBroker>,
+    skip_approvals: bool,
 ) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
     plugins.push(Arc::new(crate::plugins::sessions::Sessions::memory("test")));
     let mut log = EventLog::new();
@@ -266,6 +348,10 @@ async fn hub_with_input(
         Arc::clone(&model),
         Arc::clone(&thinking),
     ));
+    let workflows = match super::registry_from_plugins(&plugins, 4) {
+        Ok(workflows) => workflows,
+        Err(err) => panic!("workflows: {err}"),
+    };
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log,
         completer,
@@ -279,6 +365,9 @@ async fn hub_with_input(
         slots: ModelSlots { model, thinking },
         session: None,
         max_tool_rounds: 10_000,
+        workflows,
+        skip_approvals,
+        allow_plan_execute: true,
     }));
     (hub, live)
 }
@@ -637,4 +726,458 @@ async fn long_chunk_is_split_and_not_stored() {
     let assistant = wait_kind(&mut live, "assistant").await;
     let seqs = hub.log.lock().await.stored_seqs();
     assert_eq!(seqs, vec![1, 2, assistant.event_seq]);
+}
+
+#[tokio::test]
+async fn short_delta_flushes_while_the_model_pauses() {
+    let (hub, mut live) = hub(Arc::new(PauseAfterText), Vec::new()).await;
+    let _ = ack_of(hub.handle(submit_command("c1", "note", "cli")).await);
+    let started = tokio::time::Instant::now();
+    let first = wait_kind(&mut live, "delta").await;
+    let elapsed = started.elapsed();
+    match first.event.as_ref().and_then(|event| event.event.as_ref()) {
+        Some(v1::agent_event::Event::Delta(event)) => assert_eq!(event.text, "hi"),
+        _ => panic!("expected delta"),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_millis(DELTA_IDLE_MS.saturating_mul(4)),
+        "delta waited for the model pause: {elapsed:?}"
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+}
+
+struct Probe {
+    calls: Arc<AtomicUsize>,
+    last_tool_count: Arc<AtomicUsize>,
+    last_rounds: Arc<AtomicUsize>,
+    reply: String,
+}
+
+impl Completer for Probe {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: CHOOSER_FALLBACK.to_string(),
+                    usage: None,
+                })
+            });
+        }
+        let calls = Arc::clone(&self.calls);
+        let last_tool_count = Arc::clone(&self.last_tool_count);
+        let last_rounds = Arc::clone(&self.last_rounds);
+        let reply = self.reply.clone();
+        let tools = request.tools;
+        let rounds = request.max_tool_rounds;
+        let lane = Arc::clone(&request.lane);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            last_tool_count.store(tools.list_specs().await.len(), Ordering::SeqCst);
+            last_rounds.store(rounds as usize, Ordering::SeqCst);
+            lane.push(StreamPiece::Text(reply.clone()));
+            Ok(ModelReply {
+                text: reply,
+                usage: None,
+            })
+        })
+    }
+}
+
+struct ChooserProbe {
+    inner: Probe,
+    chooser_reply: String,
+}
+
+impl Completer for ChooserProbe {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            let reply = self.chooser_reply.clone();
+            Box::pin(async move {
+                Ok(ModelReply {
+                    text: reply,
+                    usage: None,
+                })
+            })
+        } else {
+            self.inner.complete(request)
+        }
+    }
+}
+
+struct LookupWorkflowPlugin;
+
+impl TurnPlugin for LookupWorkflowPlugin {
+    fn id(&self) -> &'static str {
+        "lookup"
+    }
+
+    fn workflows(&self) -> Vec<super::WorkflowSpec> {
+        vec![super::WorkflowSpec {
+            id: "files".to_string(),
+            description: "Look up files with read tools.".to_string(),
+            lane: super::LanePolicy::Fixed(super::Lane::ToolLoop),
+            tools: vec!["ping".to_string()],
+            task_type: super::TaskType::Lookup,
+            verifier_id: "unchecked".to_string(),
+            criteria: "the file was found".to_string(),
+            prompt: "Prefer the read tools.".to_string(),
+            max_rounds: 2,
+            outline: Vec::new(),
+        }]
+    }
+}
+
+struct MigrateWorkflowPlugin;
+
+impl TurnPlugin for MigrateWorkflowPlugin {
+    fn id(&self) -> &'static str {
+        "demo"
+    }
+
+    fn workflows(&self) -> Vec<super::WorkflowSpec> {
+        vec![super::WorkflowSpec {
+            id: "migrate".to_string(),
+            description: "Multi-step migration.".to_string(),
+            lane: super::LanePolicy::Fixed(super::Lane::PlanExecute),
+            tools: Vec::new(),
+            task_type: super::TaskType::Config,
+            verifier_id: "unchecked".to_string(),
+            criteria: "config matches intent".to_string(),
+            prompt: String::new(),
+            max_rounds: 1,
+            outline: vec![
+                "read current config".to_string(),
+                "write new config".to_string(),
+                "validate config".to_string(),
+            ],
+        }]
+    }
+}
+
+#[test]
+fn control_triage_picks_lanes_for_representative_prompts() {
+    let registry = super::WorkflowRegistry::with_chat(4);
+    let cases = [
+        ("what is a mutex", super::Lane::Answer),
+        ("what is this project", super::Lane::ToolLoop),
+        ("look at the file Cargo.toml", super::Lane::ToolLoop),
+        ("do something useful", super::Lane::ToolLoop),
+        (
+            "edit the config and write the new value",
+            super::Lane::ToolLoop,
+        ),
+        ("delete all and rm -rf the build", super::Lane::ToolLoop),
+        (
+            "migrate the config then deploy the service",
+            super::Lane::PlanExecute,
+        ),
+    ];
+    for (prompt, lane) in cases {
+        let pick = super::ChooserPick {
+            workflow_id: Some("chat".to_string()),
+            lane: None,
+        };
+        let decision = super::triage(&registry, prompt, Some(&pick));
+        assert_eq!(decision.state.lane, lane, "prompt={prompt}");
+        assert_eq!(decision.state.workflow_id, "chat");
+    }
+    let destructive = super::triage(
+        &registry,
+        "please destroy the cluster",
+        Some(&super::ChooserPick {
+            workflow_id: Some("chat".to_string()),
+            lane: None,
+        }),
+    );
+    assert_eq!(destructive.state.risk, super::Risk::Destructive);
+}
+
+struct NamedTool {
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl superglue::tools::Tool for NamedTool {
+    fn spec(&self) -> superglue::tools::ToolSpec {
+        superglue::tools::ToolSpec::new(self.name, serde_json::json!({"type": "object"}))
+    }
+
+    async fn call(
+        &self,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+struct WorkspaceToolsPlugin;
+
+impl TurnPlugin for WorkspaceToolsPlugin {
+    fn id(&self) -> &'static str {
+        "workspace-tools"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {
+        vec![
+            Arc::new(NamedTool { name: "read" }),
+            Arc::new(NamedTool { name: "ls" }),
+            Arc::new(NamedTool { name: "write" }),
+            Arc::new(NamedTool {
+                name: "enable_headed_browser",
+            }),
+        ]
+    }
+}
+
+struct ToolNameProbe {
+    calls: Arc<AtomicUsize>,
+    last_names: Arc<Mutex<Vec<String>>>,
+    reply: String,
+}
+
+impl Completer for ToolNameProbe {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
+        let calls = Arc::clone(&self.calls);
+        let last_names = Arc::clone(&self.last_names);
+        let reply = self.reply.clone();
+        let tools = request.tools;
+        let lane = Arc::clone(&request.lane);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let mut names: Vec<String> = tools
+                .list_specs()
+                .await
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect();
+            names.sort();
+            *last_names.lock().await = names;
+            lane.push(StreamPiece::Text(reply.clone()));
+            Ok(ModelReply {
+                text: reply,
+                usage: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn answer_lane_uses_empty_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_tool_count = Arc::new(AtomicUsize::new(99));
+    let last_rounds = Arc::new(AtomicUsize::new(99));
+    let completer = Arc::new(Probe {
+        calls: Arc::clone(&calls),
+        last_tool_count: Arc::clone(&last_tool_count),
+        last_rounds: Arc::clone(&last_rounds),
+        reply: "ownership is exclusive access".to_string(),
+    });
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is a mutex", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_tool_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn workspace_lookup_exposes_only_read_and_ls() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let completer = Arc::new(ToolNameProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        reply: "harn is a coding agent".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is this project", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *last_names.lock().await,
+        vec!["ls".to_string(), "read".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn short_nudge_after_workspace_lookup_keeps_read_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let completer = Arc::new(ToolNameProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        reply: "looked".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is this project", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    let _ = ack_of(
+        hub.handle(submit_command("c2", "Why did you stop", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *last_names.lock().await,
+        vec!["ls".to_string(), "read".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn tool_loop_caps_rounds_and_keeps_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_tool_count = Arc::new(AtomicUsize::new(0));
+    let last_rounds = Arc::new(AtomicUsize::new(0));
+    let completer = Arc::new(Probe {
+        calls: Arc::clone(&calls),
+        last_tool_count: Arc::clone(&last_tool_count),
+        last_rounds: Arc::clone(&last_rounds),
+        reply: "looked".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(PingPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "look at the file README", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(last_tool_count.load(Ordering::SeqCst) >= 1);
+    assert_eq!(last_rounds.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn unattended_tool_loop_still_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_rounds = Arc::new(AtomicUsize::new(0));
+    let completer = Arc::new(Probe {
+        calls: Arc::clone(&calls),
+        last_tool_count: Arc::new(AtomicUsize::new(0)),
+        last_rounds: Arc::clone(&last_rounds),
+        reply: "done".to_string(),
+    });
+    let (hub, mut live) = hub(completer, Vec::new()).await;
+    let _ = ack_of(
+        hub.handle(unattended_submit_command(
+            "c1",
+            "run the build command",
+            "cli",
+        ))
+        .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_rounds.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn unknown_chooser_id_falls_back_to_chat() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_tool_count = Arc::new(AtomicUsize::new(99));
+    let completer = Arc::new(ChooserProbe {
+        inner: Probe {
+            calls: Arc::clone(&calls),
+            last_tool_count: Arc::clone(&last_tool_count),
+            last_rounds: Arc::new(AtomicUsize::new(0)),
+            reply: "fallback".to_string(),
+        },
+        chooser_reply: r#"{"workflow_id":"missing/thing","lane":"answer"}"#.to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(LookupWorkflowPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is a trait object", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_tool_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn plugin_workflow_is_selected_by_chooser() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_rounds = Arc::new(AtomicUsize::new(99));
+    let completer = Arc::new(ChooserProbe {
+        inner: Probe {
+            calls: Arc::clone(&calls),
+            last_tool_count: Arc::new(AtomicUsize::new(0)),
+            last_rounds: Arc::clone(&last_rounds),
+            reply: "found".to_string(),
+        },
+        chooser_reply: r#"{"workflow_id":"lookup/files","lane":"tool_loop"}"#.to_string(),
+    });
+    let (hub, mut live) = hub(
+        completer,
+        vec![Arc::new(LookupWorkflowPlugin), Arc::new(PingPlugin)],
+    )
+    .await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "find the config file", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last_rounds.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn plan_execute_runs_outline_steps_with_skip_approvals() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completer = Arc::new(ChooserProbe {
+        inner: Probe {
+            calls: Arc::clone(&calls),
+            last_tool_count: Arc::new(AtomicUsize::new(0)),
+            last_rounds: Arc::new(AtomicUsize::new(0)),
+            reply: "step done".to_string(),
+        },
+        chooser_reply: r#"{"workflow_id":"demo/migrate","lane":"plan_execute"}"#.to_string(),
+    });
+    let (hub, mut live) = hub_with_options(
+        completer,
+        vec![Arc::new(MigrateWorkflowPlugin)],
+        Arc::new(crate::plugins::user_input::InputBroker::new()),
+        true,
+    )
+    .await;
+    let _ = ack_of(
+        hub.handle(submit_command(
+            "c1",
+            "migrate the config then deploy the service",
+            "cli",
+        ))
+        .await,
+    );
+    let assistant = wait_kind(&mut live, "assistant").await;
+    match assistant.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Assistant(reply)) => {
+            assert!(reply.text.contains("step done"), "{}", reply.text);
+            assert!(reply.text.contains("Plan summary:"), "{}", reply.text);
+        }
+        _ => panic!("expected assistant"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }

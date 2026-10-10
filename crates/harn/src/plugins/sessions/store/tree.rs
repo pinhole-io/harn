@@ -110,7 +110,9 @@ impl Session {
             });
         }
         if cut_at == 0 {
-            return Err(SessionError::NothingToCompact);
+            // Visible text fits the keep window, but measured prompt size can
+            // still be over budget. Keep only the last user turn.
+            return force_tail_cut(&messages, tokens_before);
         }
         Ok(Cut {
             older_text: join_visible(&messages[..cut_at]),
@@ -190,7 +192,16 @@ impl Session {
     fn latest_prompt_tokens(&self) -> Option<u32> {
         let path = self.walk(self.leaf_id.as_deref());
         let current_model = latest_model(&path);
-        path.iter().rev().find_map(|entry| {
+        // Prompt sizes recorded before a compaction describe the old, larger
+        // context. Ignore them so auto-compact can finish.
+        let after_compact = path
+            .iter()
+            .rposition(|entry| matches!(entry.body, Body::Compaction { .. }))
+            .map_or(0, |index| index + 1);
+        path.iter().enumerate().rev().find_map(|(index, entry)| {
+            if index < after_compact {
+                return None;
+            }
             if let Body::Assistant {
                 model,
                 prompt_tokens,
@@ -204,6 +215,29 @@ impl Session {
             }
         })
     }
+}
+
+/// Keep the last user message and everything after it.
+fn force_tail_cut(messages: &[Visible], tokens_before: u32) -> Result<Cut, SessionError> {
+    if messages.len() < 2 {
+        return Err(SessionError::NothingToCompact);
+    }
+    let mut keep = messages.len() - 1;
+    while keep > 0 && messages[keep].role != ProjectedRole::User {
+        keep -= 1;
+    }
+    if keep == 0 {
+        return Ok(Cut {
+            older_text: join_visible(messages),
+            first_kept_id: None,
+            tokens_before,
+        });
+    }
+    Ok(Cut {
+        older_text: join_visible(&messages[..keep]),
+        first_kept_id: Some(messages[keep].id.clone()),
+        tokens_before,
+    })
 }
 
 fn context_entries<'a>(path: &[&'a Entry]) -> Vec<&'a Entry> {

@@ -1,0 +1,702 @@
+//! Fixed control machine that runs every workflow.
+
+use std::sync::Arc;
+
+use tokio::sync::Mutex;
+
+use super::state::{Lane, MAX_STEP_RETRIES, Pause, Risk, RunState, Step, StepStatus};
+use super::triage::{ChooserPick, TRIAGE_MODEL, chooser_prompt, parse_chooser_reply, triage};
+use super::verify::VerifyResult;
+use super::workflow::{
+    CHAT_ID, WORKSPACE_LOOKUP_TOOLS, WorkflowSpec, is_short_nudge, is_workspace_lookup,
+};
+use crate::plugins::user_input::{ApprovalDecision, InputAnswer, InputQuestion};
+use crate::turns::completion::{CompleterError, CompletionRequest, PromptBlocks};
+use crate::turns::hub::{Finished, Job, TurnHub, TurnStop};
+use crate::turns::limits::TURN_CANCELLED;
+use crate::turns::plugin::{TurnMessage, TurnPrep, TurnRole};
+use crate::turns::stream::PieceLane;
+
+/// Tracks repeated tool failures inside one Act call.
+#[derive(Default)]
+pub(crate) struct FailureTracker {
+    pub(crate) signatures: Vec<String>,
+    pub(crate) stuck: bool,
+}
+
+impl FailureTracker {
+    /// Record a failed tool. Returns true when the same failure repeats.
+    pub(crate) fn note(&mut self, name: &str, error: &str, arguments: &str) -> bool {
+        if error.is_empty() {
+            return false;
+        }
+        let signature = format!("{name}:{error}:{:016x}", args_fingerprint(arguments));
+        if self.signatures.iter().any(|seen| seen == &signature) {
+            self.stuck = true;
+            return true;
+        }
+        self.signatures.push(signature);
+        false
+    }
+}
+
+fn args_fingerprint(arguments: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    arguments.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl TurnHub {
+    /// Run triage, then the lane for the selected workflow.
+    pub(in crate::turns) async fn run_control(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
+    ) -> Result<Finished, TurnStop> {
+        let triage_text = triage_request(&job.prompt, prep);
+        let pick = self.choose_path(job, triage_text).await?;
+        let mut decision = triage(&self.workflows, triage_text, Some(&pick));
+        if !self.allow_plan_execute && decision.state.lane == Lane::PlanExecute {
+            decision.state.lane = Lane::ToolLoop;
+            decision.state.budget = super::state::Budget::for_lane(Lane::ToolLoop);
+        }
+        {
+            let mut slot = self.run_state.lock().await;
+            *slot = Some(decision.state.clone());
+        }
+        tracing::debug!(
+            workflow = %decision.state.workflow_id,
+            lane = ?decision.state.lane,
+            risk = decision.state.risk.as_str(),
+            "control triage"
+        );
+        let finished = match decision.state.lane {
+            Lane::Answer => {
+                self.act_answer(job, prep, prompt, &decision.workflow)
+                    .await?
+            }
+            Lane::ToolLoop => {
+                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, triage_text)
+                    .await?
+            }
+            Lane::PlanExecute => {
+                self.run_plan_execute(job, prep, prompt, tools, &decision.workflow)
+                    .await?
+            }
+        };
+        let mut state = self.run_state.lock().await.take().unwrap_or(decision.state);
+        let verify = self
+            .verifiers
+            .get(&state.verifier_id)
+            .verify(&state, tools)
+            .await;
+        state.verified = verify.confidence > 0.0;
+        state.verify_evidence = verify.evidence.clone();
+        let finished = respond(finished, &state, &verify);
+        state.clear_finished();
+        *self.run_state.lock().await = None;
+        Ok(finished)
+    }
+
+    /// Ask Jev which workflow and lane to use for this turn.
+    async fn choose_path(&self, job: &Job, triage_text: &str) -> Result<ChooserPick, TurnStop> {
+        let chooser = chooser_prompt(&self.workflows, triage_text);
+        let messages = [TurnMessage {
+            role: TurnRole::User,
+            text: chooser,
+            images: Vec::new(),
+        }];
+        let empty = superglue::tools::ToolRegistry::new();
+        let lane = Arc::new(PieceLane::new());
+        let triage_prompt = PromptBlocks::cached_only(
+            "You route Harn turns. Reply with the JSON object only. No prose.",
+        );
+        let thinking = "none";
+        let reply = self
+            .completer
+            .complete(CompletionRequest {
+                prompt: &triage_prompt,
+                messages: &messages,
+                tools: &empty,
+                model: TRIAGE_MODEL,
+                thinking,
+                max_tool_rounds: 0,
+                cancel: job.cancel.clone(),
+                lane,
+                steering: Arc::clone(&self.steering),
+            })
+            .await;
+        match reply {
+            Ok(reply) => Ok(parse_chooser_reply(&reply.text)),
+            Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
+            Err(_) => Ok(ChooserPick {
+                workflow_id: None,
+                lane: None,
+            }),
+        }
+    }
+
+    async fn act_answer(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        workflow: &WorkflowSpec,
+    ) -> Result<Finished, TurnStop> {
+        let mut prompt = with_workflow_prompt(prompt, workflow);
+        prompt.volatile.push(
+            "No tools are available on this turn. Answer from knowledge only. \
+Do not claim you opened a file or listed a directory. Do not write a tool call."
+                .to_string(),
+        );
+        let tools = superglue::tools::ToolRegistry::new();
+        let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+        self.drive_limited(job, prep, &prompt, &tools, 0, tracker)
+            .await
+    }
+
+    async fn act_tool_loop(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
+        workflow: &WorkflowSpec,
+        triage_text: &str,
+    ) -> Result<Finished, TurnStop> {
+        let prompt = with_workflow_prompt(prompt, workflow);
+        let tool_names = tool_names_for_loop(workflow, triage_text);
+        let scoped = intersect_tools(tools, &tool_names).await;
+        let rounds = workflow.max_rounds.max(1);
+        let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+        let result = self
+            .drive_limited(job, prep, &prompt, &scoped, rounds, Arc::clone(&tracker))
+            .await;
+        let tracker = tracker.lock().await;
+        if tracker.stuck {
+            if let Ok(mut finished) = result {
+                finished.reply.text = format!(
+                    "{}\n\nStopped: the same tool failure repeated.",
+                    finished.reply.text
+                );
+                return Ok(finished);
+            }
+            return Err(TurnStop::Static("same tool failure twice"));
+        }
+        result
+    }
+
+    async fn run_plan_execute(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
+        workflow: &WorkflowSpec,
+    ) -> Result<Finished, TurnStop> {
+        let mut state = self.run_state.lock().await.clone().unwrap_or_else(|| {
+            let pick = ChooserPick {
+                workflow_id: Some(workflow.id.clone()),
+                lane: None,
+            };
+            triage(&self.workflows, &job.prompt, Some(&pick)).state
+        });
+        if state.plan.is_empty() {
+            state.plan = self.draft_plan(job, prep, prompt, workflow).await?;
+            *self.run_state.lock().await = Some(state.clone());
+        }
+        let mut last = Finished {
+            reply: crate::turns::completion::ModelReply {
+                text: String::new(),
+                usage: None,
+            },
+            reasoning: String::new(),
+        };
+        while (state.step_idx as usize) < state.plan.len() && state.budget.steps_left > 0 {
+            if job.cancel.is_cancelled() {
+                return Err(TurnStop::Static(TURN_CANCELLED));
+            }
+            let idx = state.step_idx as usize;
+            let step = state.plan[idx].clone();
+            match self.risk_gate(job, &step, &state).await? {
+                GateOutcome::Refuse(reason) => {
+                    last.reply.text = reason;
+                    break;
+                }
+                GateOutcome::Continue => {}
+            }
+            state.plan[idx].status = StepStatus::Running;
+            *self.run_state.lock().await = Some(state.clone());
+            let step_tools = intersect_tools(tools, &step.tools).await;
+            let step_prompt = step_prompt(prompt, workflow, &state, &step);
+            let step_messages = with_step_user(prep, &step);
+            let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+            let finished = self
+                .drive_limited(
+                    job,
+                    &step_messages,
+                    &step_prompt,
+                    &step_tools,
+                    workflow.max_rounds.max(1),
+                    Arc::clone(&tracker),
+                )
+                .await;
+            let tracker = tracker.lock().await;
+            match finished {
+                Ok(finished) => {
+                    state.plan[idx].status = StepStatus::Done;
+                    state.plan[idx].result = finished.reply.text.clone();
+                    last = finished;
+                    state.retries = 0;
+                }
+                Err(err) => {
+                    state.plan[idx].status = StepStatus::Failed;
+                    state.plan[idx].result = err.as_str().to_string();
+                    if tracker.stuck || state.retries >= MAX_STEP_RETRIES {
+                        last.reply.text = format!("Stopped at step {}: {}", step.id, err.as_str());
+                        break;
+                    }
+                    state.retries += 1;
+                    state.notes = format!("retry after: {}", err.as_str());
+                    *self.run_state.lock().await = Some(state.clone());
+                    continue;
+                }
+            }
+            let verify = self
+                .verifiers
+                .get(&state.verifier_id)
+                .verify(&state, tools)
+                .await;
+            state.verify_evidence = verify.evidence.clone();
+            state.verified = verify.confidence > 0.0;
+            match decide(&mut state, &verify, tracker.stuck) {
+                DecideAction::Continue => {
+                    state.step_idx += 1;
+                    state.budget.steps_left = state.budget.steps_left.saturating_sub(1);
+                }
+                DecideAction::Retry => {
+                    state.plan[idx].status = StepStatus::Pending;
+                }
+                DecideAction::Replan => {
+                    state.plan = self.draft_plan(job, prep, prompt, workflow).await?;
+                    state.step_idx = 0;
+                    state.retries = 0;
+                }
+                DecideAction::Escalate(message) => {
+                    last.reply.text = message;
+                    *self.run_state.lock().await = Some(state.clone());
+                    return Ok(last);
+                }
+            }
+            *self.run_state.lock().await = Some(state.clone());
+        }
+        if last.reply.text.is_empty() {
+            last.reply.text = synthesize_plan(&state);
+        } else {
+            last.reply.text = format!("{}\n\n{}", last.reply.text, synthesize_plan(&state));
+        }
+        Ok(last)
+    }
+
+    async fn draft_plan(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        workflow: &WorkflowSpec,
+    ) -> Result<Vec<Step>, TurnStop> {
+        if !workflow.outline.is_empty() {
+            return Ok(outline_steps(workflow));
+        }
+        let plan_prompt = format!(
+            "{}\n\nDraft a plan of 3 to 8 steps for this request. \
+Reply with JSON only: {{\"steps\":[{{\"id\":\"1\",\"intent\":\"...\",\
+\"tools\":[\"read\"],\"expected\":\"...\",\"risk\":\"read|write|destructive\"}}]}}.\n\nRequest:\n{}",
+            workflow.prompt, job.prompt
+        );
+        let messages = {
+            let mut messages = prep.messages.clone();
+            messages.push(TurnMessage {
+                role: TurnRole::User,
+                text: plan_prompt,
+                images: Vec::new(),
+            });
+            messages
+        };
+        let empty = superglue::tools::ToolRegistry::new();
+        let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+        let finished = self
+            .drive_limited(job, &TurnPrep { messages }, prompt, &empty, 0, tracker)
+            .await?;
+        parse_plan(&finished.reply.text).ok_or(TurnStop::Static("invalid plan"))
+    }
+
+    async fn risk_gate(
+        &self,
+        job: &Job,
+        step: &Step,
+        state: &RunState,
+    ) -> Result<GateOutcome, TurnStop> {
+        match step.risk {
+            Risk::Read => Ok(GateOutcome::Continue),
+            Risk::Write if self.skip_approvals => Ok(GateOutcome::Continue),
+            Risk::Write | Risk::Destructive => {
+                if job.unattended {
+                    return Ok(GateOutcome::Refuse(format!(
+                        "step {} requires approval ({})",
+                        step.id,
+                        step.risk.as_str()
+                    )));
+                }
+                let question = InputQuestion::Approval {
+                    tool: format!("plan-step:{}", step.id),
+                    resources: vec![format!("workflow://{}", state.workflow_id)],
+                    detail: format!(
+                        "Step {} ({}) : {}",
+                        step.id,
+                        step.risk.as_str(),
+                        step.intent
+                    ),
+                };
+                {
+                    let mut slot = self.run_state.lock().await;
+                    if let Some(run) = slot.as_mut() {
+                        run.pending_approval = Some(Pause {
+                            command_id: job.command_id.clone(),
+                            step_id: step.id.clone(),
+                            risk: step.risk,
+                        });
+                    }
+                }
+                let answer = self
+                    .input
+                    .request(question)
+                    .await
+                    .map_err(|_| TurnStop::Static("plan step approval unavailable"))?;
+                if let Some(run) = self.run_state.lock().await.as_mut() {
+                    run.pending_approval = None;
+                }
+                match answer {
+                    InputAnswer::Approval {
+                        decision: ApprovalDecision::Allow,
+                        ..
+                    } => Ok(GateOutcome::Continue),
+                    InputAnswer::Approval {
+                        decision: ApprovalDecision::Deny,
+                        ..
+                    } => Ok(GateOutcome::Refuse(format!(
+                        "user refused step {}",
+                        step.id
+                    ))),
+                    _ => Err(TurnStop::Static("invalid plan step approval")),
+                }
+            }
+        }
+    }
+}
+
+enum GateOutcome {
+    Continue,
+    Refuse(String),
+}
+
+enum DecideAction {
+    Continue,
+    Retry,
+    Replan,
+    Escalate(String),
+}
+
+fn decide(state: &mut RunState, verify: &VerifyResult, stuck: bool) -> DecideAction {
+    if stuck {
+        return DecideAction::Escalate(format!(
+            "Same tool failure twice at step {}.",
+            state.step_idx + 1
+        ));
+    }
+    if verify.ok || verify.confidence == 0.0 {
+        state.retries = 0;
+        return DecideAction::Continue;
+    }
+    if state.retries >= MAX_STEP_RETRIES {
+        return DecideAction::Escalate(format!(
+            "Verification failed after retries: {}",
+            verify.evidence
+        ));
+    }
+    if state.retries + 1 >= MAX_STEP_RETRIES {
+        state.notes = verify.evidence.clone();
+        return DecideAction::Replan;
+    }
+    state.retries += 1;
+    state.notes = verify.evidence.clone();
+    DecideAction::Retry
+}
+
+fn respond(finished: Finished, state: &RunState, verify: &VerifyResult) -> Finished {
+    let _ = (state, verify);
+    // Answer and tool-loop keep the model text. Plan-execute already synthesizes.
+    finished
+}
+
+fn synthesize_plan(state: &RunState) -> String {
+    let mut out = String::from("Plan summary:\n");
+    for step in &state.plan {
+        out.push_str(&format!(
+            "- {} [{}]: {}\n",
+            step.id,
+            match step.status {
+                StepStatus::Pending => "pending",
+                StepStatus::Running => "running",
+                StepStatus::Done => "done",
+                StepStatus::Failed => "failed",
+            },
+            step.intent
+        ));
+    }
+    if state.verify_evidence.is_empty() {
+        out.push_str("Verification: unchecked.\n");
+    } else {
+        out.push_str("Verification: ");
+        out.push_str(&state.verify_evidence);
+        out.push('\n');
+    }
+    out
+}
+
+fn with_workflow_prompt(prompt: &PromptBlocks, workflow: &WorkflowSpec) -> PromptBlocks {
+    let mut volatile = prompt.volatile.clone();
+    if !workflow.prompt.is_empty() {
+        volatile.push(workflow.prompt.clone());
+    }
+    if !workflow.criteria.is_empty() {
+        volatile.push(format!("Success criteria: {}", workflow.criteria));
+    }
+    PromptBlocks {
+        cached: prompt.cached.clone(),
+        volatile,
+    }
+}
+
+/// Prefer the prior workspace lookup when the user sends a short nudge.
+fn triage_request<'a>(prompt: &'a str, prep: &'a TurnPrep) -> &'a str {
+    if !is_short_nudge(prompt) {
+        return prompt;
+    }
+    prep.messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == TurnRole::User
+                && message.text != prompt
+                && is_workspace_lookup(&message.text)
+        })
+        .map(|message| message.text.as_str())
+        .unwrap_or(prompt)
+}
+
+fn tool_names_for_loop(workflow: &WorkflowSpec, triage_text: &str) -> Vec<String> {
+    if !workflow.tools.is_empty() {
+        return workflow.tools.clone();
+    }
+    if workflow.id == CHAT_ID && is_workspace_lookup(triage_text) {
+        return WORKSPACE_LOOKUP_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+    }
+    Vec::new()
+}
+
+fn step_prompt(
+    prompt: &PromptBlocks,
+    workflow: &WorkflowSpec,
+    state: &RunState,
+    step: &Step,
+) -> PromptBlocks {
+    let mut prompt = with_workflow_prompt(prompt, workflow);
+    prompt.volatile.push(format!(
+        "Execute one plan step.\nIntent: {}\nExpected: {}\nSuccess criteria: {}\nNotes: {}",
+        step.intent, step.expected, state.success_criteria, state.notes
+    ));
+    prompt
+}
+
+fn with_step_user(prep: &TurnPrep, step: &Step) -> TurnPrep {
+    let mut messages = prep.messages.clone();
+    messages.push(TurnMessage {
+        role: TurnRole::User,
+        text: format!(
+            "Perform step {}: {}.\nExpected observation: {}",
+            step.id, step.intent, step.expected
+        ),
+        images: Vec::new(),
+    });
+    TurnPrep { messages }
+}
+
+fn outline_steps(workflow: &WorkflowSpec) -> Vec<Step> {
+    workflow
+        .outline
+        .iter()
+        .enumerate()
+        .map(|(index, intent)| Step {
+            id: (index + 1).to_string(),
+            intent: intent.clone(),
+            tools: workflow.tools.clone(),
+            expected: workflow.criteria.clone(),
+            risk: Risk::Write,
+            status: StepStatus::Pending,
+            result: String::new(),
+        })
+        .collect()
+}
+
+fn parse_plan(text: &str) -> Option<Vec<Step>> {
+    let trimmed = text.trim();
+    let value = if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        value
+    } else {
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        serde_json::from_str(&trimmed[start..=end]).ok()?
+    };
+    let steps = value.get("steps")?.as_array()?;
+    if steps.len() < 3 || steps.len() > 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let intent = step.get("intent")?.as_str()?.to_string();
+        let id = step
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&(index + 1).to_string())
+            .to_string();
+        let tools = step
+            .get("tools")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expected = step
+            .get("expected")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let risk = Risk::parse(step.get("risk").and_then(|v| v.as_str()).unwrap_or("write"));
+        out.push(Step {
+            id,
+            intent,
+            tools,
+            expected,
+            risk,
+            status: StepStatus::Pending,
+            result: String::new(),
+        });
+    }
+    Some(out)
+}
+
+pub(crate) async fn intersect_tools(
+    source: &superglue::tools::ToolRegistry,
+    names: &[String],
+) -> superglue::tools::ToolRegistry {
+    let dest = superglue::tools::ToolRegistry::new();
+    let specs = source.list_specs().await;
+    for spec in specs {
+        if !names.is_empty() && !names.iter().any(|name| name == &spec.name) {
+            continue;
+        }
+        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
+            let _ = dest.register_with_policy(tool, policy).await;
+        }
+    }
+    dest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turns::control::state::TaskType;
+
+    #[test]
+    fn parse_plan_requires_three_to_eight_steps() {
+        assert!(parse_plan(r#"{"steps":[{"intent":"a","risk":"read"}]}"#).is_none());
+        let plan = parse_plan(
+            r#"{"steps":[
+            {"id":"1","intent":"a","tools":["read"],"expected":"x","risk":"read"},
+            {"id":"2","intent":"b","tools":["read"],"expected":"y","risk":"read"},
+            {"id":"3","intent":"c","tools":["write"],"expected":"z","risk":"write"}
+            ]}"#,
+        );
+        let plan = match plan {
+            Some(plan) => plan,
+            None => panic!("plan"),
+        };
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[2].risk, Risk::Write);
+    }
+
+    #[test]
+    fn failure_tracker_detects_repeat() {
+        let mut tracker = FailureTracker::default();
+        assert!(!tracker.note("shell", "boom", r#"{"command":"ls"}"#));
+        assert!(tracker.note("shell", "boom", r#"{"command":"ls"}"#));
+        assert!(tracker.stuck);
+    }
+
+    #[test]
+    fn failure_tracker_allows_different_arguments() {
+        let mut tracker = FailureTracker::default();
+        assert!(!tracker.note(
+            "apply_patch",
+            "patch hunk 1 in a.rs did not match",
+            r#"{"patch":"one"}"#
+        ));
+        assert!(!tracker.note(
+            "apply_patch",
+            "patch hunk 1 in a.rs did not match",
+            r#"{"patch":"two"}"#
+        ));
+        assert!(!tracker.stuck);
+    }
+
+    #[test]
+    fn decide_continues_when_unchecked() {
+        let mut state = RunState {
+            workflow_id: "chat".to_string(),
+            lane: Lane::PlanExecute,
+            risk: Risk::Read,
+            task_type: TaskType::Chat,
+            success_criteria: "x".to_string(),
+            verifier_id: "unchecked".to_string(),
+            plan: Vec::new(),
+            step_idx: 0,
+            retries: 0,
+            failure_signatures: Vec::new(),
+            budget: crate::turns::control::state::Budget::for_lane(Lane::PlanExecute),
+            pending_approval: None,
+            notes: String::new(),
+            verified: false,
+            verify_evidence: String::new(),
+        };
+        let verify = VerifyResult {
+            ok: true,
+            evidence: "unchecked".to_string(),
+            confidence: 0.0,
+        };
+        assert!(matches!(
+            decide(&mut state, &verify, false),
+            DecideAction::Continue
+        ));
+    }
+}

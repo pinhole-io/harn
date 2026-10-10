@@ -5,6 +5,8 @@ import {
   composerPlaceholder,
   composerSize,
   composerStatus,
+  contextFillPercent,
+  contextWindowTokens,
   fpsLabel,
   meterLabel,
   modelTitle,
@@ -25,9 +27,14 @@ test('the composer labels stay static', () => {
     'openai:gpt-6-luna · high · Tab · agent running · Ctrl+A',
   )
   expect(TOKEN_LABEL).toBe('0 tokens')
-  expect(meterLabel(undefined, undefined)).toBe('0 tokens')
-  expect(meterLabel(12_400, 8_200)).toBe('12k tokens 66%')
-  expect(meterLabel(1_500, 0)).toBe('1.5k tokens')
+  expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash')).toBe(64_000)
+  expect(contextWindowTokens('openai:gpt-6-luna')).toBe(128_000)
+  expect(contextFillPercent(53_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(83)
+  expect(meterLabel(undefined, undefined)).toBe('0 / 64k')
+  expect(meterLabel(12_400, 8_200, 'openai:gpt-6-luna')).toBe('12k / 128k 10%')
+  expect(meterLabel(53_000, 50_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(
+    '53k / 64k 83%',
+  )
   expect(composerPlaceholder(false)).toBe('Accepting all tool requests...')
   expect(composerPlaceholder(true)).toBe('Working...')
   expect(composerHint(false)).toBe('Enter send · Shift+Enter newline')

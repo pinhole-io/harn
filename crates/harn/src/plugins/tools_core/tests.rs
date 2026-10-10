@@ -123,33 +123,50 @@ async fn each_file_operation() {
         Some(true)
     );
 
-    let edited = call(
-        tool(&tools, "edit"),
-        serde_json::json!({"path": "note.txt", "old_string": "world", "new_string": "there"}),
+    let patched = call(
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-hello world\n+hello there\n*** End Patch\n"
+        }),
     )
     .await;
     assert_eq!(
-        edited.get("ok").and_then(serde_json::Value::as_bool),
-        Some(true)
+        patched.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{patched}"
     );
     assert_eq!(read_fixture(&note), "hello there");
 
     let missed = call(
-        tool(&tools, "edit"),
-        serde_json::json!({"path": "note.txt", "old_string": "missing", "new_string": "x"}),
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-missing\n+x\n*** End Patch\n"
+        }),
     )
     .await;
-    assert_error(&missed, "edit did not match");
+    assert!(
+        missed
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| error.contains("did not match")),
+        "{missed}"
+    );
     assert_eq!(read_fixture(&note), "hello there");
 
-    write_fixture(&note, "a a");
-    let many = call(
-        tool(&tools, "edit"),
-        serde_json::json!({"path": "note.txt", "old_string": "a", "new_string": "b"}),
+    write_fixture(&note, "a\nx\na\n");
+    let first = call(
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** End Patch\n"
+        }),
     )
     .await;
-    assert_error(&many, "edit did not match");
-    assert_eq!(read_fixture(&note), "a a");
+    assert_eq!(
+        first.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{first}"
+    );
+    assert_eq!(read_fixture(&note), "b\nx\na\n");
 
     let removed = call(
         tool(&tools, "delete"),
@@ -202,6 +219,85 @@ async fn each_file_operation() {
     .await;
     assert_error(&too_big, "file too large");
     assert!(!dir.0.join("big.txt").exists());
+}
+
+#[tokio::test]
+async fn apply_patch_keeps_files_when_a_later_hunk_misses() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let dir = temp_dir();
+    write_fixture(&dir.0.join("a.txt"), "one\n");
+    write_fixture(&dir.0.join("b.txt"), "two\n");
+    let core = ToolsCore::new(dir.0.clone());
+    let tools = core.tools();
+    let value = call(
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+alpha\n*** Update File: b.txt\n@@\n-missing\n+beta\n*** End Patch\n"
+        }),
+    )
+    .await;
+    assert!(
+        value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| error.contains("b.txt") && error.contains("did not match")),
+        "{value}"
+    );
+    assert_eq!(read_fixture(&dir.0.join("a.txt")), "one\n");
+    assert_eq!(read_fixture(&dir.0.join("b.txt")), "two\n");
+}
+
+#[tokio::test]
+async fn apply_patch_rejects_escaped_paths() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let dir = temp_dir();
+    let outside = temp_dir();
+    write_fixture(&outside.0.join("secret.txt"), "secret");
+    let outside_name = match outside.0.file_name().and_then(|name| name.to_str()) {
+        Some(name) => name,
+        None => panic!("outside dir has no name"),
+    };
+    let core = ToolsCore::new(dir.0.clone());
+    let tools = core.tools();
+    let value = call(
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": format!(
+                "*** Begin Patch\n*** Update File: ../{outside_name}/secret.txt\n@@\n-secret\n+leaked\n*** End Patch\n"
+            )
+        }),
+    )
+    .await;
+    assert_error(&value, "path rejected");
+    assert_eq!(read_fixture(&outside.0.join("secret.txt")), "secret");
+}
+
+#[tokio::test]
+async fn apply_patch_trims_trailing_whitespace_on_retry() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let dir = temp_dir();
+    write_fixture(&dir.0.join("note.txt"), "alpha  \nbeta\n");
+    let core = ToolsCore::new(dir.0.clone());
+    let tools = core.tools();
+    let value = call(
+        tool(&tools, "apply_patch"),
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n alpha\n-beta\n+gamma\n*** End Patch\n"
+        }),
+    )
+    .await;
+    assert_eq!(
+        value.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{value}"
+    );
+    assert_eq!(read_fixture(&dir.0.join("note.txt")), "alpha\ngamma\n");
 }
 
 #[tokio::test]
@@ -296,4 +392,53 @@ async fn shell_off_refuses_a_workspace_wipe() {
     );
     assert!(!nested.exists());
     assert_eq!(read_fixture(&marker), "kept");
+}
+
+#[tokio::test]
+async fn shell_host_inherits_home() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = temp_dir();
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Shell,
+        sandbox: harn_sandbox::SandboxType::Host,
+        host_bins: harn_sandbox::HostBins::none(),
+    };
+    let value = call(
+        &tool,
+        serde_json::json!({"command": "printf '%s' \"$HOME\""}),
+    )
+    .await;
+    assert_eq!(
+        value.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{value}"
+    );
+    assert_eq!(
+        value.get("stdout").and_then(serde_json::Value::as_str),
+        Some(home.to_string_lossy().as_ref()),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn shell_host_runs_rm_inside_the_workspace() {
+    let dir = temp_dir();
+    let marker = dir.0.join("note.txt");
+    write_fixture(&marker, "note");
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Shell,
+        sandbox: harn_sandbox::SandboxType::Host,
+        host_bins: harn_sandbox::HostBins::none(),
+    };
+    let value = call(&tool, serde_json::json!({"command": "rm note.txt"})).await;
+    assert_eq!(
+        value.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{value}"
+    );
+    assert!(!marker.exists());
 }

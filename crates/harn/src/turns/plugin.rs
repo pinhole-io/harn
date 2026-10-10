@@ -161,6 +161,7 @@ pub(crate) struct PluginContext {
     #[cfg(feature = "porque")]
     pub(crate) porque: Option<Arc<porque::AppState>>,
     pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) shell_host: bool,
 }
 
 /// Build plugin state that is safe to share with one conversation runtime.
@@ -243,6 +244,7 @@ impl PluginContext {
             #[cfg(feature = "porque")]
             porque: None,
             host_bins: harn_sandbox::HostBins::docker(),
+            shell_host: false,
         }
     }
 }
@@ -277,6 +279,7 @@ impl TurnRole {
 }
 
 /// Mutable view of the next model call.
+#[derive(Clone)]
 pub(crate) struct TurnPrep {
     /// Prior transcript plus the new user message. A plugin may edit this list.
     pub(crate) messages: Vec<TurnMessage>,
@@ -367,6 +370,13 @@ pub(crate) trait TurnPlugin: Send + Sync {
         self.tools().into_iter().map(PluginTool::new).collect()
     }
 
+    /// Control workflows this plugin adds. The default adds none.
+    ///
+    /// Ids are `plugin_id/name`. The built-in `chat` workflow is reserved.
+    fn workflows(&self) -> Vec<crate::turns::WorkflowSpec> {
+        Vec::new()
+    }
+
     /// Return the session owned by this plugin, if it provides one.
     fn session(&self) -> Option<SessionHandle> {
         None
@@ -378,6 +388,7 @@ pub(crate) trait TurnPlugin: Send + Sync {
     }
 
     /// Build asynchronous runtime-local state.
+    #[allow(clippy::type_complexity)]
     fn start_runtime<'a>(
         &'a self,
         context: &'a RuntimePluginContext,
@@ -626,7 +637,8 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
         Arc::new(
             crate::plugins::tools_core::ToolsCore::from_env()
-                .with_configured_bins(context.host_bins.clone()),
+                .with_configured_bins(context.host_bins.clone())
+                .with_shell_host(context.shell_host),
         ),
         Arc::new(crate::plugins::fetch::Fetch::new()),
         Arc::new(crate::plugins::plan::Plans::new(

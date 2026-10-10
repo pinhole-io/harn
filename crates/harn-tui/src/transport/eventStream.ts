@@ -43,7 +43,12 @@ export class EventStream {
 
   /** Complete frames from the next chunk. `null` means the body ended. */
   async nextBatch(): Promise<AgentEventEnvelope[] | null> {
-    const chunk = await this.reader.read()
+    let chunk: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>
+    try {
+      chunk = await this.reader.read()
+    } catch (err) {
+      throw connectionError(err)
+    }
     if (chunk.done) return null
     if (!chunk.value) return []
     let payloads: Uint8Array<ArrayBufferLike>[]

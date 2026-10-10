@@ -2,17 +2,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{list, path, shell};
+use super::{list, patch, path, shell};
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Read,
     List,
     Write,
     Create,
-    Edit,
+    ApplyPatch,
     Delete,
     Shell,
 }
@@ -48,17 +49,21 @@ impl Tool for FileTool {
                 "Create a text file that does not already exist.",
                 content_schema(),
             ),
-            Kind::Edit => (
-                "edit",
-                "Replace one exact text match in a file.",
-                edit_schema(),
+            Kind::ApplyPatch => (
+                "apply_patch",
+                "Apply one patch that updates, adds, or deletes workspace files. Patch must be: *** Begin Patch / *** Update File: path / @@ / context / -old / +new / *** End Patch. Each body line starts with a space, '-', or '+'. @@ is optional seek context, not a unified-diff range.",
+                patch_schema(),
             ),
             Kind::Delete => (
                 "delete",
                 "Delete one file. A relative path starts at the workspace root.",
                 path_schema(),
             ),
-            Kind::Shell => ("shell", shell_description(&self.host_bins), shell_schema()),
+            Kind::Shell => (
+                "shell",
+                shell_description(self.sandbox, &self.host_bins),
+                shell_schema(),
+            ),
         };
         ToolSpec::new(name, schema).with_description(description)
     }
@@ -76,7 +81,7 @@ impl Tool for FileTool {
             Kind::List => list::list_dir(&self.root, &arguments, self.sandbox).await,
             Kind::Write => write_file(&self.root, &arguments, false, self.sandbox).await,
             Kind::Create => write_file(&self.root, &arguments, true, self.sandbox).await,
-            Kind::Edit => edit_file(&self.root, &arguments, self.sandbox).await,
+            Kind::ApplyPatch => patch::apply(&self.root, &arguments, self.sandbox).await,
             Kind::Delete => delete_file(&self.root, &arguments, self.sandbox).await,
             Kind::Shell => shell::run(&self.root, &arguments, self.sandbox, &self.host_bins).await,
         };
@@ -87,11 +92,22 @@ impl Tool for FileTool {
     }
 }
 
-fn shell_description(bins: &harn_sandbox::HostBins) -> &'static str {
-    if bins.allows("docker") {
-        "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB. One docker command can run on the host. docker allows version, ps, images, build, and run. run mounts only the workspace and sets the container network to none."
-    } else {
-        "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB."
+fn shell_description(
+    sandbox: harn_sandbox::SandboxType,
+    bins: &harn_sandbox::HostBins,
+) -> &'static str {
+    match sandbox {
+        harn_sandbox::SandboxType::Host => {
+            "Run a shell command as the server user in the workspace root. The process inherits the server environment. Stdout and stderr each stop at 256 KiB. A destructive command waits for approval."
+        }
+        harn_sandbox::SandboxType::Bubblewrap | harn_sandbox::SandboxType::Off
+            if bins.allows("docker") =>
+        {
+            "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB. One docker command can run on the host. docker allows version, ps, images, build, and run. run mounts only the workspace and sets the container network to none."
+        }
+        harn_sandbox::SandboxType::Bubblewrap | harn_sandbox::SandboxType::Off => {
+            "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB."
+        }
     }
 }
 
@@ -122,15 +138,16 @@ fn content_schema() -> serde_json::Value {
     })
 }
 
-fn edit_schema() -> serde_json::Value {
+fn patch_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string"},
-            "old_string": {"type": "string"},
-            "new_string": {"type": "string"}
+            "patch": {
+                "type": "string",
+                "description": "*** Begin Patch\\n*** Update File: relative/path\\n@@\\n context\\n-old\\n+new\\n*** End Patch"
+            }
         },
-        "required": ["path", "old_string", "new_string"]
+        "required": ["patch"]
     })
 }
 
@@ -143,6 +160,7 @@ async fn read_file(
     let text = match sandbox {
         harn_sandbox::SandboxType::Off => read_text(&path)?,
         harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path).await?,
+        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     };
     Ok(serde_json::json!({"ok": true, "text": text}))
 }
@@ -164,6 +182,7 @@ async fn write_file(
             harn_sandbox::create(&path, content).await?;
         }
         harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(&path, content).await?,
+        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     }
     Ok(serde_json::json!({"ok": true}))
 }
@@ -181,28 +200,6 @@ fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), Strin
     Ok(())
 }
 
-async fn edit_file(
-    root: &Path,
-    arguments: &serde_json::Value,
-    sandbox: harn_sandbox::SandboxType,
-) -> Result<serde_json::Value, String> {
-    let path = resolve_arg(root, arguments)?;
-    let old = required_str(arguments, "old_string")?;
-    let new = required_str(arguments, "new_string")?;
-    let text = match sandbox {
-        harn_sandbox::SandboxType::Off => read_text(&path)?,
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path).await?,
-    };
-    let updated = replace_one(&text, old, new)?;
-    match sandbox {
-        harn_sandbox::SandboxType::Off => {
-            std::fs::write(&path, updated.as_bytes()).map_err(|err| io_message(&err))?;
-        }
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(&path, &updated).await?,
-    }
-    Ok(serde_json::json!({"ok": true}))
-}
-
 async fn delete_file(
     root: &Path,
     arguments: &serde_json::Value,
@@ -218,6 +215,7 @@ async fn delete_file(
             std::fs::remove_file(&path).map_err(|err| io_message(&err))?;
         }
         harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::delete(&path).await?,
+        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     }
     Ok(serde_json::json!({"ok": true}))
 }
@@ -255,27 +253,6 @@ fn read_text(path: &Path) -> Result<String, String> {
         return Err("file too large".to_string());
     }
     String::from_utf8(buf).map_err(|_| "not utf-8".to_string())
-}
-
-fn replace_one(text: &str, old: &str, new: &str) -> Result<String, String> {
-    if old.is_empty() {
-        return Err("edit did not match".to_string());
-    }
-    let mut found = text.match_indices(old);
-    let Some((start, _)) = found.next() else {
-        return Err("edit did not match".to_string());
-    };
-    if found.next().is_some() {
-        return Err("edit did not match".to_string());
-    }
-    let mut out = String::with_capacity(text.len() - old.len() + new.len());
-    out.push_str(&text[..start]);
-    out.push_str(new);
-    out.push_str(&text[start + old.len()..]);
-    if out.len() > MAX_FILE_BYTES as usize {
-        return Err("file too large".to_string());
-    }
-    Ok(out)
 }
 
 fn io_message(err: &std::io::Error) -> String {

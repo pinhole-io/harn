@@ -1,5 +1,5 @@
 import { type AgentEventEnvelope, type InputRequest, ToolPhase } from '../../gen/harn_pb'
-import { sanitizeToolDetail, toolDetail } from './tools'
+import { sanitizeToolDetail, toolPresentation } from './tools'
 import type { UsageCounts, View } from './types'
 
 export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View {
@@ -41,9 +41,11 @@ export function toolView(value: {
   arguments: string
 }): View {
   const name = value.name.trim() || 'tool'
-  const detail =
-    value.phase === ToolPhase.CALL ? toolDetail(value.arguments) : sanitizeToolDetail(value.error)
-  if (value.phase === ToolPhase.CALL) return { kind: 'tool', name, detail, state: 'run' }
+  if (value.phase === ToolPhase.CALL) {
+    const { detail, diff } = toolPresentation(name, value.arguments)
+    return { kind: 'tool', name, detail, state: 'run', diff: diff || undefined }
+  }
+  const detail = sanitizeToolDetail(value.error)
   if (value.phase === ToolPhase.RESULT && value.ok) {
     return { kind: 'tool', name, detail: '', state: 'ok' }
   }

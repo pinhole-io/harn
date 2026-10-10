@@ -73,7 +73,7 @@ export async function updatePluginSetting(
 
 export async function updateCoreConfig(
   baseUrl: string,
-  update: { skipApprovals?: boolean },
+  update: { skipApprovals?: boolean; shellHost?: boolean },
   signal?: AbortSignal,
 ): Promise<ConfigUpdateResult> {
   const body = toBinary(CoreConfigUpdateSchema, create(CoreConfigUpdateSchema, update))

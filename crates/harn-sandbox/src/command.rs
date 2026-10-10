@@ -13,6 +13,13 @@ pub fn check_command(cwd: &Path, command: &str) -> Result<(), String> {
     check_script(cwd, command, 0)
 }
 
+/// Whether a host-shell command needs a destructive approval ask.
+///
+/// The check is best effort. When the parser cannot see the effect, it asks.
+pub fn needs_destructive_ask(cwd: &Path, command: &str) -> bool {
+    ask_script(cwd, command, 0)
+}
+
 /// Whether `words` is one destructive command. `words` are already split.
 pub(crate) fn command_wipes(cwd: &Path, words: &[String]) -> bool {
     check_one(cwd, words, 0).is_err()
@@ -63,6 +70,178 @@ fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), String> {
         check_script(cwd, nested, depth + 1)?;
     }
     Ok(())
+}
+
+fn ask_script(cwd: &Path, command: &str, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let parsed = parse(command);
+    for words in &parsed.commands {
+        if ask_one(cwd, words, depth) {
+            return true;
+        }
+    }
+    for nested in &parsed.nested {
+        if ask_script(cwd, nested, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ask_one(cwd: &Path, words: &[String], depth: usize) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    if ask_redirects(cwd, words) {
+        return true;
+    }
+    let Some(inv) = invocation(words) else {
+        return true;
+    };
+    if ask_program(cwd, &inv) {
+        return true;
+    }
+    ask_nested_shell(cwd, &inv, depth)
+}
+
+fn ask_redirects(cwd: &Path, words: &[String]) -> bool {
+    let mut index = 0;
+    while index < words.len() {
+        let word = &words[index];
+        if word == ">" || word == ">>" {
+            let Some(target) = words.get(index + 1) else {
+                return true;
+            };
+            if !matches!(classify(cwd, target), Place::Inside) {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+        if word.contains('>') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn ask_program(cwd: &Path, inv: &Invocation) -> bool {
+    match inv.program.as_str() {
+        "rm" | "unlink" | "rmdir" | "shred" => true,
+        "mkfs" => true,
+        name if name.starts_with("mkfs.") => true,
+        "sudo" | "su" | "doas" | "pkexec" => true,
+        "reboot" | "shutdown" | "poweroff" | "halt" => true,
+        "eval" => true,
+        "find" => find_asks(inv),
+        "git" => git_asks(inv),
+        "docker" | "podman" => container_asks(inv),
+        "tee" | "cp" | "mv" | "install" | "ln" | "dd" | "chmod" | "chown" => {
+            write_target_outside(cwd, inv)
+        }
+        "python" | "python2" | "python3" | "node" | "nodejs" | "perl" | "ruby" | "php" => inv
+            .args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-c" | "-e")),
+        _ => false,
+    }
+}
+
+fn find_asks(inv: &Invocation) -> bool {
+    inv.args.iter().any(|arg| arg == "-delete")
+        || inv.args.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && base_name(&pair[1]) == "rm"
+        })
+}
+
+fn git_asks(inv: &Invocation) -> bool {
+    let Some(subcommand) = inv.args.iter().find(|arg| !arg.starts_with('-')) else {
+        return false;
+    };
+    match subcommand.as_str() {
+        "clean" => true,
+        "reset" => inv.args.iter().any(|arg| arg == "--hard"),
+        _ => false,
+    }
+}
+
+fn container_asks(inv: &Invocation) -> bool {
+    let mut args = inv.args.as_slice();
+    while let Some(first) = args.first() {
+        if first.starts_with('-') {
+            args = &args[1..];
+            continue;
+        }
+        break;
+    }
+    let Some(first) = args.first() else {
+        return true;
+    };
+    if first == "compose" {
+        let sub = args
+            .iter()
+            .skip(1)
+            .find(|arg| !arg.starts_with('-'))
+            .map(String::as_str);
+        return !matches!(sub, Some("ps" | "logs" | "version" | "config" | "images"));
+    }
+    !matches!(
+        first.as_str(),
+        "version"
+            | "info"
+            | "ps"
+            | "images"
+            | "inspect"
+            | "logs"
+            | "top"
+            | "stats"
+            | "port"
+            | "context"
+    )
+}
+
+fn write_target_outside(cwd: &Path, inv: &Invocation) -> bool {
+    match inv.program.as_str() {
+        "tee" => operands(&inv.args)
+            .iter()
+            .any(|op| !matches!(classify(cwd, op), Place::Inside)),
+        "dd" => dd_wipes(cwd, inv),
+        "chmod" | "chown" => operands(&inv.args)
+            .iter()
+            .skip(1)
+            .any(|op| !matches!(classify(cwd, op), Place::Inside | Place::Here)),
+        "cp" | "mv" | "install" | "ln" => {
+            let ops = operands(&inv.args);
+            match ops.last() {
+                Some(target) => !matches!(classify(cwd, target), Place::Inside | Place::Here),
+                None => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn ask_nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> bool {
+    match inv.program.as_str() {
+        "eval" => true,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            let Some(flag) = inv.args.iter().position(|arg| arg == "-c") else {
+                return false;
+            };
+            let Some(script) = inv.args.get(flag + 1) else {
+                return true;
+            };
+            if script.contains('$') || script.contains('`') {
+                return true;
+            }
+            ask_script(cwd, script, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 fn check_one(cwd: &Path, words: &[String], depth: usize) -> Result<(), String> {
@@ -599,5 +778,27 @@ mod tests {
         allowed(cwd, "rm -rf subdir");
         allowed(cwd, "find subdir -name '*.o' -delete");
         allowed(cwd, "cargo test");
+    }
+
+    #[test]
+    fn destructive_ask_covers_wider_host_commands() {
+        let dir = temp_dir();
+        let cwd = &dir.0;
+        assert!(!needs_destructive_ask(cwd, "docker ps"));
+        assert!(!needs_destructive_ask(cwd, "docker version"));
+        assert!(!needs_destructive_ask(cwd, "ls"));
+        assert!(!needs_destructive_ask(cwd, "cat file.txt"));
+        assert!(!needs_destructive_ask(cwd, "cd /tmp"));
+        assert!(!needs_destructive_ask(cwd, "echo hi > file.txt"));
+        assert!(!needs_destructive_ask(cwd, "cargo build"));
+        assert!(needs_destructive_ask(cwd, "docker rm alpine"));
+        assert!(needs_destructive_ask(cwd, "docker compose up -d"));
+        assert!(needs_destructive_ask(cwd, "rm file.txt"));
+        assert!(needs_destructive_ask(cwd, "echo hi > /tmp/out"));
+        assert!(needs_destructive_ask(cwd, "sudo ls"));
+        assert!(needs_destructive_ask(cwd, "git reset --hard"));
+        assert!(needs_destructive_ask(cwd, "git clean -fd"));
+        assert!(needs_destructive_ask(cwd, "python -c 'print(1)'"));
+        assert!(needs_destructive_ask(cwd, "cp file.txt /tmp/file.txt"));
     }
 }

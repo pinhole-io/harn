@@ -45,6 +45,8 @@ pub const MAX_BACKGROUND_OUTPUT: usize = 256 * 1024;
 pub enum SandboxType {
     /// Use the host filesystem.
     Off,
+    /// Run a shell command as the server user with the inherited environment.
+    Host,
     /// Run the operation inside bubblewrap. Fail closed when `bwrap` is missing.
     Bubblewrap,
 }
@@ -53,7 +55,7 @@ impl SandboxType {
     /// Return whether this sandbox mode can run on the current host.
     pub fn is_available(self) -> bool {
         match self {
-            Self::Off => true,
+            Self::Off | Self::Host => true,
             Self::Bubblewrap => WorkspaceBubblewrapSandbox.is_available(),
         }
     }
@@ -160,6 +162,9 @@ pub struct ShellOutput {
 /// Refuse `command` when it would wipe `/`, the workspace, or a path outside
 /// `cwd`. The process does not start.
 pub use command::check_command;
+
+/// Whether a host-shell command needs a destructive approval ask.
+pub use command::needs_destructive_ask;
 
 /// Run `command` with `sh -c` inside bubblewrap.
 ///

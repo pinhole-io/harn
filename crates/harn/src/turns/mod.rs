@@ -5,6 +5,7 @@
 mod approval;
 mod command;
 mod completion;
+mod control;
 mod execution;
 mod gate;
 mod hub;
@@ -20,6 +21,10 @@ pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use completion::{
     Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
 };
+#[cfg(test)]
+pub(crate) use control::{ChooserPick, Lane, Risk, WorkflowRegistry, is_chooser_prompt, triage};
+#[allow(unused_imports)]
+pub(crate) use control::{LanePolicy, TaskType, WorkflowSpec, registry_from_plugins};
 pub(crate) use gate::{ToolBus, ToolSelection, registry_from_selected};
 #[cfg(test)]
 pub(super) use gate::{registry_from, registry_from_excluding};

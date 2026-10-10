@@ -31,25 +31,37 @@ export function usageLabel(prompt: number | undefined): string {
   return `${formatTokenCount(prompt ?? 0)} tokens`
 }
 
-export function cachedLabel(
+/** Context window size used for the meter. Matches server `model_budget`. */
+export function contextWindowTokens(model: string | undefined): number {
+  const name = (model?.includes(':') ? model.slice(model.lastIndexOf(':') + 1) : (model ?? ''))
+    .trim()
+    .toLowerCase()
+  if (name.includes('claude')) return 200_000
+  if (name.includes('gemini')) return 1_000_000
+  if (name.includes('gpt-4') || name.includes('gpt-5') || name.includes('gpt-6')) return 128_000
+  return 64_000
+}
+
+/** Fill of the context window. Not cache-hit rate. */
+export function contextFillPercent(
   prompt: number | undefined,
-  cached: number | undefined,
-): string | undefined {
-  if (cached === undefined || cached <= 0) return undefined
-  const percent = cacheHitPercent(prompt, cached)
-  return percent === undefined ? undefined : `${percent}%`
+  model: string | undefined,
+): number | undefined {
+  if (prompt === undefined || prompt <= 0) return undefined
+  const window = contextWindowTokens(model)
+  if (window <= 0) return undefined
+  return Math.max(0, Math.min(100, Math.round((prompt * 100) / window)))
 }
 
-export function meterLabel(prompt: number | undefined, cached: number | undefined): string {
-  const cache = cachedLabel(prompt, cached)
-  const tokens = usageLabel(prompt)
-  return cache ? `${tokens} ${cache}` : tokens
-}
-
-function cacheHitPercent(prompt: number | undefined, cached: number): number | undefined {
-  if (cached <= 0 || prompt === undefined || prompt <= 0) return undefined
-  const total = cached > prompt ? prompt + cached : prompt
-  return Math.max(0, Math.min(100, Math.round((cached * 100) / total)))
+export function meterLabel(
+  prompt: number | undefined,
+  _cached: number | undefined,
+  model?: string,
+): string {
+  const used = formatTokenCount(prompt ?? 0)
+  const window = formatTokenCount(contextWindowTokens(model))
+  const fill = contextFillPercent(prompt, model)
+  return fill === undefined ? `${used} / ${window}` : `${used} / ${window} ${fill}%`
 }
 
 export function composerPlaceholder(busy: boolean): string {

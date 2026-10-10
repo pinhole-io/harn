@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::completion::{Completer, ModelReply};
+use super::control::{RunState, VerifierRegistry, WorkflowRegistry};
 use super::gate::ToolBus;
 use super::limits::COMPACT_FAILED;
 use super::plugin::{RuntimeToolState, SessionHandle, TurnPlugin};
@@ -109,6 +110,16 @@ pub(crate) struct TurnHub {
     /// Thinking level from config. A new session restores this when the path has none.
     pub(super) boot_thinking: String,
     pub(super) max_tool_rounds: u32,
+    /// Workflows registered for this runtime, including built-in `chat`.
+    pub(super) workflows: WorkflowRegistry,
+    /// Verifiers available to the control machine.
+    pub(super) verifiers: VerifierRegistry,
+    /// In-flight control sidecar. Cleared when a run finishes.
+    pub(super) run_state: Mutex<Option<RunState>>,
+    /// Mirrors [`super::ApprovalPolicy::skips_approvals`] for plan RiskGate.
+    pub(super) skip_approvals: bool,
+    /// Explorer children stay on Answer / ToolLoop.
+    pub(super) allow_plan_execute: bool,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -131,6 +142,9 @@ pub(crate) struct TurnHubConfig {
     pub(crate) slots: ModelSlots,
     pub(crate) session: Option<SessionHandle>,
     pub(crate) max_tool_rounds: u32,
+    pub(crate) workflows: WorkflowRegistry,
+    pub(crate) skip_approvals: bool,
+    pub(crate) allow_plan_execute: bool,
 }
 
 impl TurnHub {
@@ -149,6 +163,9 @@ impl TurnHub {
             slots,
             session: explicit_session,
             max_tool_rounds,
+            workflows,
+            skip_approvals,
+            allow_plan_execute,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -186,6 +203,11 @@ impl TurnHub {
             boot_model,
             boot_thinking,
             max_tool_rounds,
+            workflows,
+            verifiers: VerifierRegistry::with_builtins(),
+            run_state: Mutex::new(None),
+            skip_approvals,
+            allow_plan_execute,
         }
     }
 

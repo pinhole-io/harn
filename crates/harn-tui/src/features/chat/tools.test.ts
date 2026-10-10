@@ -1,9 +1,19 @@
 import { expect, test } from 'bun:test'
 
-import { formatToolTime, toolDetail } from './tools'
+import { formatToolTime, toolDetail, toolPresentation } from './tools'
 
 test('tool detail selects a safe field and hides file text', () => {
   expect(toolDetail('{"path":"note.txt","content":"secret body"}')).toBe('note.txt')
+})
+
+test('apply_patch detail lists paths and keeps the diff body', () => {
+  const patch =
+    '*** Begin Patch\n*** Update File: note.txt\n@@\n-hello\n+there\n*** End Patch\n'
+  const view = toolPresentation('apply_patch', JSON.stringify({ patch }))
+  expect(view.detail).toBe('note.txt')
+  expect(view.diff).toContain('*** Update File: note.txt')
+  expect(view.diff).toContain('-hello')
+  expect(view.diff).toContain('+there')
 })
 
 test('tool time uses a compact unit', () => {

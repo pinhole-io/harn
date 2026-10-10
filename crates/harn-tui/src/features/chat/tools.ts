@@ -1,30 +1,52 @@
 import type { Line, ToolState } from './types'
 
 const MAX_TOOL_DETAIL = 120
+const MAX_DIFF_CHARS = 12_000
+const MAX_DIFF_LINES = 200
 const TOOL_KEYS = ['command', 'path', 'query', 'pattern', 'url'] as const
 
-/** A short label for a tool call. File bodies stay out of the line. */
-export function toolDetail(argumentsJson: string): string {
+/** Short label and optional diff body for a tool call. */
+export function toolPresentation(
+  name: string,
+  argumentsJson: string,
+): { detail: string; diff: string } {
   let parsed: unknown
   try {
     parsed = JSON.parse(argumentsJson)
   } catch {
-    return ''
+    return { detail: '', diff: '' }
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return ''
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { detail: '', diff: '' }
+  }
   const record = parsed as Record<string, unknown>
+  if (name === 'apply_patch') {
+    const patch = typeof record.patch === 'string' ? record.patch : ''
+    if (!patch || patch === '[REDACTED]') return { detail: '', diff: '' }
+    return {
+      detail: sanitizeToolDetail(patchPaths(patch)),
+      diff: clipDiff(patch),
+    }
+  }
   for (const key of TOOL_KEYS) {
     const value = record[key]
-    if (typeof value === 'string' && value.trim() !== '') return sanitizeToolDetail(value)
+    if (typeof value === 'string' && value.trim() !== '') {
+      return { detail: sanitizeToolDetail(value), diff: '' }
+    }
   }
   const paths = record.paths
   if (Array.isArray(paths)) {
     const names = paths.filter(
       (item): item is string => typeof item === 'string' && item.trim() !== '',
     )
-    if (names.length > 0) return sanitizeToolDetail(names.join(' '))
+    if (names.length > 0) return { detail: sanitizeToolDetail(names.join(' ')), diff: '' }
   }
-  return ''
+  return { detail: '', diff: '' }
+}
+
+/** A short label for a tool call. File bodies stay out of the line. */
+export function toolDetail(argumentsJson: string, toolName = ''): string {
+  return toolPresentation(toolName, argumentsJson).detail
 }
 
 /** Elapsed tool time for the transcript. */
@@ -42,6 +64,7 @@ export function toolLine(
   reason: string,
   started?: number,
   elapsed?: number,
+  diff = '',
 ): Line {
   const text = state === 'fail' && reason ? joinDetail(detail, reason) : detail
   return {
@@ -51,6 +74,7 @@ export function toolLine(
     toolState: state,
     toolStarted: started,
     toolMs: elapsed,
+    toolDiff: diff || undefined,
   }
 }
 
@@ -67,4 +91,32 @@ function joinDetail(detail: string, reason: string): string {
   if (!detail) return reason
   if (!reason || detail === reason) return detail
   return sanitizeToolDetail(`${detail} · ${reason}`)
+}
+
+function patchPaths(patch: string): string {
+  const paths: string[] = []
+  for (const line of patch.split(/\r?\n/)) {
+    for (const prefix of ['*** Update File: ', '*** Add File: ', '*** Delete File: ']) {
+      if (line.startsWith(prefix)) {
+        const path = line.slice(prefix.length).trim()
+        if (path) paths.push(path)
+      }
+    }
+  }
+  return paths.join(' ')
+}
+
+function clipDiff(patch: string): string {
+  const cleaned = patch.replace(/\u0000/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd()
+  const lines = cleaned.split('\n')
+  if (lines.length <= MAX_DIFF_LINES && cleaned.length <= MAX_DIFF_CHARS) return cleaned
+  const clipped: string[] = []
+  let chars = 0
+  for (const line of lines) {
+    if (clipped.length >= MAX_DIFF_LINES || chars + line.length > MAX_DIFF_CHARS) break
+    clipped.push(line)
+    chars += line.length + 1
+  }
+  clipped.push('…')
+  return clipped.join('\n')
 }

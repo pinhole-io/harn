@@ -65,6 +65,11 @@ impl ApprovalPolicy {
         self
     }
 
+    /// Whether the global skip setting is active for tools that allow it.
+    pub(crate) fn skips_approvals(&self) -> bool {
+        self.skip_approvals
+    }
+
     #[cfg(test)]
     pub(crate) fn allow_all(workspace: &Path) -> Self {
         let mut policy = Self::safe(workspace);
@@ -118,30 +123,103 @@ impl ApprovalGate {
         if self.policy.skip_approvals && skip_approvals_allowed {
             return Ok(());
         }
-        let capability = Capability {
-            tool: tool.to_string(),
-            resource: projected_resource
-                .map(bounded)
-                .unwrap_or_else(|| resource(tool, arguments)),
+        let resources = resources_for(tool, arguments, projected_resource)?;
+        let mut pending = Vec::new();
+        for resource in resources {
+            let capability = Capability {
+                tool: tool.to_string(),
+                resource,
+            };
+            match self.decision_for(&capability, exact_unattended_rule).await {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny => return Err("tool denied by policy"),
+                PolicyDecision::Ask => pending.push(capability),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if !self.interactive {
+            return Err("tool requires approval");
+        }
+        let detail = if pending
+            .iter()
+            .any(|capability| capability.resource.starts_with("destructive://"))
+        {
+            "This command can delete data or change the system.".to_string()
+        } else {
+            projected_detail
+                .map(str::to_string)
+                .unwrap_or_else(|| approval_detail(tool))
         };
+        let question = InputQuestion::Approval {
+            tool: tool.to_string(),
+            resources: pending
+                .iter()
+                .map(|capability| capability.resource.clone())
+                .collect(),
+            detail,
+        };
+        let answer = self
+            .input
+            .request(question)
+            .await
+            .map_err(|_| "tool approval unavailable")?;
+        let InputAnswer::Approval { decision, scope } = answer else {
+            return Err("invalid tool approval");
+        };
+        let selected = match decision {
+            ApprovalDecision::Allow => PolicyDecision::Allow,
+            ApprovalDecision::Deny => PolicyDecision::Deny,
+        };
+        match scope {
+            ApprovalScope::Once => {}
+            ApprovalScope::Session => {
+                let mut session = self.session.lock().await;
+                for capability in &pending {
+                    session.insert(capability.clone(), selected);
+                }
+            }
+            ApprovalScope::Project => {
+                for capability in &pending {
+                    self.policy
+                        .project
+                        .remember(capability, selected)
+                        .map_err(|_| "approval persistence failed")?;
+                }
+            }
+        }
+        if selected == PolicyDecision::Allow {
+            Ok(())
+        } else {
+            Err("tool denied by user")
+        }
+    }
+
+    async fn decision_for(
+        &self,
+        capability: &Capability,
+        exact_unattended_rule: bool,
+    ) -> PolicyDecision {
         let configured_rule = self
             .policy
             .rules
             .iter()
             .rev()
-            .find(|rule| matches_rule(rule, &capability));
+            .find(|rule| matches_rule(rule, capability));
         let configured = configured_rule.map_or_else(
             || {
                 if self.policy.safe_defaults {
-                    default_decision(tool)
+                    default_decision(&capability.tool)
                 } else {
                     PolicyDecision::Allow
                 }
             },
             |rule| rule.decision,
         );
-        let credential_resource = capability.resource.starts_with("credential://");
-        let configured = if ((!self.interactive && exact_unattended_rule) || credential_resource)
+        let exact_resource = capability.resource.starts_with("credential://")
+            || capability.resource.starts_with("destructive://");
+        let configured = if ((!self.interactive && exact_unattended_rule) || exact_resource)
             && configured == PolicyDecision::Allow
             && configured_rule.is_none_or(|rule| {
                 rule.tool != capability.tool || rule.resource != capability.resource
@@ -150,66 +228,20 @@ impl ApprovalGate {
         } else {
             configured
         };
-        let decision = if configured == PolicyDecision::Ask {
+        if configured == PolicyDecision::Ask {
             if !self.interactive && exact_unattended_rule {
                 PolicyDecision::Ask
             } else {
                 self.session
                     .lock()
                     .await
-                    .get(&capability)
+                    .get(capability)
                     .copied()
-                    .or_else(|| self.policy.project.get(&capability))
+                    .or_else(|| self.policy.project.get(capability))
                     .unwrap_or(PolicyDecision::Ask)
             }
         } else {
             configured
-        };
-        match decision {
-            PolicyDecision::Allow => Ok(()),
-            PolicyDecision::Deny => Err("tool denied by policy"),
-            PolicyDecision::Ask if !self.interactive => Err("tool requires approval"),
-            PolicyDecision::Ask => {
-                let question = InputQuestion::Approval {
-                    tool: capability.tool.clone(),
-                    resources: vec![capability.resource.clone()],
-                    detail: projected_detail
-                        .map(str::to_string)
-                        .unwrap_or_else(|| approval_detail(tool)),
-                };
-                let answer = self
-                    .input
-                    .request(question)
-                    .await
-                    .map_err(|_| "tool approval unavailable")?;
-                let InputAnswer::Approval { decision, scope } = answer else {
-                    return Err("invalid tool approval");
-                };
-                let selected = match decision {
-                    ApprovalDecision::Allow => PolicyDecision::Allow,
-                    ApprovalDecision::Deny => PolicyDecision::Deny,
-                };
-                match scope {
-                    ApprovalScope::Once => {}
-                    ApprovalScope::Session => {
-                        self.session
-                            .lock()
-                            .await
-                            .insert(capability.clone(), selected);
-                    }
-                    ApprovalScope::Project => {
-                        self.policy
-                            .project
-                            .remember(&capability, selected)
-                            .map_err(|_| "approval persistence failed")?;
-                    }
-                }
-                if selected == PolicyDecision::Allow {
-                    Ok(())
-                } else {
-                    Err("tool denied by user")
-                }
-            }
         }
     }
 }
@@ -229,12 +261,39 @@ fn approval_detail(tool: &str) -> String {
         "shell" | "process_start" | "process_restart" => {
             "This tool can execute a command.".to_string()
         }
-        "write" | "create" | "edit" | "delete" => {
+        "write" | "create" | "apply_patch" | "delete" => {
             "This tool can change workspace files.".to_string()
         }
-        "plan" => "This tool can create, update, and delete saved implementation plans.".to_string(),
+        "plan" => {
+            "This tool can create, update, and delete saved implementation plans.".to_string()
+        }
         _ => "This tool is not in the default read-only set.".to_string(),
     }
+}
+
+fn resources_for(
+    tool: &str,
+    arguments: &serde_json::Value,
+    projected_resource: Option<&str>,
+) -> Result<Vec<String>, &'static str> {
+    if let Some(resource) = projected_resource {
+        return Ok(vec![bounded(resource)]);
+    }
+    if tool == "apply_patch" {
+        let patch = arguments
+            .get("patch")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("invalid arguments")?;
+        let paths = crate::plugins::tools_core::header_paths(patch).map_err(|_| "invalid patch")?;
+        if paths.is_empty() {
+            return Err("invalid patch");
+        }
+        return Ok(paths
+            .into_iter()
+            .map(|path| bounded(&normalize_path(&path)))
+            .collect());
+    }
+    Ok(vec![resource(tool, arguments)])
 }
 
 fn resource(tool: &str, arguments: &serde_json::Value) -> String {
@@ -469,6 +528,37 @@ mod tests {
             .await,
             Err("tool requires approval")
         );
+        assert_eq!(
+            gate.check(
+                "apply_patch",
+                &serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** End Patch\n"
+                })
+            )
+            .await,
+            Err("tool requires approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_deny_on_one_path_blocks_the_call() {
+        let deny = Rule {
+            tool: "apply_patch".to_string(),
+            resource: "secret.txt".to_string(),
+            decision: PolicyDecision::Deny,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![deny]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check(
+                "apply_patch",
+                &serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** Update File: secret.txt\n@@\n-x\n+y\n*** End Patch\n"
+                })
+            )
+            .await,
+            Err("tool denied by policy")
+        );
     }
 
     #[tokio::test]
@@ -584,6 +674,70 @@ mod tests {
             )
             .await,
             Err("tool requires approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn destructive_shell_rejects_a_wildcard_allow_rule() {
+        let allow = Rule {
+            tool: "shell".to_string(),
+            resource: "*".to_string(),
+            decision: PolicyDecision::Allow,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![allow]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "shell",
+                &serde_json::json!({"command": "rm file.txt"}),
+                Some("destructive://rm file.txt"),
+                None,
+                true,
+                false,
+            )
+            .await,
+            Err("tool requires approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn destructive_shell_accepts_an_exact_allow_rule() {
+        let allow = Rule {
+            tool: "shell".to_string(),
+            resource: "destructive://rm file.txt".to_string(),
+            decision: PolicyDecision::Allow,
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), vec![allow]);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "shell",
+                &serde_json::json!({"command": "rm file.txt"}),
+                Some("destructive://rm file.txt"),
+                None,
+                true,
+                false,
+            )
+            .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_approvals_also_skips_destructive_shell() {
+        let policy = ApprovalPolicy::with_rules(Path::new("."), Vec::new()).skipping_approvals();
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "shell",
+                &serde_json::json!({"command": "rm file.txt"}),
+                Some("destructive://rm file.txt"),
+                None,
+                true,
+                false,
+            )
+            .await,
+            Ok(())
         );
     }
 

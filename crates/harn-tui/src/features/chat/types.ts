@@ -6,7 +6,7 @@ export type View =
   | { kind: 'reasoning'; text: string }
   | { kind: 'assistant'; text: string; usage?: UsageCounts }
   | { kind: 'error'; text: string }
-  | { kind: 'tool'; name: string; detail: string; state: ToolState }
+  | { kind: 'tool'; name: string; detail: string; state: ToolState; diff?: string }
   | { kind: 'question'; question: InputQuestion }
   | { kind: 'subAgent'; summary: SubAgentSummary }
 
@@ -41,6 +41,8 @@ export type Line = {
   toolState?: ToolState
   toolStarted?: number
   toolMs?: number
+  /** Multi-line patch body for apply_patch. */
+  toolDiff?: string
 }
 
 export type UsageCounts = {

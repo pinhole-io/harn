@@ -345,6 +345,7 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
             serde_json::Value::String(redact_fetch_url(raw_url)),
         );
     }
+    // Keep `patch` visible so the TUI can render the apply_patch diff.
     for key in ["content", "old_string", "new_string", "prompt"] {
         if logged_object.contains_key(key) {
             logged_object.insert(
@@ -370,7 +371,7 @@ fn known_harn_tool(name: &str) -> bool {
             | "ls"
             | "write"
             | "create"
-            | "edit"
+            | "apply_patch"
             | "delete"
             | "shell"
             | "fetch"
@@ -725,6 +726,29 @@ password = "password-ref"
         assert_eq!(
             argument_json("read", &arguments, None),
             r#"{"path":"note.txt"}"#
+        );
+    }
+
+    #[test]
+    fn apply_patch_keeps_the_patch_for_the_transcript() {
+        let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** End Patch\n";
+        let arguments = serde_json::json!({"patch": patch});
+        let logged = argument_json("apply_patch", &arguments, None);
+        assert!(logged.contains("Update File: note.txt"));
+        assert!(logged.contains("-a"));
+        assert!(logged.contains("+b"));
+        assert!(!logged.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn write_content_stays_redacted() {
+        let arguments = serde_json::json!({"path": "note.txt", "content": "secret body"});
+        let logged: serde_json::Value =
+            serde_json::from_str(&argument_json("write", &arguments, None)).expect("json");
+        assert_eq!(logged.get("path").and_then(serde_json::Value::as_str), Some("note.txt"));
+        assert_eq!(
+            logged.get("content").and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
         );
     }
 

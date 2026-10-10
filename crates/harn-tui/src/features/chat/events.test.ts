@@ -46,6 +46,26 @@ describe('view events', () => {
     })
   })
 
+  test('apply_patch includes the diff body', () => {
+    const patch =
+      '*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** End Patch\n'
+    const call = toolEnvelope(
+      ToolPhase.CALL,
+      true,
+      '',
+      JSON.stringify({ patch }),
+      'c1',
+      'apply_patch',
+    )
+    expect(viewEvent(call, 'c1')).toEqual({
+      kind: 'tool',
+      name: 'apply_patch',
+      detail: 'note.txt',
+      state: 'run',
+      diff: patch.trimEnd(),
+    })
+  })
+
   test('a pending input request becomes a typed question', () => {
     const request = create(AgentEventEnvelopeSchema, {
       eventSeq: 2n,
@@ -134,6 +154,7 @@ function toolEnvelope(
   error: string,
   argumentsJson: string,
   commandId = 'c1',
+  name = 'shell',
 ) {
   return create(AgentEventEnvelopeSchema, {
     eventSeq: 1n,
@@ -141,7 +162,7 @@ function toolEnvelope(
     event: create(AgentEventSchema, {
       event: {
         case: 'tool',
-        value: { commandId, name: 'shell', phase, ok, error, arguments: argumentsJson },
+        value: { commandId, name, phase, ok, error, arguments: argumentsJson },
       },
     }),
   })

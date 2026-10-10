@@ -10,6 +10,7 @@ use harn_protocol::v1;
 use tokio::sync::Mutex;
 
 use super::approval::ApprovalPolicy;
+use super::control::registry_from_plugins;
 use super::gate::{ToolBus, ToolSelection, registry_from_selected};
 use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, write_slot};
 use super::plugin::{
@@ -71,6 +72,7 @@ pub(crate) struct ConversationManager {
     approval_policy: Arc<ApprovalPolicy>,
     agent_coordinator: Option<Arc<AgentCoordinator>>,
     max_tool_rounds: u32,
+    tool_loop_rounds: u32,
     host_bins: harn_sandbox::HostBins,
 }
 
@@ -92,6 +94,7 @@ pub(crate) struct ConversationManagerConfig {
     pub(crate) approval_policy: Arc<ApprovalPolicy>,
     pub(crate) agent_coordinator: Option<Arc<AgentCoordinator>>,
     pub(crate) max_tool_rounds: u32,
+    pub(crate) tool_loop_rounds: u32,
     pub(crate) host_bins: harn_sandbox::HostBins,
 }
 
@@ -109,6 +112,7 @@ impl ConversationManager {
             approval_policy,
             agent_coordinator,
             max_tool_rounds,
+            tool_loop_rounds,
             host_bins,
         } = config;
         let boot_thinking = read_slot(&thinking);
@@ -129,6 +133,7 @@ impl ConversationManager {
             approval_policy,
             agent_coordinator,
             max_tool_rounds,
+            tool_loop_rounds,
             host_bins,
         };
         if let Some(session) = initial {
@@ -675,6 +680,13 @@ impl ConversationManager {
                 return Err(ConversationManagerError::Build);
             }
         };
+        let workflows = match registry_from_plugins(&plugins, self.tool_loop_rounds) {
+            Ok(workflows) => workflows,
+            Err(_) => {
+                shutdown_plugins(&plugins).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
         let runtime = Arc::new(TurnHub::new_with_session(TurnHubConfig {
             log,
             completer: Arc::clone(&self.completer),
@@ -691,6 +703,9 @@ impl ConversationManager {
                 RuntimeProfile::Primary => self.max_tool_rounds,
                 RuntimeProfile::Explorer | RuntimeProfile::Generic => 256,
             },
+            workflows,
+            skip_approvals: self.approval_policy.skips_approvals(),
+            allow_plan_execute: profile != RuntimeProfile::Explorer,
         }));
         runtime.start_pending().await;
         Ok(runtime)

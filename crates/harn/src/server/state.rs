@@ -70,10 +70,12 @@ pub(crate) struct ModelBoot<'a> {
     pub(crate) plugin_ids: &'a [String],
     pub(crate) thinking: &'a str,
     pub(crate) max_tool_rounds: u32,
+    pub(crate) tool_loop_rounds: u32,
     pub(crate) capabilities: &'a crate::config::CapabilityConfig,
     pub(crate) plugin_settings: &'a PluginSettings,
     pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
     pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) shell_host: bool,
 }
 
 /// Boot the production completer with `model` and the enabled plugin ids.
@@ -83,10 +85,12 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         plugin_ids,
         thinking,
         max_tool_rounds,
+        tool_loop_rounds,
         capabilities,
         plugin_settings,
         config_store,
         host_bins,
+        shell_host,
     } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -97,6 +101,10 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
     )?;
     let mut context = crate::turns::PluginContext::from_environment();
     context.host_bins = host_bins;
+    context.shell_host = shell_host;
+    if shell_host {
+        tracing::warn!("shell runs as the server user");
+    }
     let metadata_registry = crate::turns::catalog_with(&context)
         .map_err(|err| ServeError::Plugins(err.message.to_string()))?;
     let resolved_settings = metadata_registry
@@ -174,6 +182,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         context.input,
         BootExtras {
             max_tool_rounds,
+            tool_loop_rounds,
             capabilities,
             agent_coordinator: Some(Arc::clone(&context.agents)),
             dispatcher_coordinator,
@@ -202,6 +211,7 @@ pub(crate) async fn boot_with(
         Arc::new(InputBroker::new()),
         BootExtras {
             max_tool_rounds: crate::config::DEFAULT_MAX_TOOL_ROUNDS,
+            tool_loop_rounds: crate::config::DEFAULT_TOOL_LOOP_ROUNDS,
             capabilities: &crate::config::CapabilityConfig::default(),
             agent_coordinator: None,
             dispatcher_coordinator: None,
@@ -223,6 +233,7 @@ async fn boot_with_shared(
 ) -> Result<AppState, ServeError> {
     let BootExtras {
         max_tool_rounds,
+        tool_loop_rounds,
         capabilities,
         agent_coordinator,
         dispatcher_coordinator,
@@ -310,6 +321,7 @@ async fn boot_with_shared(
         approval_policy: Arc::clone(&approval_policy),
         agent_coordinator: agent_coordinator.clone(),
         max_tool_rounds,
+        tool_loop_rounds,
         host_bins,
     })
     .await
@@ -326,21 +338,29 @@ async fn boot_with_shared(
             .set_manager(Arc::downgrade(&conversations))
             .await;
     }
-    if let Some(ref dispatcher_coordinator) = dispatcher_coordinator {
-        if dispatcher_coordinator
+    if let Some(ref dispatcher_coordinator) = dispatcher_coordinator
+        && dispatcher_coordinator
             .start(Arc::downgrade(&conversations))
             .await
             .is_err()
-        {
+    {
+        conversations.shutdown().await;
+        shutdown_plugins(&plugins).await;
+        shutdown_plugins(&enabled_plugins).await;
+        return Err(ServeError::PluginStart {
+            plugin: crate::plugins::dispatcher::ID,
+            reason: "schedule store is unavailable",
+        });
+    }
+    let workflows = match crate::turns::registry_from_plugins(&plugins, tool_loop_rounds) {
+        Ok(workflows) => workflows,
+        Err(reason) => {
             conversations.shutdown().await;
             shutdown_plugins(&plugins).await;
             shutdown_plugins(&enabled_plugins).await;
-            return Err(ServeError::PluginStart {
-                plugin: crate::plugins::dispatcher::ID,
-                reason: "schedule store is unavailable",
-            });
+            return Err(ServeError::Plugins(reason.to_string()));
         }
-    }
+    };
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log: Arc::clone(&log),
         completer,
@@ -354,6 +374,9 @@ async fn boot_with_shared(
         slots: crate::turns::ModelSlots { model, thinking },
         session: None,
         max_tool_rounds,
+        workflows,
+        skip_approvals: approval_policy.skips_approvals(),
+        allow_plan_execute: true,
     }));
     Ok(AppState {
         server_id,
@@ -378,6 +401,7 @@ async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
 
 struct BootExtras<'a> {
     max_tool_rounds: u32,
+    tool_loop_rounds: u32,
     capabilities: &'a crate::config::CapabilityConfig,
     agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     dispatcher_coordinator: Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,

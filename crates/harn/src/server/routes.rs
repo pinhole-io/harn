@@ -109,12 +109,18 @@ async fn models() -> Response {
 }
 
 async fn config_view(State(state): State<AppState>) -> Response {
-    let (file, skip_approvals) = match &state.config_store {
-        Some(store) => match (store.plugin_settings(), store.skip_approvals()) {
-            (Ok(settings), Ok(skip_approvals)) => (settings, skip_approvals),
+    let (file, skip_approvals, shell_host) = match &state.config_store {
+        Some(store) => match (
+            store.plugin_settings(),
+            store.skip_approvals(),
+            store.shell_host(),
+        ) {
+            (Ok(settings), Ok(skip_approvals), Ok(shell_host)) => {
+                (settings, skip_approvals, shell_host)
+            }
             _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
         },
-        None => (crate::turns::PluginSettings::new(), false),
+        None => (crate::turns::PluginSettings::new(), false, false),
     };
     let resolved = match state.plugin_registry.resolve_settings(&file) {
         Ok(settings) => settings,
@@ -148,7 +154,10 @@ async fn config_view(State(state): State<AppState>) -> Response {
     protobuf(
         v1::ConfigView {
             plugins,
-            core: Some(v1::CoreConfig { skip_approvals }),
+            core: Some(v1::CoreConfig {
+                skip_approvals,
+                shell_host,
+            }),
         }
         .encode_to_vec(),
     )
@@ -182,6 +191,21 @@ async fn update_core_config(
             };
         }
         tracing::warn!(skip_approvals, "tool approval setting saved");
+    }
+    if let Some(shell_host) = request.shell_host {
+        if let Err(error) = store.set_shell_host(shell_host) {
+            return match error {
+                crate::ConfigError::TooLarge => {
+                    text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
+                }
+                _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+            };
+        }
+        if shell_host {
+            tracing::warn!(shell_host, "host shell setting saved");
+        } else {
+            tracing::info!(shell_host, "host shell setting saved");
+        }
     }
     protobuf(
         v1::ConfigUpdateResult {

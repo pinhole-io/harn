@@ -111,6 +111,7 @@ impl PromptSlots {
 }
 
 /// Structured system prompt blocks for the model provider.
+#[derive(Clone)]
 pub(crate) struct PromptBlocks {
     pub(crate) cached: Vec<String>,
     pub(crate) volatile: Vec<String>,

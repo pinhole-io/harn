@@ -91,6 +91,10 @@ impl DeltaBuf {
         out
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn flush(&mut self) -> Option<String> {
         if self.pending.is_empty() {
             None

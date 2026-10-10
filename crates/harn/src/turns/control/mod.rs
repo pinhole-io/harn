@@ -1,0 +1,37 @@
+//! Fixed control machine for conversation turns.
+//!
+//! Triage selects a registered workflow. The same nodes run every workflow.
+//! Plugins add workflows through [`crate::turns::TurnPlugin::workflows`].
+
+mod machine;
+mod state;
+mod triage;
+mod verify;
+mod workflow;
+
+pub(crate) use machine::FailureTracker;
+pub(crate) use state::RunState;
+/// Re-exported for plugins that build [`WorkflowSpec`] values.
+#[allow(unused_imports)]
+pub(crate) use state::TaskType;
+#[cfg(test)]
+pub(crate) use state::{Lane, Risk};
+#[cfg(test)]
+pub(crate) use triage::{ChooserPick, is_chooser_prompt, triage};
+pub(crate) use verify::VerifierRegistry;
+#[cfg(test)]
+pub(crate) use workflow::CHAT_ID;
+/// Re-exported for plugins that build [`WorkflowSpec`] values.
+#[allow(unused_imports)]
+pub(crate) use workflow::LanePolicy;
+pub(crate) use workflow::{WorkflowRegistry, WorkflowSpec, registry_from_plugins};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_workflow_id_is_reserved() {
+        assert_eq!(CHAT_ID, "chat");
+    }
+}

@@ -51,6 +51,7 @@ test('model and plugin overlays use the shared header and body structure', async
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveSkipApprovals={async () => undefined}
+      onSaveShellHost={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -65,19 +66,41 @@ test('model and plugin overlays use the shared header and body structure', async
 test('tool approvals open on the core settings page', async () => {
   const core = await capture(
     <PluginSettings
-      view={create(ConfigViewSchema, { core: { skipApprovals: true } })}
+      view={create(ConfigViewSchema, { core: { skipApprovals: true, shellHost: false } })}
       models={[]}
       schedules={[]}
       initialPage="core"
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveSkipApprovals={async () => undefined}
+      onSaveShellHost={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
 
   expect(core).toContain('Core settings')
   expect(core).toContain('Skip tool approvals')
+  expect(core).toContain('Host shell')
+  expect(core).toContain('on · file')
+  expect(core).toContain('off')
+})
+
+test('host shell shows on when enabled', async () => {
+  const core = await capture(
+    <PluginSettings
+      view={create(ConfigViewSchema, { core: { skipApprovals: false, shellHost: true } })}
+      models={[]}
+      schedules={[]}
+      initialPage="core"
+      onClose={() => undefined}
+      onSave={async () => undefined}
+      onSaveSkipApprovals={async () => undefined}
+      onSaveShellHost={async () => undefined}
+      onScheduleAction={async () => undefined}
+    />,
+  )
+
+  expect(core).toContain('Host shell')
   expect(core).toContain('on · file')
 })
 

@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
 use harn_protocol::{assistant_with_usage, delta_event, error_event_for_command, reasoning_event};
+use tokio::sync::Mutex;
 
 use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
+use super::control::FailureTracker;
 use super::hub::{Finished, Job, TurnHub, TurnStop};
-use super::limits::{ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED};
+use super::limits::{
+    DELTA_IDLE_MS, ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED,
+};
 use super::plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook, run_prompt};
 use super::session::{empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
@@ -86,7 +90,7 @@ impl TurnHub {
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
-        let finished = match self.drive(&job, &prep, &prompt, tools).await {
+        let finished = match self.run_control(&job, &prep, &prompt, tools).await {
             Ok(finished) => finished,
             Err(reason) => {
                 self.store_error(&job.command_id, reason.as_str()).await;
@@ -109,24 +113,36 @@ impl TurnHub {
         self.commit(&job.command_id, &finished).await;
     }
 
-    async fn drive(
+    /// One Act call with an explicit tool-round cap and failure tracker.
+    pub(super) async fn drive_limited(
         &self,
         job: &Job,
         prep: &TurnPrep,
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
+        max_tool_rounds: u32,
+        failures: Arc<Mutex<FailureTracker>>,
     ) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
         self.input.install_lane(Arc::clone(&lane)).await;
         let outcome = self
-            .read_lane(job, prep, prompt, tools, Arc::clone(&lane))
+            .read_lane(
+                job,
+                prep,
+                prompt,
+                tools,
+                Arc::clone(&lane),
+                max_tool_rounds,
+                failures,
+            )
             .await;
         self.bus.clear_lane().await;
         self.input.clear_lane().await;
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_lane(
         &self,
         job: &Job,
@@ -134,16 +150,23 @@ impl TurnHub {
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
         lane: Arc<PieceLane>,
+        max_tool_rounds: u32,
+        failures: Arc<Mutex<FailureTracker>>,
     ) -> Result<Finished, TurnStop> {
         let model = self.current_model();
         let thinking = self.current_thinking();
+        let rounds = if max_tool_rounds == 0 {
+            0
+        } else {
+            max_tool_rounds.min(self.max_tool_rounds)
+        };
         let run = self.completer.complete(CompletionRequest {
             prompt,
             messages: &prep.messages,
             tools,
             model: &model,
             thinking: &thinking,
-            max_tool_rounds: self.max_tool_rounds,
+            max_tool_rounds: rounds,
             cancel: job.cancel.clone(),
             lane: Arc::clone(&lane),
             steering: Arc::clone(&self.steering),
@@ -161,8 +184,15 @@ impl TurnHub {
                 if result.is_some() {
                     break;
                 }
+                let pending = text_buf.has_pending() || reason_buf.has_pending();
                 tokio::select! {
                     () = &mut notified => {}
+                    () = tokio::time::sleep(std::time::Duration::from_millis(DELTA_IDLE_MS)),
+                        if pending => {
+                        self.flush_reasoning(&mut reason_buf, &job.command_id)
+                            .await?;
+                        self.flush_text(&mut text_buf, &job.command_id).await?;
+                    }
                     value = &mut run, if result.is_none() => {
                         result = Some(value);
                     }
@@ -179,6 +209,8 @@ impl TurnHub {
                     &mut reasoning,
                     &job.command_id,
                     piece,
+                    &job.cancel,
+                    &failures,
                 )
                 .await?;
                 if text_buf.too_big {
@@ -193,6 +225,8 @@ impl TurnHub {
                 &mut reasoning,
                 &job.command_id,
                 piece,
+                &job.cancel,
+                &failures,
             )
             .await?;
         }
@@ -220,6 +254,7 @@ impl TurnHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn absorb_piece(
         &self,
         text: &mut DeltaBuf,
@@ -227,6 +262,8 @@ impl TurnHub {
         reasoning: &mut String,
         command_id: &str,
         piece: StreamPiece,
+        cancel: &tokio_util::sync::CancellationToken,
+        failures: &Mutex<FailureTracker>,
     ) -> Result<(), &'static str> {
         match piece {
             StreamPiece::Text(chunk) => {
@@ -254,6 +291,16 @@ impl TurnHub {
                 // The tool follows the thinking and text that asked for it.
                 self.flush_reasoning(reason, command_id).await?;
                 self.flush_text(text, command_id).await?;
+                if !piece.ok {
+                    let stuck =
+                        failures
+                            .lock()
+                            .await
+                            .note(&piece.name, &piece.error, &piece.arguments);
+                    if stuck {
+                        cancel.cancel();
+                    }
+                }
                 self.store_tool(&piece).await?;
                 self.bus.record_tool(piece).await;
             }

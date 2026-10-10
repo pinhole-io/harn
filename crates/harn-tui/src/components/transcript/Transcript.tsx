@@ -12,6 +12,7 @@ import { reasoningStyle, replyStyle } from '../../rendering/markdownStyle'
 import { useStreamFade } from '../../rendering/streamFade'
 import { theme } from '../../rendering/theme'
 import { thinkingFrame } from '../../rendering/thinking'
+import { liveStreamIndex } from './liveStream'
 
 const THINKING_MS = 400
 
@@ -37,7 +38,7 @@ export function Transcript({
   streaming: boolean
 }) {
   const dots = useThinkingDots(thinking || streaming)
-  const live = streaming ? lines.length - 1 : -1
+  const live = liveStreamIndex(lines, streaming)
   return (
     <scrollbox
       stickyScroll
@@ -74,12 +75,19 @@ function Message({ line, streaming, dots }: { line: Line; streaming: boolean; do
     const failed = line.toolState === 'fail'
     const ink = failed ? theme.error : theme.textFaint
     return (
-      <text fg={ink} wrapMode="word">
-        {'  · '}
-        <span fg={failed ? theme.error : theme.textMuted}>{line.toolName ?? 'tool'}</span>
-        {line.text ? `  ${line.text}` : ''}
-        {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
-      </text>
+      <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
+        <text fg={ink} wrapMode="word">
+          {'  · '}
+          <span fg={failed ? theme.error : theme.textMuted}>{line.toolName ?? 'tool'}</span>
+          {line.text ? `  ${line.text}` : ''}
+          {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
+        </text>
+        {line.toolDiff ? (
+          <Indent>
+            <ToolDiff text={line.toolDiff} />
+          </Indent>
+        ) : null}
+      </box>
     )
   }
   if (line.role === 'reasoning') {
@@ -192,6 +200,38 @@ function Body({ text, streaming, fg }: { text: string; streaming: boolean; fg: s
       ))}
     </text>
   )
+}
+
+function ToolDiff({ text }: { text: string }) {
+  return (
+    <box
+      style={{
+        flexDirection: 'column',
+        flexShrink: 0,
+        width: '100%',
+        backgroundColor: theme.codeSurface,
+        border: true,
+        borderStyle: 'rounded',
+        borderColor: theme.textFaint,
+        paddingLeft: 1,
+        paddingRight: 1,
+      }}
+    >
+      {text.split('\n').map((row, index) => (
+        <text key={`${index}-${row.slice(0, 24)}`} fg={diffColor(row)} wrapMode="none">
+          {row.length === 0 ? ' ' : visible(row)}
+        </text>
+      ))}
+    </box>
+  )
+}
+
+function diffColor(line: string): string {
+  if (line.startsWith('***')) return theme.diffHeader
+  if (line.startsWith('@@')) return theme.accent
+  if (line.startsWith('+')) return theme.diffAdd
+  if (line.startsWith('-')) return theme.diffRemove
+  return theme.textFaint
 }
 
 function Indent({ children }: { children: ReactNode }) {

@@ -16,4 +16,7 @@ export const theme = {
   agent: '#86efac',
   reasoning: '#94a3b8',
   error: '#fca5a5',
+  diffAdd: '#86efac',
+  diffRemove: '#fca5a5',
+  diffHeader: '#67e8f9',
 } as const

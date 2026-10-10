@@ -72,6 +72,7 @@ import {
   updatePluginSetting,
   updateSchedule,
 } from '../transport'
+import { openEventStreamWithRetry } from '../transport/reconnect'
 
 function paint(): Promise<void> {
   return new Promise((resolve) => {
@@ -79,18 +80,44 @@ function paint(): Promise<void> {
   })
 }
 
-function reconnectDelay(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, 250)
-    signal.addEventListener('abort', done, { once: true })
+/** How long to wait for the server to finish a cancelled turn before force-abort. */
+const CANCEL_GRACE_MS = 5_000
+/** Retries when submit loses a race with a turn that is still winding down. */
+const SUBMIT_BUSY_RETRIES = 40
+const SUBMIT_BUSY_DELAY_MS = 250
 
-    function done(): void {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', done)
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
       resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new DOMException('aborted', 'AbortError'))
     }
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
+}
+
+/** Submit, retrying while the previous turn is still winding down after cancel. */
+async function submitWhenIdle(
+  baseUrl: string,
+  conversationId: string,
+  text: string,
+  images: readonly ImageAttachment[],
+  signal?: AbortSignal,
+): Promise<Awaited<ReturnType<typeof submit>>> {
+  let ack = await submit(baseUrl, conversationId, text, images, signal)
+  for (let attempt = 0; attempt < SUBMIT_BUSY_RETRIES; attempt += 1) {
+    if (ack.accepted || ack.error.trim() !== 'turn in progress') return ack
+    // Nudge the server to drop a stuck or cancelling turn.
+    await cancel(baseUrl, conversationId, signal).catch(() => undefined)
+    await delay(SUBMIT_BUSY_DELAY_MS, signal)
+    ack = await submit(baseUrl, conversationId, text, images, signal)
+  }
+  return ack
 }
 
 async function reconnectEventStream(
@@ -99,15 +126,10 @@ async function reconnectEventStream(
   after: bigint,
   signal: AbortSignal,
 ): Promise<EventStream> {
-  while (!signal.aborted) {
-    try {
-      return await EventStream.open(baseUrl, conversationId, after, signal)
-    } catch (err) {
-      if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
-      await reconnectDelay(signal)
-    }
-  }
-  throw new DOMException('aborted', 'AbortError')
+  return openEventStreamWithRetry(
+    () => EventStream.open(baseUrl, conversationId, after, signal),
+    signal,
+  )
 }
 
 const FPS_POLL_MS = 1000
@@ -211,6 +233,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     | null
   >(null)
   const busyRef = useRef(false)
+  const cancellingRef = useRef(false)
   const cancelRef = useRef<(() => void) | null>(null)
   const pickerRef = useRef(picker)
   pickerRef.current = picker
@@ -720,7 +743,15 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           const batch = await stream.nextBatch()
           if (batch === null || !alive) break
           for (const envelope of batch) {
-            if (envelope.event?.event?.case !== 'sessionChanged') continue
+            const event = envelope.event?.event
+            if (event?.case === 'promptStarted') {
+              const commandId = event.value.commandId
+              if (commandId && !runnersRef.current.has(conversationId)) {
+                void runTurn('', '', conversationId, commandId)
+              }
+              continue
+            }
+            if (event?.case !== 'sessionChanged') continue
             try {
               await loadSnapshot(conversationId)
             } catch {
@@ -855,6 +886,13 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
 
   async function saveSkipApprovals(skipApprovals: boolean): Promise<void> {
     const result = await updateCoreConfig(url, { skipApprovals })
+    if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
+    const view = await fetchConfig(url)
+    setPluginConfig((current) => (current ? { ...current, view } : null))
+  }
+
+  async function saveShellHost(shellHost: boolean): Promise<void> {
+    const result = await updateCoreConfig(url, { shellHost })
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
     const view = await fetchConfig(url)
     setPluginConfig((current) => (current ? { ...current, view } : null))
@@ -1055,6 +1093,12 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     }
     if (images.length === 0 && slash.consume(text)) return
     if (busyRef.current) {
+      if (cancellingRef.current) {
+        setSession((current) =>
+          localNotice(current, 'wait — the previous turn is still cancelling'),
+        )
+        return
+      }
       const id = conversationIdRef.current
       const send = mode === 'steer' ? steerPrompt : queuePrompt
       void send(url, id, text, images)
@@ -1108,12 +1152,25 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     } else {
       updateConversation(id, (current) => beginTurn(current, display))
     }
+    let forceCancelTimer: ReturnType<typeof setTimeout> | null = null
+    const ownsRunner = (): boolean => runnersRef.current.get(id) === stop
+    const failOwned = (message: string): void => {
+      if (!ownsRunner()) return
+      updateConversation(id, (current) => (current.busy ? failTurn(current, message) : current))
+    }
     if (id === conversationIdRef.current) {
       busyRef.current = true
+      cancellingRef.current = false
       setQuestion(null)
+      // Ask the server to cancel, but keep reading events until it finishes.
+      // Aborting the stream immediately left the server busy and the next
+      // submit failed with "turn in progress" / a stray "turn cancelled".
       cancelRef.current = () => {
+        cancellingRef.current = true
         void cancel(url, id).catch(() => undefined)
-        stop.abort()
+        if (forceCancelTimer === null) {
+          forceCancelTimer = setTimeout(() => stop.abort(), CANCEL_GRACE_MS)
+        }
       }
     }
     let stream: EventStream | null = null
@@ -1153,9 +1210,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         if (send.model) {
           const ack = await setModel(url, id, send.model, stop.signal)
           if (!ack.accepted) {
-            updateConversation(id, (current) =>
-              failTurn(current, plain(ack.error || 'model rejected')),
-            )
+            failOwned(plain(ack.error || 'model rejected'))
             return
           }
           if (id === conversationIdRef.current) {
@@ -1166,9 +1221,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         if (send.thinking) {
           const ack = await setThinking(url, id, send.thinking, stop.signal)
           if (!ack.accepted) {
-            updateConversation(id, (current) =>
-              failTurn(current, plain(ack.error || 'thinking rejected')),
-            )
+            failOwned(plain(ack.error || 'thinking rejected'))
             return
           }
           if (id === conversationIdRef.current) {
@@ -1182,11 +1235,11 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
       stream = await EventStream.open(url, id, after, stop.signal)
       let commandId = resumeCommand
       if (!resumeCommand) {
-        const ack = await submit(url, id, submitted, images, stop.signal)
+        const ack = await submitWhenIdle(url, id, submitted, images, stop.signal)
         if (!ack.accepted) {
           const reason = ack.error.trim() || 'rejected'
           warn('submit rejected', { commandId: ack.commandId, error: reason })
-          updateConversation(id, (current) => failTurn(current, reason))
+          failOwned(reason)
           return
         }
         commandId = ack.commandId
@@ -1202,12 +1255,16 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         } catch (err) {
           if (!(err instanceof ClientError) || err.message !== 'server unavailable') throw err
           await stream.close()
+          setLink('offline')
           stream = await reconnectEventStream(url, id, after, stop.signal)
+          setLink('connected')
           continue
         }
         if (batch === null) {
           await stream.close()
+          setLink('offline')
           stream = await reconnectEventStream(url, id, after, stop.signal)
+          setLink('connected')
           continue
         }
         let resync = false
@@ -1255,35 +1312,34 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         }
         if (resync) {
           await stream.close()
+          setLink('offline')
           stream = await reconnectEventStream(url, id, after, stop.signal)
+          setLink('connected')
           continue
         }
         if (finished) return
       }
       if (!finished) {
-        updateConversation(id, (current) =>
-          current.busy
-            ? failTurn(current, stop.signal.aborted ? 'turn cancelled' : 'server unavailable')
-            : current,
-        )
+        failOwned(stop.signal.aborted ? 'turn cancelled' : 'server unavailable')
       }
     } catch (err) {
       if (isAbort(err)) {
-        updateConversation(id, (current) =>
-          current.busy ? failTurn(current, 'turn cancelled') : current,
-        )
+        failOwned('turn cancelled')
         return
       }
       const message = err instanceof ClientError ? err.message : 'server unavailable'
       if (message === 'server unavailable') setLink('offline')
       warn('request failed', { error: message })
-      updateConversation(id, (current) => failTurn(current, message))
+      failOwned(message)
     } finally {
-      runnersRef.current.delete(id)
+      if (forceCancelTimer !== null) clearTimeout(forceCancelTimer)
+      const mine = ownsRunner()
+      if (mine) runnersRef.current.delete(id)
       questionsRef.current.delete(id)
       answeredQuestionsRef.current.delete(id)
-      if (id === conversationIdRef.current) {
+      if (mine && id === conversationIdRef.current) {
         busyRef.current = false
+        cancellingRef.current = false
         cancelRef.current = null
         setQuestion(null)
         answeringQuestion.current = null
@@ -1294,6 +1350,21 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           } catch {
             // Keep the lines from this turn.
           }
+        }
+        // A queued prompt may have started on the server after this turn ended.
+        try {
+          await loadSnapshot(id)
+          const snap = snapshotsRef.current.get(id)
+          if (
+            snap &&
+            snap.turnState !== ConversationTurnState.IDLE &&
+            snap.activeCommandId &&
+            !runnersRef.current.has(id)
+          ) {
+            void runTurn('', '', id, snap.activeCommandId)
+          }
+        } catch {
+          // Keep the idle UI; the next submit retries if the server is busy.
         }
       }
       await stream?.close()
@@ -1392,6 +1463,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
           onClose={() => setPluginConfig(null)}
           onSave={savePluginSetting}
           onSaveSkipApprovals={saveSkipApprovals}
+          onSaveShellHost={saveShellHost}
           onScheduleAction={changeSchedule}
         />
       ) : null}

@@ -41,6 +41,25 @@ describe('chat reducer', () => {
     expect(done.session.lines[1]?.toolMs).toBe(120)
   })
 
+  test('apply_patch keeps the diff after the result', () => {
+    const patch = '*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n*** End Patch'
+    let session = applyView(
+      beginTurn(emptySession(), 'edit'),
+      { kind: 'tool', name: 'apply_patch', detail: 'a.rs', state: 'run', diff: patch },
+      1_000,
+    ).session
+    session = applyView(session, { kind: 'tool', name: 'apply_patch', detail: '', state: 'ok' }, 1_050)
+      .session
+    expect(session.lines[1]).toMatchObject({
+      role: 'tool',
+      toolName: 'apply_patch',
+      toolState: 'ok',
+      text: 'a.rs',
+      toolDiff: patch,
+      toolMs: 50,
+    })
+  })
+
   test('a blocked tool shows the reason', () => {
     let session = applyView(
       beginTurn(emptySession(), 'reset'),

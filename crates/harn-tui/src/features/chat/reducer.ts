@@ -62,12 +62,13 @@ export function applyView(
             view.detail,
             line.toolStarted,
             elapsed,
+            line.toolDiff,
           )
           return { session: { ...session, lines }, done: false }
         }
       }
     }
-    lines.push(toolLine(view.name, view.detail, view.state, '', now))
+    lines.push(toolLine(view.name, view.detail, view.state, '', now, undefined, view.diff))
     return { session: { ...session, lines }, done: false }
   }
   if (view.kind === 'question') return { session, done: false }

@@ -32,6 +32,18 @@ impl Completer for Reply {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if request
+            .messages
+            .iter()
+            .any(|message| crate::turns::is_chooser_prompt(&message.text))
+        {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"answer"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
         let calls = Arc::clone(&self.calls);
         let lane = request.lane;
         Box::pin(async move {

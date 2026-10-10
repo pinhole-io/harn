@@ -219,7 +219,7 @@ export function Composer({
           top: -1,
         }}
       >
-        <text fg={theme.textFaint}>{meterLabel(usage?.prompt, usage?.cached)}</text>
+        <text fg={theme.textFaint}>{meterLabel(usage?.prompt, usage?.cached, model)}</text>
       </box>
       <box
         style={{

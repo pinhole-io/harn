@@ -58,12 +58,14 @@ pub enum ServeError {
 /// model ref from [`crate::Config`]. `plugin_ids` are enabled in that order.
 /// `thinking` is the `reasoning_effort` value from config.
 /// `max_tool_rounds` is the tool-round limit from config.
+/// `tool_loop_rounds` is the chat ToolLoop lane budget from config.
 pub async fn serve(
     addr: SocketAddr,
     model: &str,
     plugin_ids: &[String],
     thinking: &str,
     max_tool_rounds: u32,
+    tool_loop_rounds: u32,
     capabilities: &crate::config::CapabilityConfig,
 ) -> Result<(), ServeError> {
     let plugin_settings = crate::turns::PluginSettings::new();
@@ -73,10 +75,12 @@ pub async fn serve(
         plugin_ids,
         thinking,
         max_tool_rounds,
+        tool_loop_rounds,
         capabilities,
         plugin_settings: &plugin_settings,
         config_store: None,
         host_bins: harn_sandbox::HostBins::docker(),
+        shell_host: false,
     })
     .await
 }
@@ -98,10 +102,12 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         plugin_ids: &config.plugins,
         thinking: &config.thinking,
         max_tool_rounds: config.max_tool_rounds,
+        tool_loop_rounds: config.tool_loop_rounds,
         capabilities: &config.capabilities,
         plugin_settings: &config.plugin_settings,
         config_store: store,
         host_bins,
+        shell_host: config.shell_host,
     })
     .await
 }
@@ -112,10 +118,12 @@ struct ServeConfig<'a> {
     plugin_ids: &'a [String],
     thinking: &'a str,
     max_tool_rounds: u32,
+    tool_loop_rounds: u32,
     capabilities: &'a crate::config::CapabilityConfig,
     plugin_settings: &'a crate::turns::PluginSettings,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
     host_bins: harn_sandbox::HostBins,
+    shell_host: bool,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -125,10 +133,12 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         plugin_ids,
         thinking,
         max_tool_rounds,
+        tool_loop_rounds,
         capabilities,
         plugin_settings,
         config_store,
         host_bins,
+        shell_host,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
@@ -139,10 +149,12 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         plugin_ids,
         thinking,
         max_tool_rounds,
+        tool_loop_rounds,
         capabilities,
         plugin_settings,
         config_store,
         host_bins,
+        shell_host,
     })
     .await?;
     let cleanup = state.clone();
@@ -226,6 +238,7 @@ mod tests {
             &[],
             "none",
             16,
+            crate::config::DEFAULT_TOOL_LOOP_ROUNDS,
             &crate::config::CapabilityConfig::default(),
         )
         .await

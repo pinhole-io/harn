@@ -14,6 +14,8 @@ File tools and background processes use bubblewrap. A missing namespace returns 
 
 `host_bins` names programs that one shell command may run on the host. `docker` is the only accepted name. The Docker socket stays on the host. Set `host_bins = []` to keep every command inside bubblewrap.
 
+Set `shell_host = true` to run the `shell` tool as the server user. The child inherits the server environment, so Docker follows Colima and `~/.docker`. File tools and `process_start` stay in bubblewrap. A destructive host command asks for approval unless `skip_approvals` is on. A general shell allow does not cover that ask.
+
 Keep provider keys in the environment. Leave them out of `config.toml`, logs, and commits.
 
 ## Layout
@@ -250,7 +252,9 @@ model = "openai:gpt-6-luna"
 plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 thinking = "none"
 max_tool_rounds = 10000
+tool_loop_rounds = 250
 host_bins = ["docker"]
+shell_host = false
 ```
 
 | Key | Default | Notes |
@@ -260,9 +264,33 @@ host_bins = ["docker"]
 | `plugins` | `["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
+| `tool_loop_rounds` | `250` | Tool rounds in the chat ToolLoop lane, from 1 through 10000 |
 | `host_bins` | `["docker"]` | Host programs for one shell command. Only `docker`. `[]` disables the broker |
+| `shell_host` | `false` | Run `shell` as the server user. Destructive commands still ask |
 
 Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+
+### Host shell
+
+**Warning:** Host shell runs commands as the user who started the server. A command can read the process environment, including provider keys. The destructive classifier is a best-effort ask list. It is not a sandbox.
+
+```toml
+shell_host = true
+```
+
+- The shell child inherits the server environment. Docker uses `HOME`, `DOCKER_HOST`, and `~/.docker`.
+- File tools and background processes stay in bubblewrap.
+- A destructive command asks for approval. A `shell` rule of `*` does not cover that ask. `skip_approvals` still skips it.
+- Restart Harn after the setting changes.
+
+To change the setting from the TUI:
+
+1. Open `/config`.
+2. Select **core**, then **Host shell**.
+3. Confirm to turn it on. Select it again to turn it off.
+4. Restart Harn to apply the change.
+
+The TUI writes the setting with `PUT /v1/config/core`.
 
 ### Skip tool approvals
 
@@ -295,7 +323,9 @@ The TUI writes the setting with `PUT /v1/config/core`.
 | `HARN_PLUGINS` | `plugins`, comma-separated |
 | `HARN_THINKING` | `thinking` |
 | `HARN_MAX_TOOL_ROUNDS` | `max_tool_rounds` |
+| `HARN_TOOL_LOOP_ROUNDS` | `tool_loop_rounds` |
 | `HARN_HOST_BINS` | `host_bins`, comma-separated. A blank value does not override the file |
+| `HARN_SHELL_HOST` | `shell_host`. Use `true` or `false` |
 | `HARN_WORKSPACE` | Tool root and project rules directory |
 | `HARN_HOME` | User directory, default `~/.harn` |
 | `HARN_SESSION_DIR` | Session directory, replacing `$HARN_HOME/sessions` |
@@ -516,7 +546,7 @@ The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requ
 plugins = ["tools-core", "fetch", "plan", "sessions", "user-input", "processes", "agents", "dispatcher"]
 ```
 
-The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 256 KiB. The tool does not send request headers or URL credentials.
+The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 10 MiB. The tool does not send request headers or URL credentials.
 
 ## Plans
 
@@ -588,9 +618,31 @@ The built-in file plugin id is `tools-core`. Each file tool runs in bubblewrap. 
 | `ls` | List names under a directory |
 | `write` | Create or replace one text file |
 | `create` | Create one text file that does not exist |
-| `edit` | Replace one exact text match |
+| `apply_patch` | Update, add, or delete files with one patch document |
 | `delete` | Delete one file |
-| `shell` | Run one command in the workspace root |
+| `shell` | Run one command in the workspace root. With `shell_host`, the command runs as the server user |
+
+`apply_patch` uses this document shape:
+
+```text
+*** Begin Patch
+*** Update File: path/to/file.rs
+@@
+ context
+-old line
++new line
+*** Add File: path/to/new.rs
++line
+*** Delete File: path/to/old.rs
+*** End Patch
+```
+
+Rules:
+
+- Every body line starts with a space, `-`, or `+`.
+- `@@` is optional seek context. It is not a unified-diff line range.
+- A failed hunk writes no files.
+- Cap: 256 KiB, 8 files, 32 hunks.
 
 A command that wipes `/` or the workspace is refused and does not start. Stdout and stderr each stop at 256 KiB. A tool error is a short JSON value and does not include file contents.
 

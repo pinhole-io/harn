@@ -10,6 +10,7 @@
 
 mod file;
 mod list;
+mod patch;
 mod path;
 mod plugin;
 mod shell;
@@ -17,6 +18,7 @@ mod shell;
 pub(crate) use file::required_str;
 #[cfg(test)]
 pub(super) use file::{FileTool, Kind, MAX_FILE_BYTES};
+pub(crate) use patch::header_paths;
 pub(crate) use plugin::{ID, ToolsCore};
 
 #[cfg(test)]

@@ -154,5 +154,5 @@ fn tool_uses_inline_context() {
         tool.context_policy(),
         superglue::tools::ToolContextPolicy::Inline
     );
-    assert_eq!(MAX_BODY_BYTES, 256 * 1024);
+    assert_eq!(MAX_BODY_BYTES, 10 * 1024 * 1024);
 }

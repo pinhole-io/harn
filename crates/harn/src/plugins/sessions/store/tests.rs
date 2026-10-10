@@ -374,3 +374,39 @@ fn a_long_tail_is_the_kept_cut() {
     assert!(cut.older_text.contains("user: "));
     assert!(!cut.older_text.contains("keep"));
 }
+
+#[test]
+fn measured_prompt_tokens_before_compaction_do_not_block_budget() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("old"), "user");
+    let mut fat = assistant("old reply");
+    fat.prompt_tokens = Some(53_000);
+    must(session.append_assistant(fat), "assistant");
+    let keep = must(session.append_user("keep"), "user");
+    must(session.append_assistant(assistant("stay")), "assistant");
+    must(
+        session.append_compaction("summarized older turns", Some(&keep), 53_000),
+        "compact",
+    );
+    let budget = crate::turns::ModelBudget {
+        context_tokens: 64_000,
+        output_reserve: 16_384,
+    };
+    assert!(
+        !session.over_budget(budget),
+        "stale measured tokens must not keep the session over budget after compact"
+    );
+}
+
+#[test]
+fn short_visible_path_still_cuts_when_keep_window_covers_all() {
+    let mut session = Session::memory("/work");
+    must(session.append_user("first"), "user");
+    must(session.append_assistant(assistant("one")), "assistant");
+    let keep = must(session.append_user("second"), "user");
+    must(session.append_assistant(assistant("two")), "assistant");
+    let cut = must(session.plan_cut(), "cut");
+    assert_eq!(cut.first_kept_id.as_deref(), Some(keep.as_str()));
+    assert!(cut.older_text.contains("first"));
+    assert!(!cut.older_text.contains("second"));
+}

@@ -60,6 +60,20 @@ impl ConfigFileStore {
         })
     }
 
+    pub(crate) fn shell_host(&self) -> Result<bool, ConfigError> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
+        Ok(file.shell_host.unwrap_or(false))
+    }
+
+    pub(crate) fn set_shell_host(&self, value: bool) -> Result<(), ConfigError> {
+        self.update(|next| {
+            next.shell_host = value.then_some(true);
+        })
+    }
+
     pub(crate) fn set_plugin_setting(
         &self,
         registry: &PluginRegistry,
@@ -243,6 +257,44 @@ mod tests {
     }
 
     #[test]
+    fn shell_host_round_trips() {
+        let directory = std::env::temp_dir().join(format!(
+            "harn-config-shell-host-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            panic!("create temp config directory: {error}");
+        }
+        let path = directory.join("config.toml");
+        let store = match ConfigFileStore::load(path.clone()) {
+            Ok(store) => store,
+            Err(error) => panic!("load config store: {error}"),
+        };
+        assert_eq!(store.shell_host(), Ok(false));
+        if let Err(error) = store.set_shell_host(true) {
+            panic!("enable shell host: {error}");
+        }
+        assert_eq!(store.shell_host(), Ok(true));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read config: {error}"),
+        };
+        assert!(text.contains("shell_host = true"));
+        if let Err(error) = store.set_shell_host(false) {
+            panic!("disable shell host: {error}");
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read config: {error}"),
+        };
+        assert!(!text.contains("shell_host"));
+        if let Err(error) = std::fs::remove_dir_all(directory) {
+            panic!("remove temp config directory: {error}");
+        }
+    }
+
+    #[test]
     fn skip_approvals_round_trips_and_keeps_rules() {
         let directory = std::env::temp_dir().join(format!(
             "harn-config-skip-{}-{}",
@@ -282,7 +334,9 @@ mod tests {
             plugins_env: None,
             thinking_env: None,
             tool_rounds_env: None,
+            tool_loop_rounds_env: None,
             host_bins_env: None,
+            shell_host_env: None,
         }) {
             Ok(config) => config,
             Err(error) => panic!("reload config: {error}"),
