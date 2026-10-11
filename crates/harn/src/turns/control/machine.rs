@@ -7,9 +7,7 @@ use tokio::sync::Mutex;
 use super::state::{Lane, MAX_STEP_RETRIES, Pause, Risk, RunState, Step, StepStatus};
 use super::triage::{ChooserPick, TRIAGE_MODEL, chooser_prompt, parse_chooser_reply, triage};
 use super::verify::VerifyResult;
-use super::workflow::{
-    CHAT_ID, WORKSPACE_LOOKUP_TOOLS, WorkflowSpec, is_short_nudge, is_workspace_lookup,
-};
+use super::workflow::WorkflowSpec;
 use crate::plugins::user_input::{ApprovalDecision, InputAnswer, InputQuestion};
 use crate::turns::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use crate::turns::hub::{Finished, Job, TurnHub, TurnStop};
@@ -57,9 +55,8 @@ impl TurnHub {
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
     ) -> Result<Finished, TurnStop> {
-        let triage_text = triage_request(&job.prompt, prep);
-        let pick = self.choose_path(job, triage_text).await?;
-        let mut decision = triage(&self.workflows, triage_text, Some(&pick));
+        let pick = self.choose_path(job, &job.prompt).await?;
+        let mut decision = triage(&self.workflows, Some(&pick));
         if !self.allow_plan_execute && decision.state.lane == Lane::PlanExecute {
             decision.state.lane = Lane::ToolLoop;
             decision.state.budget = super::state::Budget::for_lane(Lane::ToolLoop);
@@ -71,7 +68,6 @@ impl TurnHub {
         tracing::debug!(
             workflow = %decision.state.workflow_id,
             lane = ?decision.state.lane,
-            risk = decision.state.risk.as_str(),
             "control triage"
         );
         let finished = match decision.state.lane {
@@ -80,7 +76,7 @@ impl TurnHub {
                     .await?
             }
             Lane::ToolLoop => {
-                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, triage_text)
+                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow)
                     .await?
             }
             Lane::PlanExecute => {
@@ -166,11 +162,9 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
         workflow: &WorkflowSpec,
-        triage_text: &str,
     ) -> Result<Finished, TurnStop> {
         let prompt = with_workflow_prompt(prompt, workflow);
-        let tool_names = tool_names_for_loop(workflow, triage_text);
-        let scoped = intersect_tools(tools, &tool_names).await;
+        let scoped = intersect_tools(tools, &workflow.tools).await;
         let rounds = workflow.max_rounds.max(1);
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let result = self
@@ -203,7 +197,7 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
                 workflow_id: Some(workflow.id.clone()),
                 lane: None,
             };
-            triage(&self.workflows, &job.prompt, Some(&pick)).state
+            triage(&self.workflows, Some(&pick)).state
         });
         if state.plan.is_empty() {
             state.plan = self.draft_plan(job, prep, prompt, workflow).await?;
@@ -482,36 +476,6 @@ fn with_workflow_prompt(prompt: &PromptBlocks, workflow: &WorkflowSpec) -> Promp
     }
 }
 
-/// Prefer the prior workspace lookup when the user sends a short nudge.
-fn triage_request<'a>(prompt: &'a str, prep: &'a TurnPrep) -> &'a str {
-    if !is_short_nudge(prompt) {
-        return prompt;
-    }
-    prep.messages
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role == TurnRole::User
-                && message.text != prompt
-                && is_workspace_lookup(&message.text)
-        })
-        .map(|message| message.text.as_str())
-        .unwrap_or(prompt)
-}
-
-fn tool_names_for_loop(workflow: &WorkflowSpec, triage_text: &str) -> Vec<String> {
-    if !workflow.tools.is_empty() {
-        return workflow.tools.clone();
-    }
-    if workflow.id == CHAT_ID && is_workspace_lookup(triage_text) {
-        return WORKSPACE_LOOKUP_TOOLS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-    }
-    Vec::new()
-}
-
 fn step_prompt(
     prompt: &PromptBlocks,
     workflow: &WorkflowSpec,
@@ -675,7 +639,6 @@ mod tests {
         let mut state = RunState {
             workflow_id: "chat".to_string(),
             lane: Lane::PlanExecute,
-            risk: Risk::Read,
             task_type: TaskType::Chat,
             success_criteria: "x".to_string(),
             verifier_id: "unchecked".to_string(),

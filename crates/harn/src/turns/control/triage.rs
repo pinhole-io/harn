@@ -1,10 +1,10 @@
 //! Select a workflow and lane for one turn.
 
-use super::state::{Lane, Risk, RunState};
+use super::state::{Lane, RunState};
 use super::verify::UNCHECKED_ID;
 #[cfg(test)]
 use super::workflow::CHAT_ID;
-use super::workflow::{WorkflowRegistry, WorkflowSpec, is_workspace_lookup};
+use super::workflow::{WorkflowRegistry, WorkflowSpec};
 
 /// Cheap model used only for the control-path chooser.
 pub(crate) const TRIAGE_MODEL: &str = "typesafe:jev-latest";
@@ -25,22 +25,13 @@ pub(crate) struct ChooserPick {
 
 /// Pick a workflow and lane. Unknown chooser output selects `chat`.
 ///
-/// When `pick.lane` is set, it wins over the workflow Auto rules, except a
-/// workspace lookup cannot stay on Answer.
-pub(crate) fn triage(
-    registry: &WorkflowRegistry,
-    request: &str,
-    pick: Option<&ChooserPick>,
-) -> TriageDecision {
+/// When `pick.lane` is set, it wins over the workflow lane.
+pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) -> TriageDecision {
     let chosen_id = pick.and_then(|pick| pick.workflow_id.as_deref());
     let workflow = select_workflow(registry, chosen_id).clone();
-    let mut lane = pick
+    let lane = pick
         .and_then(|pick| pick.lane)
-        .unwrap_or_else(|| workflow.resolve_lane(request));
-    if matches!(lane, Lane::Answer) && is_workspace_lookup(request) {
-        lane = Lane::ToolLoop;
-    }
-    let risk = estimate_risk(request, lane);
+        .unwrap_or_else(|| workflow.resolve_lane());
     let verifier_id = if workflow.verifier_id.is_empty() {
         UNCHECKED_ID.to_string()
     } else {
@@ -49,7 +40,6 @@ pub(crate) fn triage(
     let state = RunState {
         workflow_id: workflow.id.clone(),
         lane,
-        risk,
         task_type: workflow.task_type,
         success_criteria: workflow.criteria.clone(),
         verifier_id,
@@ -73,33 +63,6 @@ fn select_workflow<'a>(
     chosen_id
         .and_then(|id| registry.get(id))
         .unwrap_or_else(|| registry.chat())
-}
-
-fn estimate_risk(request: &str, lane: Lane) -> Risk {
-    let lower = request.to_ascii_lowercase();
-    if lower.contains("rm -rf")
-        || lower.contains("delete all")
-        || lower.contains("drop table")
-        || lower.contains("destroy")
-        || lower.contains("force push")
-    {
-        return Risk::Destructive;
-    }
-    if matches!(lane, Lane::Answer) {
-        return Risk::Read;
-    }
-    if lower.contains("write ")
-        || lower.contains("edit ")
-        || lower.contains("create ")
-        || lower.contains("delete ")
-        || lower.contains("update ")
-        || lower.contains("migrate")
-        || lower.contains("deploy")
-        || lower.contains("install")
-    {
-        return Risk::Write;
-    }
-    Risk::Read
 }
 
 /// Prompt for the Jev control-path chooser.
@@ -187,9 +150,9 @@ mod tests {
             workflow_id: Some("missing/thing".to_string()),
             lane: None,
         };
-        let decision = triage(&registry, "what is rust", Some(&pick));
+        let decision = triage(&registry, Some(&pick));
         assert_eq!(decision.state.workflow_id, CHAT_ID);
-        assert_eq!(decision.state.lane, Lane::Answer);
+        assert_eq!(decision.state.lane, Lane::ToolLoop);
     }
 
     #[test]
@@ -209,19 +172,19 @@ mod tests {
             workflow_id: Some("chat".to_string()),
             lane: Some(Lane::ToolLoop),
         };
-        let decision = triage(&registry, "what is a mutex", Some(&pick));
+        let decision = triage(&registry, Some(&pick));
         assert_eq!(decision.state.lane, Lane::ToolLoop);
     }
 
     #[test]
-    fn workspace_lookup_cannot_stay_on_answer() {
+    fn jev_answer_lane_is_kept() {
         let registry = WorkflowRegistry::with_chat(4);
         let pick = ChooserPick {
             workflow_id: Some("chat".to_string()),
             lane: Some(Lane::Answer),
         };
-        let decision = triage(&registry, "what is this project", Some(&pick));
-        assert_eq!(decision.state.lane, Lane::ToolLoop);
+        let decision = triage(&registry, Some(&pick));
+        assert_eq!(decision.state.lane, Lane::Answer);
     }
 
     #[test]
@@ -247,7 +210,7 @@ mod tests {
             workflow_id: Some("demo/lookup".to_string()),
             lane: None,
         };
-        let decision = triage(&registry, "find the file", Some(&pick));
+        let decision = triage(&registry, Some(&pick));
         assert_eq!(decision.state.workflow_id, "demo/lookup");
         assert_eq!(decision.state.lane, Lane::ToolLoop);
         assert_eq!(decision.state.task_type, TaskType::Lookup);

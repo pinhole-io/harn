@@ -745,7 +745,10 @@ password = "password-ref"
         let arguments = serde_json::json!({"path": "note.txt", "content": "secret body"});
         let logged: serde_json::Value =
             serde_json::from_str(&argument_json("write", &arguments, None)).expect("json");
-        assert_eq!(logged.get("path").and_then(serde_json::Value::as_str), Some("note.txt"));
+        assert_eq!(
+            logged.get("path").and_then(serde_json::Value::as_str),
+            Some("note.txt")
+        );
         assert_eq!(
             logged.get("content").and_then(serde_json::Value::as_str),
             Some("[REDACTED]")

@@ -2,14 +2,11 @@
 
 use super::state::{Lane, TaskType};
 
-/// How a workflow chooses its lane.
+/// Lane used when the chooser omits one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LanePolicy {
-    /// Always use this lane. Plugin workflows construct this variant.
-    #[allow(dead_code)]
+    /// Use this lane.
     Fixed(Lane),
-    /// Code picks Answer, ToolLoop, or PlanExecute from the request.
-    Auto,
 }
 
 /// One registered workflow bundle.
@@ -34,7 +31,7 @@ impl WorkflowSpec {
         Self {
             id: CHAT_ID.to_string(),
             description: "General chat, lookups, and small tool tasks.".to_string(),
-            lane: LanePolicy::Auto,
+            lane: LanePolicy::Fixed(Lane::ToolLoop),
             tools: Vec::new(),
             task_type: TaskType::Chat,
             verifier_id: super::verify::UNCHECKED_ID.to_string(),
@@ -45,10 +42,10 @@ impl WorkflowSpec {
         }
     }
 
-    pub(crate) fn resolve_lane(&self, request: &str) -> Lane {
+    /// Lane used when the chooser omits one.
+    pub(crate) fn resolve_lane(&self) -> Lane {
         match &self.lane {
-            LanePolicy::Fixed(lane) => clamp_lane(*lane),
-            LanePolicy::Auto => auto_lane(request),
+            LanePolicy::Fixed(lane) => *lane,
         }
     }
 }
@@ -148,136 +145,6 @@ fn valid_segment(value: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-fn clamp_lane(lane: Lane) -> Lane {
-    lane
-}
-
-fn auto_lane(request: &str) -> Lane {
-    let lower = request.to_ascii_lowercase();
-    if looks_like_plan_execute(&lower) {
-        return Lane::PlanExecute;
-    }
-    if is_workspace_lookup(&lower) {
-        return Lane::ToolLoop;
-    }
-    if looks_like_answer_only(&lower) {
-        return Lane::Answer;
-    }
-    Lane::ToolLoop
-}
-
-/// True when the request needs a look at the workspace, repo, or project.
-pub(crate) fn is_workspace_lookup(request: &str) -> bool {
-    let lower = request.to_ascii_lowercase();
-    const HINTS: &[&str] = &[
-        "this project",
-        "the project",
-        "this repo",
-        "the repo",
-        "this repository",
-        "the repository",
-        "this codebase",
-        "the codebase",
-        "this workspace",
-        "the workspace",
-        "this directory",
-        "the directory",
-        "working directory",
-        "what is here",
-        "what's here",
-    ];
-    HINTS.iter().any(|hint| lower.contains(hint))
-}
-
-/// True when the line is a short nudge to continue prior work.
-pub(crate) fn is_short_nudge(request: &str) -> bool {
-    let lower = request.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "why did you stop"
-            | "why did you stop?"
-            | "do it"
-            | "do it."
-            | "continue"
-            | "continue."
-            | "go ahead"
-            | "go ahead."
-            | "keep going"
-            | "keep going."
-            | "try again"
-            | "try again."
-    )
-}
-
-/// Read-only tools for a workspace lookup on the chat workflow.
-pub(crate) const WORKSPACE_LOOKUP_TOOLS: &[&str] = &["read", "ls"];
-
-fn looks_like_answer_only(lower: &str) -> bool {
-    const HINTS: &[&str] = &[
-        "what is ",
-        "what's ",
-        "explain ",
-        "why ",
-        "how does ",
-        "tell me about ",
-        "opinion",
-        "what do you think",
-    ];
-    if !HINTS.iter().any(|hint| lower.contains(hint)) {
-        return false;
-    }
-    if is_workspace_lookup(lower) {
-        return false;
-    }
-    !has_tool_signal(lower)
-}
-
-fn looks_like_plan_execute(lower: &str) -> bool {
-    const HINTS: &[&str] = &[
-        "step by step",
-        "multi-step",
-        "migrate ",
-        "refactor all",
-        "plan and execute",
-        "then update",
-        "then change",
-        "then deploy",
-    ];
-    HINTS.iter().any(|hint| lower.contains(hint)) && has_tool_signal(lower)
-}
-
-fn has_tool_signal(lower: &str) -> bool {
-    const HINTS: &[&str] = &[
-        "read ",
-        "open ",
-        "edit ",
-        "write ",
-        "create ",
-        "delete ",
-        "run ",
-        "fix ",
-        "look at",
-        "look in",
-        "search ",
-        "find ",
-        "list ",
-        "file",
-        "directory",
-        "config",
-        "install",
-        "migrate",
-        "deploy",
-        "shell",
-        "command",
-        "test ",
-        "build ",
-        "lint ",
-        "path",
-        "`",
-    ];
-    HINTS.iter().any(|hint| lower.contains(hint))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +155,7 @@ mod tests {
         assert!(registry.only_chat());
         assert_eq!(registry.chat().id, CHAT_ID);
         assert_eq!(registry.chat().max_rounds, 4);
+        assert_eq!(registry.chat().resolve_lane(), Lane::ToolLoop);
     }
 
     #[test]
@@ -296,7 +164,7 @@ mod tests {
         let err = registry.register(WorkflowSpec {
             id: "chat".to_string(),
             description: "x".to_string(),
-            lane: LanePolicy::Auto,
+            lane: LanePolicy::Fixed(Lane::ToolLoop),
             tools: Vec::new(),
             task_type: TaskType::Chat,
             verifier_id: "unchecked".to_string(),
@@ -306,23 +174,5 @@ mod tests {
             outline: Vec::new(),
         });
         assert_eq!(err, Err("invalid workflow id"));
-    }
-
-    #[test]
-    fn auto_lane_defaults_to_tool_loop() {
-        assert_eq!(auto_lane("do something useful"), Lane::ToolLoop);
-        assert_eq!(auto_lane("what is ownership in rust"), Lane::Answer);
-        assert_eq!(auto_lane("what is this project"), Lane::ToolLoop);
-        assert_eq!(
-            auto_lane("migrate the config then deploy the service"),
-            Lane::PlanExecute
-        );
-    }
-
-    #[test]
-    fn short_nudge_matches_common_follow_ups() {
-        assert!(is_short_nudge("Why did you stop"));
-        assert!(is_short_nudge("go ahead"));
-        assert!(!is_short_nudge("what is this project"));
     }
 }

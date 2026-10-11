@@ -213,13 +213,12 @@ fn shorten(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turns::control::state::{Budget, Lane, Risk, TaskType};
+    use crate::turns::control::state::{Budget, Lane, TaskType};
 
     fn sample_state(verifier_id: &str) -> RunState {
         RunState {
             workflow_id: "chat".to_string(),
             lane: Lane::ToolLoop,
-            risk: Risk::Read,
             task_type: TaskType::Chat,
             success_criteria: "done".to_string(),
             verifier_id: verifier_id.to_string(),

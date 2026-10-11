@@ -89,8 +89,10 @@ impl Completer for PauseAfterText {
         let CompletionRequest { lane, .. } = request;
         Box::pin(async move {
             lane.push(StreamPiece::Text("hi".to_string()));
-            tokio::time::sleep(std::time::Duration::from_millis(DELTA_IDLE_MS.saturating_mul(4)))
-                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                DELTA_IDLE_MS.saturating_mul(4),
+            ))
+            .await;
             Ok(ModelReply {
                 text: "hi".to_string(),
                 usage: None,
@@ -861,41 +863,17 @@ impl TurnPlugin for MigrateWorkflowPlugin {
 }
 
 #[test]
-fn control_triage_picks_lanes_for_representative_prompts() {
+fn omitted_chooser_lane_uses_the_workflow_lane() {
     let registry = super::WorkflowRegistry::with_chat(4);
-    let cases = [
-        ("what is a mutex", super::Lane::Answer),
-        ("what is this project", super::Lane::ToolLoop),
-        ("look at the file Cargo.toml", super::Lane::ToolLoop),
-        ("do something useful", super::Lane::ToolLoop),
-        (
-            "edit the config and write the new value",
-            super::Lane::ToolLoop,
-        ),
-        ("delete all and rm -rf the build", super::Lane::ToolLoop),
-        (
-            "migrate the config then deploy the service",
-            super::Lane::PlanExecute,
-        ),
-    ];
-    for (prompt, lane) in cases {
-        let pick = super::ChooserPick {
-            workflow_id: Some("chat".to_string()),
-            lane: None,
-        };
-        let decision = super::triage(&registry, prompt, Some(&pick));
-        assert_eq!(decision.state.lane, lane, "prompt={prompt}");
-        assert_eq!(decision.state.workflow_id, "chat");
-    }
-    let destructive = super::triage(
+    let decision = super::triage(
         &registry,
-        "please destroy the cluster",
         Some(&super::ChooserPick {
             workflow_id: Some("chat".to_string()),
             lane: None,
         }),
     );
-    assert_eq!(destructive.state.risk, super::Risk::Destructive);
+    assert_eq!(decision.state.lane, super::Lane::ToolLoop);
+    assert_eq!(decision.state.workflow_id, "chat");
 }
 
 struct NamedTool {
@@ -983,11 +961,14 @@ async fn answer_lane_uses_empty_tools() {
     let calls = Arc::new(AtomicUsize::new(0));
     let last_tool_count = Arc::new(AtomicUsize::new(99));
     let last_rounds = Arc::new(AtomicUsize::new(99));
-    let completer = Arc::new(Probe {
-        calls: Arc::clone(&calls),
-        last_tool_count: Arc::clone(&last_tool_count),
-        last_rounds: Arc::clone(&last_rounds),
-        reply: "ownership is exclusive access".to_string(),
+    let completer = Arc::new(ChooserProbe {
+        inner: Probe {
+            calls: Arc::clone(&calls),
+            last_tool_count: Arc::clone(&last_tool_count),
+            last_rounds: Arc::clone(&last_rounds),
+            reply: "ownership is exclusive access".to_string(),
+        },
+        chooser_reply: r#"{"workflow_id":"chat","lane":"answer"}"#.to_string(),
     });
     let (hub, mut live) = hub(completer, Vec::new()).await;
     let _ = ack_of(
@@ -1000,7 +981,7 @@ async fn answer_lane_uses_empty_tools() {
 }
 
 #[tokio::test]
-async fn workspace_lookup_exposes_only_read_and_ls() {
+async fn tool_loop_keeps_the_conversation_tools() {
     let calls = Arc::new(AtomicUsize::new(0));
     let last_names = Arc::new(Mutex::new(Vec::new()));
     let completer = Arc::new(ToolNameProbe {
@@ -1017,34 +998,12 @@ async fn workspace_lookup_exposes_only_read_and_ls() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         *last_names.lock().await,
-        vec!["ls".to_string(), "read".to_string()]
-    );
-}
-
-#[tokio::test]
-async fn short_nudge_after_workspace_lookup_keeps_read_tools() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let last_names = Arc::new(Mutex::new(Vec::new()));
-    let completer = Arc::new(ToolNameProbe {
-        calls: Arc::clone(&calls),
-        last_names: Arc::clone(&last_names),
-        reply: "looked".to_string(),
-    });
-    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
-    let _ = ack_of(
-        hub.handle(submit_command("c1", "what is this project", "cli"))
-            .await,
-    );
-    let _ = wait_kind(&mut live, "assistant").await;
-    let _ = ack_of(
-        hub.handle(submit_command("c2", "Why did you stop", "cli"))
-            .await,
-    );
-    let _ = wait_kind(&mut live, "assistant").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        *last_names.lock().await,
-        vec!["ls".to_string(), "read".to_string()]
+        vec![
+            "enable_headed_browser".to_string(),
+            "ls".to_string(),
+            "read".to_string(),
+            "write".to_string(),
+        ]
     );
 }
 

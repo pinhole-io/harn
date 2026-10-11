@@ -10,12 +10,12 @@ mod verify;
 mod workflow;
 
 pub(crate) use machine::FailureTracker;
+#[cfg(test)]
+pub(crate) use state::Lane;
 pub(crate) use state::RunState;
 /// Re-exported for plugins that build [`WorkflowSpec`] values.
 #[allow(unused_imports)]
 pub(crate) use state::TaskType;
-#[cfg(test)]
-pub(crate) use state::{Lane, Risk};
 #[cfg(test)]
 pub(crate) use triage::{ChooserPick, is_chooser_prompt, triage};
 pub(crate) use verify::VerifierRegistry;

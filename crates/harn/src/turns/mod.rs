@@ -22,7 +22,7 @@ pub(crate) use completion::{
     Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
 };
 #[cfg(test)]
-pub(crate) use control::{ChooserPick, Lane, Risk, WorkflowRegistry, is_chooser_prompt, triage};
+pub(crate) use control::{ChooserPick, Lane, WorkflowRegistry, is_chooser_prompt, triage};
 #[allow(unused_imports)]
 pub(crate) use control::{LanePolicy, TaskType, WorkflowSpec, registry_from_plugins};
 pub(crate) use gate::{ToolBus, ToolSelection, registry_from_selected};

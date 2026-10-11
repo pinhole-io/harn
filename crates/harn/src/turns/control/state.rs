@@ -8,7 +8,7 @@ pub(crate) enum Lane {
     PlanExecute,
 }
 
-/// Risk level for a run or one plan step.
+/// Risk level for one plan step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Risk {
     Read,
@@ -106,7 +106,6 @@ pub(crate) struct Pause {
 pub(crate) struct RunState {
     pub(crate) workflow_id: String,
     pub(crate) lane: Lane,
-    pub(crate) risk: Risk,
     pub(crate) task_type: TaskType,
     pub(crate) success_criteria: String,
     pub(crate) verifier_id: String,
