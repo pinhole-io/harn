@@ -7,8 +7,8 @@ use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::hub::write_slot;
 use super::hub::{TurnHub, TurnStop};
 use super::limits::{
-    COMPACT_FAILED, COMPACT_PASSES, CONTEXT_TOO_LARGE, MAX_PROMPT_BYTES, MAX_REPLY_BYTES,
-    NOTHING_TO_COMPACT, REPLY_TOO_LARGE, SESSIONS_DISABLED, SUMMARY_SYSTEM, TURN_CANCELLED,
+    COMPACT_FAILED, COMPACT_PASSES, CONTEXT_TOO_LARGE, MAX_PROMPT_BYTES, NOTHING_TO_COMPACT,
+    SESSIONS_DISABLED, SUMMARY_SYSTEM, TURN_CANCELLED,
 };
 use super::plugin::SessionHandle;
 use super::plugin::{ToolPoint, TurnMessage, TurnRole};
@@ -105,9 +105,6 @@ impl TurnHub {
             .await;
         match reply {
             Ok(reply) if reply.text.is_empty() => Err(TurnStop::Static(COMPACT_FAILED)),
-            Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
-                Err(TurnStop::Static(REPLY_TOO_LARGE))
-            }
             Ok(reply) => Ok(reply.text),
             Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
             Err(

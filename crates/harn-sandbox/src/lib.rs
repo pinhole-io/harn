@@ -80,6 +80,8 @@ pub struct Listing {
 }
 
 const MAX_FILE_BYTES: usize = 256 * 1024;
+/// Sandy requires a byte count. This value does not cut a real read or shell.
+const UNBOUNDED_OUTPUT: usize = usize::MAX;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_DEPTH: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -111,7 +113,7 @@ find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -
 pub async fn read(path: &Path) -> Result<String, String> {
     ensure_available()?;
     let control = Control::create_existing(path, None)?;
-    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES)?;
+    let policy = read_only_policy(&control.dir, UNBOUNDED_OUTPUT)?;
     let result = run_read_only(&policy, &control.target, READ_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(result.stdout),
@@ -151,11 +153,11 @@ pub async fn delete(path: &Path) -> Result<(), String> {
 pub struct ShellOutput {
     /// Process exit code.
     pub exit_code: i32,
-    /// Standard output, at most 256 KiB.
+    /// Standard output.
     pub stdout: String,
-    /// Standard error, at most 256 KiB.
+    /// Standard error.
     pub stderr: String,
-    /// `true` when either stream stopped at the byte cap.
+    /// Kept for callers. Shell output is no longer cut, so this is `false`.
     pub truncated: bool,
 }
 
@@ -245,7 +247,7 @@ async fn shell_when(
             Path::new("docker"),
             docker::Limits {
                 timeout: TIMEOUT,
-                max_output: MAX_FILE_BYTES,
+                max_output: UNBOUNDED_OUTPUT,
             },
         )
         .await;
@@ -258,7 +260,7 @@ async fn shell_when(
         env: EnvPolicy::Clean {
             allowlist: Vec::new(),
         },
-        max_output_bytes: MAX_FILE_BYTES,
+        max_output_bytes: UNBOUNDED_OUTPUT,
     };
     match WorkspaceBubblewrapSandbox
         .run_shell(&policy, command, TIMEOUT)

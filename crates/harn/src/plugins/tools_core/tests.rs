@@ -365,6 +365,57 @@ async fn shell_off_echoes_in_the_workspace() {
 }
 
 #[tokio::test]
+async fn shell_off_keeps_output_past_the_old_byte_cap() {
+    let dir = temp_dir();
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Shell,
+        sandbox: harn_sandbox::SandboxType::Off,
+        host_bins: harn_sandbox::HostBins::docker(),
+    };
+    let bytes = (256 * 1024) + 8;
+    let value = call(
+        &tool,
+        serde_json::json!({"command": format!("printf '%*s' {bytes} '' | tr ' ' a")}),
+    )
+    .await;
+    let stdout = value
+        .get("stdout")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert_eq!(stdout.len(), bytes, "{value}");
+    assert_eq!(
+        value.get("truncated").and_then(serde_json::Value::as_bool),
+        Some(false),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn read_off_keeps_a_file_past_the_old_byte_cap() {
+    let dir = temp_dir();
+    let huge = "x".repeat(MAX_FILE_BYTES as usize + 8);
+    write_fixture(&dir.0.join("big.txt"), &huge);
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Read,
+        sandbox: harn_sandbox::SandboxType::Off,
+        host_bins: harn_sandbox::HostBins::docker(),
+    };
+    let value = call(&tool, serde_json::json!({"path": "big.txt"})).await;
+    assert_eq!(
+        value.get("text").and_then(serde_json::Value::as_str),
+        Some(huge.as_str()),
+        "read length {}",
+        value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::len)
+            .unwrap_or(0)
+    );
+}
+
+#[tokio::test]
 async fn shell_off_refuses_a_workspace_wipe() {
     let dir = temp_dir();
     let marker = dir.0.join("kept.txt");

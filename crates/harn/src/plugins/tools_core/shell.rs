@@ -12,7 +12,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_OUTPUT: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Finished {
@@ -94,8 +93,8 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
         .stderr
         .take()
         .ok_or_else(|| "shell failed".to_string())?;
-    let stdout_thread = std::thread::spawn(move || read_capped(stdout));
-    let stderr_thread = std::thread::spawn(move || read_capped(stderr));
+    let stdout_thread = std::thread::spawn(move || read_all(stdout));
+    let stderr_thread = std::thread::spawn(move || read_all(stderr));
     let status = match wait_timeout(&mut child) {
         Ok(status) => status,
         Err(err) => {
@@ -104,14 +103,14 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
             return Err(err);
         }
     };
-    let (stdout, stdout_truncated) = join_capped(stdout_thread)?;
-    let (stderr, stderr_truncated) = join_capped(stderr_thread)?;
+    let stdout = join_output(stdout_thread)?;
+    let stderr = join_output(stderr_thread)?;
     let exit_code = status.code().ok_or_else(|| "shell failed".to_string())?;
     Ok(Finished {
         exit_code,
         stdout,
         stderr,
-        truncated: stdout_truncated || stderr_truncated,
+        truncated: false,
     })
 }
 
@@ -131,19 +130,16 @@ fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitSta
     }
 }
 
-fn join_capped(
-    handle: std::thread::JoinHandle<Result<(String, bool), String>>,
-) -> Result<(String, bool), String> {
+fn join_output(handle: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
     match handle.join() {
         Ok(result) => result,
         Err(_) => Err("shell failed".to_string()),
     }
 }
 
-fn read_capped(mut reader: impl Read) -> Result<(String, bool), String> {
+fn read_all(mut reader: impl Read) -> Result<String, String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut truncated = false;
     loop {
         let n = match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -151,16 +147,7 @@ fn read_capped(mut reader: impl Read) -> Result<(String, bool), String> {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err("shell failed".to_string()),
         };
-        if truncated {
-            continue;
-        }
-        let room = MAX_OUTPUT.saturating_sub(buf.len());
-        if n > room {
-            buf.extend_from_slice(&chunk[..room]);
-            truncated = true;
-        } else {
-            buf.extend_from_slice(&chunk[..n]);
-        }
+        buf.extend_from_slice(&chunk[..n]);
     }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

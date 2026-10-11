@@ -6,9 +6,7 @@ use tokio::sync::Mutex;
 use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::control::FailureTracker;
 use super::hub::{Finished, Job, TurnHub, TurnStop};
-use super::limits::{
-    DELTA_IDLE_MS, ENCODE_FAILED, MAX_REPLY_BYTES, REPLY_TOO_LARGE, TURN_CANCELLED,
-};
+use super::limits::{DELTA_IDLE_MS, ENCODE_FAILED, TURN_CANCELLED};
 use super::plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook, run_prompt};
 use super::session::{empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
@@ -172,6 +170,7 @@ impl TurnHub {
             steering: Arc::clone(&self.steering),
         });
         tokio::pin!(run);
+        // Reply text and reasoning have no byte cap. A long turn must stay intact.
         let mut text_buf = DeltaBuf::default();
         let mut reason_buf = DeltaBuf::default();
         let mut reasoning = String::new();
@@ -197,9 +196,6 @@ impl TurnHub {
                         result = Some(value);
                     }
                 }
-                if text_buf.too_big {
-                    job.cancel.cancel();
-                }
                 continue;
             }
             for piece in batch {
@@ -213,9 +209,6 @@ impl TurnHub {
                     &failures,
                 )
                 .await?;
-                if text_buf.too_big {
-                    job.cancel.cancel();
-                }
             }
         }
         for piece in lane.take() {
@@ -233,17 +226,11 @@ impl TurnHub {
         self.flush_reasoning(&mut reason_buf, &job.command_id)
             .await?;
         self.flush_text(&mut text_buf, &job.command_id).await?;
-        if text_buf.too_big {
-            return Err(TurnStop::Static(REPLY_TOO_LARGE));
-        }
         let value = match result {
             Some(value) => value,
             None => run.await,
         };
         match value {
-            Ok(reply) if reply.text.len() > MAX_REPLY_BYTES => {
-                Err(TurnStop::Static(REPLY_TOO_LARGE))
-            }
             Ok(reply) => Ok(Finished { reply, reasoning }),
             Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
             Err(
@@ -274,17 +261,11 @@ impl TurnHub {
                 }
             }
             StreamPiece::Reasoning(chunk) => {
-                if reason.too_big {
-                    return Ok(());
-                }
                 reasoning.push_str(&chunk);
                 // Reply text already on the lane stays ahead of this thought.
                 self.flush_text(text, command_id).await?;
                 for piece in reason.push(&chunk) {
                     self.publish_reasoning(command_id, &piece).await?;
-                }
-                if reason.too_big {
-                    tracing::warn!("reasoning truncated");
                 }
             }
             StreamPiece::Tool(piece) => {

@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -240,18 +239,7 @@ fn read_text(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err("not a file".to_string());
     }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err("file too large".to_string());
-    }
-    let mut file = std::fs::File::open(path).map_err(|err| io_message(&err))?;
-    let mut buf = Vec::new();
-    let mut limited = file.by_ref().take(MAX_FILE_BYTES + 1);
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|err| io_message(&err))?;
-    if buf.len() > MAX_FILE_BYTES as usize {
-        return Err("file too large".to_string());
-    }
+    let buf = std::fs::read(path).map_err(|err| io_message(&err))?;
     String::from_utf8(buf).map_err(|_| "not utf-8".to_string())
 }
 

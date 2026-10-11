@@ -2,7 +2,6 @@ pub(super) const MAX_PROMPT_BYTES: usize = 16 * 1024;
 pub(super) const MAX_IMAGE_COUNT: usize = 4;
 pub(super) const MAX_IMAGE_BYTES: usize = 900 * 1024;
 pub(super) const MAX_IMAGE_PIXELS: usize = 16_000_000;
-pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024;
 pub(super) const DELTA_CHARS: usize = 32;
 /// Flush a short pending delta when the model pauses (for example before a tool call).
 pub(super) const DELTA_IDLE_MS: u64 = 48;
@@ -16,7 +15,6 @@ pub(super) const INVALID_IMAGE: &str = "invalid image";
 pub(super) const NO_TURN: &str = "no turn";
 pub(super) const TURN_CANCELLED: &str = "turn cancelled";
 pub(super) const TURN_FAILED: &str = "turn failed";
-pub(super) const REPLY_TOO_LARGE: &str = "reply too large";
 pub(super) const ENCODE_FAILED: &str = "failed to encode event";
 pub(super) const COMPACT_FAILED: &str = "compaction failed";
 pub(super) const CONTEXT_TOO_LARGE: &str = "context too large";

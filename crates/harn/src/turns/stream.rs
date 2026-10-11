@@ -1,4 +1,4 @@
-use super::limits::{DELTA_CHARS, MAX_REPLY_BYTES};
+use super::limits::DELTA_CHARS;
 use super::plugin::ToolPoint;
 
 pub(crate) enum StreamPiece {
@@ -72,17 +72,10 @@ impl PieceLane {
 #[derive(Default)]
 pub(super) struct DeltaBuf {
     pub(super) pending: String,
-    pub(super) total: usize,
-    pub(super) too_big: bool,
 }
 
 impl DeltaBuf {
     pub(super) fn push(&mut self, chunk: &str) -> Vec<String> {
-        self.total = self.total.saturating_add(chunk.len());
-        if self.total > MAX_REPLY_BYTES {
-            self.too_big = true;
-            return Vec::new();
-        }
         self.pending.push_str(chunk);
         let mut out = Vec::new();
         while self.pending.chars().count() >= DELTA_CHARS {
@@ -101,6 +94,20 @@ impl DeltaBuf {
         } else {
             Some(std::mem::take(&mut self.pending))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_keeps_a_chunk_past_the_old_reply_limit() {
+        let mut buf = DeltaBuf::default();
+        let chunk = "a".repeat(64 * 1024 + 8);
+        let pieces = buf.push(&chunk);
+        let kept = pieces.iter().map(String::len).sum::<usize>() + buf.pending.len();
+        assert_eq!(kept, chunk.len());
     }
 }
 

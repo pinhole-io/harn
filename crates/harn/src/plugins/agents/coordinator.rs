@@ -14,7 +14,6 @@ use crate::server::log::CommandOutcome;
 use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
 
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
-const MAX_RESULT_BYTES: usize = 2 * 1024;
 const MAX_AGENTS_PER_PARENT: usize = 4;
 const MAX_RETAINED_AGENTS: usize = 32;
 const MAX_SERVER_AGENTS: usize = 8;
@@ -92,7 +91,7 @@ fn proto_summary(record: &AgentRecord) -> v1::SubAgentSummary {
         },
         run_number: record.run_number,
         current_step: bounded(&record.current_step, 160),
-        result: bounded(&record.result, MAX_RESULT_BYTES),
+        result: record.result.clone(),
         error: bounded(&record.error, 512),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
@@ -531,7 +530,7 @@ Review them before using them:\n",
         let summary = if let Some(current) = records.iter_mut().find(|item| item.id == record.id) {
             current.state = state;
             current.current_step = bounded(step, 160);
-            current.result = bounded(result, MAX_RESULT_BYTES);
+            current.result = result.to_string();
             current.error = bounded(error, 512);
             current.updated_at = timestamp();
             Some(proto_summary(current))
@@ -644,7 +643,7 @@ async fn run_child(
         };
         match body {
             v1::agent_event::Event::Assistant(reply) if reply.command_id == command_id => {
-                return Ok(bounded(&reply.text, MAX_RESULT_BYTES));
+                return Ok(reply.text);
             }
             v1::agent_event::Event::Error(error) if error.command_id == command_id => {
                 return Err(error.message);

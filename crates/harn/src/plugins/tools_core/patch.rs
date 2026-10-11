@@ -624,14 +624,7 @@ fn read_host(path: &Path) -> Result<String, String> {
     if !meta.is_file() {
         return Err("not a file".to_string());
     }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err("file too large".to_string());
-    }
-    let text = std::fs::read_to_string(path).map_err(io_message)?;
-    if text.len() > MAX_FILE_BYTES as usize {
-        return Err("file too large".to_string());
-    }
-    Ok(text)
+    std::fs::read_to_string(path).map_err(io_message)
 }
 
 fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
