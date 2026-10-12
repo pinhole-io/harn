@@ -2,17 +2,25 @@ import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
-  clampIndex,
   commandItems,
   enabledItems,
   filterModels,
   modelItems,
   paletteRows,
   reasoningItems,
-  windowRows,
 } from '../../features/models/models'
 import { reasoningChoices } from '../../features/models/reasoning'
 import { theme } from '../../rendering/theme'
+import { ModalFrame } from './ModalFrame'
+import {
+  centeredListWindow,
+  isEnterKey,
+  isEscapeKey,
+  isKeyboardRelease,
+  movePickerIndex,
+  pickerMovement,
+  wrapPickerIndex,
+} from './pickerNavigation'
 
 export function ModelPicker({
   current,
@@ -62,13 +70,13 @@ export function ModelPicker({
   }, [current, enabled, models, page, thinking])
   const visible = useMemo(() => filterModels(items, query), [items, query])
   const rows = useMemo(() => paletteRows(visible), [visible])
-  const active = clampIndex(selected, visible.length)
+  const active = wrapPickerIndex(selected, visible.length)
   const modalWidth = Math.max(24, Math.min(64, dimensions.width - 2))
   const modalHeight = Math.max(14, Math.min(24, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - modalWidth) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - modalHeight) / 2))
   const listHeight = Math.max(3, modalHeight - 7)
-  const shown = windowRows(rows, active, listHeight)
+  const activeRow = rows.findIndex((row) => row.kind === 'item' && row.index === active)
+  const rowWindow = centeredListWindow(activeRow >= 0 ? activeRow : 0, rows.length, listHeight)
+  const shown = rows.slice(rowWindow.start, rowWindow.end)
 
   useEffect(() => {
     setQuery('')
@@ -95,12 +103,12 @@ export function ModelPicker({
   }
 
   useKeyboard((key) => {
-    if (key.eventType === 'release') return
+    if (isKeyboardRelease(key.eventType)) return
     if (key.name === 'tab') {
       key.preventDefault()
       return
     }
-    if (key.name === 'escape' || key.name === 'esc') {
+    if (isEscapeKey(key.name)) {
       key.preventDefault()
       if (
         pageRef.current === 'enabled' ||
@@ -111,146 +119,127 @@ export function ModelPicker({
       } else onClose()
       return
     }
-    if (key.name === 'up' || key.name === 'down') {
+    const movement = pickerMovement(key.name)
+    if (movement !== null) {
       key.preventDefault()
       if (visible.length === 0) return
-      const delta = key.name === 'up' ? -1 : 1
-      setSelected((index) => clampIndex(index + delta, visible.length))
+      setSelected((index) => movePickerIndex(index, visible.length, movement))
       return
     }
-    if (key.name === 'return' || key.name === 'enter' || key.name === 'linefeed') {
+    if (isEnterKey(key.name)) {
       key.preventDefault()
       choose()
     }
   })
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 10,
-      }}
+    <ModalFrame
+      dimensions={dimensions}
+      width={modalWidth}
+      height={modalHeight}
+      zIndex={10}
+      panelStyle={{ padding: 1 }}
     >
       <box
         style={{
-          backgroundColor: theme.surface,
-          flexDirection: 'column',
-          height: modalHeight,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width: modalWidth,
+          flexDirection: 'row',
+          flexShrink: 0,
+          height: 1,
+          justifyContent: 'space-between',
+          marginBottom: 1,
+          width: '100%',
         }}
       >
-        <box
-          style={{
-            flexDirection: 'row',
-            flexShrink: 0,
-            height: 1,
-            justifyContent: 'space-between',
-            marginBottom: 1,
-            width: '100%',
-          }}
-        >
-          <text fg={theme.text}>
-            {page === 'commands'
-              ? 'Commands'
-              : page === 'enabled'
-                ? 'Enabled models'
-                : page === 'reasoning'
-                  ? 'Select reasoning'
-                  : 'Select model'}
-          </text>
-          <text fg={theme.textFaint}>esc</text>
-        </box>
-        <box
-          style={{
-            backgroundColor: theme.surfaceRaised,
-            flexShrink: 0,
-            height: 1,
-            marginBottom: 1,
-            paddingLeft: 1,
-            paddingRight: 1,
-            width: '100%',
-          }}
-        >
-          <input
-            focused
-            value={query}
-            placeholder="Search"
-            placeholderColor={theme.textMuted}
-            textColor={theme.text}
-            focusedTextColor={theme.text}
-            cursorColor={theme.paletteSelection}
-            backgroundColor={theme.surfaceRaised}
-            focusedBackgroundColor={theme.surfaceRaised}
-            onInput={setQuery}
-            onSubmit={() => choose()}
-            onKeyDown={(key) => {
-              if (
-                key.name === 'escape' ||
-                key.name === 'esc' ||
-                key.name === 'up' ||
-                key.name === 'down' ||
-                key.name === 'tab' ||
-                key.name === 'return' ||
-                key.name === 'enter'
-              ) {
-                key.preventDefault()
-              }
-            }}
-          />
-        </box>
-        <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
-          {shown.length === 0 ? (
-            <text fg={theme.textFaint}>No matches</text>
-          ) : (
-            shown.map((row, rowIndex) => {
-              if (row.kind === 'header') {
-                return (
-                  <text key={`h-${row.category}`} fg={theme.paletteCategory}>
-                    {row.category}
-                  </text>
-                )
-              }
-              if (row.kind === 'gap') {
-                return <box key={`gap-${rowIndex}`} style={{ height: 1, width: '100%' }} />
-              }
-              const marked = row.index === active
-              return (
-                <box
-                  key={row.item.id}
-                  style={{
-                    backgroundColor: marked ? theme.paletteSelection : theme.surface,
-                    flexDirection: 'row',
-                    height: 1,
-                    justifyContent: 'space-between',
-                    paddingLeft: 1,
-                    paddingRight: 1,
-                    width: '100%',
-                  }}
-                >
-                  <text fg={marked ? theme.paletteSelectionText : theme.text}>
-                    {row.item.label}
-                    {row.item.description ? `  ${row.item.description}` : ''}
-                  </text>
-                  {row.item.shortcut ? (
-                    <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
-                      {row.item.shortcut}
-                    </text>
-                  ) : null}
-                </box>
-              )
-            })
-          )}
-        </box>
+        <text fg={theme.text}>
+          {page === 'commands'
+            ? 'Commands'
+            : page === 'enabled'
+              ? 'Enabled models'
+              : page === 'reasoning'
+                ? 'Select reasoning'
+                : 'Select model'}
+        </text>
+        <text fg={theme.textFaint}>esc</text>
       </box>
-    </box>
+      <box
+        style={{
+          backgroundColor: theme.surfaceRaised,
+          flexShrink: 0,
+          height: 1,
+          marginBottom: 1,
+          paddingLeft: 1,
+          paddingRight: 1,
+          width: '100%',
+        }}
+      >
+        <input
+          focused
+          value={query}
+          placeholder="Search"
+          placeholderColor={theme.textMuted}
+          textColor={theme.text}
+          focusedTextColor={theme.text}
+          cursorColor={theme.paletteSelection}
+          backgroundColor={theme.surfaceRaised}
+          focusedBackgroundColor={theme.surfaceRaised}
+          onInput={setQuery}
+          onSubmit={() => choose()}
+          onKeyDown={(key) => {
+            if (
+              isEscapeKey(key.name) ||
+              pickerMovement(key.name) !== null ||
+              key.name === 'tab' ||
+              key.name === 'return' ||
+              key.name === 'enter'
+            ) {
+              key.preventDefault()
+            }
+          }}
+        />
+      </box>
+      <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
+        {shown.length === 0 ? (
+          <text fg={theme.textFaint}>No matches</text>
+        ) : (
+          shown.map((row, rowIndex) => {
+            if (row.kind === 'header') {
+              return (
+                <text key={`h-${row.category}`} fg={theme.paletteCategory}>
+                  {row.category}
+                </text>
+              )
+            }
+            if (row.kind === 'gap') {
+              return <box key={`gap-${rowIndex}`} style={{ height: 1, width: '100%' }} />
+            }
+            const marked = row.index === active
+            return (
+              <box
+                key={row.item.id}
+                style={{
+                  backgroundColor: marked ? theme.paletteSelection : theme.surface,
+                  flexDirection: 'row',
+                  height: 1,
+                  justifyContent: 'space-between',
+                  paddingLeft: 1,
+                  paddingRight: 1,
+                  width: '100%',
+                }}
+              >
+                <text fg={marked ? theme.paletteSelectionText : theme.text}>
+                  {row.item.label}
+                  {row.item.description ? `  ${row.item.description}` : ''}
+                </text>
+                {row.item.shortcut ? (
+                  <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
+                    {row.item.shortcut}
+                  </text>
+                ) : null}
+              </box>
+            )
+          })
+        )}
+      </box>
+    </ModalFrame>
   )
 }

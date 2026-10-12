@@ -155,22 +155,3 @@ export function paletteRows(items: readonly ModelItem[]): PaletteRow[] {
   }
   return rows
 }
-
-export function clampIndex(index: number, length: number): number {
-  if (length <= 0) return 0
-  return ((index % length) + length) % length
-}
-
-export function windowRows(
-  rows: readonly PaletteRow[],
-  itemIndex: number,
-  height: number,
-): PaletteRow[] {
-  if (rows.length === 0 || height <= 0) return []
-  const selected = rows.findIndex((row) => row.kind === 'item' && row.index === itemIndex)
-  const anchor = selected >= 0 ? selected : 0
-  const size = Math.min(height, rows.length)
-  let start = Math.max(0, anchor - Math.floor(size / 2))
-  if (start + size > rows.length) start = rows.length - size
-  return rows.slice(start, start + size)
-}

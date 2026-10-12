@@ -3,9 +3,18 @@ import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useRef, useState } from 'react'
 
 import type { InputQuestion } from '../../features/chat'
-import { clampIndex } from '../../features/models/models'
 import type { QuestionAnswer } from '../../features/questions/types'
 import { theme } from '../../rendering/theme'
+import { ModalFrame } from './ModalFrame'
+import {
+  centeredListWindow,
+  isEnterKey,
+  isEscapeKey,
+  isKeyboardRelease,
+  movePickerIndex,
+  pickerMovement,
+  wrapPickerIndex,
+} from './pickerNavigation'
 
 export type QuestionPromptProps = {
   question: InputQuestion
@@ -99,32 +108,29 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
   const [selected, setSelected] = useState(
     question.kind === 'boolean' ? (question.defaultValue ? 0 : 1) : 0,
   )
-  const active = clampIndex(selected, options.length)
+  const active = wrapPickerIndex(selected, options.length)
   const { width, height, promptHeight, listHeight, left, top } = questionPromptLayout(
     question,
     dimensions,
   )
-  const start = Math.max(
-    0,
-    Math.min(active - Math.floor(listHeight / 2), options.length - listHeight),
-  )
-  const shown = options.slice(start, start + listHeight)
+  const { start, end } = centeredListWindow(active, options.length, listHeight)
+  const shown = options.slice(start, end)
 
   useKeyboard((key) => {
-    if (key.eventType === 'release') return
-    if (key.name === 'escape' || key.name === 'esc') {
+    if (isKeyboardRelease(key.eventType)) return
+    if (isEscapeKey(key.name)) {
       key.preventDefault()
       onCancel()
       return
     }
     if (question.kind === 'text') return
-    if (key.name === 'up' || key.name === 'down') {
+    const movement = pickerMovement(key.name)
+    if (movement !== null) {
       key.preventDefault()
-      const delta = key.name === 'up' ? -1 : 1
-      setSelected((index) => clampIndex(index + delta, options.length))
+      setSelected((index) => movePickerIndex(index, options.length, movement))
       return
     }
-    if (key.name === 'return' || key.name === 'enter' || key.name === 'linefeed') {
+    if (isEnterKey(key.name)) {
       key.preventDefault()
       const option = options[active]
       if (!option) return
@@ -158,81 +164,64 @@ export function QuestionPrompt({ question, onAnswer, onCancel }: QuestionPromptP
   }
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 3,
-      }}
+    <ModalFrame
+      dimensions={dimensions}
+      width={width}
+      height={height}
+      left={left}
+      top={top}
+      zIndex={3}
+      panelStyle={{ border: true, borderColor: theme.border, padding: 1 }}
     >
-      <box
-        style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
-        }}
-      >
-        <box style={{ flexShrink: 0, height: promptHeight, width: '100%' }}>
-          <text fg={theme.text} wrapMode="word" truncate>
-            {question.prompt}
-          </text>
-        </box>
-        {question.kind === 'text' ? (
-          <textarea
-            ref={area}
-            focused
-            placeholder="Type an answer"
-            placeholderColor={theme.textFaint}
-            textColor={theme.text}
-            focusedTextColor={theme.text}
-            cursorColor={theme.accent}
-            wrapMode="word"
-            style={{
-              flexShrink: 0,
-              width: '100%',
-              height: listHeight,
-              minHeight: 1,
-            }}
-            keyBindings={[
-              { name: 'return', action: 'submit' },
-              { name: 'enter', action: 'submit' },
-              { name: 'kpenter', action: 'submit' },
-              { name: 'linefeed', action: 'submit' },
-              { name: 'return', shift: true, action: 'newline' },
-              { name: 'enter', shift: true, action: 'newline' },
-              { name: 'kpenter', shift: true, action: 'newline' },
-              { name: 'linefeed', shift: true, action: 'newline' },
-            ]}
-            onSubmit={submitText}
-          />
-        ) : (
-          shown.map((option, index) => {
-            const row = start + index
-            const marked = row === active
-            return (
-              <text
-                key={option.value}
-                fg={marked ? theme.accent : theme.text}
-                wrapMode="none"
-                truncate
-              >
-                {`${marked ? '> ' : '  '}${option.label}`}
-              </text>
-            )
-          })
-        )}
+      <box style={{ flexShrink: 0, height: promptHeight, width: '100%' }}>
+        <text fg={theme.text} wrapMode="word" truncate>
+          {question.prompt}
+        </text>
       </box>
-    </box>
+      {question.kind === 'text' ? (
+        <textarea
+          ref={area}
+          focused
+          placeholder="Type an answer"
+          placeholderColor={theme.textFaint}
+          textColor={theme.text}
+          focusedTextColor={theme.text}
+          cursorColor={theme.accent}
+          wrapMode="word"
+          style={{
+            flexShrink: 0,
+            width: '100%',
+            height: listHeight,
+            minHeight: 1,
+          }}
+          keyBindings={[
+            { name: 'return', action: 'submit' },
+            { name: 'enter', action: 'submit' },
+            { name: 'kpenter', action: 'submit' },
+            { name: 'linefeed', action: 'submit' },
+            { name: 'return', shift: true, action: 'newline' },
+            { name: 'enter', shift: true, action: 'newline' },
+            { name: 'kpenter', shift: true, action: 'newline' },
+            { name: 'linefeed', shift: true, action: 'newline' },
+          ]}
+          onSubmit={submitText}
+        />
+      ) : (
+        shown.map((option, index) => {
+          const row = start + index
+          const marked = row === active
+          return (
+            <text
+              key={option.value}
+              fg={marked ? theme.accent : theme.text}
+              wrapMode="none"
+              truncate
+            >
+              {`${marked ? '> ' : '  '}${option.label}`}
+            </text>
+          )
+        })
+      )}
+    </ModalFrame>
   )
 }

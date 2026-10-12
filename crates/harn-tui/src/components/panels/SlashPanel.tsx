@@ -1,8 +1,9 @@
 import { useTerminalDimensions } from '@opentui/react'
 import { useEffect, useState } from 'react'
-import { slashPanelHeight, slashPanelWidth, slideHeight } from '../../features/commands/slash'
-import { clampIndex, paletteRows, windowRows } from '../../features/models/models'
+import { slashPanelHeight, slashPanelWidth, slideHeight } from '../../features/commands/layout'
+import { paletteRows } from '../../features/models/models'
 import { theme } from '../../rendering/theme'
+import { centeredListWindow, wrapPickerIndex } from '../overlays/pickerNavigation'
 
 const FRAME_MS = 16
 
@@ -29,9 +30,11 @@ export function SlashPanel({
       description: item.description,
     })),
   ).filter((row) => row.kind !== 'header' || row.category !== title)
-  const active = clampIndex(selected, items.length)
+  const active = wrapPickerIndex(selected, items.length)
   const listHeight = Math.max(0, height - 2)
-  const shown = windowRows(rows, active, listHeight)
+  const activeRow = rows.findIndex((row) => row.kind === 'item' && row.index === active)
+  const rowWindow = centeredListWindow(activeRow >= 0 ? activeRow : 0, rows.length, listHeight)
+  const shown = rows.slice(rowWindow.start, rowWindow.end)
   if (height <= 0) return null
 
   return (

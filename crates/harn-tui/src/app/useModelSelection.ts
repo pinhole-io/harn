@@ -1,0 +1,371 @@
+import { type RefObject, useEffect, useRef, useState } from 'react'
+
+import { plain } from '../features/chat'
+import { availableModels, toggleEnabled } from '../features/models/models'
+import { reasoningForModel } from '../features/models/reasoning'
+import type { ConversationSnapshot, ServerInfo } from '../gen/harn_pb'
+import { readEnabledModels, writeEnabledModels } from '../storage/enabledModels'
+import {
+  choiceToSend,
+  keptModel,
+  readSelection,
+  type Selection,
+  writeSelection,
+} from '../storage/selection'
+import { ClientError, listModels, setModel, setThinking } from '../transport'
+
+export type ModelPickerState =
+  | { page: 'commands' }
+  | { page: 'models'; models: string[]; fromCommands: boolean }
+  | { page: 'enabled'; models: string[] }
+  | { page: 'reasoning' }
+  | null
+
+export type TurnModelSelection = {
+  model: string
+  thinking: string
+}
+
+export type ModelSelectionController = {
+  modelName: string
+  thinking: string
+  enabled: string[] | null
+  picker: ModelPickerState
+  isPickerOpen: () => boolean
+  captureBootstrapSelection: () => Selection | null
+  setServerDefaults: (server: ServerInfo) => void
+  restoreBootstrap: (
+    server: ServerInfo,
+    saved: Selection | null,
+    isAlive: () => boolean,
+  ) => Promise<void>
+  onConversationSelected: (snapshot: ConversationSnapshot | null) => void
+  selectionForTurn: (selected: boolean, snapshot: ConversationSnapshot | null) => TurnModelSelection
+  turnChoice: (
+    server: ServerInfo,
+    requested: TurnModelSelection,
+    selected: boolean,
+  ) => TurnModelSelection
+  acceptTurnModel: (model: string) => void
+  acceptTurnThinking: (thinking: string) => void
+  openCommands: () => void
+  openModels: (fromCommands: boolean) => void
+  openEnabled: () => void
+  openReasoning: () => void
+  closePicker: () => void
+  backToCommands: () => void
+  chooseModel: (id: string) => void
+  applyThinking: (level: string) => void
+  toggleModel: (id: string) => void
+}
+
+type ModelSelectionHost = {
+  isBusy: () => boolean
+  onError: (message: string) => void
+}
+
+export function useModelSelection({
+  url,
+  conversationIdRef,
+  busy,
+  host,
+}: {
+  url: string
+  conversationIdRef: RefObject<string>
+  busy: boolean
+  host: ModelSelectionHost
+}): ModelSelectionController {
+  const [modelName, setModelName] = useState('')
+  const [thinking, setThinkingName] = useState('none')
+  const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
+  const [picker, setPicker] = useState<ModelPickerState>(null)
+  const hostRef = useRef(host)
+  hostRef.current = host
+  const pickerRef = useRef<ModelPickerState>(picker)
+  pickerRef.current = picker
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const thinkingRef = useRef(thinking)
+  thinkingRef.current = thinking
+  const modelRef = useRef(modelName)
+  modelRef.current = modelName
+  const serverDefaultsRef = useRef({ model: '', thinking: 'none' })
+  const picked = useRef(false)
+  const listing = useRef(false)
+  const openGen = useRef(0)
+
+  useEffect(() => {
+    if (!busy) return
+    openGen.current += 1
+    setPicker(null)
+  }, [busy])
+
+  function setServerDefaults(server: ServerInfo): void {
+    serverDefaultsRef.current = {
+      model: server.model,
+      thinking: server.thinking.trim() || 'none',
+    }
+  }
+
+  async function restoreBootstrap(
+    server: ServerInfo,
+    saved: Selection | null,
+    isAlive: () => boolean,
+  ): Promise<void> {
+    if (picked.current) {
+      const model = keptModel(modelRef.current, saved?.model, server.model)
+      if (model && model !== server.model) {
+        const ack = await setModel(url, conversationIdRef.current, model)
+        if (!isAlive()) return
+        if (ack.accepted) {
+          modelRef.current = model
+          setModelName(model)
+        }
+      } else if (!modelRef.current && model) {
+        modelRef.current = model
+        setModelName(model)
+      }
+      return
+    }
+    let model = server.model
+    let nextThinking = server.thinking.trim() || 'none'
+    try {
+      if (saved?.model && saved.model !== model) {
+        const ack = await setModel(url, conversationIdRef.current, saved.model)
+        if (!isAlive() || picked.current) return
+        if (ack.accepted) model = saved.model
+      }
+      const level = reasoningForModel(model, saved?.thinking ?? nextThinking)
+      if (saved && level !== nextThinking) {
+        const ack = await setThinking(url, conversationIdRef.current, level)
+        if (!isAlive() || picked.current) return
+        if (ack.accepted) nextThinking = level
+      }
+    } catch {
+      if (isAlive()) hostRef.current.onError('model choice not restored')
+    }
+    if (!isAlive() || picked.current) return
+    modelRef.current = model
+    thinkingRef.current = nextThinking
+    setModelName(model)
+    setThinkingName(nextThinking)
+  }
+
+  function onConversationSelected(snapshot: ConversationSnapshot | null): void {
+    const settings = snapshotSettings(snapshot)
+    const model = readSelection()?.model ?? settings?.model ?? serverDefaultsRef.current.model
+    const level = settings?.thinking ?? serverDefaultsRef.current.thinking
+    modelRef.current = model
+    thinkingRef.current = level
+    setModelName(model)
+    setThinkingName(level)
+  }
+
+  function selectionForTurn(
+    selected: boolean,
+    snapshot: ConversationSnapshot | null,
+  ): TurnModelSelection {
+    const settings = snapshotSettings(snapshot)
+    return {
+      model: selected ? modelRef.current : (settings?.model ?? serverDefaultsRef.current.model),
+      thinking: selected
+        ? thinkingRef.current
+        : (settings?.thinking ?? serverDefaultsRef.current.thinking),
+    }
+  }
+
+  function turnChoice(
+    server: ServerInfo,
+    requested: TurnModelSelection,
+    selected: boolean,
+  ): TurnModelSelection {
+    const saved = readSelection()
+    const model = keptModel(requested.model, selected ? saved?.model : undefined, server.model)
+    const level =
+      requested.thinking || (selected ? saved?.thinking : undefined) || server.thinking || 'none'
+    return choiceToSend(
+      { model, thinking: level },
+      { model: server.model, thinking: server.thinking },
+    )
+  }
+
+  function closePicker(): void {
+    openGen.current += 1
+    setPicker(null)
+  }
+
+  function remember(model: string, nextThinking: string): void {
+    try {
+      writeSelection({ model, thinking: nextThinking })
+    } catch {
+      hostRef.current.onError('model choice not saved')
+    }
+  }
+
+  function chooseModel(id: string): void {
+    picked.current = true
+    closePicker()
+    void setModel(url, conversationIdRef.current, id)
+      .then((ack) => {
+        if (!ack.accepted) {
+          hostRef.current.onError(plain(ack.error || 'model rejected'))
+          return
+        }
+        modelRef.current = id
+        setModelName(id)
+        const level = reasoningForModel(id, thinkingRef.current)
+        if (level === thinkingRef.current) remember(id, level)
+        else applyThinking(level)
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof ClientError ? err.message : 'model rejected'
+        hostRef.current.onError(message)
+      })
+  }
+
+  function applyThinking(level: string): void {
+    picked.current = true
+    const model = keptModel(modelRef.current, readSelection()?.model, '')
+    void (async () => {
+      try {
+        if (model) {
+          const modelAck = await setModel(url, conversationIdRef.current, model)
+          if (!modelAck.accepted) {
+            hostRef.current.onError(plain(modelAck.error || 'model rejected'))
+            return
+          }
+          modelRef.current = model
+          setModelName(model)
+        }
+        const ack = await setThinking(url, conversationIdRef.current, level)
+        if (!ack.accepted) {
+          if (model) remember(model, thinkingRef.current)
+          hostRef.current.onError(plain(ack.error || 'thinking rejected'))
+          return
+        }
+        thinkingRef.current = level
+        setThinkingName(level)
+        if (model) remember(model, level)
+      } catch (err: unknown) {
+        const message = err instanceof ClientError ? err.message : 'thinking rejected'
+        hostRef.current.onError(message)
+      }
+    })()
+  }
+
+  function openCommands(): void {
+    if (pickerRef.current) return
+    setPicker({ page: 'commands' })
+  }
+
+  function openModels(fromCommands: boolean): void {
+    if (hostRef.current.isBusy() || listing.current) return
+    if (!fromCommands && pickerRef.current) return
+    const gen = openGen.current
+    listing.current = true
+    void listModels(url)
+      .then((list) => {
+        if (gen !== openGen.current || hostRef.current.isBusy()) return
+        const models = availableModels(list.models, enabledRef.current)
+        if (models.length === 0) {
+          hostRef.current.onError('no models')
+          return
+        }
+        setPicker({ page: 'models', models, fromCommands })
+      })
+      .catch((err: unknown) => {
+        if (gen !== openGen.current) return
+        const message = err instanceof ClientError ? err.message : 'model list failed'
+        hostRef.current.onError(message)
+      })
+      .finally(() => {
+        listing.current = false
+      })
+  }
+
+  function openEnabled(): void {
+    if (hostRef.current.isBusy() || listing.current) return
+    const gen = openGen.current
+    listing.current = true
+    void listModels(url)
+      .then((list) => {
+        if (gen !== openGen.current || hostRef.current.isBusy()) return
+        if (list.models.length === 0) {
+          hostRef.current.onError('no models')
+          return
+        }
+        setPicker({ page: 'enabled', models: list.models })
+      })
+      .catch((err: unknown) => {
+        if (gen !== openGen.current) return
+        const message = err instanceof ClientError ? err.message : 'model list failed'
+        hostRef.current.onError(message)
+      })
+      .finally(() => {
+        listing.current = false
+      })
+  }
+
+  function openReasoning(): void {
+    if (hostRef.current.isBusy()) return
+    setPicker({ page: 'reasoning' })
+  }
+
+  function toggleModel(id: string): void {
+    const catalog = pickerRef.current?.page === 'enabled' ? pickerRef.current.models : []
+    const next = toggleEnabled(catalog, enabledRef.current, id)
+    enabledRef.current = next
+    setEnabled(next)
+    try {
+      writeEnabledModels(next)
+    } catch {
+      hostRef.current.onError('enabled models not saved')
+    }
+  }
+
+  return {
+    modelName,
+    thinking,
+    enabled,
+    picker,
+    isPickerOpen: () => pickerRef.current !== null,
+    captureBootstrapSelection: readSelection,
+    setServerDefaults,
+    restoreBootstrap,
+    onConversationSelected,
+    selectionForTurn,
+    turnChoice,
+    acceptTurnModel: (model) => {
+      modelRef.current = model
+      setModelName(model)
+    },
+    acceptTurnThinking: (level) => {
+      thinkingRef.current = level
+      setThinkingName(level)
+    },
+    openCommands,
+    openModels,
+    openEnabled,
+    openReasoning,
+    closePicker,
+    backToCommands: () => setPicker({ page: 'commands' }),
+    chooseModel,
+    applyThinking,
+    toggleModel,
+  }
+}
+
+function snapshotSettings(snapshot: ConversationSnapshot | null): {
+  model?: string
+  thinking?: string
+} | null {
+  if (!snapshot) return null
+  const settings: { model?: string; thinking?: string } = {}
+  for (const entry of snapshot.transcript?.entries ?? []) {
+    if (entry.body.case === 'modelChange') settings.model = entry.body.value.model
+    if (entry.body.case === 'thinkingChange') {
+      settings.thinking = entry.body.value.thinkingLevel
+    }
+  }
+  return settings
+}

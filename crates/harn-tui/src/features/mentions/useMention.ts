@@ -1,13 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { slashPending } from '../commands/slash'
-import { clampIndex } from '../models/models'
-import {
-  activeMention,
-  filterMentions,
-  insertMention,
-  loadMentionIndex,
-  type MentionRow,
-} from './mentions'
+import { wrapPickerIndex } from '../../components/overlays/pickerNavigation'
+import { slashPending } from '../commands/catalog'
+import { activeMention, filterMentions, insertMention } from './query'
+import type { MentionRow } from './types'
+import { loadMentionIndex } from './workspace'
 
 export function useMention(
   blocked: boolean,
@@ -70,7 +66,7 @@ export function useMention(
       const current = activeMention(draftRef.current, cursorRef.current)
       if (!current) return false
       const rows = filterMentions(current.query, pathsRef.current)
-      const item = rows[clampIndex(selectedRef.current, rows.length)]
+      const item = rows[wrapPickerIndex(selectedRef.current, rows.length)]
       if (!item) return false
       const next = insertMention(draftRef.current, current, item.id)
       setHeld(next.text)

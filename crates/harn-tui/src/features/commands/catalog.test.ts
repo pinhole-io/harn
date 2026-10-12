@@ -1,21 +1,14 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
 
 import {
   helpText,
-  loadSkills,
   resolveSlash,
-  type SlashSkill,
   slashChoice,
   slashItems,
-  slashPanelHeight,
-  slashPanelWidth,
   slashPending,
   slashQuery,
-  slideHeight,
-} from './slash'
+} from './catalog'
+import type { SlashSkill } from './types'
 
 const debugSkill: SlashSkill = {
   id: 'debug',
@@ -47,23 +40,6 @@ test('the filter keeps commands and matching skills', () => {
     'dev-process',
   ])
   expect(slashItems(skills, 'de').map((item) => item.id)).toEqual(['debug', 'dev-process'])
-})
-
-test('the panel stays inside the terminal', () => {
-  expect(slashPanelHeight(40, 3)).toBe(8)
-  expect(slashPanelHeight(25, 3)).toBe(7)
-  expect(slashPanelHeight(10, 3)).toBe(7)
-  expect(slashPanelHeight(0, 3)).toBe(0)
-  expect(slashPanelWidth(100)).toEqual({ width: 100, left: 0 })
-  expect(slashPanelWidth(20)).toEqual({ width: 20, left: 0 })
-  expect(slashPanelWidth(0)).toEqual({ width: 0, left: 0 })
-})
-
-test('the slide reaches the target', () => {
-  let height = 0
-  for (let frame = 0; frame < 12; frame += 1) height = slideHeight(height, 32)
-  expect(height).toBe(32)
-  expect(slideHeight(32, 32)).toBe(32)
 })
 
 test('a chosen row waits in the composer', () => {
@@ -114,25 +90,4 @@ test('session commands stay hidden when the plugin is disabled', () => {
   expect(ids).not.toContain('clone')
   expect(ids).not.toContain('tree')
   expect(resolveSlash('/new', [], false)).toEqual({ kind: 'unknown' })
-})
-
-test('a user skill overrides a built-in id and a bad file is dropped', () => {
-  const home = mkdtempSync(path.join(tmpdir(), 'harn-skills-'))
-  const env = { HARN_HOME: home }
-  const dir = path.join(home, 'skills', 'debug')
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(
-    path.join(dir, 'SKILL.md'),
-    '---\nname: debug\ndescription: Local debug\n---\nLook here.\n',
-  )
-  mkdirSync(path.join(home, 'skills', 'notes'), { recursive: true })
-  writeFileSync(path.join(home, 'skills', 'notes', 'SKILL.md'), '   ')
-  writeFileSync(path.join(home, 'skills', 'Bad Name'), '')
-  const skills = loadSkills(env, [
-    debugSkill,
-    { id: 'plan', description: 'Plan', body: 'Plan it.' },
-  ])
-  expect(skills.map((skill) => skill.id)).toEqual(['debug', 'plan'])
-  expect(skills[0]?.description).toBe('Local debug')
-  expect(skills[0]?.body).toBe('Look here.')
 })

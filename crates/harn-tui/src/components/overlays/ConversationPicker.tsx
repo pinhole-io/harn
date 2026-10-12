@@ -1,8 +1,17 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useMemo, useState } from 'react'
-import { clampIndex } from '../../features/models/models'
 import type { ConversationSummary } from '../../gen/harn_pb'
 import { theme } from '../../rendering/theme'
+import { ModalFrame } from './ModalFrame'
+import {
+  centeredListWindow,
+  isEnterKey,
+  isEscapeKey,
+  isKeyboardRelease,
+  movePickerIndex,
+  pickerMovement,
+  wrapPickerIndex,
+} from './pickerNavigation'
 
 export function filterConversations(
   summaries: readonly ConversationSummary[],
@@ -35,30 +44,26 @@ export function ConversationPicker({
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const visible = useMemo(() => filterConversations(summaries, query), [summaries, query])
-  const active = clampIndex(selected, visible.length)
+  const active = wrapPickerIndex(selected, visible.length)
   const width = Math.max(42, Math.min(96, dimensions.width - 2))
   const height = Math.max(10, Math.min(24, dimensions.height - 2))
-  const left = Math.max(0, Math.floor((dimensions.width - width) / 2))
-  const top = Math.max(0, Math.floor((dimensions.height - height) / 2))
   const listHeight = Math.max(3, height - 5)
-  const start = Math.max(
-    0,
-    Math.min(active - Math.floor(listHeight / 2), visible.length - listHeight),
-  )
+  const { start, end } = centeredListWindow(active, visible.length, listHeight)
 
   useKeyboard((key) => {
-    if (key.eventType === 'release') return
-    if (key.name === 'escape' || key.name === 'esc') {
+    if (isKeyboardRelease(key.eventType)) return
+    if (isEscapeKey(key.name)) {
       key.preventDefault()
       onClose()
       return
     }
-    if (key.name === 'up' || key.name === 'down') {
+    const movement = pickerMovement(key.name)
+    if (movement !== null) {
       key.preventDefault()
-      setSelected((index) => clampIndex(index + (key.name === 'up' ? -1 : 1), visible.length))
+      setSelected((index) => movePickerIndex(index, visible.length, movement))
       return
     }
-    if (key.name === 'return' || key.name === 'enter' || key.name === 'linefeed') {
+    if (isEnterKey(key.name)) {
       key.preventDefault()
       const summary = visible[active]
       if (summary) onSelect(summary.id)
@@ -66,97 +71,76 @@ export function ConversationPicker({
   })
 
   return (
-    <box
-      style={{
-        backgroundColor: theme.scrim,
-        bottom: 0,
-        left: 0,
-        position: 'absolute',
-        right: 0,
-        top: 0,
-        zIndex: 11,
-      }}
+    <ModalFrame
+      dimensions={dimensions}
+      width={width}
+      height={height}
+      zIndex={11}
+      panelStyle={{ border: true, borderColor: theme.border, padding: 1 }}
     >
-      <box
-        style={{
-          backgroundColor: theme.surface,
-          border: true,
-          borderColor: theme.border,
-          flexDirection: 'column',
-          height,
-          left,
-          padding: 1,
-          position: 'absolute',
-          top,
-          width,
+      <text fg={theme.text}>Conversations</text>
+      <input
+        focused
+        value={query}
+        placeholder="Search conversations"
+        placeholderColor={theme.textMuted}
+        textColor={theme.text}
+        focusedTextColor={theme.text}
+        cursorColor={theme.paletteSelection}
+        backgroundColor={theme.surfaceRaised}
+        focusedBackgroundColor={theme.surfaceRaised}
+        onInput={(value) => {
+          setQuery(value)
+          setSelected(0)
         }}
-      >
-        <text fg={theme.text}>Conversations</text>
-        <input
-          focused
-          value={query}
-          placeholder="Search conversations"
-          placeholderColor={theme.textMuted}
-          textColor={theme.text}
-          focusedTextColor={theme.text}
-          cursorColor={theme.paletteSelection}
-          backgroundColor={theme.surfaceRaised}
-          focusedBackgroundColor={theme.surfaceRaised}
-          onInput={(value) => {
-            setQuery(value)
-            setSelected(0)
-          }}
-          onKeyDown={(key) => {
-            if (
-              key.name === 'escape' ||
-              key.name === 'esc' ||
-              key.name === 'up' ||
-              key.name === 'down' ||
-              key.name === 'return' ||
-              key.name === 'enter'
-            ) {
-              key.preventDefault()
-            }
-          }}
-        />
-        <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
-          {visible.length === 0 ? (
-            <text fg={theme.textFaint}>No conversations</text>
-          ) : (
-            visible.slice(start, start + listHeight).map((summary, index) => {
-              const row = start + index
-              const marked = row === active
-              const current = summary.id === currentId
-              const running = runningIds.has(summary.id)
-              return (
-                <box
-                  key={summary.id}
-                  style={{
-                    backgroundColor: marked ? theme.paletteSelection : theme.surface,
-                    flexDirection: 'column',
-                    height: 2,
-                    paddingLeft: 1,
-                    width: '100%',
-                  }}
-                >
-                  <text fg={marked ? theme.paletteSelectionText : theme.text}>
-                    {marked ? '> ' : '  '}
-                    {current ? '● ' : '  '}
-                    {running ? '▶ ' : '  '}
-                    {summary.preview || 'New conversation'}
-                  </text>
-                  <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
-                    {'   '}
-                    {formatActivity(summary.updatedAt)} · {summary.entryCount} entries · #
-                    {summary.id.slice(-8)}
-                  </text>
-                </box>
-              )
-            })
-          )}
-        </box>
+        onKeyDown={(key) => {
+          if (
+            isEscapeKey(key.name) ||
+            pickerMovement(key.name) !== null ||
+            key.name === 'return' ||
+            key.name === 'enter'
+          ) {
+            key.preventDefault()
+          }
+        }}
+      />
+      <box style={{ flexDirection: 'column', flexGrow: 1, height: listHeight, width: '100%' }}>
+        {visible.length === 0 ? (
+          <text fg={theme.textFaint}>No conversations</text>
+        ) : (
+          visible.slice(start, end).map((summary, index) => {
+            const row = start + index
+            const marked = row === active
+            const current = summary.id === currentId
+            const running = runningIds.has(summary.id)
+            return (
+              <box
+                key={summary.id}
+                style={{
+                  backgroundColor: marked ? theme.paletteSelection : theme.surface,
+                  flexDirection: 'column',
+                  height: 2,
+                  paddingLeft: 1,
+                  width: '100%',
+                }}
+              >
+                <text fg={marked ? theme.paletteSelectionText : theme.text}>
+                  {marked ? '> ' : '  '}
+                  {current ? '● ' : '  '}
+                  {running ? '▶ ' : '  '}
+                  {summary.preview || 'New conversation'}
+                </text>
+                <text fg={marked ? theme.paletteSelectionText : theme.textFaint}>
+                  {'   '}
+                  {formatActivity(summary.updatedAt)} · {summary.entryCount} entries · #
+                  {summary.id.slice(-8)}
+                </text>
+              </box>
+            )
+          })
+        )}
       </box>
-    </box>
+    </ModalFrame>
   )
 }
 

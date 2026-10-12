@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 
+import { centeredListWindow } from '../../components/overlays/pickerNavigation'
 import {
   availableModels,
   commandItems,
@@ -8,7 +9,6 @@ import {
   modelItems,
   paletteRows,
   toggleEnabled,
-  windowRows,
 } from './models'
 
 test('the command page offers switch model', () => {
@@ -67,7 +67,10 @@ test('the window keeps the selected row on screen', () => {
     Array.from({ length: 20 }, (_, n) => `openai:m${n}`),
     '',
   )
-  const window = windowRows(paletteRows(items), 15, 5)
+  const rows = paletteRows(items)
+  const selected = rows.findIndex((row) => row.kind === 'item' && row.index === 15)
+  const { start, end } = centeredListWindow(selected, rows.length, 5)
+  const window = rows.slice(start, end)
   expect(window).toHaveLength(5)
   expect(window.some((row) => row.kind === 'item' && row.index === 15)).toBe(true)
 })
