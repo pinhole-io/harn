@@ -47,7 +47,14 @@ export function toolView(value: {
   }
   const detail = sanitizeToolDetail(value.error)
   if (value.phase === ToolPhase.RESULT && value.ok) {
-    return { kind: 'tool', name, detail: '', state: 'ok' }
+    const presented = toolPresentation(name, value.arguments)
+    return {
+      kind: 'tool',
+      name,
+      detail: presented.detail,
+      state: 'ok',
+      diff: presented.diff || undefined,
+    }
   }
   if (value.phase === ToolPhase.RESULT || value.phase === ToolPhase.BLOCKED) {
     return { kind: 'tool', name, detail, state: 'fail' }

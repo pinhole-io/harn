@@ -4,6 +4,7 @@
 //! Plugins add workflows through [`crate::turns::TurnPlugin::workflows`].
 
 mod machine;
+mod saved_plan;
 mod state;
 mod triage;
 mod verify;

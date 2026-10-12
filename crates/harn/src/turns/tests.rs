@@ -916,6 +916,8 @@ impl TurnPlugin for WorkspaceToolsPlugin {
 struct ToolNameProbe {
     calls: Arc<AtomicUsize>,
     last_names: Arc<Mutex<Vec<String>>>,
+    last_prompt: Arc<Mutex<String>>,
+    chooser_reply: &'static str,
     reply: String,
 }
 
@@ -925,17 +927,20 @@ impl Completer for ToolNameProbe {
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         if chooser_messages(&request) {
+            let reply = self.chooser_reply.to_string();
             return Box::pin(async {
                 Ok(ModelReply {
-                    text: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+                    text: reply,
                     usage: None,
                 })
             });
         }
         let calls = Arc::clone(&self.calls);
         let last_names = Arc::clone(&self.last_names);
+        let last_prompt = Arc::clone(&self.last_prompt);
         let reply = self.reply.clone();
         let tools = request.tools;
+        let prompt = request.prompt.joined();
         let lane = Arc::clone(&request.lane);
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -947,6 +952,7 @@ impl Completer for ToolNameProbe {
                 .collect();
             names.sort();
             *last_names.lock().await = names;
+            *last_prompt.lock().await = prompt;
             lane.push(StreamPiece::Text(reply.clone()));
             Ok(ModelReply {
                 text: reply,
@@ -987,6 +993,8 @@ async fn tool_loop_keeps_the_conversation_tools() {
     let completer = Arc::new(ToolNameProbe {
         calls: Arc::clone(&calls),
         last_names: Arc::clone(&last_names),
+        last_prompt: Arc::new(Mutex::new(String::new())),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"tool_loop"}"#,
         reply: "harn is a coding agent".to_string(),
     });
     let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
@@ -1121,6 +1129,37 @@ async fn code_lane_keeps_tools_and_requires_tests() {
 }
 
 #[tokio::test]
+async fn research_lane_keeps_read_and_lookup_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let last_prompt = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(ToolNameProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        last_prompt: Arc::clone(&last_prompt),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"research"}"#,
+        reply: "cited the sources".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "compare the two designs", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *last_names.lock().await,
+        vec![
+            "enable_headed_browser".to_string(),
+            "ls".to_string(),
+            "read".to_string(),
+        ]
+    );
+    let prompt = last_prompt.lock().await.clone();
+    assert!(prompt.contains("Cite each file path and URL"), "{prompt}");
+}
+
+#[tokio::test]
 async fn tool_loop_caps_rounds_and_keeps_tools() {
     let calls = Arc::new(AtomicUsize::new(0));
     let last_tool_count = Arc::new(AtomicUsize::new(0));
@@ -1252,4 +1291,82 @@ async fn plan_execute_runs_outline_steps_with_skip_approvals() {
         _ => panic!("expected assistant"),
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn answer_lane_keeps_only_the_plan_tool() {
+    let path = std::env::temp_dir().join(format!(
+        "harn-answer-plan-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let last_prompt = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(ToolNameProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        last_prompt: Arc::clone(&last_prompt),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"answer"}"#,
+        reply: "a mutex gives exclusive access".to_string(),
+    });
+    let (hub, mut live) = hub(
+        completer,
+        vec![Arc::new(crate::plugins::plan::Plans::new(path))],
+    )
+    .await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is a mutex", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*last_names.lock().await, vec!["plan".to_string()]);
+    let prompt = last_prompt.lock().await.clone();
+    assert!(prompt.contains("The only tool is `plan`"), "{prompt}");
+}
+
+#[tokio::test]
+async fn invented_plan_id_is_marked_unsaved() {
+    let path = std::env::temp_dir().join(format!(
+        "harn-invented-plan-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let completer = Arc::new(ChooserProbe {
+        inner: Probe {
+            calls: Arc::new(AtomicUsize::new(0)),
+            last_tool_count: Arc::new(AtomicUsize::new(0)),
+            last_rounds: Arc::new(AtomicUsize::new(0)),
+            reply: "Created plan `K3M9P2QX`.".to_string(),
+        },
+        chooser_reply: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+    });
+    let (hub, mut live) = hub(
+        completer,
+        vec![Arc::new(crate::plugins::plan::Plans::new(path))],
+    )
+    .await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "create a plan", "cli"))
+            .await,
+    );
+    let assistant = wait_kind(&mut live, "assistant").await;
+    match assistant.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Assistant(reply)) => {
+            assert!(reply.text.contains("K3M9P2QX"), "{}", reply.text);
+            assert!(
+                reply.text.contains("not in the plan registry"),
+                "{}",
+                reply.text
+            );
+        }
+        _ => panic!("expected assistant"),
+    }
 }

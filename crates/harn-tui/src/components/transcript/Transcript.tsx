@@ -7,7 +7,7 @@ import {
 import { type ReactNode, useEffect, useState } from 'react'
 
 import { formatToolTime, type Line, type Role } from '../../features/chat'
-import { prepareMarkdown } from '../../rendering/markdown'
+import { prepareMarkdown, splitStream } from '../../rendering/markdown'
 import { reasoningStyle, replyStyle } from '../../rendering/markdownStyle'
 import { useStreamFade } from '../../rendering/streamFade'
 import { theme } from '../../rendering/theme'
@@ -126,8 +126,9 @@ function paintCode(
   token: Parameters<NonNullable<MarkdownOptions['renderNode']>>[0],
   context: Parameters<NonNullable<MarkdownOptions['renderNode']>>[1],
 ) {
+  if (token.type !== 'code') return
   const renderable = context.defaultRender()
-  if (token.type !== 'code' || !(renderable instanceof CodeRenderable)) return renderable
+  if (!(renderable instanceof CodeRenderable)) return renderable
   renderable.marginTop = 0
   renderable.marginBottom = 0
   renderable.bg = theme.codeSurface
@@ -163,12 +164,49 @@ function Markdown({
   fg: string
   kind: 'reply' | 'reasoning'
 }) {
+  const shown = visible(text)
+  if (!streaming) return <MarkdownBlock content={prepareMarkdown(shown)} fg={fg} kind={kind} />
+  const parts = splitStream(shown)
+  const settled = parts.settled.length > 0 ? prepareMarkdown(parts.settled) : ''
+  return (
+    <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
+      {settled ? <MarkdownBlock content={settled} fg={fg} kind={kind} /> : null}
+      {parts.tail?.kind === 'code' ? (
+        <StreamCode
+          body={parts.tail.body}
+          fg={fg}
+          gap={settled.length > 0}
+          lang={parts.tail.lang}
+        />
+      ) : null}
+      {parts.tail?.kind === 'prose' && parts.tail.text.length > 0 ? (
+        <text
+          fg={fg}
+          wrapMode="word"
+          style={{ flexShrink: 0, marginTop: settled ? 1 : 0, width: '100%' }}
+        >
+          {parts.tail.text}
+        </text>
+      ) : null}
+    </box>
+  )
+}
+
+function MarkdownBlock({
+  content,
+  fg,
+  kind,
+}: {
+  content: string
+  fg: string
+  kind: 'reply' | 'reasoning'
+}) {
   return (
     <markdown
-      content={prepareMarkdown(visible(text))}
+      content={content}
       fg={fg}
       syntaxStyle={kind === 'reasoning' ? reasoningStyle() : replyStyle()}
-      streaming={streaming}
+      streaming={false}
       conceal
       concealCode={false}
       internalBlockMode="top-level"
@@ -177,6 +215,42 @@ function Markdown({
       renderNode={paintCode}
       width="100%"
     />
+  )
+}
+
+/** Fence text stays in one panel. The markdown preview is what reflows the view. */
+function StreamCode({
+  body,
+  lang,
+  fg,
+  gap,
+}: {
+  body: string
+  lang: string
+  fg: string
+  gap: boolean
+}) {
+  const title = fenceLang(lang)
+  return (
+    <box
+      title={title}
+      titleColor={theme.textMuted}
+      style={{
+        backgroundColor: theme.codeSurface,
+        border: true,
+        borderColor: theme.textFaint,
+        borderStyle: 'rounded',
+        flexShrink: 0,
+        marginTop: gap ? 1 : 0,
+        paddingLeft: 1,
+        paddingRight: 1,
+        width: '100%',
+      }}
+    >
+      <text fg={fg} wrapMode="word" style={{ flexShrink: 0, width: '100%' }}>
+        {body.length > 0 ? body : ' '}
+      </text>
+    </box>
   )
 }
 

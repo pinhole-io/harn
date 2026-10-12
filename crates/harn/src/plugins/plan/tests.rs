@@ -59,6 +59,36 @@ async fn plan_plugin_commits_and_lists() {
         plans[0].get("id").and_then(|value| value.as_str()),
         Some(plan_id.as_str())
     );
+
+    let Ok(current_time) = "2026-10-05T17:00:00Z".parse::<Timestamp>() else {
+        panic!("test timestamp must be valid");
+    };
+    let context = PromptContext {
+        user_text: "make a plan",
+        system_note: "",
+        current_time,
+    };
+    let mut slots = PromptSlots::new();
+    match plugin.contribute_prompt(&context, &mut slots).await {
+        Ok(()) => {}
+        Err(error) => panic!("contribute prompt: {error}"),
+    }
+    let blocks = match PromptBuilder::new(context, slots).build() {
+        Ok(blocks) => blocks,
+        Err(error) => panic!("build prompt: {error}"),
+    };
+    let note = blocks
+        .volatile
+        .iter()
+        .find(|block| block.contains("Saved plans in the registry:"))
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(
+        note.contains(&plan_id),
+        "catalog omitted the committed plan: {note}"
+    );
+    let claim = format!("I've created a new plan.\n\n**Plan `{plan_id}`**");
+    assert!(plugin.correct_reply(&claim).await.is_none());
 }
 
 #[tokio::test]
@@ -154,7 +184,7 @@ async fn plan_plugin_adds_stable_prompt() {
         blocks
             .cached
             .iter()
-            .any(|block| block.contains("save it with the `plan` tool")),
+            .any(|block| block.contains("Do not invent a plan id")),
         "stable prompt missing plan guidance: {:?}",
         blocks.cached
     );
@@ -166,4 +196,29 @@ async fn plan_plugin_adds_stable_prompt() {
         "stable prompt missing update/delete guidance: {:?}",
         blocks.cached
     );
+    assert!(
+        blocks
+            .volatile
+            .iter()
+            .any(|block| block.contains("Saved plans in the registry:") && block.contains("(none)")),
+        "dynamic prompt missing the registry: {:?}",
+        blocks.volatile
+    );
+}
+
+#[test]
+fn unknown_plan_claim_is_reported() {
+    let known = std::collections::HashSet::from(["8AE1SY8Q".to_string()]);
+    let missing = super::plugin::unknown_plan_claims(
+        "I've created a new plan for the follow-up.\n\n**Plan `K3M9P2QX`** — close the hole",
+        &known,
+    );
+    assert_eq!(missing, vec!["K3M9P2QX".to_string()]);
+    let listed = super::plugin::unknown_plan_claims("Saved plan 8AE1SY8Q is done.", &known);
+    assert!(listed.is_empty());
+    let denied = super::plugin::unknown_plan_claims(
+        "Plan `K3M9P2QX` does not exist in the registry.",
+        &known,
+    );
+    assert!(denied.is_empty(), "{denied:?}");
 }

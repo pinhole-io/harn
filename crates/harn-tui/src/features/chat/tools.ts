@@ -20,6 +20,9 @@ export function toolPresentation(
     return { detail: '', diff: '' }
   }
   const record = parsed as Record<string, unknown>
+  if (name === 'plan') {
+    return { detail: sanitizeToolDetail(planDetail(record)), diff: '' }
+  }
   if (name === 'apply_patch') {
     const patch = typeof record.patch === 'string' ? record.patch : ''
     if (!patch || patch === '[REDACTED]') return { detail: '', diff: '' }
@@ -96,14 +99,15 @@ export function mergeToolView(lines: Line[], view: ToolView, now = Date.now()): 
       if (line.role === 'tool' && line.toolState === 'run' && line.toolName === view.name) {
         const elapsed =
           line.toolStarted === undefined ? undefined : Math.max(0, now - line.toolStarted)
+        const text = view.state === 'ok' && view.detail ? view.detail : line.text
         next[index] = toolLine(
           view.name,
-          line.text,
+          text,
           view.state,
-          view.detail,
+          view.state === 'fail' ? view.detail : '',
           line.toolStarted,
           elapsed,
-          line.toolDiff ?? view.diff,
+          view.diff ?? line.toolDiff,
         )
         return next
       }
@@ -126,6 +130,13 @@ function joinDetail(detail: string, reason: string): string {
   if (!detail) return reason
   if (!reason || detail === reason) return detail
   return sanitizeToolDetail(`${detail} · ${reason}`)
+}
+
+function planDetail(record: Record<string, unknown>): string {
+  const action = typeof record.action === 'string' ? record.action.trim() : ''
+  const id = typeof record.plan_id === 'string' ? record.plan_id.trim() : ''
+  const title = typeof record.title === 'string' ? record.title.trim() : ''
+  return [action, id, title].filter((part) => part !== '').join(' ')
 }
 
 function patchPaths(patch: string): string {

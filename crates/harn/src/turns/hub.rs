@@ -118,7 +118,7 @@ pub(crate) struct TurnHub {
     pub(super) run_state: Mutex<Option<RunState>>,
     /// Mirrors [`super::ApprovalPolicy::skips_approvals`] for plan RiskGate.
     pub(super) skip_approvals: bool,
-    /// Explorer children stay on Answer / ToolLoop.
+    /// Explorer children stay off `PlanExecute`.
     pub(super) allow_plan_execute: bool,
 }
 

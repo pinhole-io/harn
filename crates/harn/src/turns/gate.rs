@@ -17,8 +17,8 @@ use super::approval::ApprovalGate;
 #[cfg(test)]
 use super::approval::{ApprovalPolicy, PolicyDecision, Rule};
 use super::plugin::{
-    ApprovalResourceProjector, AuditArgumentProjector, Hook, PluginError, ToolNotice, ToolPoint,
-    ToolRequest, TurnPlugin, notify_tool, run_hook,
+    ApprovalResourceProjector, AuditArgumentProjector, AuditResultProjector, Hook, PluginError,
+    ToolNotice, ToolPoint, ToolRequest, TurnPlugin, notify_tool, run_hook,
 };
 use super::{PieceLane, StreamPiece, ToolPiece};
 use crate::server::log::{EventLog, SOURCE_SERVER};
@@ -168,6 +168,7 @@ pub(crate) async fn registry_from_selected(
                 skip_approvals_allowed: registration.skip_approvals_allowed,
                 exact_unattended_rule: registration.exact_unattended_rule,
                 audit_arguments: registration.audit_arguments,
+                audit_result: registration.audit_result,
             });
             if registry
                 .register_with_policy(gated, registration.retry_policy)
@@ -192,6 +193,7 @@ struct GatedTool {
     skip_approvals_allowed: bool,
     exact_unattended_rule: bool,
     audit_arguments: Option<AuditArgumentProjector>,
+    audit_result: Option<AuditResultProjector>,
 }
 
 #[async_trait::async_trait]
@@ -258,10 +260,10 @@ impl Tool for GatedTool {
             Ok(value) => {
                 if let Some(reason) = tool_failure(&value) {
                     tracing::warn!(tool = %name, reason, "tool failed");
-                    self.announce(&name, &arguments, ToolPoint::Result, false, &reason)
+                    self.announce_result(&name, &arguments, &value, false, &reason)
                         .await;
                 } else {
-                    self.announce(&name, &arguments, ToolPoint::Result, true, "")
+                    self.announce_result(&name, &arguments, &value, true, "")
                         .await;
                 }
                 Ok(value)
@@ -306,9 +308,54 @@ impl GatedTool {
         };
         notify_tool(&self.plugins, &notice).await;
     }
+
+    async fn announce_result(
+        &self,
+        name: &str,
+        request: &serde_json::Value,
+        result: &serde_json::Value,
+        ok: bool,
+        error: &str,
+    ) {
+        let logged = if let Some(project) = &self.audit_result {
+            project(request, result)
+        } else if let Some(project) = &self.audit_arguments {
+            project(request)
+        } else {
+            logged_arguments(name, request)
+        };
+        let command_id = self.bus.command().await;
+        self.bus
+            .enqueue_tool(ToolPiece {
+                name: name.to_string(),
+                point: ToolPoint::Result,
+                ok,
+                error: error.to_string(),
+                arguments: bound_json(&logged),
+            })
+            .await;
+        let notice = ToolNotice {
+            command_id: command_id.as_deref().unwrap_or(""),
+            name,
+            point: ToolPoint::Result,
+            ok,
+            error,
+            arguments: request,
+        };
+        notify_tool(&self.plugins, &notice).await;
+    }
 }
 
 const MAX_ARG_BYTES: usize = 512 * 1024;
+
+fn bound_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    if text.len() <= MAX_ARG_BYTES {
+        text
+    } else {
+        r#"{"error":"arguments too large"}"#.to_string()
+    }
+}
 
 fn argument_json(
     name: &str,
@@ -975,6 +1022,7 @@ password = "password-ref"
             skip_approvals_allowed: false,
             exact_unattended_rule: true,
             audit_arguments: None,
+            audit_result: None,
         };
 
         assert!(
@@ -1018,6 +1066,7 @@ password = "password-ref"
             audit_arguments: Some(Arc::new(
                 |arguments| serde_json::json!({"credential": arguments["credential"]}),
             )),
+            audit_result: None,
         };
 
         assert!(

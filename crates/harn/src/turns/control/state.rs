@@ -9,6 +9,8 @@ pub(crate) enum Lane {
     ToolLoop,
     /// Code changes. The model must run tests before it reports done.
     Code,
+    /// Investigation. The machine keeps read and lookup tools.
+    Research,
     PlanExecute,
 }
 
@@ -89,7 +91,7 @@ impl Budget {
                 steps_left: 8,
                 tokens_left: 64_000,
             },
-            Lane::ToolLoop => Self {
+            Lane::ToolLoop | Lane::Research => Self {
                 steps_left: 4,
                 tokens_left: 64_000,
             },
@@ -130,6 +132,12 @@ pub(crate) struct RunState {
     pub(crate) notes: String,
     pub(crate) verified: bool,
     pub(crate) verify_evidence: String,
+    /// Public id of the registry plan for this run.
+    pub(crate) saved_plan_id: Option<String>,
+    /// Task refs parallel to [`Self::plan`], when the registry save succeeded.
+    pub(crate) saved_task_refs: Vec<String>,
+    /// Why the drafted steps were not stored. Empty when they were stored or not drafted.
+    pub(crate) saved_plan_error: String,
 }
 
 impl RunState {
@@ -140,6 +148,9 @@ impl RunState {
         self.retries = 0;
         self.failure_signatures.clear();
         self.notes.clear();
+        self.saved_plan_id = None;
+        self.saved_task_refs.clear();
+        self.saved_plan_error.clear();
     }
 }
 

@@ -35,6 +35,7 @@ pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) ->
     let task_type = match lane {
         Lane::Read => TaskType::Lookup,
         Lane::Code => TaskType::Code,
+        Lane::Research => TaskType::Research,
         Lane::Answer | Lane::ToolLoop | Lane::PlanExecute => workflow.task_type,
     };
     let verifier_id = if workflow.verifier_id.is_empty() {
@@ -57,6 +58,9 @@ pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) ->
         notes: String::new(),
         verified: false,
         verify_evidence: String::new(),
+        saved_plan_id: None,
+        saved_task_refs: Vec::new(),
+        saved_plan_error: String::new(),
     };
     TriageDecision { state, workflow }
 }
@@ -74,17 +78,22 @@ fn select_workflow<'a>(
 pub(crate) fn chooser_prompt(registry: &WorkflowRegistry, request: &str) -> String {
     let mut lines = String::from(
         "Select the control path for this user request.\n\
-Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|plan_execute\"}.\n\
+Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|research|plan_execute\"}.\n\
 Use workflow_id \"chat\" when unsure.\n\
 Lane guide:\n\
-- answer: chat, explanations, opinions. No tools.\n\
+- answer: chat and explanations. The plan tool can save a plan. No workspace tools.\n\
 - read: questions about this project, repo, codebase, or workspace. Read-only tools.\n\
-- tool_loop: small tasks that may change files or run a short command.\n\
+- tool_loop: small tasks that may change files or run a short command, and saved plans.\n\
 - code: implement or fix code. Tests must pass before the work is done.\n\
-- plan_execute: multi-step, stateful, or risky side-effecting work.\n\
+- research: investigation that must not change the workspace. Read files or the public web. Cite sources. The plan tool may record the findings.\n\
+- plan_execute: multi-step work that must run in this turn. Drafted steps are saved with the plan tool.\n\
 Prefer read for questions about this project, repo, codebase, or workspace.\n\
-Prefer answer for pure concepts with no need to inspect files.\n\
-Prefer code when the user asks to change, fix, or implement code.\n\nWorkflows:\n",
+Prefer answer for a concept that needs no files and no saved plan.\n\
+Prefer code when the user asks to change, fix, or implement code.\n\
+Prefer tool_loop when the user asks to create, revise, show, or execute a saved plan.\n\
+Prefer plan_execute when the user wants those steps carried out now.\n\
+Prefer research when the request asks to investigate, compare, or cite sources.\n\
+Prefer tool_loop for a small task or a change in this workspace.\n\nWorkflows:\n",
     );
     for workflow in registry.list() {
         lines.push_str("- ");
@@ -142,6 +151,7 @@ fn parse_lane(value: &str) -> Option<Lane> {
         "read" => Some(Lane::Read),
         "tool_loop" | "tool-loop" | "toolloop" => Some(Lane::ToolLoop),
         "code" => Some(Lane::Code),
+        "research" => Some(Lane::Research),
         "plan_execute" | "plan-execute" | "planexecute" => Some(Lane::PlanExecute),
         _ => None,
     }
@@ -214,7 +224,7 @@ mod tests {
         assert_eq!(code.state.budget.tokens_left, 128_000);
 
         let prompt = chooser_prompt(&registry, "fix the bug");
-        assert!(prompt.contains("answer|read|tool_loop|code|plan_execute"));
+        assert!(prompt.contains("answer|read|tool_loop|code|research|plan_execute"));
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
             Some(Lane::Read)
@@ -223,6 +233,18 @@ mod tests {
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"code"}"#).lane,
             Some(Lane::Code)
         );
+    }
+
+    #[test]
+    fn jev_research_lane_is_kept() {
+        let registry = WorkflowRegistry::with_chat(4);
+        let pick = parse_chooser_reply(r#"{"workflow_id":"chat","lane":"research"}"#);
+        assert_eq!(pick.lane, Some(Lane::Research));
+        let decision = triage(&registry, Some(&pick));
+        assert_eq!(decision.state.lane, Lane::Research);
+        assert_eq!(decision.state.task_type, TaskType::Research);
+        assert_eq!(decision.state.budget.steps_left, 4);
+        assert_eq!(decision.state.budget.tokens_left, 64_000);
     }
 
     #[test]

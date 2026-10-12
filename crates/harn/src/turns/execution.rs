@@ -88,13 +88,30 @@ impl TurnHub {
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
-        let finished = match self.run_control(&job, &prep, &prompt, tools).await {
+        let mut finished = match self.run_control(&job, &prep, &prompt, tools).await {
             Ok(finished) => finished,
             Err(reason) => {
                 self.store_error(&job.command_id, reason.as_str()).await;
                 return;
             }
         };
+        for plugin in &plugins {
+            let Some(note) = plugin.correct_reply(&finished.reply.text).await else {
+                continue;
+            };
+            if finished.reply.text.contains(note.as_str()) {
+                continue;
+            }
+            let addition = format!("\n\n{note}");
+            finished.reply.text.push_str(&addition);
+            if self
+                .publish_delta(&job.command_id, &addition)
+                .await
+                .is_err()
+            {
+                tracing::warn!("failed to publish reply correction");
+            }
+        }
         let done = TurnDone {
             user_text: &job.prompt,
             assistant_text: &finished.reply.text,

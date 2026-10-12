@@ -41,6 +41,10 @@ pub(crate) type ApprovalResourceProjector = Arc<dyn Fn(&serde_json::Value) -> St
 pub(crate) type AuditArgumentProjector =
     Arc<dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync>;
 
+/// Builds the stored result body from the request and the tool return value.
+pub(crate) type AuditResultProjector =
+    Arc<dyn Fn(&serde_json::Value, &serde_json::Value) -> serde_json::Value + Send + Sync>;
+
 /// One plugin tool and its SuperGlue error policy.
 #[derive(Clone)]
 pub(crate) struct PluginTool {
@@ -56,6 +60,8 @@ pub(crate) struct PluginTool {
     pub(crate) exact_unattended_rule: bool,
     /// Select the non-sensitive arguments stored in tool events.
     pub(crate) audit_arguments: Option<AuditArgumentProjector>,
+    /// Select the non-sensitive result stored on a finished tool call.
+    pub(crate) audit_result: Option<AuditResultProjector>,
 }
 
 impl PluginTool {
@@ -68,6 +74,7 @@ impl PluginTool {
             skip_approvals_allowed: true,
             exact_unattended_rule: false,
             audit_arguments: None,
+            audit_result: None,
         }
     }
 }
@@ -419,6 +426,14 @@ pub(crate) trait TurnPlugin: Send + Sync {
         _slots: &'a mut PromptSlots,
     ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Append a correction when the reply claims a result the plugin can disprove.
+    fn correct_reply<'a>(
+        &'a self,
+        _text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async { None })
     }
 
     /// Handle `hook`. The default ignores every hook.

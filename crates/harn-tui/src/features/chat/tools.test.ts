@@ -16,6 +16,20 @@ test('apply_patch detail lists paths and keeps the diff body', () => {
   expect(view.diff).toContain('+there')
 })
 
+test('plan detail shows the action, id, and title', () => {
+  const view = toolPresentation(
+    'plan',
+    JSON.stringify({
+      action: 'commit',
+      plan_id: 'AB12CD34',
+      title: 'Close the session hole',
+      overview: 'secret body that stays off the line',
+    }),
+  )
+  expect(view.detail).toBe('commit AB12CD34 Close the session hole')
+  expect(view.detail).not.toContain('secret')
+})
+
 test('tool time uses a compact unit', () => {
   expect(formatToolTime(84)).toBe('84ms')
   expect(formatToolTime(1_200)).toBe('1.2s')

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use super::saved_plan;
 use super::state::{Lane, MAX_STEP_RETRIES, Pause, Risk, RunState, Step, StepStatus};
 use super::triage::{ChooserPick, TRIAGE_MODEL, chooser_prompt, parse_chooser_reply, triage};
 use super::verify::VerifyResult;
@@ -100,7 +101,7 @@ impl TurnHub {
         );
         let finished = match decision.state.lane {
             Lane::Answer => {
-                self.act_answer(job, prep, prompt, &decision.workflow)
+                self.act_answer(job, prep, prompt, tools, &decision.workflow)
                     .await?
             }
             Lane::Read => {
@@ -113,6 +114,10 @@ impl TurnHub {
             }
             Lane::Code => {
                 self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, CODE_LOOP)
+                    .await?
+            }
+            Lane::Research => {
+                self.act_research(job, prep, prompt, tools, &decision.workflow)
                     .await?
             }
             Lane::PlanExecute => {
@@ -177,17 +182,35 @@ impl TurnHub {
         job: &Job,
         prep: &TurnPrep,
         prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
         workflow: &WorkflowSpec,
     ) -> Result<Finished, TurnStop> {
         let mut prompt = with_workflow_prompt(prompt, workflow);
-        prompt.volatile.push(
-            "No tools are available on this turn. Answer from knowledge only. \
-Do not claim you opened a file or listed a directory. Do not write a tool call."
-                .to_string(),
-        );
-        let tools = superglue::tools::ToolRegistry::new();
+        let plan_tools = intersect_tools(tools, &["plan"]).await;
+        let has_plan = !plan_tools.list_specs().await.is_empty();
+        if has_plan {
+            prompt.volatile.push(
+                "This turn can answer, and it can save a plan. The only tool is `plan`. \
+Do not claim you opened a file, listed a directory, or ran a command. \
+A plan id is real only when `plan` returns it. Do not invent one."
+                    .to_string(),
+            );
+        } else {
+            prompt.volatile.push(
+                "No tools are available on this turn. Answer from knowledge only. \
+Do not claim you opened a file or listed a directory. Do not write a tool call. \
+Do not invent a saved plan id."
+                    .to_string(),
+            );
+        }
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
-        self.drive_limited(job, prep, &prompt, &tools, 0, tracker)
+        let rounds = if has_plan { 2 } else { 0 };
+        let tools = if has_plan {
+            plan_tools
+        } else {
+            superglue::tools::ToolRegistry::new()
+        };
+        self.drive_limited(job, prep, &prompt, &tools, rounds, tracker)
             .await
     }
 
@@ -234,6 +257,37 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
         result
     }
 
+    async fn act_research(
+        &self,
+        job: &Job,
+        prep: &TurnPrep,
+        prompt: &PromptBlocks,
+        tools: &superglue::tools::ToolRegistry,
+        workflow: &WorkflowSpec,
+    ) -> Result<Finished, TurnStop> {
+        let mut prompt = with_workflow_prompt(prompt, workflow);
+        prompt.volatile.push(RESEARCH_NOTE.to_string());
+        let scoped = intersect_tools(tools, &workflow.tools).await;
+        let scoped = intersect_tools(&scoped, RESEARCH_TOOLS).await;
+        let rounds = workflow.max_rounds.max(1);
+        let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+        let result = self
+            .drive_limited(job, prep, &prompt, &scoped, rounds, Arc::clone(&tracker))
+            .await;
+        let tracker = tracker.lock().await;
+        if tracker.stuck {
+            if let Ok(mut finished) = result {
+                finished.reply.text = format!(
+                    "{}\n\nStopped: the same tool failure repeated.",
+                    finished.reply.text
+                );
+                return Ok(finished);
+            }
+            return Err(TurnStop::Static("same tool failure twice"));
+        }
+        result
+    }
+
     async fn run_plan_execute(
         &self,
         job: &Job,
@@ -251,6 +305,7 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
         });
         if state.plan.is_empty() {
             state.plan = self.draft_plan(job, prep, prompt, workflow).await?;
+            self.record_saved_plan(tools, job, &mut state).await;
             *self.run_state.lock().await = Some(state.clone());
         }
         let mut last = Finished {
@@ -274,6 +329,13 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
                 GateOutcome::Continue => {}
             }
             state.plan[idx].status = StepStatus::Running;
+            saved_plan::mark_task(
+                tools,
+                state.saved_plan_id.as_deref(),
+                state.saved_task_refs.get(idx).map(String::as_str),
+                "in_progress",
+            )
+            .await;
             *self.run_state.lock().await = Some(state.clone());
             let step_tools = intersect_tools(tools, &step.tools).await;
             let step_prompt = step_prompt(prompt, workflow, &state, &step);
@@ -294,6 +356,13 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
                 Ok(finished) => {
                     state.plan[idx].status = StepStatus::Done;
                     state.plan[idx].result = finished.reply.text.clone();
+                    saved_plan::mark_task(
+                        tools,
+                        state.saved_plan_id.as_deref(),
+                        state.saved_task_refs.get(idx).map(String::as_str),
+                        "completed",
+                    )
+                    .await;
                     last = finished;
                     state.retries = 0;
                 }
@@ -327,6 +396,7 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
                 }
                 DecideAction::Replan => {
                     state.plan = self.draft_plan(job, prep, prompt, workflow).await?;
+                    self.record_saved_plan(tools, job, &mut state).await;
                     state.step_idx = 0;
                     state.retries = 0;
                 }
@@ -338,12 +408,57 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
             }
             *self.run_state.lock().await = Some(state.clone());
         }
+        if let Some(id) = state.saved_plan_id.clone()
+            && !state.plan.is_empty()
+            && state
+                .plan
+                .iter()
+                .all(|step| step.status == StepStatus::Done)
+            && let Err(error) = saved_plan::set_status(tools, &id, "completed").await
+        {
+            tracing::warn!(error = %error, "saved plan was not marked completed");
+        }
         if last.reply.text.is_empty() {
             last.reply.text = synthesize_plan(&state);
         } else {
             last.reply.text = format!("{}\n\n{}", last.reply.text, synthesize_plan(&state));
         }
         Ok(last)
+    }
+
+    async fn record_saved_plan(
+        &self,
+        tools: &superglue::tools::ToolRegistry,
+        job: &Job,
+        state: &mut RunState,
+    ) {
+        if state.plan.is_empty() {
+            return;
+        }
+        let saved =
+            saved_plan::save_drafted_plan(tools, &job.prompt, &state.plan, &state.success_criteria)
+                .await;
+        match saved {
+            Ok(saved) => {
+                if let Some(old) = state.saved_plan_id.clone()
+                    && old != saved.public_id
+                {
+                    let _ = saved_plan::set_status(tools, &old, "abandoned").await;
+                }
+                if let Err(error) = saved_plan::set_status(tools, &saved.public_id, "active").await
+                {
+                    tracing::warn!(error = %error, "saved plan was not marked active");
+                }
+                state.saved_plan_id = Some(saved.public_id);
+                state.saved_task_refs = saved.task_refs;
+                state.saved_plan_error.clear();
+            }
+            Err(error) => {
+                state.saved_plan_id = None;
+                state.saved_task_refs.clear();
+                state.saved_plan_error = error;
+            }
+        }
     }
 
     async fn draft_plan(
@@ -483,7 +598,7 @@ fn decide(state: &mut RunState, verify: &VerifyResult, stuck: bool) -> DecideAct
 
 fn respond(finished: Finished, state: &RunState, verify: &VerifyResult) -> Finished {
     let _ = (state, verify);
-    // Answer and tool-loop keep the model text. Plan-execute already synthesizes.
+    // Answer, tool-loop, and research keep the model text. Plan-execute already synthesizes.
     finished
 }
 
@@ -508,6 +623,15 @@ fn synthesize_plan(state: &RunState) -> String {
         out.push_str("Verification: ");
         out.push_str(&state.verify_evidence);
         out.push('\n');
+    }
+    if let Some(id) = &state.saved_plan_id {
+        out.push_str("Saved plan: ");
+        out.push_str(id);
+        out.push('\n');
+    } else if !state.saved_plan_error.is_empty() {
+        out.push_str("Saved plan: not stored (");
+        out.push_str(&state.saved_plan_error);
+        out.push_str(").\n");
     }
     out
 }
@@ -620,14 +744,34 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
     Some(out)
 }
 
-pub(crate) async fn intersect_tools(
+/// Read and lookup tools a research turn may call.
+const RESEARCH_TOOLS: &[&str] = &[
+    "read",
+    "ls",
+    "fetch",
+    "web_search",
+    "agentic_crawl",
+    "enable_headed_browser",
+    "plan",
+];
+
+const RESEARCH_NOTE: &str = "\
+This turn is research. Use read and lookup tools only. \
+Cite each file path and URL you use. \
+Do not edit files, run commands, or change workspace state. \
+You may record findings with the `plan` tool. Do not invent a plan id.";
+
+pub(crate) async fn intersect_tools<N>(
     source: &superglue::tools::ToolRegistry,
-    names: &[String],
-) -> superglue::tools::ToolRegistry {
+    names: &[N],
+) -> superglue::tools::ToolRegistry
+where
+    N: AsRef<str> + Sync,
+{
     let dest = superglue::tools::ToolRegistry::new();
     let specs = source.list_specs().await;
     for spec in specs {
-        if !names.is_empty() && !names.iter().any(|name| name == &spec.name) {
+        if !names.is_empty() && !names.iter().any(|name| name.as_ref() == spec.name) {
             continue;
         }
         if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
@@ -701,6 +845,9 @@ mod tests {
             notes: String::new(),
             verified: false,
             verify_evidence: String::new(),
+            saved_plan_id: None,
+            saved_task_refs: Vec::new(),
+            saved_plan_error: String::new(),
         };
         let verify = VerifyResult {
             ok: true,

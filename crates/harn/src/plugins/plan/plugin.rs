@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use notepad::{PlanRegistry, PlanToolState, plan_agent_tool, plan_registry_state};
+use notepad::{PlanCatalogItem, PlanToolState, plan_agent_tool, plan_registry_state};
+use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
@@ -11,12 +13,15 @@ use crate::turns::{ApprovalResourceProjector, PluginTool, TurnPlugin};
 pub(crate) const ID: &str = "plan";
 
 const PLAN_PROMPT: &str = "\
-When you come up with a plan, save it with the `plan` tool. \
-Investigate first, then `commit` with title, overview, tasks, and verification. \
-Use `update` with the same public plan_id to rewrite title, overview, tasks, or other body fields in place. \
+Saved plans live only in the plan registry, through the `plan` tool. \
+A plan id is real only when the saved-plan list names it, or a `plan` result in this turn returns it. \
+Do not tell the user a plan was created, updated, or rewritten until that result returns the id. \
+Do not invent a plan id. Do not put the plan only in the chat. \
+If this turn has no `plan` tool, say that a saved plan cannot be written on this turn. \
+When the user asks to create or revise a plan and the tool is available, call `commit` or `update` before the reply. \
 Use `delete` to remove a plan the user no longer wants. \
-Update the saved plan with `update_task`, `add_note`, and `set_status` as the work moves. \
-Do not keep the plan only in the chat.";
+When the user asks to execute a saved plan, `get` that id and do its tasks. \
+Mark finished tasks with `update_task` and set the plan status with `set_status`.";
 
 pub(crate) struct Plans {
     state: Arc<PlanToolState>,
@@ -24,11 +29,11 @@ pub(crate) struct Plans {
 
 impl Plans {
     pub(crate) fn new(persist_path: PathBuf) -> Self {
-        let registry = match PlanRegistry::load(&persist_path) {
+        let registry = match notepad::PlanRegistry::load(&persist_path) {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to load plan registry");
-                PlanRegistry::new()
+                notepad::PlanRegistry::new()
             }
         };
         Self {
@@ -54,6 +59,8 @@ impl TurnPlugin for Plans {
         registration.approval_resource = Some(plan_action_resource());
         registration.approval_detail =
             Some("This tool can create, update, and delete saved implementation plans.");
+        registration.audit_arguments = Some(Arc::new(plan_audit));
+        registration.audit_result = Some(Arc::new(plan_audit_result));
         vec![registration]
     }
 
@@ -62,7 +69,29 @@ impl TurnPlugin for Plans {
         _context: &'a PromptContext<'_>,
         slots: &'a mut PromptSlots,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send + 'a>> {
-        Box::pin(async move { slots.add(PromptSlot::StablePlugin, PLAN_PROMPT) })
+        Box::pin(async move {
+            slots.add(PromptSlot::StablePlugin, PLAN_PROMPT)?;
+            let items = self.state.catalog().await;
+            slots.add(PromptSlot::DynamicPlugin, &catalog_note(&items))
+        })
+    }
+
+    fn correct_reply<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let items = self.state.catalog().await;
+            let known = items
+                .into_iter()
+                .map(|item| item.public_id.to_ascii_uppercase())
+                .collect();
+            let missing = unknown_plan_claims(text, &known);
+            if missing.is_empty() {
+                return None;
+            }
+            Some(correction(&missing))
+        })
     }
 }
 
@@ -74,4 +103,215 @@ fn plan_action_resource() -> ApprovalResourceProjector {
             .unwrap_or("unknown");
         format!("plan://{action}")
     })
+}
+
+fn catalog_note(items: &[PlanCatalogItem]) -> String {
+    let mut lines = String::from("Saved plans in the registry:\n");
+    if items.is_empty() {
+        lines.push_str("(none)\n");
+        return lines;
+    }
+    let shown = items.len().min(20);
+    let start = items.len() - shown;
+    for item in &items[start..] {
+        lines.push_str("- ");
+        lines.push_str(&item.public_id);
+        lines.push(' ');
+        lines.push_str(item.status);
+        lines.push_str(" - ");
+        lines.push_str(&clip(&item.title, 80));
+        lines.push('\n');
+    }
+    if start > 0 {
+        lines.push_str(&format!("({start} older plans omitted)\n"));
+    }
+    lines
+}
+
+fn plan_audit(value: &Value) -> Value {
+    let mut out = Map::new();
+    copy_string(value, &mut out, "action", 32);
+    copy_string(value, &mut out, "plan_id", 64);
+    copy_string(value, &mut out, "title", 120);
+    copy_string(value, &mut out, "status", 32);
+    copy_string(value, &mut out, "message", 160);
+    if let Some(count) = value.get("count").and_then(Value::as_u64) {
+        out.insert("count".to_string(), json!(count));
+    }
+    if let Some(tasks) = task_titles(value.get("tasks")) {
+        out.insert("tasks".to_string(), Value::Array(tasks));
+    }
+    if let Some(plans) = value.get("plans").and_then(Value::as_array) {
+        let listed: Vec<Value> = plans
+            .iter()
+            .take(8)
+            .map(|plan| {
+                json!({
+                    "id": clip(plan.get("id").and_then(Value::as_str).unwrap_or(""), 16),
+                    "title": clip(plan.get("title").and_then(Value::as_str).unwrap_or(""), 80),
+                    "status": clip(plan.get("status").and_then(Value::as_str).unwrap_or(""), 32),
+                })
+            })
+            .collect();
+        if !listed.is_empty() {
+            out.insert("plans".to_string(), Value::Array(listed));
+        }
+    }
+    Value::Object(out)
+}
+
+fn plan_audit_result(request: &Value, result: &Value) -> Value {
+    let mut merged = Map::new();
+    if let Some(object) = request.as_object() {
+        merged.extend(object.clone());
+    }
+    if let Some(object) = result.as_object() {
+        for key in [
+            "plan_id", "title", "status", "message", "count", "tasks", "plans",
+        ] {
+            if let Some(value) = object.get(key) {
+                merged.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    plan_audit(&Value::Object(merged))
+}
+
+fn task_titles(value: Option<&Value>) -> Option<Vec<Value>> {
+    let tasks = value?.as_array()?;
+    let titles: Vec<Value> = tasks
+        .iter()
+        .take(8)
+        .filter_map(|task| {
+            let title = task
+                .as_str()
+                .or_else(|| task.get("title").and_then(Value::as_str))?;
+            let clipped = clip(title, 80);
+            if clipped.is_empty() {
+                None
+            } else {
+                Some(Value::String(clipped))
+            }
+        })
+        .collect();
+    if titles.is_empty() {
+        None
+    } else {
+        Some(titles)
+    }
+}
+
+fn copy_string(from: &Value, to: &mut Map<String, Value>, key: &str, max: usize) {
+    let Some(text) = from.get(key).and_then(Value::as_str) else {
+        return;
+    };
+    let clipped = clip(text, max);
+    if !clipped.is_empty() {
+        to.insert(key.to_string(), Value::String(clipped));
+    }
+}
+
+fn clip(value: &str, max: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let clipped: String = trimmed.chars().take(max).collect();
+    format!("{clipped}…")
+}
+
+/// Public plan ids the reply treats as saved, which are absent from `known`.
+pub(super) fn unknown_plan_claims(text: &str, known: &HashSet<String>) -> Vec<String> {
+    let mut found = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if !is_plan_id_char(chars[index].1) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && is_plan_id_char(chars[index].1) {
+            index += 1;
+        }
+        if index - start != notepad::PUBLIC_ID_LENGTH {
+            continue;
+        }
+        let byte_start = chars[start].0;
+        let byte_end = chars
+            .get(index)
+            .map(|(byte, _)| *byte)
+            .unwrap_or(text.len());
+        let token = text[byte_start..byte_end].to_ascii_uppercase();
+        if !notepad::is_public_plan_id(&token) || known.contains(&token) {
+            continue;
+        }
+        if !mentions_plan(text, byte_start) || denies_claim(text, byte_end) {
+            continue;
+        }
+        if !found.contains(&token) {
+            found.push(token);
+        }
+    }
+    found
+}
+
+fn is_plan_id_char(ch: char) -> bool {
+    if !ch.is_ascii() {
+        return false;
+    }
+    let upper = ch.to_ascii_uppercase();
+    let sample: String = std::iter::repeat_n(upper, notepad::PUBLIC_ID_LENGTH).collect();
+    notepad::is_public_plan_id(&sample)
+}
+
+fn mentions_plan(text: &str, byte_start: usize) -> bool {
+    let from = char_floor(text, byte_start.saturating_sub(48));
+    text[from..byte_start].to_ascii_lowercase().contains("plan")
+}
+
+fn denies_claim(text: &str, byte_end: usize) -> bool {
+    let to = char_ceil(text, byte_end.saturating_add(64).min(text.len()));
+    let window = text[byte_end..to].to_ascii_lowercase();
+    window.contains("not found")
+        || window.contains("does not exist")
+        || window.contains("not in the")
+        || window.contains("is not among")
+}
+
+fn correction(missing: &[String]) -> String {
+    let ids = missing
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if missing.len() == 1 {
+        format!(
+            "Saved plan check: {ids} is not in the plan registry. That id was not created or updated."
+        )
+    } else {
+        format!(
+            "Saved plan check: {ids} are not in the plan registry. Those ids were not created or updated."
+        )
+    }
+}
+
+fn char_floor(text: &str, mut index: usize) -> usize {
+    if index > text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn char_ceil(text: &str, mut index: usize) -> usize {
+    if index > text.len() {
+        index = text.len();
+    }
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }

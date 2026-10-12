@@ -231,6 +231,9 @@ mod tests {
             notes: String::new(),
             verified: false,
             verify_evidence: String::new(),
+            saved_plan_id: None,
+            saved_task_refs: Vec::new(),
+            saved_plan_error: String::new(),
         }
     }
 
