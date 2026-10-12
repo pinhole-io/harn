@@ -46,6 +46,34 @@ fn args_fingerprint(arguments: &str) -> u64 {
     hasher.finish()
 }
 
+/// Tool-loop settings for one lane.
+struct LoopLane {
+    prompt: &'static str,
+    /// Tool names to keep. Empty keeps the workflow tool set.
+    allowlist: &'static [&'static str],
+}
+
+const TOOL_LOOP: LoopLane = LoopLane {
+    prompt: "",
+    allowlist: &[],
+};
+
+/// Matches the approval safe-default read set. `plan` is omitted because it writes plans.
+const READ_LANE_TOOLS: &[&str] = &["read", "ls", "process_list", "process_status", "ask_user"];
+
+const READ_LOOP: LoopLane = LoopLane {
+    prompt: "Inspect the workspace with read-only tools. Do not edit files, run commands, \
+or fetch network resources. Cite the paths you used. Do not claim you changed a file.",
+    allowlist: READ_LANE_TOOLS,
+};
+
+const CODE_LOOP: LoopLane = LoopLane {
+    prompt: "Change the code the request needs. Run this project's tests before you say the work \
+is done. If a test fails, fix the cause and run the tests again. Do not say the work is done \
+without a passing test result from this turn.",
+    allowlist: &[],
+};
+
 impl TurnHub {
     /// Run triage, then the lane for the selected workflow.
     pub(in crate::turns) async fn run_control(
@@ -75,8 +103,16 @@ impl TurnHub {
                 self.act_answer(job, prep, prompt, &decision.workflow)
                     .await?
             }
+            Lane::Read => {
+                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, READ_LOOP)
+                    .await?
+            }
             Lane::ToolLoop => {
-                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow)
+                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, TOOL_LOOP)
+                    .await?
+            }
+            Lane::Code => {
+                self.act_tool_loop(job, prep, prompt, tools, &decision.workflow, CODE_LOOP)
                     .await?
             }
             Lane::PlanExecute => {
@@ -162,9 +198,23 @@ Do not claim you opened a file or listed a directory. Do not write a tool call."
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
         workflow: &WorkflowSpec,
+        lane: LoopLane,
     ) -> Result<Finished, TurnStop> {
-        let prompt = with_workflow_prompt(prompt, workflow);
+        let mut prompt = with_workflow_prompt(prompt, workflow);
+        if !lane.prompt.is_empty() {
+            prompt.volatile.push(lane.prompt.to_string());
+        }
         let scoped = intersect_tools(tools, &workflow.tools).await;
+        let scoped = if lane.allowlist.is_empty() {
+            scoped
+        } else {
+            let names = lane
+                .allowlist
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect::<Vec<_>>();
+            intersect_tools(&scoped, &names).await
+        };
         let rounds = workflow.max_rounds.max(1);
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let result = self

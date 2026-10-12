@@ -1007,6 +1007,119 @@ async fn tool_loop_keeps_the_conversation_tools() {
     );
 }
 
+struct LaneProbe {
+    calls: Arc<AtomicUsize>,
+    last_names: Arc<Mutex<Vec<String>>>,
+    last_prompt: Arc<Mutex<String>>,
+    chooser_reply: String,
+    reply: String,
+}
+
+impl Completer for LaneProbe {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if chooser_messages(&request) {
+            let reply = self.chooser_reply.clone();
+            return Box::pin(async move {
+                Ok(ModelReply {
+                    text: reply,
+                    usage: None,
+                })
+            });
+        }
+        let calls = Arc::clone(&self.calls);
+        let last_names = Arc::clone(&self.last_names);
+        let last_prompt = Arc::clone(&self.last_prompt);
+        let reply = self.reply.clone();
+        let tools = request.tools;
+        let prompt = request.prompt.joined();
+        let lane = Arc::clone(&request.lane);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let mut names: Vec<String> = tools
+                .list_specs()
+                .await
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect();
+            names.sort();
+            *last_names.lock().await = names;
+            *last_prompt.lock().await = prompt;
+            lane.push(StreamPiece::Text(reply.clone()));
+            Ok(ModelReply {
+                text: reply,
+                usage: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn read_lane_keeps_read_only_tools() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let last_prompt = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(LaneProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        last_prompt: Arc::clone(&last_prompt),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"read"}"#.to_string(),
+        reply: "README.md describes the project.".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "what is this project", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *last_names.lock().await,
+        vec!["ls".to_string(), "read".to_string()]
+    );
+    assert!(
+        last_prompt
+            .lock()
+            .await
+            .contains("Inspect the workspace with read-only tools.")
+    );
+}
+
+#[tokio::test]
+async fn code_lane_keeps_tools_and_requires_tests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let last_prompt = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(LaneProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        last_prompt: Arc::clone(&last_prompt),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"code"}"#.to_string(),
+        reply: "updated the parser".to_string(),
+    });
+    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let _ = ack_of(
+        hub.handle(submit_command("c1", "fix the parser", "cli"))
+            .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *last_names.lock().await,
+        vec![
+            "enable_headed_browser".to_string(),
+            "ls".to_string(),
+            "read".to_string(),
+            "write".to_string(),
+        ]
+    );
+    let prompt = last_prompt.lock().await;
+    assert!(prompt.contains("Run this project's tests before you say the work is done."));
+    assert!(prompt.contains("Do not say the work is done without a passing test result"));
+}
+
 #[tokio::test]
 async fn tool_loop_caps_rounds_and_keeps_tools() {
     let calls = Arc::new(AtomicUsize::new(0));

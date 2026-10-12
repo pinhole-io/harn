@@ -1,6 +1,6 @@
 //! Select a workflow and lane for one turn.
 
-use super::state::{Lane, RunState};
+use super::state::{Lane, RunState, TaskType};
 use super::verify::UNCHECKED_ID;
 #[cfg(test)]
 use super::workflow::CHAT_ID;
@@ -32,6 +32,11 @@ pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) ->
     let lane = pick
         .and_then(|pick| pick.lane)
         .unwrap_or_else(|| workflow.resolve_lane());
+    let task_type = match lane {
+        Lane::Read => TaskType::Lookup,
+        Lane::Code => TaskType::Code,
+        Lane::Answer | Lane::ToolLoop | Lane::PlanExecute => workflow.task_type,
+    };
     let verifier_id = if workflow.verifier_id.is_empty() {
         UNCHECKED_ID.to_string()
     } else {
@@ -40,7 +45,7 @@ pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) ->
     let state = RunState {
         workflow_id: workflow.id.clone(),
         lane,
-        task_type: workflow.task_type,
+        task_type,
         success_criteria: workflow.criteria.clone(),
         verifier_id,
         plan: Vec::new(),
@@ -69,14 +74,17 @@ fn select_workflow<'a>(
 pub(crate) fn chooser_prompt(registry: &WorkflowRegistry, request: &str) -> String {
     let mut lines = String::from(
         "Select the control path for this user request.\n\
-Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|tool_loop|plan_execute\"}.\n\
+Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|plan_execute\"}.\n\
 Use workflow_id \"chat\" when unsure.\n\
 Lane guide:\n\
 - answer: chat, explanations, opinions. No tools.\n\
-- tool_loop: lookups, small tasks, workspace or file inspection.\n\
+- read: questions about this project, repo, codebase, or workspace. Read-only tools.\n\
+- tool_loop: small tasks that may change files or run a short command.\n\
+- code: implement or fix code. Tests must pass before the work is done.\n\
 - plan_execute: multi-step, stateful, or risky side-effecting work.\n\
-Prefer tool_loop for questions about this project, repo, codebase, or workspace.\n\
-Prefer answer for pure concepts with no need to inspect files.\n\nWorkflows:\n",
+Prefer read for questions about this project, repo, codebase, or workspace.\n\
+Prefer answer for pure concepts with no need to inspect files.\n\
+Prefer code when the user asks to change, fix, or implement code.\n\nWorkflows:\n",
     );
     for workflow in registry.list() {
         lines.push_str("- ");
@@ -131,7 +139,9 @@ fn extract_json_object(text: &str) -> Option<serde_json::Value> {
 fn parse_lane(value: &str) -> Option<Lane> {
     match value.trim().to_ascii_lowercase().as_str() {
         "answer" => Some(Lane::Answer),
+        "read" => Some(Lane::Read),
         "tool_loop" | "tool-loop" | "toolloop" => Some(Lane::ToolLoop),
+        "code" => Some(Lane::Code),
         "plan_execute" | "plan-execute" | "planexecute" => Some(Lane::PlanExecute),
         _ => None,
     }
@@ -174,6 +184,45 @@ mod tests {
         };
         let decision = triage(&registry, Some(&pick));
         assert_eq!(decision.state.lane, Lane::ToolLoop);
+    }
+
+    #[test]
+    fn read_and_code_lanes_are_kept() {
+        let registry = WorkflowRegistry::with_chat(4);
+        let read = triage(
+            &registry,
+            Some(&ChooserPick {
+                workflow_id: Some("chat".to_string()),
+                lane: Some(Lane::Read),
+            }),
+        );
+        assert_eq!(read.state.lane, Lane::Read);
+        assert_eq!(read.state.task_type, TaskType::Lookup);
+        assert_eq!(read.state.budget.steps_left, 8);
+        assert_eq!(read.state.budget.tokens_left, 64_000);
+
+        let code = triage(
+            &registry,
+            Some(&ChooserPick {
+                workflow_id: Some("chat".to_string()),
+                lane: Some(Lane::Code),
+            }),
+        );
+        assert_eq!(code.state.lane, Lane::Code);
+        assert_eq!(code.state.task_type, TaskType::Code);
+        assert_eq!(code.state.budget.steps_left, 8);
+        assert_eq!(code.state.budget.tokens_left, 128_000);
+
+        let prompt = chooser_prompt(&registry, "fix the bug");
+        assert!(prompt.contains("answer|read|tool_loop|code|plan_execute"));
+        assert_eq!(
+            parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
+            Some(Lane::Read)
+        );
+        assert_eq!(
+            parse_chooser_reply(r#"{"workflow_id":"chat","lane":"code"}"#).lane,
+            Some(Lane::Code)
+        );
     }
 
     #[test]

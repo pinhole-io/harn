@@ -4,7 +4,11 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Answer,
+    /// Workspace inspection. The machine keeps read-only tools.
+    Read,
     ToolLoop,
+    /// Code changes. The model must run tests before it reports done.
+    Code,
     PlanExecute,
 }
 
@@ -81,9 +85,17 @@ impl Budget {
                 steps_left: 1,
                 tokens_left: 32_000,
             },
+            Lane::Read => Self {
+                steps_left: 8,
+                tokens_left: 64_000,
+            },
             Lane::ToolLoop => Self {
                 steps_left: 4,
                 tokens_left: 64_000,
+            },
+            Lane::Code => Self {
+                steps_left: 8,
+                tokens_left: 128_000,
             },
             Lane::PlanExecute => Self {
                 steps_left: 8,
