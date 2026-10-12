@@ -1,19 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { wrapPickerIndex } from '../../components/overlays/pickerNavigation'
 import { composerSize } from '../../rendering/labels'
 import { promptProblem } from '../chat'
-import { clampIndex } from '../models/models'
-import {
-  BUILTIN_SKILLS,
-  helpText,
-  loadSkills,
-  resolveSlash,
-  type SlashItem,
-  type SlashRun,
-  type SlashSkill,
-  slashChoice,
-  slashItems,
-  slashQuery,
-} from './slash'
+import { helpText, resolveSlash, slashChoice, slashItems, slashQuery } from './catalog'
+import { BUILTIN_SKILLS, loadSkills } from './skills'
+import type { SlashItem, SlashRun, SlashSkill } from './types'
 
 type SlashHost = {
   busy: boolean
@@ -150,7 +141,7 @@ export function useSlash(host: SlashHost): {
       const currentQuery = slashQuery(draftRef.current)
       if (currentQuery === null) return false
       const rows = slashItems(skillsRef.current, currentQuery, hostRef.current.sessionsEnabled)
-      const item = rows[clampIndex(selectedRef.current, rows.length)]
+      const item = rows[wrapPickerIndex(selectedRef.current, rows.length)]
       if (!item) return false
       return slashChoice(item)
     },

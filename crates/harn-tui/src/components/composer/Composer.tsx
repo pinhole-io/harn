@@ -15,7 +15,7 @@ import {
   MAX_IMAGE_BYTES,
   MAX_IMAGE_COUNT,
 } from '../../features/attachments'
-import { slashPending } from '../../features/commands/slash'
+import { slashPending } from '../../features/commands/catalog'
 import {
   composerHint,
   composerPlaceholder,
