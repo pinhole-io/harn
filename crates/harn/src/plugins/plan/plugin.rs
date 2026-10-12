@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +21,8 @@ If this turn has no `plan` tool, say that a saved plan cannot be written on this
 When the user asks to create or revise a plan and the tool is available, call `commit` or `update` before the reply. \
 Use `delete` to remove a plan the user no longer wants. \
 When the user asks to execute a saved plan, `get` that id and do its tasks. \
-Mark finished tasks with `update_task` and set the plan status with `set_status`.";
+Mark finished tasks with `update_task` and set the plan status with `set_status`. \
+Do not say the plan or its tasks are completed until `update_task` and `set_status` return that status.";
 
 pub(crate) struct Plans {
     state: Arc<PlanToolState>,
@@ -82,15 +83,25 @@ impl TurnPlugin for Plans {
     ) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move {
             let items = self.state.catalog().await;
-            let known = items
-                .into_iter()
-                .map(|item| item.public_id.to_ascii_uppercase())
-                .collect();
-            let missing = unknown_plan_claims(text, &known);
-            if missing.is_empty() {
-                return None;
+            let mut known = HashSet::new();
+            let mut statuses = HashMap::new();
+            for item in items {
+                let id = item.public_id.to_ascii_uppercase();
+                statuses.insert(id.clone(), item.status);
+                known.insert(id);
             }
-            Some(correction(&missing))
+            let missing = unknown_plan_claims(text, &known);
+            let stale = false_completion_claims(text, &statuses);
+            match (missing.is_empty(), stale.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(correction(&missing)),
+                (true, false) => Some(status_correction(&stale)),
+                (false, false) => Some(format!(
+                    "{}\n\n{}",
+                    correction(&missing),
+                    status_correction(&stale)
+                )),
+            }
         })
     }
 }
@@ -220,8 +231,13 @@ fn clip(value: &str, max: usize) -> String {
     format!("{clipped}…")
 }
 
-/// Public plan ids the reply treats as saved, which are absent from `known`.
-pub(super) fn unknown_plan_claims(text: &str, known: &HashSet<String>) -> Vec<String> {
+struct CitedPlanId {
+    token: String,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+fn cited_plan_ids(text: &str) -> Vec<CitedPlanId> {
     let mut found = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut index = 0;
@@ -243,17 +259,103 @@ pub(super) fn unknown_plan_claims(text: &str, known: &HashSet<String>) -> Vec<St
             .map(|(byte, _)| *byte)
             .unwrap_or(text.len());
         let token = text[byte_start..byte_end].to_ascii_uppercase();
-        if !notepad::is_public_plan_id(&token) || known.contains(&token) {
-            continue;
-        }
-        if !mentions_plan(text, byte_start) || denies_claim(text, byte_end) {
-            continue;
-        }
-        if !found.contains(&token) {
-            found.push(token);
+        if notepad::is_public_plan_id(&token) {
+            found.push(CitedPlanId {
+                token,
+                byte_start,
+                byte_end,
+            });
         }
     }
     found
+}
+
+/// Public plan ids the reply treats as saved, which are absent from `known`.
+pub(super) fn unknown_plan_claims(text: &str, known: &HashSet<String>) -> Vec<String> {
+    let mut found = Vec::new();
+    for cite in cited_plan_ids(text) {
+        if known.contains(&cite.token) {
+            continue;
+        }
+        if !mentions_plan(text, cite.byte_start) || denies_claim(text, cite.byte_end) {
+            continue;
+        }
+        if !found.contains(&cite.token) {
+            found.push(cite.token);
+        }
+    }
+    found
+}
+
+/// Known plans the reply calls completed while the registry has another status.
+pub(super) fn false_completion_claims(
+    text: &str,
+    statuses: &HashMap<String, &'static str>,
+) -> Vec<(String, &'static str)> {
+    let mut found = Vec::new();
+    for cite in cited_plan_ids(text) {
+        let Some(status) = statuses.get(&cite.token).copied() else {
+            continue;
+        };
+        if status == "completed" || !claims_completed(text, cite.byte_start, cite.byte_end) {
+            continue;
+        }
+        if found.iter().any(|(id, _)| id == &cite.token) {
+            continue;
+        }
+        found.push((cite.token, status));
+    }
+    found
+}
+
+fn claims_completed(text: &str, byte_start: usize, byte_end: usize) -> bool {
+    let from = char_floor(text, byte_start.saturating_sub(180));
+    let to = char_ceil(text, byte_end.saturating_add(180).min(text.len()));
+    let window = normalize_claim(&text[from..to]);
+    if hedges_completion(&window) {
+        return false;
+    }
+    asserts_completion(&window)
+}
+
+fn normalize_claim(window: &str) -> String {
+    let mut raw = String::with_capacity(window.len());
+    for ch in window.chars() {
+        if ch == '*' || ch == '`' || ch == '_' {
+            raw.push(' ');
+        } else {
+            raw.push(ch);
+        }
+    }
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn hedges_completion(window: &str) -> bool {
+    window.contains("should be")
+        || window.contains("still shows")
+        || window.contains("still active")
+        || window.contains("not called")
+        || window.contains("have not")
+        || window.contains("has not")
+        || window.contains("did not")
+        || window.contains("not completed")
+        || window.contains("not marked")
+        || window.contains("discrepancy")
+}
+
+fn asserts_completion(window: &str) -> bool {
+    window.contains("marked completed")
+        || window.contains("marked done")
+        || window.contains("tasks complete")
+        || window.contains("tasks completed")
+        || window.contains("tasks are complete")
+        || window.contains("tasks are completed")
+        || window.contains("plan is completed")
+        || window.contains("plan completed")
+        || window.contains("now completed")
 }
 
 fn is_plan_id_char(ch: char) -> bool {
@@ -277,6 +379,23 @@ fn denies_claim(text: &str, byte_end: usize) -> bool {
         || window.contains("does not exist")
         || window.contains("not in the")
         || window.contains("is not among")
+}
+
+fn status_correction(stale: &[(String, &str)]) -> String {
+    if stale.len() == 1 {
+        let (id, status) = &stale[0];
+        return format!(
+            "Saved plan check: `{id}` is `{status}` in the plan registry. This reply says it is completed."
+        );
+    }
+    let parts = stale
+        .iter()
+        .map(|(id, status)| format!("`{id}` is `{status}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Saved plan check: {parts} in the plan registry. This reply says those plans are completed."
+    )
 }
 
 fn correction(missing: &[String]) -> String {

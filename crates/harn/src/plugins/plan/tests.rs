@@ -189,10 +189,11 @@ async fn plan_plugin_adds_stable_prompt() {
         blocks.cached
     );
     assert!(
-        blocks
-            .cached
-            .iter()
-            .any(|block| block.contains("`update`") && block.contains("`delete`")),
+        blocks.cached.iter().any(|block| {
+            block.contains("`update`")
+                && block.contains("`delete`")
+                && block.contains("until `update_task` and `set_status` return")
+        }),
         "stable prompt missing update/delete guidance: {:?}",
         blocks.cached
     );
@@ -221,4 +222,27 @@ fn unknown_plan_claim_is_reported() {
         &known,
     );
     assert!(denied.is_empty(), "{denied:?}");
+}
+
+#[test]
+fn completed_claim_must_match_the_registry() {
+    let mut statuses = std::collections::HashMap::new();
+    statuses.insert("0G38WPRQ".to_string(), "active");
+    let false_claim = "\
+## Plan executed — all 10 tasks complete
+
+Plan `0G38WPRQ` is saved and marked **completed**. Changes are on disk but **uncommitted**.";
+    assert_eq!(
+        super::plugin::false_completion_claims(false_claim, &statuses),
+        vec![("0G38WPRQ".to_string(), "active")]
+    );
+    let honest = "\
+Plan `0G38WPRQ` still shows **active** in the registry — it should be **completed**. \
+I have not called `set_status` this turn.";
+    assert!(
+        super::plugin::false_completion_claims(honest, &statuses).is_empty(),
+        "an honest registry mismatch must stay quiet"
+    );
+    statuses.insert("0G38WPRQ".to_string(), "completed");
+    assert!(super::plugin::false_completion_claims(false_claim, &statuses).is_empty());
 }
