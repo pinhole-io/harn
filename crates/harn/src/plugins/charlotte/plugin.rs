@@ -32,19 +32,16 @@ use crate::turns::{
 
 pub(crate) const ID: &str = "charlotte";
 
-const ACTIVATION_PROMPT: &str = "\
-## Charlotte web tools
-Use `enable_headed_browser` when the task needs live public-web research or browser interaction.
-This opens one visible browser window for this conversation.";
 const READY_PROMPT: &str = "\
 ## Charlotte web tools
 - Use `web_search` for bounded public-web result snippets.
-- Use `agentic_crawl` on a direct result URL from `web_search`.
+- Use `agentic_crawl` on a direct result URL from `web_search`. \
+`agentic_crawl` opens one visible browser window for this conversation.
 - Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
+- Do not spawn agents for public-web search; keep those calls on this turn.
 - Do not put secrets in a search query, URL, goal, or extraction schema.
 - Put non-secret form values in `agentic_crawl.inputs`.
 - Use a listed `credential` profile for passwords or other secrets.";
-const ENABLE_HEADED_BROWSER: &str = "enable_headed_browser";
 const SELECTED_TOOLS: &[CharlotteTool] = &[CharlotteTool::WebSearch, CharlotteTool::AgenticCrawl];
 
 const SETTINGS: &[PluginSettingSpec] = &[
@@ -273,17 +270,19 @@ impl TurnPlugin for Charlotte {
                 runtime_context,
             });
             let activation = Arc::new(CharlotteActivation::new(backend));
-            let mut tools = Vec::with_capacity(specs.len() + 1);
-            tools.push(activation_registration(Arc::new(EnableHeadedBrowserTool {
-                activation: Arc::clone(&activation),
-            })));
-            tools.extend(specs.into_iter().map(|spec| {
-                charlotte_registration(Arc::new(CharlotteDelegateTool {
-                    name: spec.name.clone(),
-                    spec,
-                    activation: Arc::clone(&activation),
-                }))
-            }));
+            let tools = specs
+                .into_iter()
+                .map(|spec| {
+                    charlotte_registration(
+                        Arc::new(CharlotteDelegateTool {
+                            name: spec.name.clone(),
+                            spec,
+                            activation: Arc::clone(&activation),
+                        }),
+                        Arc::clone(&activation),
+                    )
+                })
+                .collect();
             Ok(Some(Arc::new(CharlotteRuntime {
                 activation,
                 tools,
@@ -330,12 +329,13 @@ impl TurnPlugin for CharlotteRuntime {
         slots: &'a mut PromptSlots,
     ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
         Box::pin(async move {
-            let prompt = match self.activation.status() {
-                ActivationStatus::Disabled | ActivationStatus::Starting => ACTIVATION_PROMPT,
-                ActivationStatus::Ready => self.ready_prompt.as_str(),
-                ActivationStatus::Disabling | ActivationStatus::Closed => return Ok(()),
-            };
-            slots.add(PromptSlot::StablePlugin, prompt)
+            if matches!(
+                self.activation.status(),
+                ActivationStatus::Disabling | ActivationStatus::Closed
+            ) {
+                return Ok(());
+            }
+            slots.add(PromptSlot::StablePlugin, self.ready_prompt.as_str())
         })
     }
 
@@ -410,6 +410,9 @@ impl ActiveCharlotteTools for ReadyCharlotteTools {
 #[async_trait::async_trait]
 trait CharlotteActivationBackend: Send + Sync {
     async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError>;
+
+    /// Public-web search that does not open the headed browser.
+    async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError>;
 }
 
 struct BrowserCharlotteBackend {
@@ -453,6 +456,36 @@ impl CharlotteActivationBackend for BrowserCharlotteBackend {
             .map(|registration| (registration.tool.spec().name, registration))
             .collect();
         Ok(Arc::new(ReadyCharlotteTools { tool_set, tools }))
+    }
+
+    async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        // Browser search navigates a page. Do not open a window for it.
+        if self.search.backend == SearchBackendKind::Browser {
+            return Err(ToolInvokeError::handler(
+                "The headed browser opens only for agentic_crawl.",
+                Some("browser_not_open".to_string()),
+            ));
+        }
+        let Some(query) = arguments.get("query").and_then(Value::as_str) else {
+            return Err(ToolInvokeError::handler(
+                "missing string field: query",
+                None,
+            ));
+        };
+        if query.trim().is_empty() || query.chars().count() > 2_000 {
+            return Err(ToolInvokeError::handler(
+                "search query length is invalid",
+                None,
+            ));
+        }
+        let max_results = arguments
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, self.limits.max_search_results as u64) as usize;
+        charlotte::web_search(&self.http, None, &self.search, query, max_results)
+            .await
+            .map_err(|err| ToolInvokeError::handler(err.to_string(), None))
     }
 }
 
@@ -530,6 +563,10 @@ impl CharlotteActivation {
                 self.signal_change();
             }
         }
+    }
+
+    async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        self.backend.web_search(arguments).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value, ToolInvokeError> {
@@ -625,49 +662,6 @@ impl CharlotteActivation {
     }
 }
 
-struct EnableHeadedBrowserTool {
-    activation: Arc<CharlotteActivation>,
-}
-
-#[async_trait::async_trait]
-impl Tool for EnableHeadedBrowserTool {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: ENABLE_HEADED_BROWSER.to_string(),
-            description: Some(
-                "Open one visible, isolated browser context for this conversation. This reveals web_search and agentic_crawl."
-                    .to_string(),
-            ),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            static_tool: false,
-        }
-    }
-
-    fn is_available(&self) -> bool {
-        matches!(
-            self.activation.status(),
-            ActivationStatus::Disabled | ActivationStatus::Starting
-        )
-    }
-
-    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
-        if arguments
-            .as_object()
-            .is_none_or(|arguments| !arguments.is_empty())
-        {
-            return Err(ToolInvokeError::handler(
-                "headed browser activation arguments are invalid",
-                Some("invalid_arguments".to_string()),
-            ));
-        }
-        self.activation.activate().await
-    }
-}
-
 struct CharlotteDelegateTool {
     name: String,
     spec: ToolSpec,
@@ -681,10 +675,20 @@ impl Tool for CharlotteDelegateTool {
     }
 
     fn is_available(&self) -> bool {
-        self.activation.status() == ActivationStatus::Ready
+        !matches!(
+            self.activation.status(),
+            ActivationStatus::Disabling | ActivationStatus::Closed
+        )
     }
 
     async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        // Only `agentic_crawl` starts the headed browser.
+        if self.name == "agentic_crawl" && self.activation.status() != ActivationStatus::Ready {
+            let _ = self.activation.activate().await?;
+        }
+        if self.name == "web_search" && self.activation.status() != ActivationStatus::Ready {
+            return self.activation.web_search(arguments).await;
+        }
         self.activation.call(&self.name, arguments).await
     }
 }
@@ -695,23 +699,13 @@ fn charlotte_retry_policy() -> ToolRetryPolicy {
     }
 }
 
-fn activation_registration(tool: Arc<dyn Tool>) -> PluginTool {
-    let mut registration = PluginTool::new(tool);
-    registration.retry_policy = charlotte_retry_policy();
-    registration.approval_resource = Some(Arc::new(|_| "browser://headed".to_string()));
-    registration.approval_detail =
-        Some("This tool opens one visible browser context for this conversation.");
-    registration.skip_approvals_allowed = false;
-    registration.exact_unattended_rule = true;
-    registration.audit_arguments = Some(Arc::new(|_| json!({})));
-    registration
-}
-
-fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
+fn charlotte_registration(tool: Arc<dyn Tool>, activation: Arc<CharlotteActivation>) -> PluginTool {
     let name = tool.spec().name;
     let mut registration = PluginTool::new(tool);
     registration.retry_policy = charlotte_retry_policy();
     registration.skip_approvals_allowed = false;
+    // `agentic_crawl` opens the headed browser. `web_search` does not.
+    registration.exact_unattended_rule = true;
     match name.as_str() {
         "web_search" => {
             registration.approval_resource = Some(Arc::new(|_| "search://public-web".to_string()));
@@ -721,12 +715,18 @@ fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
             }));
         }
         "agentic_crawl" => {
-            registration.approval_resource = Some(Arc::new(agentic_approval_resource));
+            let activation = Arc::clone(&activation);
+            registration.approval_resource = Some(Arc::new(move |arguments| {
+                if activation.status() != ActivationStatus::Ready {
+                    return "browser://headed".to_string();
+                }
+                agentic_approval_resource(arguments)
+            }));
             registration.approval_detail = Some(
-                "This tool can browse one public web origin and can use the named credential profile.",
+                "This tool can browse one public web origin and can use the named credential profile. \
+The first call opens one visible browser for this conversation.",
             );
             registration.audit_arguments = Some(Arc::new(agentic_audit_arguments));
-            registration.exact_unattended_rule = true;
         }
         _ => {}
     }
@@ -805,7 +805,7 @@ fn activation_result() -> Value {
         "ok": true,
         "status": "ready",
         "available_tools": ["web_search", "agentic_crawl"],
-        "message": "The headed browser is ready. web_search and agentic_crawl are now available."
+        "message": "The headed browser is ready."
     })
 }
 
@@ -1088,7 +1088,8 @@ username = "username-ref"
     #[async_trait::async_trait]
     impl ActiveCharlotteTools for FakeActiveTools {
         fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-            (name == "web_search").then(|| Arc::new(FakeWebTool) as Arc<dyn Tool>)
+            matches!(name, "web_search" | "agentic_crawl")
+                .then(|| Arc::new(FakeWebTool) as Arc<dyn Tool>)
         }
 
         async fn close(&self) {
@@ -1112,6 +1113,10 @@ username = "username-ref"
         async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.inner.initialize().await
+        }
+
+        async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+            self.inner.web_search(arguments).await
         }
     }
 
@@ -1140,6 +1145,10 @@ username = "username-ref"
             Ok(Arc::new(FakeActiveTools {
                 closed: Arc::clone(&self.closed),
             }))
+        }
+
+        async fn web_search(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+            Ok(json!({"ok": true}))
         }
     }
 
@@ -1177,12 +1186,14 @@ username = "username-ref"
     }
 
     #[tokio::test]
-    async fn activation_is_single_flight_and_changes_tool_availability() {
+    async fn agentic_crawl_opens_the_browser_and_web_search_does_not() {
         let (activation, attempts, closed) = fake_activation(0);
         let registry = superglue::tools::ToolRegistry::new();
         assert!(
             registry
-                .register(Arc::new(EnableHeadedBrowserTool {
+                .register(Arc::new(CharlotteDelegateTool {
+                    name: "web_search".to_string(),
+                    spec: ToolSpec::new("web_search", json!({"type": "object"})),
                     activation: Arc::clone(&activation),
                 }))
                 .await
@@ -1191,8 +1202,8 @@ username = "username-ref"
         assert!(
             registry
                 .register(Arc::new(CharlotteDelegateTool {
-                    name: "web_search".to_string(),
-                    spec: ToolSpec::new("web_search", json!({"type": "object"})),
+                    name: "agentic_crawl".to_string(),
+                    spec: ToolSpec::new("agentic_crawl", json!({"type": "object"})),
                     activation: Arc::clone(&activation),
                 }))
                 .await
@@ -1206,21 +1217,25 @@ username = "username-ref"
                 .into_iter()
                 .map(|spec| spec.name)
                 .collect::<Vec<_>>(),
-            [ENABLE_HEADED_BROWSER]
+            ["agentic_crawl", "web_search"]
         );
-        let (first, second) = tokio::join!(activation.activate(), activation.activate());
-        assert!(first.is_ok());
-        assert!(second.is_ok());
+        let (first, second) = tokio::join!(
+            registry.invoke("web_search", json!({})),
+            registry.invoke("web_search", json!({}))
+        );
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(activation.status(), ActivationStatus::Disabled);
+
+        let (crawl_a, crawl_b) = tokio::join!(
+            registry.invoke("agentic_crawl", json!({})),
+            registry.invoke("agentic_crawl", json!({}))
+        );
+        assert!(crawl_a.is_ok(), "{crawl_a:?}");
+        assert!(crawl_b.is_ok(), "{crawl_b:?}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            registry
-                .list_specs()
-                .await
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect::<Vec<_>>(),
-            ["web_search"]
-        );
+        assert_eq!(activation.status(), ActivationStatus::Ready);
 
         activation.close().await;
         assert_eq!(closed.load(Ordering::SeqCst), 1);
@@ -1282,48 +1297,29 @@ username = "username-ref"
             panic!("build initial prompt");
         };
         let initial = initial.joined();
-        assert!(initial.contains(ENABLE_HEADED_BROWSER));
-        assert!(!initial.contains("`web_search` for bounded"));
-
-        assert!(activation.activate().await.is_ok());
-        let context = PromptContext {
-            user_text: "research",
-            system_note: "",
-            current_time: jiff::Timestamp::now(),
-        };
-        let mut ready_slots = PromptSlots::new();
-        assert!(
-            runtime
-                .contribute_prompt(&context, &mut ready_slots)
-                .await
-                .is_ok()
-        );
-        let Ok(ready) = PromptBuilder::new(context, ready_slots).build() else {
-            panic!("build ready prompt");
-        };
-        let ready = ready.joined();
-        assert!(!ready.contains(ENABLE_HEADED_BROWSER));
-        assert!(ready.contains("`web_search` for bounded"));
+        assert!(initial.contains("`agentic_crawl` opens one visible browser"));
+        assert!(initial.contains("Do not spawn agents for public-web search"));
+        assert!(initial.contains("`web_search` for bounded"));
         activation.close().await;
     }
 
-    #[test]
-    fn activation_policy_is_bounded_and_not_bypassable() {
-        let registration = activation_registration(Arc::new(FakeWebTool));
+    #[tokio::test]
+    async fn web_search_approval_stays_on_public_web() {
+        let (activation, _, _) = fake_activation(0);
+        let registration = charlotte_registration(Arc::new(FakeWebTool), Arc::clone(&activation));
         assert!(!registration.skip_approvals_allowed);
         assert!(registration.exact_unattended_rule);
         let Some(resource) = registration.approval_resource.as_ref() else {
             panic!("missing approval resource");
         };
-        let Some(audit) = registration.audit_arguments.as_ref() else {
-            panic!("missing audit projector");
-        };
-        assert_eq!(resource(&json!({"secret": "marker"})), "browser://headed");
-        assert_eq!(audit(&json!({"secret": "marker"})), json!({}));
+        assert_eq!(resource(&json!({})), "search://public-web");
+        assert!(activation.activate().await.is_ok());
+        assert_eq!(resource(&json!({})), "search://public-web");
+        activation.close().await;
     }
 
-    #[test]
-    fn charlotte_policy_redacts_sensitive_arguments() {
+    #[tokio::test]
+    async fn charlotte_policy_redacts_sensitive_arguments() {
         struct AgenticTool;
         #[async_trait::async_trait]
         impl Tool for AgenticTool {
@@ -1336,7 +1332,14 @@ username = "username-ref"
             }
         }
 
-        let registration = charlotte_registration(Arc::new(AgenticTool));
+        let (activation, _, _) = fake_activation(0);
+        let pending = charlotte_registration(Arc::new(AgenticTool), Arc::clone(&activation));
+        let Some(pending_resource) = pending.approval_resource.as_ref() else {
+            panic!("missing approval resource");
+        };
+        assert_eq!(pending_resource(&json!({})), "browser://headed");
+        assert!(activation.activate().await.is_ok());
+        let registration = charlotte_registration(Arc::new(AgenticTool), Arc::clone(&activation));
         assert!(registration.exact_unattended_rule);
         let arguments = json!({
             "seed_url": "https://example.com/private?token=marker",
@@ -1368,6 +1371,7 @@ username = "username-ref"
         let credential_audit = audit_projector(&credential_arguments).to_string();
         assert!(credential_audit.contains("example-login"));
         assert!(!credential_audit.contains("marker"));
+        activation.close().await;
     }
 
     #[tokio::test]

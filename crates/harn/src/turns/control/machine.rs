@@ -745,18 +745,13 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
 }
 
 /// Read and lookup tools a research turn may call.
-const RESEARCH_TOOLS: &[&str] = &[
-    "read",
-    "ls",
-    "fetch",
-    "web_search",
-    "agentic_crawl",
-    "enable_headed_browser",
-    "plan",
-];
+const RESEARCH_TOOLS: &[&str] = &["read", "ls", "fetch", "web_search", "agentic_crawl", "plan"];
 
 const RESEARCH_NOTE: &str = "\
 This turn is research. Use read and lookup tools only. \
+For public-web research, call `web_search` on this turn. \
+Use `agentic_crawl` on a result URL. `agentic_crawl` opens the headed browser. \
+Do not spawn agents for that search. \
 Cite each file path and URL you use. \
 Do not edit files, run commands, or change workspace state. \
 You may record findings with the `plan` tool. Do not invent a plan id.";

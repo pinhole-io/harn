@@ -93,6 +93,7 @@ Prefer code when the user asks to change, fix, or implement code.\n\
 Prefer tool_loop when the user asks to create, revise, show, or execute a saved plan.\n\
 Prefer plan_execute when the user wants those steps carried out now.\n\
 Prefer research when the request asks to investigate, compare, or cite sources.\n\
+Prefer research for a public-web question that needs search or browser tools.\n\
 Prefer tool_loop for a small task or a change in this workspace.\n\nWorkflows:\n",
     );
     for workflow in registry.list() {

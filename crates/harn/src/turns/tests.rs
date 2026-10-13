@@ -906,10 +906,23 @@ impl TurnPlugin for WorkspaceToolsPlugin {
             Arc::new(NamedTool { name: "read" }),
             Arc::new(NamedTool { name: "ls" }),
             Arc::new(NamedTool { name: "write" }),
+            Arc::new(NamedTool { name: "web_search" }),
             Arc::new(NamedTool {
-                name: "enable_headed_browser",
+                name: "agentic_crawl",
             }),
         ]
+    }
+}
+
+struct AgentsToolPlugin;
+
+impl TurnPlugin for AgentsToolPlugin {
+    fn id(&self) -> &'static str {
+        "agents-fixture"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {
+        vec![Arc::new(NamedTool { name: "agents" })]
     }
 }
 
@@ -1007,9 +1020,10 @@ async fn tool_loop_keeps_the_conversation_tools() {
     assert_eq!(
         *last_names.lock().await,
         vec![
-            "enable_headed_browser".to_string(),
+            "agentic_crawl".to_string(),
             "ls".to_string(),
             "read".to_string(),
+            "web_search".to_string(),
             "write".to_string(),
         ]
     );
@@ -1117,9 +1131,10 @@ async fn code_lane_keeps_tools_and_requires_tests() {
     assert_eq!(
         *last_names.lock().await,
         vec![
-            "enable_headed_browser".to_string(),
+            "agentic_crawl".to_string(),
             "ls".to_string(),
             "read".to_string(),
+            "web_search".to_string(),
             "write".to_string(),
         ]
     );
@@ -1140,7 +1155,11 @@ async fn research_lane_keeps_read_and_lookup_tools() {
         chooser_reply: r#"{"workflow_id":"chat","lane":"research"}"#,
         reply: "cited the sources".to_string(),
     });
-    let (hub, mut live) = hub(completer, vec![Arc::new(WorkspaceToolsPlugin)]).await;
+    let (hub, mut live) = hub(
+        completer,
+        vec![Arc::new(WorkspaceToolsPlugin), Arc::new(AgentsToolPlugin)],
+    )
+    .await;
     let _ = ack_of(
         hub.handle(submit_command("c1", "compare the two designs", "cli"))
             .await,
@@ -1150,13 +1169,30 @@ async fn research_lane_keeps_read_and_lookup_tools() {
     assert_eq!(
         *last_names.lock().await,
         vec![
-            "enable_headed_browser".to_string(),
+            "agentic_crawl".to_string(),
             "ls".to_string(),
             "read".to_string(),
+            "web_search".to_string(),
         ]
+    );
+    assert!(
+        !last_names.lock().await.iter().any(|name| name == "agents"),
+        "research lane must not expose agents"
     );
     let prompt = last_prompt.lock().await.clone();
     assert!(prompt.contains("Cite each file path and URL"), "{prompt}");
+    assert!(
+        prompt.contains("call `web_search` on this turn"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("`agentic_crawl` opens the headed browser"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Do not spawn agents for that search"),
+        "{prompt}"
+    );
 }
 
 #[tokio::test]

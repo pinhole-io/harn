@@ -11,10 +11,12 @@ use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
-Use profile `explorer` for read-only investigation and `generic` for tasks \
-that may use the parent's approved tools. Spawn accepts one `tasks` array \
-with one to four labeled tasks. Wait accepts `id` or `ids` (array or JSON \
-array string). Child agents cannot spawn agents or ask the user directly.";
+Use profile `explorer` for read-only workspace investigation (`read` and `ls` only). \
+Public-web search stays on this turn; a child cannot use the headed browser, \
+`web_search`, or `agentic_crawl`. Use profile `generic` for tasks that may use \
+the parent's approved tools. Spawn accepts one `tasks` array with one to four \
+labeled tasks. Wait accepts `id` or `ids` (array or JSON array string). \
+Child agents cannot spawn agents or ask the user directly.";
 
 pub(crate) struct Agents {
     coordinator: Arc<AgentCoordinator>,
@@ -331,6 +333,14 @@ fn invalid(message: &str) -> ToolInvokeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_keeps_public_web_search_on_the_parent() {
+        assert!(AGENTS_DESCRIPTION.contains("read-only workspace investigation"));
+        assert!(AGENTS_DESCRIPTION.contains("cannot use the headed browser"));
+        assert!(AGENTS_DESCRIPTION.contains("web_search"));
+        assert!(AGENTS_DESCRIPTION.contains("agentic_crawl"));
+    }
 
     #[test]
     fn parses_batch_with_human_readable_labels() {
