@@ -335,12 +335,16 @@ export function useTurnRunner({
         const ack = await submitWhenIdle(url, id, submitted, images, stop.signal)
         if (!ack.accepted) {
           const reason = ack.error.trim() || 'rejected'
-          warn('submit rejected', { commandId: ack.commandId, error: reason })
+          warn('submit rejected', {
+            conversationId: id,
+            commandId: ack.commandId,
+            error: reason,
+          })
           failOwned(reason)
           return
         }
         commandId = ack.commandId
-        info('submit', { commandId: ack.commandId })
+        info('submit', { conversationId: id, commandId: ack.commandId })
         runtime.updateConversation(id, (current) => noteCommand(current, ack.commandId))
       }
       if (!commandId) return
@@ -383,8 +387,8 @@ export function useTurnRunner({
           const view = viewEvent(envelope, commandId)
           if (view.kind === 'ignore') continue
           if (view.kind === 'delta' || view.kind === 'reasoning') {
-            debug('event', { kind: view.kind, commandId })
-          } else info('event', { kind: view.kind, commandId })
+            debug('event', { kind: view.kind, conversationId: id, commandId })
+          } else info('event', { kind: view.kind, conversationId: id, commandId })
           if (view.kind === 'question') {
             const answered = answeredQuestionsRef.current.get(id) ?? new Set()
             if (!answered.has(view.question.requestId)) {

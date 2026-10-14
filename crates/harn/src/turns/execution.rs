@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use harn_protocol::{assistant_with_usage, delta_event, error_event_for_command, reasoning_event};
 use tokio::sync::Mutex;
+use tracing::Instrument;
 
 use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::control::FailureTracker;
@@ -24,14 +25,25 @@ impl Drop for ActiveToolState<'_> {
 
 impl TurnHub {
     pub(super) async fn run_turn(&self, job: Job) {
-        self.tool_state.begin(job.cancel.clone());
-        let _tool_state = ActiveToolState(self.tool_state.as_ref());
-        self.bus.set_command(&job.command_id).await;
-        self.input
-            .begin_turn(&job.command_id, job.cancel.clone())
-            .await;
-        self.run_turn_inner(job).await;
-        self.bus.clear_command().await;
+        let command_id = job.command_id.clone();
+        let conversation_id = self.conversation_id.clone();
+        let span = tracing::info_span!(
+            "turn",
+            conversation_id = conversation_id.as_str(),
+            command_id = command_id.as_str(),
+        );
+        async {
+            self.tool_state.begin(job.cancel.clone());
+            let _tool_state = ActiveToolState(self.tool_state.as_ref());
+            self.bus.set_command(&job.command_id).await;
+            self.input
+                .begin_turn(&job.command_id, job.cancel.clone())
+                .await;
+            self.run_turn_inner(job).await;
+            self.bus.clear_command().await;
+        }
+        .instrument(span)
+        .await;
     }
 
     async fn run_turn_inner(&self, job: Job) {
@@ -354,6 +366,7 @@ impl TurnHub {
                 reasoning: finished.reasoning.clone(),
                 prompt_tokens: reply.usage.as_ref().map(|usage| usage.prompt_tokens),
                 cached_tokens: reply.usage.as_ref().map(|usage| usage.cached_tokens),
+                command_id: command_id.to_string(),
             };
             if let Some(session) = inner.session.as_ref()
                 && let Err(err) = lock_session(session).append_assistant(draft)
@@ -383,7 +396,6 @@ impl TurnHub {
     }
 
     pub(super) async fn store_error(&self, command_id: &str, reason: &str) {
-        tracing::debug!(command_id, "turn failed");
         tracing::warn!(reason, "turn failed");
         let mut log = self.log.lock().await;
         if log
@@ -399,6 +411,7 @@ impl TurnHub {
         let Some(session) = inner.session.as_ref() else {
             return Ok(());
         };
+        let command_id = self.bus.command().await.unwrap_or_default();
         lock_session(session)
             .append_tool(ToolDraft {
                 name: piece.name.clone(),
@@ -406,6 +419,7 @@ impl TurnHub {
                 ok: piece.ok,
                 error: piece.error.clone(),
                 arguments: piece.arguments.clone(),
+                command_id,
             })
             .map_err(|err| err.client_reason())?;
         Ok(())

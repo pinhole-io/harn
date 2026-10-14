@@ -247,7 +247,7 @@ async fn boot_with_shared(
     log.record_ready(&server_id, version)
         .map_err(|_| ServeError::Ready)?;
     let log = Arc::new(Mutex::new(log));
-    let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log)));
+    let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log), String::new()));
     let workspace = crate::prompting::workspace_root();
     let mut approval_policy =
         ApprovalPolicy::with_rules(&workspace, crate::config::capability_rules(capabilities));
@@ -373,6 +373,7 @@ async fn boot_with_shared(
         pending: Vec::new(),
         slots: crate::turns::ModelSlots { model, thinking },
         session: None,
+        conversation_id: String::new(),
         max_tool_rounds,
         workflows,
         skip_approvals: approval_policy.skips_approvals(),

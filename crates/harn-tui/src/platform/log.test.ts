@@ -12,9 +12,11 @@ test('debug mode is the debug log level', () => {
 test('a prompt field is omitted', () => {
   const line = formatLine('info', 'submit', {
     commandId: 'c1',
+    conversationId: 'conv-1',
     prompt: 'secret words',
   })
   expect(line.includes('commandId=c1')).toBe(true)
+  expect(line.includes('conversationId=conv-1')).toBe(true)
   expect(line.includes('secret words')).toBe(false)
   expect(line.includes('prompt=')).toBe(false)
 })

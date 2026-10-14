@@ -595,7 +595,7 @@ impl ConversationManager {
     ) -> Result<Arc<TurnHub>, ConversationManagerError> {
         let id = conversation_id(&session);
         let log = Arc::new(Mutex::new(EventLog::new_for(&id)));
-        let bus = Arc::new(ToolBus::new(Arc::clone(&log)));
+        let bus = Arc::new(ToolBus::new(Arc::clone(&log), id.clone()));
         let input = Arc::new(InputBroker::new());
         let pending = {
             let session_guard = lock_session(&session);
@@ -699,6 +699,7 @@ impl ConversationManager {
             slots: ModelSlots { model, thinking },
             pending,
             session: Some(session),
+            conversation_id: id,
             max_tool_rounds: match profile {
                 RuntimeProfile::Primary => self.max_tool_rounds,
                 RuntimeProfile::Explorer | RuntimeProfile::Generic => 256,

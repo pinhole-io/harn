@@ -38,7 +38,7 @@ fn entry_proto(entry: &Entry) -> v1::SessionEntry {
 
 fn body_proto(body: &Body) -> v1::session_entry::Body {
     match body {
-        Body::User { text, images } => v1::session_entry::Body::User(v1::SessionUser {
+        Body::User { text, images, .. } => v1::session_entry::Body::User(v1::SessionUser {
             text: text.clone(),
             images: images.iter().map(proto_image).collect(),
         }),
@@ -49,6 +49,7 @@ fn body_proto(body: &Body) -> v1::session_entry::Body {
             reasoning,
             prompt_tokens,
             cached_tokens,
+            ..
         } => v1::session_entry::Body::Assistant(v1::SessionAssistant {
             text: text.clone(),
             model: model.clone().unwrap_or_default(),
@@ -63,6 +64,7 @@ fn body_proto(body: &Body) -> v1::session_entry::Body {
             ok,
             error,
             arguments,
+            ..
         } => v1::session_entry::Body::Tool(v1::SessionTool {
             name: name.clone(),
             phase: tool_phase(phase),

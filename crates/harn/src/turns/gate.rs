@@ -3,8 +3,8 @@
 //! Each call queues a tool event on the turn lane and notifies plugins. The
 //! turn loop stores that event after the thinking and text ahead of it. With
 //! no lane, the call stores the event itself. The event has the tool name,
-//! the arguments, and a short reason. The tracing line records the name and
-//! the reason only.
+//! the arguments, and a short reason. The tracing line records the conversation
+//! id, the command id, the tool name, and the reason.
 
 use std::sync::Arc;
 
@@ -26,17 +26,23 @@ use crate::server::log::{EventLog, SOURCE_SERVER};
 /// Shared turn id and event log for tool events.
 pub(crate) struct ToolBus {
     log: Arc<Mutex<EventLog>>,
+    conversation_id: String,
     command_id: Mutex<Option<String>>,
     lane: Mutex<Option<Arc<PieceLane>>>,
 }
 
 impl ToolBus {
-    pub(crate) fn new(log: Arc<Mutex<EventLog>>) -> Self {
+    pub(crate) fn new(log: Arc<Mutex<EventLog>>, conversation_id: impl Into<String>) -> Self {
         Self {
             log,
+            conversation_id: conversation_id.into(),
             command_id: Mutex::new(None),
             lane: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn conversation_id(&self) -> &str {
+        &self.conversation_id
     }
 
     /// `drive` installs `lane` before the model call and clears it after.
@@ -57,7 +63,7 @@ impl ToolBus {
         *self.command_id.lock().await = None;
     }
 
-    async fn command(&self) -> Option<String> {
+    pub(crate) async fn command(&self) -> Option<String> {
         self.command_id.lock().await.clone()
     }
 
@@ -215,7 +221,14 @@ impl Tool for GatedTool {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolInvokeError> {
         let name = self.inner.spec().name;
-        tracing::debug!(tool = %name, "tool call");
+        let conversation_id = self.bus.conversation_id();
+        let command_id = self.bus.command().await.unwrap_or_default();
+        tracing::debug!(
+            conversation_id,
+            command_id = command_id.as_str(),
+            tool = %name,
+            "tool call"
+        );
         let request = ToolRequest {
             name: &name,
             arguments: &arguments,
@@ -238,7 +251,13 @@ impl Tool for GatedTool {
             )
             .await
         {
-            tracing::warn!(tool = %name, reason, "tool blocked");
+            tracing::warn!(
+                conversation_id,
+                command_id = command_id.as_str(),
+                tool = %name,
+                reason,
+                "tool blocked"
+            );
             self.announce(&name, &arguments, ToolPoint::Blocked, false, reason)
                 .await;
             return Err(ToolInvokeError::handler(
@@ -248,7 +267,13 @@ impl Tool for GatedTool {
         }
         if let Err(err) = run_hook(&self.plugins, Hook::BeforeTool(&request)).await {
             let reason = crate::fault::sanitize(err.message);
-            tracing::warn!(tool = %name, reason, "tool blocked");
+            tracing::warn!(
+                conversation_id,
+                command_id = command_id.as_str(),
+                tool = %name,
+                reason,
+                "tool blocked"
+            );
             self.announce(&name, &arguments, ToolPoint::Blocked, false, &reason)
                 .await;
             return Err(ToolInvokeError::handler(
@@ -259,7 +284,13 @@ impl Tool for GatedTool {
         match self.inner.call(arguments.clone()).await {
             Ok(value) => {
                 if let Some(reason) = tool_failure(&value) {
-                    tracing::warn!(tool = %name, reason, "tool failed");
+                    tracing::warn!(
+                        conversation_id,
+                        command_id = command_id.as_str(),
+                        tool = %name,
+                        reason,
+                        "tool failed"
+                    );
                     self.announce_result(&name, &arguments, &value, false, &reason)
                         .await;
                 } else {
@@ -270,7 +301,13 @@ impl Tool for GatedTool {
             }
             Err(err) => {
                 let reason = invoke_reason(&err);
-                tracing::warn!(tool = %name, reason, "tool failed");
+                tracing::warn!(
+                    conversation_id,
+                    command_id = command_id.as_str(),
+                    tool = %name,
+                    reason,
+                    "tool failed"
+                );
                 self.announce(&name, &arguments, ToolPoint::Result, false, &reason)
                     .await;
                 Err(err)
@@ -483,7 +520,10 @@ mod tests {
     use crate::turns::plugin::{PluginTool, TurnError, TurnPlugin};
 
     fn test_bus() -> Arc<ToolBus> {
-        Arc::new(ToolBus::new(Arc::new(Mutex::new(EventLog::new()))))
+        Arc::new(ToolBus::new(
+            Arc::new(Mutex::new(EventLog::new())),
+            String::new(),
+        ))
     }
 
     #[cfg(feature = "charlotte")]
@@ -906,7 +946,7 @@ password = "password-ref"
     #[tokio::test]
     async fn tool_call_is_stored_and_given_to_plugins() {
         let log = Arc::new(Mutex::new(EventLog::new()));
-        let bus = Arc::new(ToolBus::new(Arc::clone(&log)));
+        let bus = Arc::new(ToolBus::new(Arc::clone(&log), "conv-1"));
         bus.set_command("cmd-1").await;
         let seen = Arc::new(Seen {
             notes: Arc::new(StdMutex::new(Vec::new())),

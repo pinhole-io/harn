@@ -48,6 +48,7 @@ fn assistant(text: &str) -> AssistantDraft {
         reasoning: String::new(),
         prompt_tokens: None,
         cached_tokens: None,
+        command_id: String::new(),
     }
 }
 
@@ -336,6 +337,7 @@ fn tool_entries_stay_out_of_the_model_projection() {
             ok: true,
             error: String::new(),
             arguments: "{}".to_string(),
+            command_id: String::new(),
         }),
         "tool",
     );

@@ -330,7 +330,7 @@ async fn hub_with_options(
     }
     let log = Arc::new(Mutex::new(log));
     let live = log.lock().await.subscribe(0).live;
-    let bus = Arc::new(super::ToolBus::new(Arc::clone(&log)));
+    let bus = Arc::new(super::ToolBus::new(Arc::clone(&log), String::new()));
     let tools = match super::registry_from(&plugins, Arc::clone(&bus)).await {
         Ok(tools) => tools,
         Err(err) => panic!("registry: {}", err.message),
@@ -366,6 +366,7 @@ async fn hub_with_options(
         pending: Vec::new(),
         slots: ModelSlots { model, thinking },
         session: None,
+        conversation_id: String::new(),
         max_tool_rounds: 10_000,
         workflows,
         skip_approvals,

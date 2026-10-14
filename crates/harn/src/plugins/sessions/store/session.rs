@@ -39,6 +39,7 @@ pub(crate) struct AssistantDraft {
     pub(crate) reasoning: String,
     pub(crate) prompt_tokens: Option<u32>,
     pub(crate) cached_tokens: Option<u32>,
+    pub(crate) command_id: String,
 }
 
 /// Tool fields stored on one tool entry.
@@ -48,6 +49,7 @@ pub(crate) struct ToolDraft {
     pub(crate) ok: bool,
     pub(crate) error: String,
     pub(crate) arguments: String,
+    pub(crate) command_id: String,
 }
 
 impl Session {
@@ -183,17 +185,19 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn append_user(&mut self, text: &str) -> Result<String, SessionError> {
-        self.append_user_with_images(text, Vec::new())
+        self.append_user_with_images(text, Vec::new(), "")
     }
 
     pub(crate) fn append_user_with_images(
         &mut self,
         text: &str,
         images: Vec<StoredImage>,
+        command_id: &str,
     ) -> Result<String, SessionError> {
         self.push(Body::User {
             text: text.to_string(),
             images,
+            command_id: command_id.to_string(),
         })
     }
 
@@ -208,6 +212,7 @@ impl Session {
             reasoning: non_empty(&draft.reasoning),
             prompt_tokens: draft.prompt_tokens,
             cached_tokens: draft.cached_tokens,
+            command_id: draft.command_id,
         })
     }
 
@@ -218,6 +223,7 @@ impl Session {
             ok: draft.ok,
             error: draft.error,
             arguments: draft.arguments,
+            command_id: draft.command_id,
         })
     }
 

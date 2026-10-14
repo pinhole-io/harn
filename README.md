@@ -163,6 +163,17 @@ The next user message creates the new file.
 
 The TUI log is `~/.harn/logs/tui.log`. Set `HARN_TUI_LOG` to `error`, `warn`, `info`, or `debug`. The default level is `info`.
 
+### Correlation ids
+
+Use these two ids to follow one turn across stores:
+
+| Id | Names |
+| --- | --- |
+| `conversation_id` | The session file under `$HARN_HOME/sessions/`, the HTTP conversation path, and each event envelope |
+| `command_id` | One client command inside that session, the matching JSONL rows, and the server turn span |
+
+A debug lookup is: find the conversation file by `conversation_id`, then grep `command_id` in that file and in the server log. The TUI log also records both ids on submit and event lines.
+
 ## Background agents
 
 The `agents` plugin adds one model-callable tool with these actions:

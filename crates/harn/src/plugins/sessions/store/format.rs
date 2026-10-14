@@ -83,6 +83,8 @@ pub(crate) enum Body {
     User {
         text: String,
         images: Vec<StoredImage>,
+        /// Client command that wrote this entry. Empty on older files.
+        command_id: String,
     },
     /// Final model reply. `reasoning` is for the client, not the next request.
     Assistant {
@@ -92,6 +94,8 @@ pub(crate) enum Body {
         reasoning: Option<String>,
         prompt_tokens: Option<u32>,
         cached_tokens: Option<u32>,
+        /// Client command that wrote this entry. Empty on older files.
+        command_id: String,
     },
     /// One tool notice. The model projection skips this body.
     Tool {
@@ -100,6 +104,8 @@ pub(crate) enum Body {
         ok: bool,
         error: String,
         arguments: String,
+        /// Client command that wrote this entry. Empty on older files.
+        command_id: String,
     },
     /// The model selected for later turns.
     Model { model: String },
@@ -224,6 +230,8 @@ pub(super) enum JsonMessage {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<JsonImage>,
+        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        command_id: String,
     },
     Assistant {
         text: String,
@@ -245,6 +253,8 @@ pub(super) enum JsonMessage {
             skip_serializing_if = "Option::is_none"
         )]
         cached_tokens: Option<u32>,
+        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        command_id: String,
     },
     Tool {
         name: String,
@@ -253,6 +263,8 @@ pub(super) enum JsonMessage {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         error: String,
         arguments: String,
+        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        command_id: String,
     },
 }
 
@@ -321,13 +333,18 @@ impl Entry {
         let parent_id = self.parent_id.clone();
         let timestamp = self.timestamp.clone();
         match &self.body {
-            Body::User { text, images } => JsonLine::Message {
+            Body::User {
+                text,
+                images,
+                command_id,
+            } => JsonLine::Message {
                 id,
                 parent_id,
                 timestamp,
                 message: JsonMessage::User {
                     text: text.clone(),
                     images: images.iter().map(json_image).collect(),
+                    command_id: command_id.clone(),
                 },
             },
             Body::Assistant {
@@ -337,6 +354,7 @@ impl Entry {
                 reasoning,
                 prompt_tokens,
                 cached_tokens,
+                command_id,
             } => JsonLine::Message {
                 id,
                 parent_id,
@@ -348,6 +366,7 @@ impl Entry {
                     reasoning: reasoning.clone(),
                     prompt_tokens: *prompt_tokens,
                     cached_tokens: *cached_tokens,
+                    command_id: command_id.clone(),
                 },
             },
             Body::Tool {
@@ -356,6 +375,7 @@ impl Entry {
                 ok,
                 error,
                 arguments,
+                command_id,
             } => JsonLine::Message {
                 id,
                 parent_id,
@@ -366,6 +386,7 @@ impl Entry {
                     ok: *ok,
                     error: error.clone(),
                     arguments: arguments.clone(),
+                    command_id: command_id.clone(),
                 },
             },
             Body::Model { model } => JsonLine::ModelChange {
@@ -512,7 +533,11 @@ pub(super) fn pending_from_line(line: &JsonLine) -> Option<(String, Option<Store
 
 fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
     match message {
-        JsonMessage::User { text, images } => Ok(Body::User {
+        JsonMessage::User {
+            text,
+            images,
+            command_id,
+        } => Ok(Body::User {
             text,
             images: if images.len() > MAX_STORED_IMAGE_COUNT {
                 return Err(());
@@ -523,6 +548,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
                     .collect::<Option<Vec<_>>>()
                     .ok_or(())?
             },
+            command_id,
         }),
         JsonMessage::Assistant {
             text,
@@ -531,6 +557,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             reasoning,
             prompt_tokens,
             cached_tokens,
+            command_id,
         } => Ok(Body::Assistant {
             text,
             model,
@@ -538,6 +565,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             reasoning,
             prompt_tokens,
             cached_tokens,
+            command_id,
         }),
         JsonMessage::Tool {
             name,
@@ -545,12 +573,14 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             ok,
             error,
             arguments,
+            command_id,
         } => Ok(Body::Tool {
             name,
             phase,
             ok,
             error,
             arguments,
+            command_id,
         }),
     }
 }
@@ -705,6 +735,7 @@ mod tests {
             body: Body::User {
                 text: "describe this".to_string(),
                 images: vec![image()],
+                command_id: String::new(),
             },
         };
         let line = entry.to_line();
@@ -723,5 +754,79 @@ mod tests {
             Err(()) => panic!("restore entry"),
         };
         assert_eq!(restored, entry);
+    }
+
+    #[test]
+    fn command_id_round_trips_on_message_roles() {
+        for body in [
+            Body::User {
+                text: "hi".to_string(),
+                images: Vec::new(),
+                command_id: "cmd-user".to_string(),
+            },
+            Body::Assistant {
+                text: "hello".to_string(),
+                model: Some("openai:test".to_string()),
+                thinking: None,
+                reasoning: None,
+                prompt_tokens: None,
+                cached_tokens: None,
+                command_id: "cmd-assistant".to_string(),
+            },
+            Body::Tool {
+                name: "read".to_string(),
+                phase: "call".to_string(),
+                ok: true,
+                error: String::new(),
+                arguments: "{}".to_string(),
+                command_id: "cmd-tool".to_string(),
+            },
+        ] {
+            let entry = Entry {
+                id: "entry".to_string(),
+                parent_id: None,
+                timestamp: Timestamp::now().to_string(),
+                body,
+            };
+            let encoded = match serde_json::to_string(&entry.to_line()) {
+                Ok(encoded) => encoded,
+                Err(err) => panic!("encode: {err}"),
+            };
+            assert!(encoded.contains("\"commandId\":\"cmd-"));
+            let decoded = match serde_json::from_str(&encoded) {
+                Ok(decoded) => decoded,
+                Err(err) => panic!("decode: {err}"),
+            };
+            let restored = match entry_from_line(decoded) {
+                Ok(restored) => restored,
+                Err(()) => panic!("restore"),
+            };
+            assert_eq!(restored, entry);
+        }
+    }
+
+    #[test]
+    fn message_without_command_id_still_loads() {
+        let raw = r#"{"type":"message","id":"e1","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","text":"hi"}}"#;
+        let decoded = match serde_json::from_str(raw) {
+            Ok(decoded) => decoded,
+            Err(err) => panic!("decode: {err}"),
+        };
+        let restored = match entry_from_line(decoded) {
+            Ok(restored) => restored,
+            Err(()) => panic!("restore"),
+        };
+        match restored.body {
+            Body::User {
+                text,
+                command_id,
+                images,
+            } => {
+                assert_eq!(text, "hi");
+                assert!(command_id.is_empty());
+                assert!(images.is_empty());
+            }
+            other => panic!("unexpected body: {other:?}"),
+        }
     }
 }

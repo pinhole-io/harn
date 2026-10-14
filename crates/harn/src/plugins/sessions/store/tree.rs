@@ -247,7 +247,7 @@ fn visible(entries: &[&Entry]) -> Vec<Visible> {
     let mut messages = Vec::new();
     for entry in entries {
         match &entry.body {
-            Body::User { text, images } => messages.push(Visible {
+            Body::User { text, images, .. } => messages.push(Visible {
                 id: entry.id.clone(),
                 role: ProjectedRole::User,
                 text: text.clone(),
@@ -318,7 +318,7 @@ fn join_visible(messages: &[Visible]) -> String {
 
 fn entry_text(entry: &Entry) -> Option<String> {
     match &entry.body {
-        Body::User { text, images } => Some(display_text(text, images)),
+        Body::User { text, images, .. } => Some(display_text(text, images)),
         Body::Assistant { text, .. } => Some(text.clone()),
         Body::Tool { name, phase, .. } => Some(format!("tool {phase} {name}")),
         Body::Compaction { summary, .. } | Body::Branch { summary, .. } => Some(summary.clone()),

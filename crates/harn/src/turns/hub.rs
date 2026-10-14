@@ -109,6 +109,8 @@ pub(crate) struct TurnHub {
     pub(super) boot_model: String,
     /// Thinking level from config. A new session restores this when the path has none.
     pub(super) boot_thinking: String,
+    /// Session id for this runtime. Empty on the legacy hub.
+    pub(super) conversation_id: String,
     pub(super) max_tool_rounds: u32,
     /// Workflows registered for this runtime, including built-in `chat`.
     pub(super) workflows: WorkflowRegistry,
@@ -141,6 +143,8 @@ pub(crate) struct TurnHubConfig {
     pub(crate) pending: Vec<PendingJob>,
     pub(crate) slots: ModelSlots,
     pub(crate) session: Option<SessionHandle>,
+    /// Session id for this runtime. Empty on the legacy hub.
+    pub(crate) conversation_id: String,
     pub(crate) max_tool_rounds: u32,
     pub(crate) workflows: WorkflowRegistry,
     pub(crate) skip_approvals: bool,
@@ -162,6 +166,7 @@ impl TurnHub {
             pending,
             slots,
             session: explicit_session,
+            conversation_id,
             max_tool_rounds,
             workflows,
             skip_approvals,
@@ -202,6 +207,7 @@ impl TurnHub {
             thinking,
             boot_model,
             boot_thinking,
+            conversation_id,
             max_tool_rounds,
             workflows,
             verifiers: VerifierRegistry::with_builtins(),

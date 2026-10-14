@@ -14,7 +14,7 @@ const RANK: Record<Level, number> = {
   debug: 3,
 }
 
-const ALLOWED = ['url', 'commandId', 'kind', 'error'] as const
+const ALLOWED = ['url', 'commandId', 'conversationId', 'kind', 'error'] as const
 
 type Fields = Partial<Record<(typeof ALLOWED)[number], string>>
 

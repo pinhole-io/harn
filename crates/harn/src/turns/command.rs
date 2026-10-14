@@ -8,6 +8,7 @@ use harn_protocol::{
     user_prompt_event_with_images,
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use super::hub::write_slot;
 use super::hub::{ActiveTurn, Job, PendingJob, TurnHub};
@@ -346,8 +347,11 @@ impl TurnHub {
                     log.append_stored(SOURCE_SERVER, prompt_cancelled_event(&pending.command_id));
             }
             if let Some(session) = inner.session.as_ref()
-                && let Err(err) =
-                    lock_session(session).append_user_with_images(&prompt, images.clone())
+                && let Err(err) = lock_session(session).append_user_with_images(
+                    &prompt,
+                    images.clone(),
+                    &command.command_id,
+                )
             {
                 return CommandOutcome::Ack(
                     log.rejection(&command.command_id, err.client_reason()),
@@ -382,10 +386,18 @@ impl TurnHub {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let command_id = job.command_id.clone();
+            let conversation_id = hub.conversation_id.clone();
             let run = AssertUnwindSafe(hub.run_turn(job));
             let outcome = run.catch_unwind().await;
             if outcome.is_err() {
-                hub.store_error(&command_id, TURN_FAILED).await;
+                let span = tracing::info_span!(
+                    "turn",
+                    conversation_id = conversation_id.as_str(),
+                    command_id = command_id.as_str(),
+                );
+                hub.store_error(&command_id, TURN_FAILED)
+                    .instrument(span)
+                    .await;
             }
             if let Some(next) = hub.clear_active(&command_id).await {
                 hub.spawn_job(next);
@@ -420,7 +432,11 @@ impl TurnHub {
             .collect::<Vec<_>>();
         if let Some(session) = inner.session.as_ref()
             && lock_session(session)
-                .append_user_with_images(&pending.prompt, pending.images.clone())
+                .append_user_with_images(
+                    &pending.prompt,
+                    pending.images.clone(),
+                    &pending.command_id,
+                )
                 .is_err()
         {
             return None;
@@ -760,7 +776,11 @@ impl TurnHub {
             .collect::<Vec<_>>();
         if let Some(session) = inner.session.as_ref()
             && lock_session(session)
-                .append_user_with_images(&pending.prompt, pending.images.clone())
+                .append_user_with_images(
+                    &pending.prompt,
+                    pending.images.clone(),
+                    &pending.command_id,
+                )
                 .is_err()
         {
             return None;
