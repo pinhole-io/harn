@@ -35,6 +35,9 @@ pub(crate) const ID: &str = "charlotte";
 const READY_PROMPT: &str = "\
 ## Charlotte web tools
 - Use `web_search` for bounded public-web result snippets.
+- Use the pages `web_search` returns. A page about the same term in another field is a source.
+- Prefer snippets when they answer the ask. Use `fetch` when a page body is needed; it returns Markdown, not raw HTML.
+- Write the report from the snippets and fetched text you already have. Do not fetch many full pages when a few snippets are enough.
 - Use `agentic_crawl` on a direct result URL from `web_search`. \
 `agentic_crawl` opens one visible browser window for this conversation.
 - Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
@@ -42,7 +45,11 @@ const READY_PROMPT: &str = "\
 - Do not put secrets in a search query, URL, goal, or extraction schema.
 - Put non-secret form values in `agentic_crawl.inputs`.
 - Use a listed `credential` profile for passwords or other secrets.";
-const SELECTED_TOOLS: &[CharlotteTool] = &[CharlotteTool::WebSearch, CharlotteTool::AgenticCrawl];
+const SELECTED_TOOLS: &[CharlotteTool] = &[
+    CharlotteTool::WebSearch,
+    CharlotteTool::Fetch,
+    CharlotteTool::AgenticCrawl,
+];
 
 const SETTINGS: &[PluginSettingSpec] = &[
     PluginSettingSpec {
@@ -413,6 +420,9 @@ trait CharlotteActivationBackend: Send + Sync {
 
     /// Public-web search that does not open the headed browser.
     async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError>;
+
+    /// Public-web fetch that does not open the headed browser.
+    async fn fetch(&self, arguments: Value) -> Result<Value, ToolInvokeError>;
 }
 
 struct BrowserCharlotteBackend {
@@ -484,6 +494,15 @@ impl CharlotteActivationBackend for BrowserCharlotteBackend {
             .unwrap_or(8)
             .clamp(1, self.limits.max_search_results as u64) as usize;
         charlotte::web_search(&self.http, None, &self.search, query, max_results)
+            .await
+            .map_err(|err| ToolInvokeError::handler(err.to_string(), None))
+    }
+
+    async fn fetch(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let Some(url) = arguments.get("url").and_then(Value::as_str) else {
+            return Err(ToolInvokeError::handler("missing string field: url", None));
+        };
+        charlotte::fetch_url(&self.http, &self.browser.url_policy, url)
             .await
             .map_err(|err| ToolInvokeError::handler(err.to_string(), None))
     }
@@ -567,6 +586,10 @@ impl CharlotteActivation {
 
     async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
         self.backend.web_search(arguments).await
+    }
+
+    async fn fetch(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        self.backend.fetch(arguments).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value, ToolInvokeError> {
@@ -689,6 +712,9 @@ impl Tool for CharlotteDelegateTool {
         if self.name == "web_search" && self.activation.status() != ActivationStatus::Ready {
             return self.activation.web_search(arguments).await;
         }
+        if self.name == "fetch" && self.activation.status() != ActivationStatus::Ready {
+            return self.activation.fetch(arguments).await;
+        }
         self.activation.call(&self.name, arguments).await
     }
 }
@@ -704,7 +730,7 @@ fn charlotte_registration(tool: Arc<dyn Tool>, activation: Arc<CharlotteActivati
     let mut registration = PluginTool::new(tool);
     registration.retry_policy = charlotte_retry_policy();
     registration.skip_approvals_allowed = false;
-    // `agentic_crawl` opens the headed browser. `web_search` does not.
+    // `agentic_crawl` opens the headed browser. `web_search` and `fetch` do not.
     registration.exact_unattended_rule = true;
     match name.as_str() {
         "web_search" => {
@@ -713,6 +739,12 @@ fn charlotte_registration(tool: Arc<dyn Tool>, activation: Arc<CharlotteActivati
             registration.audit_arguments = Some(Arc::new(|arguments| {
                 project_keys(arguments, &["max_results"])
             }));
+        }
+        "fetch" => {
+            registration.approval_resource = Some(Arc::new(|_| "search://public-web".to_string()));
+            registration.approval_detail =
+                Some("This tool can fetch a public web page and return Markdown.");
+            registration.audit_arguments = Some(Arc::new(fetch_audit_arguments));
         }
         "agentic_crawl" => {
             let activation = Arc::clone(&activation);
@@ -731,6 +763,17 @@ The first call opens one visible browser for this conversation.",
         _ => {}
     }
     registration
+}
+
+fn fetch_audit_arguments(arguments: &Value) -> Value {
+    let mut projected = serde_json::Map::new();
+    if let Some(raw) = arguments.get("url").and_then(Value::as_str)
+        && let Ok(parsed) = reqwest::Url::parse(raw)
+        && let Some(host) = parsed.host_str()
+    {
+        projected.insert("host".to_string(), Value::String(host.to_string()));
+    }
+    Value::Object(projected)
 }
 
 fn agentic_audit_arguments(arguments: &Value) -> Value {
@@ -1088,7 +1131,7 @@ username = "username-ref"
     #[async_trait::async_trait]
     impl ActiveCharlotteTools for FakeActiveTools {
         fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-            matches!(name, "web_search" | "agentic_crawl")
+            matches!(name, "web_search" | "fetch" | "agentic_crawl")
                 .then(|| Arc::new(FakeWebTool) as Arc<dyn Tool>)
         }
 
@@ -1117,6 +1160,10 @@ username = "username-ref"
 
         async fn web_search(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
             self.inner.web_search(arguments).await
+        }
+
+        async fn fetch(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+            self.inner.fetch(arguments).await
         }
     }
 
@@ -1150,6 +1197,10 @@ username = "username-ref"
         async fn web_search(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
             Ok(json!({"ok": true}))
         }
+
+        async fn fetch(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+            Ok(json!({"ok": true, "text": "# ok", "truncated": false}))
+        }
     }
 
     fn fake_activation(
@@ -1177,12 +1228,12 @@ username = "username-ref"
     }
 
     #[test]
-    fn harn_profile_selects_exactly_two_tools() {
+    fn harn_profile_selects_web_search_fetch_and_agentic_crawl() {
         let names = SELECTED_TOOLS
             .iter()
             .map(|tool| tool.name())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["web_search", "agentic_crawl"]);
+        assert_eq!(names, vec!["web_search", "fetch", "agentic_crawl"]);
     }
 
     #[tokio::test]
@@ -1194,6 +1245,16 @@ username = "username-ref"
                 .register(Arc::new(CharlotteDelegateTool {
                     name: "web_search".to_string(),
                     spec: ToolSpec::new("web_search", json!({"type": "object"})),
+                    activation: Arc::clone(&activation),
+                }))
+                .await
+                .is_ok()
+        );
+        assert!(
+            registry
+                .register(Arc::new(CharlotteDelegateTool {
+                    name: "fetch".to_string(),
+                    spec: ToolSpec::new("fetch", json!({"type": "object"})),
                     activation: Arc::clone(&activation),
                 }))
                 .await
@@ -1217,11 +1278,11 @@ username = "username-ref"
                 .into_iter()
                 .map(|spec| spec.name)
                 .collect::<Vec<_>>(),
-            ["agentic_crawl", "web_search"]
+            ["agentic_crawl", "fetch", "web_search"]
         );
         let (first, second) = tokio::join!(
             registry.invoke("web_search", json!({})),
-            registry.invoke("web_search", json!({}))
+            registry.invoke("fetch", json!({"url": "https://example.com"}))
         );
         assert!(first.is_ok(), "{first:?}");
         assert!(second.is_ok(), "{second:?}");
@@ -1300,6 +1361,38 @@ username = "username-ref"
         assert!(initial.contains("`agentic_crawl` opens one visible browser"));
         assert!(initial.contains("Do not spawn agents for public-web search"));
         assert!(initial.contains("`web_search` for bounded"));
+        assert!(initial.contains("returns Markdown"));
+        assert!(initial.contains("Prefer snippets"));
+        activation.close().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_approval_stays_on_public_web_and_audits_host_only() {
+        struct FetchTool;
+        #[async_trait::async_trait]
+        impl Tool for FetchTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec::new("fetch", json!({"type": "object"}))
+            }
+
+            async fn call(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+                Ok(json!({}))
+            }
+        }
+
+        let (activation, _, _) = fake_activation(0);
+        let registration = charlotte_registration(Arc::new(FetchTool), Arc::clone(&activation));
+        let Some(resource) = registration.approval_resource.as_ref() else {
+            panic!("missing approval resource");
+        };
+        assert_eq!(resource(&json!({})), "search://public-web");
+        let Some(audit) = registration.audit_arguments.as_ref() else {
+            panic!("missing audit projector");
+        };
+        assert_eq!(
+            audit(&json!({"url": "https://example.com/path?secret=1"})),
+            json!({"host": "example.com"})
+        );
         activation.close().await;
     }
 

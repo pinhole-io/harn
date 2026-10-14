@@ -539,14 +539,21 @@ impl PluginRegistry {
     }
 
     /// Plugins named by `ids`, in that order.
+    ///
+    /// When `charlotte` is enabled, the Harn `fetch` plugin is skipped so Charlotte
+    /// owns the agent-facing `fetch` tool.
     pub(crate) fn enable(&self, ids: &[String]) -> Result<Vec<Arc<dyn TurnPlugin>>, PluginError> {
         if ids.len() > MAX_PLUGINS {
             return Err(PluginError {
                 message: TOO_MANY_PLUGINS,
             });
         }
+        let charlotte_owns_fetch = ids.iter().any(|id| id == "charlotte");
         let mut selected = Vec::with_capacity(ids.len());
         for id in ids {
+            if charlotte_owns_fetch && id == crate::plugins::fetch::ID {
+                continue;
+            }
             if !valid_plugin_id(id) {
                 return Err(PluginError {
                     message: INVALID_PLUGIN,
@@ -885,6 +892,21 @@ mod tests {
         };
         let ids: Vec<&str> = enabled.iter().map(|plugin| plugin.id()).collect();
         assert_eq!(ids, ["two", "one"]);
+    }
+
+    #[test]
+    fn enable_skips_harn_fetch_when_charlotte_is_enabled() {
+        let registry = registry(&["fetch", "charlotte", "sessions"]);
+        let enabled = match registry.enable(&[
+            "fetch".to_string(),
+            "charlotte".to_string(),
+            "sessions".to_string(),
+        ]) {
+            Ok(enabled) => enabled,
+            Err(err) => panic!("enable: {}", err.message),
+        };
+        let ids: Vec<&str> = enabled.iter().map(|plugin| plugin.id()).collect();
+        assert_eq!(ids, ["charlotte", "sessions"]);
     }
 
     #[test]
