@@ -20,7 +20,8 @@ use crate::server::log::{CommandOutcome, INVALID_COMMAND_ID, INVALID_FIELD, vali
 
 impl TurnHub {
     pub(super) async fn maybe_compact(&self, cancel: &CancellationToken) -> Result<(), TurnStop> {
-        let budget = super::limits::model_budget(&self.current_model());
+        let model = self.current_model();
+        let budget = super::limits::model_budget(&model, self.context_windows.get(&model));
         for _ in 0..COMPACT_PASSES {
             let cut = {
                 let inner = self.inner.lock().await;

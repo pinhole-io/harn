@@ -5,7 +5,7 @@ import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
 import type { DispatchSchedule, ScheduleAction } from '../features/plugins/schedules'
 import type { SettingValue } from '../features/plugins/settings'
-import type { ConfigView, ConversationSnapshot, ServerInfo } from '../gen/harn_pb'
+import type { ConfigView, ConversationSnapshot, ModelList, ServerInfo } from '../gen/harn_pb'
 import { readEnabledModels, writeEnabledModels } from '../storage/enabledModels'
 import {
   choiceToSend,
@@ -49,12 +49,15 @@ export type ModelSelectionController = {
   modelName: string
   thinking: string
   enabled: string[] | null
+  /** Published context window for the current model, when the catalog has one. */
+  contextTokens: number | null
   picker: ModelPickerState
   pluginConfig: PluginConfigState | null
   isPickerOpen: () => boolean
   isPluginOpen: () => boolean
   captureBootstrapSelection: () => Selection | null
   setServerDefaults: (server: ServerInfo) => void
+  loadCatalog: () => Promise<void>
   restoreBootstrap: (
     server: ServerInfo,
     saved: Selection | null,
@@ -105,6 +108,7 @@ export function useModelSelection({
   const [modelName, setModelName] = useState('')
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
+  const [windows, setWindows] = useState<Record<string, number>>({})
   const [picker, setPicker] = useState<ModelPickerState>(null)
   const [pluginConfig, setPluginConfig] = useState<PluginConfigState | null>(null)
   const hostRef = useRef(host)
@@ -119,10 +123,32 @@ export function useModelSelection({
   thinkingRef.current = thinking
   const modelRef = useRef(modelName)
   modelRef.current = modelName
+  const windowsRef = useRef(windows)
+  windowsRef.current = windows
   const serverDefaultsRef = useRef({ model: '', thinking: 'none' })
   const picked = useRef(false)
   const listing = useRef(false)
   const openGen = useRef(0)
+
+  function rememberCatalog(list: ModelList): void {
+    const next: Record<string, number> = {}
+    for (const detail of list.details) {
+      if (detail.id && detail.contextTokens > 0) {
+        next[detail.id] = detail.contextTokens
+      }
+    }
+    windowsRef.current = next
+    setWindows(next)
+  }
+
+  async function loadCatalog(): Promise<void> {
+    try {
+      const list = await listModels(url)
+      rememberCatalog(list)
+    } catch {
+      // Keep the name guess until a later catalog call succeeds.
+    }
+  }
 
   useEffect(() => {
     if (!busy) return
@@ -302,6 +328,7 @@ export function useModelSelection({
     void Promise.all([fetchConfig(url), listModels(url).catch(() => null)])
       .then(async ([view, catalog]) => {
         if (gen !== openGen.current) return
+        if (catalog) rememberCatalog(catalog)
         const dispatcherEnabled = view.plugins.some(
           (plugin) => plugin.id === 'dispatcher' && plugin.enabled,
         )
@@ -358,6 +385,7 @@ export function useModelSelection({
     void listModels(url)
       .then((list) => {
         if (gen !== openGen.current || hostRef.current.isBusy()) return
+        rememberCatalog(list)
         const models = availableModels(list.models, enabledRef.current)
         if (models.length === 0) {
           hostRef.current.onError('no models')
@@ -382,6 +410,7 @@ export function useModelSelection({
     void listModels(url)
       .then((list) => {
         if (gen !== openGen.current || hostRef.current.isBusy()) return
+        rememberCatalog(list)
         if (list.models.length === 0) {
           hostRef.current.onError('no models')
           return
@@ -415,16 +444,20 @@ export function useModelSelection({
     }
   }
 
+  const contextTokens = windows[modelName] ?? null
+
   return {
     modelName,
     thinking,
     enabled,
+    contextTokens,
     picker,
     pluginConfig,
     isPickerOpen: () => pickerRef.current !== null,
     isPluginOpen: () => pluginRef.current !== null,
     captureBootstrapSelection: readSelection,
     setServerDefaults,
+    loadCatalog,
     restoreBootstrap,
     onConversationSelected,
     selectionForTurn,

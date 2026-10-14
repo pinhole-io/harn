@@ -94,6 +94,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         if (!alive) return
         setLink('connected')
         models.setServerDefaults(server)
+        void models.loadCatalog()
         conversations.setSessionsEnabled(server.sessionsEnabled)
         if (server.workspace.trim()) setWorkspace(server.workspace)
         if (server.sessionsEnabled) {
@@ -260,6 +261,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         agentStatus={subAgentLabel(conversations.session.agents)}
         status={link}
         usage={conversations.session.usage}
+        contextTokens={models.contextTokens}
         prefill={branches.branchDraft?.text}
         prefillImages={branches.branchDraft?.images}
         slash={slash.open}

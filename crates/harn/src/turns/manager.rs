@@ -13,6 +13,7 @@ use super::approval::ApprovalPolicy;
 use super::control::registry_from_plugins;
 use super::gate::{ToolBus, ToolSelection, registry_from_selected};
 use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, write_slot};
+use super::limits::ContextWindows;
 use super::plugin::{
     ConversationHandle, RuntimePluginContext, RuntimeToolState, SessionHandle, TurnPlugin,
     plugins_for_runtime,
@@ -74,6 +75,7 @@ pub(crate) struct ConversationManager {
     max_tool_rounds: u32,
     tool_loop_rounds: u32,
     host_bins: harn_sandbox::HostBins,
+    context_windows: ContextWindows,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,7 @@ pub(crate) struct ConversationManagerConfig {
     pub(crate) max_tool_rounds: u32,
     pub(crate) tool_loop_rounds: u32,
     pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) context_windows: ContextWindows,
 }
 
 impl ConversationManager {
@@ -114,6 +117,7 @@ impl ConversationManager {
             max_tool_rounds,
             tool_loop_rounds,
             host_bins,
+            context_windows,
         } = config;
         let boot_thinking = read_slot(&thinking);
         let enabled = initial.is_some();
@@ -135,6 +139,7 @@ impl ConversationManager {
             max_tool_rounds,
             tool_loop_rounds,
             host_bins,
+            context_windows,
         };
         if let Some(session) = initial {
             let id = conversation_id(&session);
@@ -707,6 +712,7 @@ impl ConversationManager {
             workflows,
             skip_approvals: self.approval_policy.skips_approvals(),
             allow_plan_execute: profile != RuntimeProfile::Explorer,
+            context_windows: self.context_windows.clone(),
         }));
         runtime.start_pending().await;
         Ok(runtime)

@@ -28,12 +28,19 @@ test('the composer labels stay static', () => {
   )
   expect(TOKEN_LABEL).toBe('0 tokens')
   expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash')).toBe(64_000)
+  expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(
+    1_048_576,
+  )
   expect(contextWindowTokens('openai:gpt-6-luna')).toBe(128_000)
   expect(contextFillPercent(53_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(83)
+  expect(contextFillPercent(9_300, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(1)
   expect(meterLabel(undefined, undefined)).toBe('0 / 64k')
   expect(meterLabel(12_400, 8_200, 'openai:gpt-6-luna')).toBe('12k / 128k 10%')
   expect(meterLabel(53_000, 50_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(
     '53k / 64k 83%',
+  )
+  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(
+    '9.3k / 1.0M 1%',
   )
   expect(composerPlaceholder(false)).toBe('Accepting all tool requests...')
   expect(composerPlaceholder(true)).toBe('Working...')

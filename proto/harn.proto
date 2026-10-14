@@ -167,8 +167,14 @@ message ApprovalAnswer {
   ApprovalScope scope = 2;
 }
 
+message ModelInfo {
+  string id = 1;
+  uint32 context_tokens = 2;
+}
+
 message ModelList {
   repeated string models = 1;
+  repeated ModelInfo details = 2;
 }
 
 enum PluginSettingType {

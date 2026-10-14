@@ -18,7 +18,7 @@ default: porque-infra tui-setup
 	mkdir -p "$log_dir"
 	: >"$server_log"
 	chmod 600 "$server_log"
-	cargo run -p harn {{plugin-feature-args}} -- server >>"$server_log" 2>&1 &
+	cargo run -p harn {{plugin-feature-args}} -- --debug server >>"$server_log" 2>&1 &
 	server_pid=$!
 	trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT INT TERM
 	while ! (echo >/dev/tcp/127.0.0.1/4097) >/dev/null 2>&1; do
@@ -28,7 +28,7 @@ default: porque-infra tui-setup
 		fi
 		sleep 0.2
 	done
-	cargo run -p harn {{plugin-feature-args}} --
+	cargo run -p harn {{plugin-feature-args}} -- --debug
 
 [private]
 porque-infra:
@@ -48,8 +48,8 @@ tui-setup:
 
 # Open the terminal client
 tui *args: tui-setup
-	cargo run -p harn {{plugin-feature-args}} -- {{args}}
+	cargo run -p harn {{plugin-feature-args}} -- --debug {{args}}
 
 # Listen on the configured loopback address
 server *args: porque-infra
-	cargo run -p harn {{plugin-feature-args}} -- server {{args}}
+	cargo run -p harn {{plugin-feature-args}} -- --debug server {{args}}

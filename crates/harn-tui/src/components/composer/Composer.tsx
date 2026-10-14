@@ -34,6 +34,7 @@ export function Composer({
   agentStatus,
   status,
   usage,
+  contextTokens,
   prefillImages,
   slash = false,
   mention = false,
@@ -53,6 +54,7 @@ export function Composer({
   agentStatus: string
   status: 'connected' | 'offline'
   usage: { prompt: number; cached: number } | null
+  contextTokens?: number | null
   prefillImages?: ImageAttachment[]
   slash?: boolean
   mention?: boolean
@@ -219,7 +221,9 @@ export function Composer({
           top: -1,
         }}
       >
-        <text fg={theme.textFaint}>{meterLabel(usage?.prompt, usage?.cached, model)}</text>
+        <text fg={theme.textFaint}>
+          {meterLabel(usage?.prompt, usage?.cached, model, contextTokens)}
+        </text>
       </box>
       <box
         style={{

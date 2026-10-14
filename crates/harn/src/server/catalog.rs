@@ -2,8 +2,11 @@
 //!
 //! Loopback clients can call `GET /v1/models`, the same as the other routes.
 //! Harn reads `SUPERGLUE_GATEWAY_KEY` and calls the gateway. The key is not logged.
-//! A huge catalog is cut at [`MAX_MODELS`]. The body is model ids.
+//! A huge catalog is cut at [`MAX_MODELS`]. The body is model ids and known windows.
 
+use std::collections::HashMap;
+
+use harn_protocol::v1::ModelInfo;
 use serde_json::Value;
 
 /// Gateway catalog. The host is the running Harn gateway.
@@ -14,34 +17,60 @@ const GATEWAY_KEY: &str = "SUPERGLUE_GATEWAY_KEY";
 /// Most ids returned by one catalog call.
 pub(crate) const MAX_MODELS: usize = 512;
 
+/// Ids and published context windows from one catalog response.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelCatalog {
+    pub(crate) models: Vec<String>,
+    pub(crate) details: Vec<ModelInfo>,
+}
+
+impl ModelCatalog {
+    /// Id to window map for compaction and the meter.
+    pub(crate) fn windows(&self) -> HashMap<String, u32> {
+        self.details
+            .iter()
+            .filter(|info| info.context_tokens > 0)
+            .map(|info| (info.id.clone(), info.context_tokens))
+            .collect()
+    }
+}
+
 /// Keep valid, unique ids. Stop at [`MAX_MODELS`].
-pub(crate) fn model_ids(entries: &[Value]) -> Vec<String> {
-    let mut out = Vec::new();
+/// Copy a positive `context_length` onto [`ModelInfo`] when it fits in `u32`.
+pub(crate) fn model_catalog(entries: &[Value]) -> ModelCatalog {
+    let mut models = Vec::new();
+    let mut details = Vec::new();
     for entry in entries {
-        if out.len() == MAX_MODELS {
+        if models.len() == MAX_MODELS {
             break;
         }
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !crate::config::valid_model(id) || out.iter().any(|seen| seen == id) {
+        if !crate::config::valid_model(id) || models.iter().any(|seen| seen == id) {
             continue;
         }
-        out.push(id.to_string());
+        if let Some(context_tokens) = context_tokens(entry) {
+            details.push(ModelInfo {
+                id: id.to_string(),
+                context_tokens,
+            });
+        }
+        models.push(id.to_string());
     }
-    out
+    ModelCatalog { models, details }
 }
 
-/// Ids from a gateway `{"data":[...]}` body.
-pub(crate) fn ids_from_catalog(body: &Value) -> Result<Vec<String>, &'static str> {
+/// Ids and windows from a gateway `{"data":[...]}` body.
+pub(crate) fn catalog_from_body(body: &Value) -> Result<ModelCatalog, &'static str> {
     let Some(entries) = body.get("data").and_then(Value::as_array) else {
         return Err("model catalog failed");
     };
-    Ok(model_ids(entries))
+    Ok(model_catalog(entries))
 }
 
 /// Fetch the catalog. The error string is safe to log.
-pub(crate) async fn fetch_model_ids() -> Result<Vec<String>, String> {
+pub(crate) async fn fetch_model_catalog() -> Result<ModelCatalog, String> {
     let key = gateway_key().map_err(str::to_string)?;
     let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
         .map_err(|err| crate::fault::safe_error(&err))?;
@@ -60,7 +89,15 @@ pub(crate) async fn fetch_model_ids() -> Result<Vec<String>, String> {
         Ok(body) => body,
         Err(_) => return Err("model catalog failed".to_string()),
     };
-    ids_from_catalog(&body).map_err(str::to_string)
+    catalog_from_body(&body).map_err(str::to_string)
+}
+
+fn context_tokens(entry: &Value) -> Option<u32> {
+    let value = entry.get("context_length")?;
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))?;
+    u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
 fn gateway_key() -> Result<String, &'static str> {
@@ -84,7 +121,7 @@ fn safe_gateway_error(err: &impl std::fmt::Display, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_MODELS, ids_from_catalog, model_ids, safe_gateway_error};
+    use super::{MAX_MODELS, catalog_from_body, model_catalog, safe_gateway_error};
     use serde_json::json;
 
     #[test]
@@ -98,21 +135,52 @@ mod tests {
         for n in 0..600 {
             entries.push(json!({"id": format!("openai:m{n}")}));
         }
-        let ids = model_ids(&entries);
-        assert_eq!(ids.first().map(String::as_str), Some("openai:ok"));
-        assert_eq!(ids.len(), MAX_MODELS);
-        assert!(ids.iter().all(|id| !id.contains(' ')));
+        let catalog = model_catalog(&entries);
+        assert_eq!(catalog.models.first().map(String::as_str), Some("openai:ok"));
+        assert_eq!(catalog.models.len(), MAX_MODELS);
+        assert!(catalog.models.iter().all(|id| !id.contains(' ')));
+        assert!(catalog.details.is_empty());
     }
 
     #[test]
     fn catalog_body_uses_the_data_array() {
         let body = json!({"object": "list", "data": [{"id": "openai:luna"}]});
-        let ids = match ids_from_catalog(&body) {
-            Ok(ids) => ids,
+        let catalog = match catalog_from_body(&body) {
+            Ok(catalog) => catalog,
             Err(err) => panic!("{err}"),
         };
-        assert_eq!(ids, vec!["openai:luna".to_string()]);
-        assert!(ids_from_catalog(&json!({})).is_err());
+        assert_eq!(catalog.models, vec!["openai:luna".to_string()]);
+        assert!(catalog.details.is_empty());
+        assert!(catalog_from_body(&json!({})).is_err());
+    }
+
+    #[test]
+    fn catalog_keeps_valid_context_windows() {
+        let catalog = model_catalog(&[
+            json!({"id": "openrouter:deepseek/deepseek-v4.1-flash", "context_length": 1_048_576}),
+            json!({"id": "openai:gpt-4o"}),
+            json!({"id": "openai:zero", "context_length": 0}),
+            json!({"id": "openai:overflow", "context_length": u64::from(u32::MAX) + 1}),
+            json!({"id": "openai:negative", "context_length": -1}),
+        ]);
+        assert_eq!(
+            catalog.models,
+            vec![
+                "openrouter:deepseek/deepseek-v4.1-flash".to_string(),
+                "openai:gpt-4o".to_string(),
+                "openai:zero".to_string(),
+                "openai:overflow".to_string(),
+                "openai:negative".to_string(),
+            ]
+        );
+        assert_eq!(catalog.details.len(), 1);
+        assert_eq!(catalog.details[0].id, "openrouter:deepseek/deepseek-v4.1-flash");
+        assert_eq!(catalog.details[0].context_tokens, 1_048_576);
+        let windows = catalog.windows();
+        assert_eq!(
+            windows.get("openrouter:deepseek/deepseek-v4.1-flash"),
+            Some(&1_048_576)
+        );
     }
 
     #[test]

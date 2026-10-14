@@ -7,9 +7,10 @@ use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
-    ApprovalPolicy, Completer, ConversationManager, ConversationManagerConfig, PluginRegistry,
-    PluginSettings, RuntimePluginContext, RuntimeToolState, SuperGlueCompleter, ToolSelection,
-    TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected, start_plugins_for_runtime,
+    ApprovalPolicy, Completer, ContextWindows, ConversationManager, ConversationManagerConfig,
+    PluginRegistry, PluginSettings, RuntimePluginContext, RuntimeToolState, SuperGlueCompleter,
+    ToolSelection, TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected,
+    start_plugins_for_runtime,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -28,6 +29,8 @@ pub(crate) struct AppState {
         Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
     /// Cancelled on Ctrl-C so open event streams can end.
     pub(crate) shutdown: CancellationToken,
+    /// Published context windows from the model catalog.
+    pub(crate) context_windows: ContextWindows,
 }
 
 impl AppState {
@@ -247,6 +250,7 @@ async fn boot_with_shared(
     log.record_ready(&server_id, version)
         .map_err(|_| ServeError::Ready)?;
     let log = Arc::new(Mutex::new(log));
+    let context_windows = ContextWindows::new();
     let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log), String::new()));
     let workspace = crate::prompting::workspace_root();
     let mut approval_policy =
@@ -323,6 +327,7 @@ async fn boot_with_shared(
         max_tool_rounds,
         tool_loop_rounds,
         host_bins,
+        context_windows: context_windows.clone(),
     })
     .await
     {
@@ -378,6 +383,7 @@ async fn boot_with_shared(
         workflows,
         skip_approvals: approval_policy.skips_approvals(),
         allow_plan_execute: true,
+        context_windows: context_windows.clone(),
     }));
     Ok(AppState {
         server_id,
@@ -391,6 +397,7 @@ async fn boot_with_shared(
         agent_coordinator,
         dispatcher_coordinator,
         shutdown: CancellationToken::new(),
+        context_windows,
     })
 }
 

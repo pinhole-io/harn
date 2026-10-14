@@ -32,7 +32,13 @@ export function usageLabel(prompt: number | undefined): string {
 }
 
 /** Context window size used for the meter. Matches server `model_budget`. */
-export function contextWindowTokens(model: string | undefined): number {
+export function contextWindowTokens(
+  model: string | undefined,
+  known?: number | null,
+): number {
+  if (typeof known === 'number' && Number.isFinite(known) && known > 0) {
+    return Math.floor(known)
+  }
   const name = (model?.includes(':') ? model.slice(model.lastIndexOf(':') + 1) : (model ?? ''))
     .trim()
     .toLowerCase()
@@ -46,9 +52,10 @@ export function contextWindowTokens(model: string | undefined): number {
 export function contextFillPercent(
   prompt: number | undefined,
   model: string | undefined,
+  known?: number | null,
 ): number | undefined {
   if (prompt === undefined || prompt <= 0) return undefined
-  const window = contextWindowTokens(model)
+  const window = contextWindowTokens(model, known)
   if (window <= 0) return undefined
   return Math.max(0, Math.min(100, Math.round((prompt * 100) / window)))
 }
@@ -57,10 +64,11 @@ export function meterLabel(
   prompt: number | undefined,
   _cached: number | undefined,
   model?: string,
+  known?: number | null,
 ): string {
   const used = formatTokenCount(prompt ?? 0)
-  const window = formatTokenCount(contextWindowTokens(model))
-  const fill = contextFillPercent(prompt, model)
+  const window = formatTokenCount(contextWindowTokens(model, known))
+  const fill = contextFillPercent(prompt, model, known)
   return fill === undefined ? `${used} / ${window}` : `${used} / ${window} ${fill}%`
 }
 

@@ -162,6 +162,19 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
     let shutdown = state.shutdown.clone();
     let agents = state.agent_coordinator.clone();
     let dispatcher = state.dispatcher_coordinator.clone();
+    let windows = state.context_windows.clone();
+    tokio::spawn(async move {
+        match super::catalog::fetch_model_catalog().await {
+            Ok(catalog) => {
+                let count = catalog.details.len();
+                windows.replace(catalog.windows());
+                tracing::info!(windows = count, "model context windows loaded");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "model context windows not loaded");
+            }
+        }
+    });
     let app = super::routes::router(state);
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,

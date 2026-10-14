@@ -95,11 +95,22 @@ async fn info(State(state): State<AppState>) -> Response {
     protobuf(body.encode_to_vec())
 }
 
-async fn models() -> Response {
-    match super::catalog::fetch_model_ids().await {
-        Ok(ids) => {
-            tracing::info!(count = ids.len(), "model catalog");
-            protobuf(harn_protocol::v1::ModelList { models: ids }.encode_to_vec())
+async fn models(State(state): State<AppState>) -> Response {
+    match super::catalog::fetch_model_catalog().await {
+        Ok(catalog) => {
+            state.context_windows.replace(catalog.windows());
+            tracing::info!(
+                count = catalog.models.len(),
+                windows = catalog.details.len(),
+                "model catalog"
+            );
+            protobuf(
+                harn_protocol::v1::ModelList {
+                    models: catalog.models,
+                    details: catalog.details,
+                }
+                .encode_to_vec(),
+            )
         }
         Err(err) => {
             tracing::warn!(error = %err, "model catalog failed");

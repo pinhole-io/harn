@@ -371,6 +371,7 @@ async fn hub_with_options(
         workflows,
         skip_approvals,
         allow_plan_execute: true,
+        context_windows: super::ContextWindows::new(),
     }));
     (hub, live)
 }

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::completion::{Completer, ModelReply};
 use super::control::{RunState, VerifierRegistry, WorkflowRegistry};
 use super::gate::ToolBus;
-use super::limits::COMPACT_FAILED;
+use super::limits::{COMPACT_FAILED, ContextWindows};
 use super::plugin::{RuntimeToolState, SessionHandle, TurnPlugin};
 use super::session::{apply_slots, lock_session};
 use crate::plugins::sessions::StoredImage;
@@ -122,6 +122,8 @@ pub(crate) struct TurnHub {
     pub(super) skip_approvals: bool,
     /// Explorer children stay off `PlanExecute`.
     pub(super) allow_plan_execute: bool,
+    /// Published context windows from the model catalog.
+    pub(super) context_windows: ContextWindows,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -149,6 +151,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) workflows: WorkflowRegistry,
     pub(crate) skip_approvals: bool,
     pub(crate) allow_plan_execute: bool,
+    pub(crate) context_windows: ContextWindows,
 }
 
 impl TurnHub {
@@ -171,6 +174,7 @@ impl TurnHub {
             workflows,
             skip_approvals,
             allow_plan_execute,
+            context_windows,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -214,6 +218,7 @@ impl TurnHub {
             run_state: Mutex::new(None),
             skip_approvals,
             allow_plan_execute,
+            context_windows,
         }
     }
 
