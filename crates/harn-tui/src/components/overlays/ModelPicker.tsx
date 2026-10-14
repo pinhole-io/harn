@@ -25,6 +25,7 @@ export function ModelPicker({
   current,
   enabled,
   thinking,
+  reasoningLevels,
   models,
   page,
   canBack,
@@ -43,6 +44,7 @@ export function ModelPicker({
   current: string
   enabled: readonly string[] | null
   thinking: string
+  reasoningLevels: readonly string[]
   models: readonly string[]
   page: 'commands' | 'models' | 'enabled' | 'reasoning'
   canBack: boolean
@@ -68,9 +70,9 @@ export function ModelPicker({
   const items = useMemo(() => {
     if (page === 'commands') return commandItems(current, enabled, thinking)
     if (page === 'enabled') return enabledItems(models, enabled)
-    if (page === 'reasoning') return reasoningItems(reasoningChoices(current), thinking)
+    if (page === 'reasoning') return reasoningItems(reasoningChoices(reasoningLevels), thinking)
     return modelItems(models, current)
-  }, [current, enabled, models, page, thinking])
+  }, [current, enabled, models, page, reasoningLevels, thinking])
   const visible = useMemo(
     () => filterPalette(items, query, page === 'commands'),
     [items, page, query],

@@ -39,6 +39,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/info", get(info))
         .route("/v1/models", get(models))
+        .route("/v1/skills", get(skills))
+        .route("/v1/paths", get(paths))
         .route("/v1/config", get(config_view).put(update_config))
         .route("/v1/config/core", put(update_core_config))
         .route("/v1/events", get(events))
@@ -81,16 +83,21 @@ async fn health() -> Response {
 async fn info(State(state): State<AppState>) -> Response {
     let (session_id, leaf_id) = state.hub.session_ids().await;
     let last_event_seq = state.log.lock().await.last_seq();
+    let model = state.conversations.default_model();
+    let known = state.context_windows.get(&model);
+    let info = super::catalog::model_info(&model, known);
     let body = ServerInfo {
         server_id: state.server_id.clone(),
         version: state.version.to_string(),
         last_event_seq,
-        model: state.conversations.default_model(),
+        model,
         thinking: state.hub.current_thinking(),
         workspace: crate::prompting::workspace_root().display().to_string(),
         session_id,
         leaf_id,
         sessions_enabled: state.hub.sessions_enabled().await,
+        context_tokens: info.context_tokens,
+        reasoning_levels: info.reasoning_levels,
     };
     protobuf(body.encode_to_vec())
 }
@@ -117,6 +124,22 @@ async fn models(State(state): State<AppState>) -> Response {
             text(StatusCode::BAD_GATEWAY, "model catalog failed")
         }
     }
+}
+
+async fn skills() -> Response {
+    let skills = crate::prompting::load_skills()
+        .into_iter()
+        .map(|skill| harn_protocol::v1::SkillInfo {
+            id: skill.id,
+            description: skill.description,
+        })
+        .collect();
+    protobuf(harn_protocol::v1::SkillList { skills }.encode_to_vec())
+}
+
+async fn paths() -> Response {
+    let paths = crate::plugins::tools_core::mention_paths().await;
+    protobuf(harn_protocol::v1::PathList { paths }.encode_to_vec())
 }
 
 async fn config_view(State(state): State<AppState>) -> Response {
@@ -662,6 +685,7 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::Ping(_)) => "ping",
         Some(v1::ui_command::Command::Send(_)) => "send",
         Some(v1::ui_command::Command::Submit(_)) => "submit",
+        Some(v1::ui_command::Command::InvokeSkill(_)) => "invoke_skill",
         Some(v1::ui_command::Command::Cancel(_)) => "cancel",
         Some(v1::ui_command::Command::SetModel(_)) => "set_model",
         Some(v1::ui_command::Command::SetThinking(_)) => "set_thinking",

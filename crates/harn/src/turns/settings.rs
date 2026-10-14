@@ -311,6 +311,11 @@ fn valid_model_reference(value: &str) -> bool {
     }
 }
 
+/// True when the model id names an embedding model.
+pub(crate) fn is_embedding_model(value: &str) -> bool {
+    model_capability(value) == Some(PluginModelCapability::Embedding)
+}
+
 fn model_capability(value: &str) -> Option<PluginModelCapability> {
     let model = value
         .split_once(':')

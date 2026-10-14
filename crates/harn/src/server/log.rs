@@ -276,6 +276,7 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
         // Submit and cancel run in the turn hub. `apply` must not start a model call.
         Some(
             v1::ui_command::Command::Submit(_)
+            | v1::ui_command::Command::InvokeSkill(_)
             | v1::ui_command::Command::Cancel(_)
             | v1::ui_command::Command::SetModel(_)
             | v1::ui_command::Command::SetThinking(_)

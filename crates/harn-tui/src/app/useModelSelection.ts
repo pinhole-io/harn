@@ -4,7 +4,7 @@ import { plain } from '../features/chat'
 import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
 import type { DispatchSchedule, ScheduleAction } from '../features/plugins/schedules'
-import type { SettingValue } from '../features/plugins/settings'
+import type { ModelChoice, SettingValue } from '../features/plugins/settings'
 import type { ConfigView, ConversationSnapshot, ModelList, ServerInfo } from '../gen/harn_pb'
 import { readEnabledModels, writeEnabledModels } from '../storage/enabledModels'
 import {
@@ -35,7 +35,7 @@ export type ModelPickerState =
 
 export type PluginConfigState = {
   view: ConfigView
-  models: string[]
+  models: ModelChoice[]
   schedules: DispatchSchedule[]
   initialPage: 'plugins' | 'core'
 }
@@ -51,6 +51,8 @@ export type ModelSelectionController = {
   enabled: string[] | null
   /** Published context window for the current model, when the catalog has one. */
   contextTokens: number | null
+  /** Reasoning levels published for the current model. */
+  reasoningLevels: readonly string[]
   /** Catalog fetch state. Pending shows `?` on the meter. */
   catalogStatus: 'pending' | 'ready' | 'failed'
   picker: ModelPickerState
@@ -111,6 +113,7 @@ export function useModelSelection({
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
   const [windows, setWindows] = useState<Record<string, number>>({})
+  const [levels, setLevels] = useState<Record<string, string[]>>({})
   const [catalogStatus, setCatalogStatus] = useState<'pending' | 'ready' | 'failed'>('pending')
   const [picker, setPicker] = useState<ModelPickerState>(null)
   const [pluginConfig, setPluginConfig] = useState<PluginConfigState | null>(null)
@@ -128,20 +131,36 @@ export function useModelSelection({
   modelRef.current = modelName
   const windowsRef = useRef(windows)
   windowsRef.current = windows
-  const serverDefaultsRef = useRef({ model: '', thinking: 'none' })
+  const levelsRef = useRef(levels)
+  levelsRef.current = levels
+  const serverDefaultsRef = useRef({
+    model: '',
+    thinking: 'none',
+    contextTokens: 0,
+    reasoningLevels: [] as string[],
+  })
   const picked = useRef(false)
   const listing = useRef(false)
   const openGen = useRef(0)
 
+  function levelsFor(model: string): readonly string[] {
+    return levelsRef.current[model] ?? serverDefaultsRef.current.reasoningLevels
+  }
+
   function rememberCatalog(list: ModelList): void {
-    const next: Record<string, number> = {}
+    const nextWindows: Record<string, number> = {}
+    const nextLevels: Record<string, string[]> = {}
     for (const detail of list.details) {
-      if (detail.id && detail.contextTokens > 0) {
-        next[detail.id] = detail.contextTokens
+      if (!detail.id) continue
+      if (detail.contextTokens > 0) nextWindows[detail.id] = detail.contextTokens
+      if (detail.reasoningLevels.length > 0) {
+        nextLevels[detail.id] = [...detail.reasoningLevels]
       }
     }
-    windowsRef.current = next
-    setWindows(next)
+    windowsRef.current = nextWindows
+    levelsRef.current = nextLevels
+    setWindows(nextWindows)
+    setLevels(nextLevels)
     setCatalogStatus('ready')
   }
 
@@ -166,6 +185,19 @@ export function useModelSelection({
     serverDefaultsRef.current = {
       model: server.model,
       thinking: server.thinking.trim() || 'none',
+      contextTokens: server.contextTokens > 0 ? server.contextTokens : 0,
+      reasoningLevels: [...server.reasoningLevels],
+    }
+    if (server.contextTokens > 0 && server.model) {
+      windowsRef.current = { ...windowsRef.current, [server.model]: server.contextTokens }
+      setWindows(windowsRef.current)
+    }
+    if (server.reasoningLevels.length > 0 && server.model) {
+      levelsRef.current = {
+        ...levelsRef.current,
+        [server.model]: [...server.reasoningLevels],
+      }
+      setLevels(levelsRef.current)
     }
   }
 
@@ -197,7 +229,7 @@ export function useModelSelection({
         if (!isAlive() || picked.current) return
         if (ack.accepted) model = saved.model
       }
-      const level = reasoningForModel(model, saved?.thinking ?? nextThinking)
+      const level = reasoningForModel(levelsFor(model), saved?.thinking ?? nextThinking)
       if (saved && level !== nextThinking) {
         const ack = await setThinking(url, conversationIdRef.current, level)
         if (!isAlive() || picked.current) return
@@ -275,7 +307,7 @@ export function useModelSelection({
         }
         modelRef.current = id
         setModelName(id)
-        const level = reasoningForModel(id, thinkingRef.current)
+        const level = reasoningForModel(levelsFor(id), thinkingRef.current)
         if (level === thinkingRef.current) remember(id, level)
         else applyThinking(level)
       })
@@ -340,7 +372,14 @@ export function useModelSelection({
         const schedules = dispatcherEnabled ? await listSchedules(url) : []
         if (gen !== openGen.current) return
         setPicker(null)
-        setPluginConfig({ view, models: catalog?.models ?? [], schedules, initialPage })
+        const models: ModelChoice[] = (catalog?.details ?? []).map((detail) => ({
+          id: detail.id,
+          embedding: detail.embedding,
+        }))
+        if (models.length === 0 && catalog) {
+          for (const id of catalog.models) models.push({ id })
+        }
+        setPluginConfig({ view, models, schedules, initialPage })
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'plugin settings failed'
@@ -449,13 +488,19 @@ export function useModelSelection({
     }
   }
 
-  const contextTokens = windows[modelName] ?? null
+  const contextTokens =
+    windows[modelName] ??
+    (serverDefaultsRef.current.model === modelName && serverDefaultsRef.current.contextTokens > 0
+      ? serverDefaultsRef.current.contextTokens
+      : null)
+  const reasoningLevels = levels[modelName] ?? serverDefaultsRef.current.reasoningLevels
 
   return {
     modelName,
     thinking,
     enabled,
     contextTokens,
+    reasoningLevels,
     catalogStatus,
     picker,
     pluginConfig,

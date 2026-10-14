@@ -43,7 +43,7 @@ impl ModelCatalog {
 }
 
 /// Keep valid, unique ids. Stop at [`MAX_MODELS`].
-/// Copy a positive `context_length` onto [`ModelInfo`] when it fits in `u32`.
+/// Every id gets a [`ModelInfo`] with an effective window and reasoning list.
 pub(crate) fn model_catalog(entries: &[Value]) -> ModelCatalog {
     let mut models = Vec::new();
     let mut details = Vec::new();
@@ -57,15 +57,34 @@ pub(crate) fn model_catalog(entries: &[Value]) -> ModelCatalog {
         if !crate::config::valid_model(id) || models.iter().any(|seen| seen == id) {
             continue;
         }
-        if let Some(context_tokens) = context_tokens(entry) {
-            details.push(ModelInfo {
-                id: id.to_string(),
-                context_tokens,
-            });
-        }
+        details.push(model_info(id, context_tokens(entry)));
         models.push(id.to_string());
     }
     ModelCatalog { models, details }
+}
+
+/// Effective window, reasoning levels, and embedding flag for one model id.
+pub(crate) fn model_info(id: &str, known: Option<u32>) -> ModelInfo {
+    let context_tokens = crate::turns::model_budget(id, known).context_tokens;
+    ModelInfo {
+        id: id.to_string(),
+        context_tokens,
+        reasoning_levels: reasoning_levels(id),
+        embedding: crate::turns::is_embedding_model(id),
+    }
+}
+
+/// Levels the picker may offer. SuperGlue wins when it has a table.
+pub(crate) fn reasoning_levels(model: &str) -> Vec<String> {
+    let levels = superglue::chat::reasoning::supported_reasoning_efforts(model);
+    if levels.is_empty() {
+        crate::config::THINKING_LEVELS
+            .iter()
+            .map(|level| (*level).to_string())
+            .collect()
+    } else {
+        levels.iter().map(|level| (*level).to_string()).collect()
+    }
 }
 
 /// Ids and windows from a gateway `{"data":[...]}` body.
@@ -156,7 +175,8 @@ fn safe_gateway_error(err: &impl std::fmt::Display, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MODELS, catalog_from_body, join_models_path, model_catalog, safe_gateway_error,
+        MAX_MODELS, catalog_from_body, join_models_path, model_catalog, model_info,
+        safe_gateway_error,
     };
     use serde_json::json;
 
@@ -191,7 +211,8 @@ mod tests {
         assert_eq!(catalog.models.first().map(String::as_str), Some("openai:ok"));
         assert_eq!(catalog.models.len(), MAX_MODELS);
         assert!(catalog.models.iter().all(|id| !id.contains(' ')));
-        assert!(catalog.details.is_empty());
+        assert_eq!(catalog.details.len(), MAX_MODELS);
+        assert!(catalog.details.iter().all(|info| info.context_tokens > 0));
     }
 
     #[test]
@@ -202,7 +223,7 @@ mod tests {
             Err(err) => panic!("{err}"),
         };
         assert_eq!(catalog.models, vec!["openai:luna".to_string()]);
-        assert!(catalog.details.is_empty());
+        assert_eq!(catalog.details.len(), 1);
         assert!(catalog_from_body(&json!({})).is_err());
     }
 
@@ -225,14 +246,32 @@ mod tests {
                 "openai:negative".to_string(),
             ]
         );
-        assert_eq!(catalog.details.len(), 1);
+        assert_eq!(catalog.details.len(), 5);
         assert_eq!(catalog.details[0].id, "openrouter:deepseek/deepseek-v4.1-flash");
         assert_eq!(catalog.details[0].context_tokens, 1_048_576);
+        assert_eq!(catalog.details[1].context_tokens, 128_000);
         let windows = catalog.windows();
         assert_eq!(
             windows.get("openrouter:deepseek/deepseek-v4.1-flash"),
             Some(&1_048_576)
         );
+    }
+
+    #[test]
+    fn gpt6_publishes_superglue_reasoning_levels() {
+        let info = model_info("openai:gpt-6-luna", None);
+        assert_eq!(info.context_tokens, 128_000);
+        assert_eq!(
+            info.reasoning_levels,
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert!(!info.embedding);
+    }
+
+    #[test]
+    fn embedding_flag_follows_server_classifier() {
+        let info = model_info("openai:text-embedding-3-small", None);
+        assert!(info.embedding);
     }
 
     #[test]

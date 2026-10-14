@@ -27,6 +27,7 @@ test('model and plugin overlays use the shared header and body structure', async
       current="openai:test"
       enabled={null}
       thinking="none"
+      reasoningLevels={['none', 'low', 'medium', 'high']}
       models={[]}
       page="commands"
       canBack={false}

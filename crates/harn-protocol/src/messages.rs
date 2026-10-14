@@ -155,6 +155,19 @@ pub fn submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
     submit_command_with_mode(command_id, text, source, false)
 }
 
+/// Build a command that expands a skill and starts one model turn.
+pub fn invoke_skill_command(command_id: &str, id: &str, args: &str, source: &str) -> UiCommand {
+    UiCommand {
+        command_id: command_id.to_string(),
+        source: source.to_string(),
+        conversation_id: String::new(),
+        command: Some(v1::ui_command::Command::InvokeSkill(v1::InvokeSkill {
+            id: id.to_string(),
+            args: args.to_string(),
+        })),
+    }
+}
+
 /// Build a command that starts one unattended model turn.
 pub fn unattended_submit_command(command_id: &str, text: &str, source: &str) -> UiCommand {
     submit_command_with_mode(command_id, text, source, true)

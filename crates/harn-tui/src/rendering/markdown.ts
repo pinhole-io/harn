@@ -157,7 +157,7 @@ function mapOutsideFences(text: string, edit: (prose: string) => string): string
   for (const line of lines) {
     const marker = readFence(line)
     if (marker) {
-      const closes = fence !== null && closesFence(fence, marker)
+      const closes: boolean = fence !== null && closesFence(fence, marker)
       if (!fence || closes) {
         if (!fence) flush()
         out.push(line)

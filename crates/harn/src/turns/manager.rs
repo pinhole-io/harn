@@ -354,6 +354,7 @@ impl ConversationManager {
             &command.command,
             Some(
                 v1::ui_command::Command::Submit(_)
+                    | v1::ui_command::Command::InvokeSkill(_)
                     | v1::ui_command::Command::QueuePrompt(_)
                     | v1::ui_command::Command::SteerPrompt(_)
                     | v1::ui_command::Command::CancelPending(_)

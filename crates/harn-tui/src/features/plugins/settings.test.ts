@@ -71,12 +71,12 @@ test('model settings use gateway choices for their provider', () => {
 
   expect(
     settingChoices(setting, [
-      'openai:gpt-one',
-      'anthropic:claude',
-      'openai:gpt-two',
-      'openai:text-embedding-3-small',
-      'openai:embedding:text-embedding-3-small',
-      'openai:',
+      { id: 'openai:gpt-one' },
+      { id: 'anthropic:claude' },
+      { id: 'openai:gpt-two' },
+      { id: 'openai:text-embedding-3-small', embedding: true },
+      { id: 'openai:embedding:text-embedding-3-small' },
+      { id: 'openai:' },
     ]),
   ).toEqual(['openai:gpt-one', 'openai:gpt-two'])
 })
@@ -88,16 +88,16 @@ test('model settings without a provider use the full gateway catalog', () => {
     type: PluginSettingType.MODEL,
   })
   const models = [
-    'openai:gpt-one',
-    'deepseek:deepseek-chat',
-    'openai:text-embedding-3-small',
-    'openai:embedding:text-embedding-3-small',
+    { id: 'openai:gpt-one' },
+    { id: 'deepseek:deepseek-chat' },
+    { id: 'openai:text-embedding-3-small', embedding: true },
+    { id: 'openai:embedding:text-embedding-3-small' },
   ]
 
   expect(settingChoices(setting, models)).toEqual(['openai:gpt-one', 'deepseek:deepseek-chat'])
 })
 
-test('embedding settings use embedding models for their provider', () => {
+test('embedding settings use the published embedding flag', () => {
   const setting = create(PluginSettingDescriptorSchema, {
     key: 'embedding_model',
     label: 'Embedding model',
@@ -106,12 +106,12 @@ test('embedding settings use embedding models for their provider', () => {
     modelCapability: PluginModelCapability.EMBEDDING,
   })
   const models = [
-    'openai:gpt-one',
-    'openai:text-embedding-3-small',
-    'openai:embedding:text-embedding-3-small',
-    'openai:embedding:',
-    'openai:embedding:*',
-    'openrouter:embedding:text-embedding-3-small',
+    { id: 'openai:gpt-one' },
+    { id: 'openai:text-embedding-3-small', embedding: true },
+    { id: 'openai:embedding:text-embedding-3-small' },
+    { id: 'openai:embedding:' },
+    { id: 'openai:embedding:*' },
+    { id: 'openrouter:embedding:text-embedding-3-small' },
   ]
 
   expect(settingChoices(setting, models)).toEqual(['openai:text-embedding-3-small'])

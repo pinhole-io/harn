@@ -120,7 +120,7 @@ export function resolveSlash(
   const skill = skills.find((item) => item.id === id)
   if (!skill) return { kind: 'unknown' }
   const display = args ? `/${skill.id} ${args}` : `/${skill.id}`
-  return { kind: 'skill', display, submitted: skillPrompt(skill, args) }
+  return { kind: 'skill', id: skill.id, args, display }
 }
 
 /** The composer text after a row is chosen. The space leaves room for a message. */
@@ -131,10 +131,4 @@ export function slashChoice(item: SlashItem): string {
 /** True after a row is chosen and before Enter runs it. */
 export function slashPending(draft: string): boolean {
   return /^\/\S+\s/.test(draft)
-}
-
-function skillPrompt(skill: SlashSkill, args: string): string {
-  const extra = args.trim()
-  const body = skill.body.trim()
-  return extra ? `${body}\n\n${extra}` : body
 }

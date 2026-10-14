@@ -8,6 +8,7 @@ import {
   scheduleDetail,
 } from '../../features/plugins/schedules'
 import {
+  type ModelChoice,
   parseSettingDraft,
   type SettingValue,
   settingChoices,
@@ -66,7 +67,7 @@ export function PluginSettings({
   onScheduleAction,
 }: {
   view: ConfigView
-  models: readonly string[]
+  models: readonly ModelChoice[]
   schedules: readonly DispatchSchedule[]
   initialPage?: 'plugins' | 'core'
   onClose: () => void

@@ -34,21 +34,15 @@ export function usageLabel(prompt: number | undefined): string {
 /** Catalog has not answered yet. The meter shows `?` instead of a name guess. */
 export type ContextWindowSource = 'pending' | 'ready' | 'failed'
 
-/** Context window size used for the meter. Matches server `model_budget`. */
+/** Context window size used for the meter. The server publishes the effective value. */
 export function contextWindowTokens(
-  model: string | undefined,
+  _model: string | undefined,
   known?: number | null,
 ): number {
   if (typeof known === 'number' && Number.isFinite(known) && known > 0) {
     return Math.floor(known)
   }
-  const name = (model?.includes(':') ? model.slice(model.lastIndexOf(':') + 1) : (model ?? ''))
-    .trim()
-    .toLowerCase()
-  if (name.includes('claude')) return 200_000
-  if (name.includes('gemini')) return 1_000_000
-  if (name.includes('gpt-4') || name.includes('gpt-5') || name.includes('gpt-6')) return 128_000
-  return 64_000
+  return 0
 }
 
 /** Fill of the context window. Not cache-hit rate. */

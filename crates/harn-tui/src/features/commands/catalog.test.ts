@@ -13,7 +13,6 @@ import type { SlashSkill } from './types'
 const debugSkill: SlashSkill = {
   id: 'debug',
   description: 'Isolate bugs',
-  body: 'Trace the bug.',
 }
 
 test('a slash token opens the query', () => {
@@ -24,7 +23,7 @@ test('a slash token opens the query', () => {
 })
 
 test('the filter keeps commands and matching skills', () => {
-  const skills = [debugSkill, { id: 'dev-process', description: 'Workflow', body: 'Work.' }]
+  const skills = [debugSkill, { id: 'dev-process', description: 'Workflow' }]
   expect(slashItems(skills, '').map((item) => item.id)).toEqual([
     'help',
     'config',
@@ -68,8 +67,9 @@ test('enter runs a command or a skill', () => {
   expect(resolveSlash('hello', [])).toEqual({ kind: 'prompt' })
   expect(resolveSlash('/debug the bug', [debugSkill])).toEqual({
     kind: 'skill',
+    id: 'debug',
+    args: 'the bug',
     display: '/debug the bug',
-    submitted: 'Trace the bug.\n\nthe bug',
   })
   expect(resolveSlash('/missing', [])).toEqual({ kind: 'unknown' })
 })

@@ -151,6 +151,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
   }, [conversations.conversationId, conversations.question, conversations.session.busy, herdr, url])
 
   const slash = useSlash({
+    url,
     busy: false,
     pickerOpen:
       models.picker !== null ||
@@ -162,7 +163,6 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
       branches.pendingBranch !== null ||
       branches.branching ||
       conversations.question !== null,
-    workspace,
     sessionsEnabled: conversations.sessionsEnabled,
     onHelp: (text) => conversations.setSession((current) => localNotice(current, text)),
     onConfig: models.openCommands,
@@ -200,6 +200,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
       branches.branching ||
       conversations.question !== null ||
       slash.open,
+    url,
     workspace,
   )
 

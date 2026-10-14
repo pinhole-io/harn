@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { wrapPickerIndex } from '../../components/overlays/pickerNavigation'
+import { listPaths } from '../../transport/queries'
 import { slashPending } from '../commands/catalog'
 import { activeMention, filterMentions, insertMention } from './query'
 import type { MentionRow } from './types'
-import { loadMentionIndex } from './workspace'
 
 export function useMention(
   blocked: boolean,
-  root: string,
+  url: string,
+  workspace: string,
 ): {
   open: boolean
   openRef: { current: boolean }
@@ -43,8 +44,23 @@ export function useMention(
   }, [mention?.query])
 
   useEffect(() => {
-    setPaths(loadMentionIndex(root))
-  }, [root])
+    if (!workspace.trim()) {
+      setPaths([])
+      return
+    }
+    let alive = true
+    void listPaths(url)
+      .then((list) => {
+        if (!alive) return
+        setPaths(list.paths.filter((path) => path.trim()))
+      })
+      .catch(() => {
+        if (alive) setPaths([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [url, workspace])
 
   return {
     open,

@@ -56,6 +56,7 @@ type OverlayModels = Pick<
   | 'openReasoning'
   | 'picker'
   | 'pluginConfig'
+  | 'reasoningLevels'
   | 'savePluginSetting'
   | 'saveShellHost'
   | 'saveSkipApprovals'
@@ -127,6 +128,7 @@ export function AppOverlays({
           current={models.modelName}
           enabled={models.enabled}
           thinking={models.thinking}
+          reasoningLevels={models.reasoningLevels}
           models={
             models.picker.page === 'models' || models.picker.page === 'enabled'
               ? models.picker.models

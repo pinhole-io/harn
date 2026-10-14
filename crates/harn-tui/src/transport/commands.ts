@@ -14,6 +14,8 @@ import {
   CommandAckSchema,
   ImageAttachmentSchema,
   type ImageAttachment as ProtoImageAttachment,
+  type InvokeSkill,
+  InvokeSkillSchema,
   type QueuePrompt,
   QueuePromptSchema,
   type SteerPrompt,
@@ -72,6 +74,19 @@ export async function submit(
         }),
       ),
     },
+  })
+}
+
+export async function invokeSkill(
+  baseUrl: string,
+  conversationId: string,
+  id: string,
+  args = '',
+  signal?: AbortSignal,
+): Promise<CommandAck> {
+  return post(baseUrl, conversationId, newCommandId(), signal, {
+    case: 'invokeSkill',
+    value: create(InvokeSkillSchema, { id, args }),
   })
 }
 
@@ -265,6 +280,10 @@ async function post(
     | {
         case: 'subAgentResume'
         value: SubAgentResume
+      }
+    | {
+        case: 'invokeSkill'
+        value: InvokeSkill
       },
 ): Promise<CommandAck> {
   const body = toBinary(

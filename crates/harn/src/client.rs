@@ -8,8 +8,9 @@ use harn_protocol::v1::{self, AgentEventEnvelope, CommandAck, ServerInfo};
 use harn_protocol::{
     EVENT_STREAM_CONTENT_TYPE, FrameDecoder, PROTOBUF_CONTENT_TYPE, ProtocolError,
     answer_text_command, branch_command, cancel_command, compact_command, decode_message,
-    fork_command, hello_command, new_session_command, ping_command, send_command,
-    set_model_command, set_thinking_command, submit_command, unattended_submit_command,
+    fork_command, hello_command, invoke_skill_command, new_session_command, ping_command,
+    send_command, set_model_command, set_thinking_command, submit_command,
+    unattended_submit_command,
 };
 use prost::Message;
 
@@ -274,6 +275,49 @@ pub async fn post_ping(base_url: &str, source: &str) -> Result<String, ClientErr
 /// Start one model turn and return the ack line.
 pub async fn post_submit(base_url: &str, text: &str, source: &str) -> Result<String, ClientError> {
     let command = submit_command(new_command_id().as_str(), text, source);
+    post_command(base_url, &command).await
+}
+
+/// List skill ids and descriptions.
+pub async fn fetch_skills(base_url: &str) -> Result<String, ClientError> {
+    tracing::debug!(path = "/v1/skills", "client request");
+    let url = endpoint(base_url, "/v1/skills")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let list = decode_message::<v1::SkillList>(&bytes)?;
+    if list.skills.is_empty() {
+        return Ok("No skills".to_string());
+    }
+    Ok(list
+        .skills
+        .into_iter()
+        .map(|skill| {
+            if skill.description.is_empty() {
+                format!("/{}", one_line(&skill.id))
+            } else {
+                format!("/{}  {}", one_line(&skill.id), one_line(&skill.description))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Expand a skill and start one model turn.
+pub async fn post_skill(
+    base_url: &str,
+    id: &str,
+    args: &str,
+    source: &str,
+) -> Result<String, ClientError> {
+    let command = invoke_skill_command(new_command_id().as_str(), id, args, source);
     post_command(base_url, &command).await
 }
 
@@ -869,6 +913,8 @@ mod tests {
             session_id: "s1".to_string(),
             leaf_id: String::new(),
             sessions_enabled: true,
+            context_tokens: 0,
+            reasoning_levels: Vec::new(),
         });
         assert_eq!(
             info,

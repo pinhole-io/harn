@@ -8,21 +8,29 @@ import {
 
 export type SettingValue = PluginSettingValue['value']
 
+export type ModelChoice = {
+  id: string
+  embedding?: boolean
+}
+
 export function settingChoices(
   setting: PluginSettingDescriptor,
-  models: readonly string[],
+  models: readonly (string | ModelChoice)[],
 ): string[] {
   if (setting.type !== PluginSettingType.MODEL) return [...setting.choices]
   const requiresEmbedding = setting.modelCapability === PluginModelCapability.EMBEDDING
   const prefix = setting.modelProvider ? `${setting.modelProvider}:` : ''
-  return models.filter((model) => {
-    if (!isStandardModelReference(model)) return false
-    const embedding = isEmbeddingModel(model)
-    return (
-      embedding === requiresEmbedding &&
-      (!prefix || (model.startsWith(prefix) && model.length > prefix.length))
-    )
-  })
+  return models
+    .map((entry) => (typeof entry === 'string' ? { id: entry } : entry))
+    .filter((model) => {
+      if (!isStandardModelReference(model.id)) return false
+      const embedding = model.embedding === true
+      return (
+        embedding === requiresEmbedding &&
+        (!prefix || (model.id.startsWith(prefix) && model.id.length > prefix.length))
+      )
+    })
+    .map((model) => model.id)
 }
 
 function isStandardModelReference(model: string): boolean {
@@ -30,17 +38,6 @@ function isStandardModelReference(model: string): boolean {
   if (separator <= 0) return false
   const providerModel = model.slice(separator + 1)
   return providerModel.length > 0 && !providerModel.includes(':') && !providerModel.includes('*')
-}
-
-function isEmbeddingModel(model: string): boolean {
-  const separator = model.indexOf(':')
-  if (separator <= 0) return false
-  const providerModel = model.slice(separator + 1).toLowerCase()
-  return (
-    providerModel.startsWith('embedding-') ||
-    providerModel.includes('-embedding-') ||
-    providerModel.endsWith('-embedding')
-  )
 }
 
 export function settingValue(setting: PluginSettingDescriptor): SettingValue {

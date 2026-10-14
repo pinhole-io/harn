@@ -11,6 +11,9 @@ const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 500;
 const MAX_PATHS: usize = 8;
+/// Cap for the mention picker. The `ls` tool keeps [`MAX_ENTRIES`].
+const MENTION_MAX_ENTRIES: usize = 4_000;
+const MENTION_MAX_DEPTH: usize = 8;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -199,6 +202,82 @@ fn io_message(err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::NotFound => "not found".to_string(),
         _ => crate::fault::safe_error(err),
+    }
+}
+
+/// Workspace-relative paths for the mention picker.
+///
+/// Directories keep a trailing `/`. A walk failure returns an empty list.
+pub(crate) async fn mention_paths() -> Vec<String> {
+    let root = crate::prompting::workspace_root();
+    let Ok(root) = root.canonicalize() else {
+        return Vec::new();
+    };
+    if harn_sandbox::SandboxType::Bubblewrap.is_available() {
+        match harn_sandbox::list_capped(&root, MENTION_MAX_DEPTH, MENTION_MAX_ENTRIES).await {
+            Ok(listing) => listing
+                .entries
+                .into_iter()
+                .filter_map(|entry| mention_display(&root, &entry.path, entry.is_dir))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        let mut out = Vec::new();
+        collect_mentions(&root, &root, 0, MENTION_MAX_DEPTH, &mut out);
+        out
+    }
+}
+
+fn mention_display(root: &Path, path: &Path, is_dir: bool) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    let mut display = relative.to_string_lossy().replace('\\', "/");
+    if is_dir && !display.ends_with('/') {
+        display.push('/');
+    }
+    Some(display)
+}
+
+fn collect_mentions(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= MENTION_MAX_ENTRIES {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MENTION_MAX_ENTRIES {
+            return;
+        }
+        if skipped(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if let Some(display) = mention_display(root, &path, is_dir) {
+            out.push(display);
+        }
+        if is_dir && depth + 1 < max_depth {
+            collect_mentions(root, &path, depth + 1, max_depth, out);
+        }
     }
 }
 

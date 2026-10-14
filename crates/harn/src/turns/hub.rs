@@ -400,6 +400,9 @@ impl TurnHub {
     pub(crate) async fn handle(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         match &command.command {
             Some(v1::ui_command::Command::Submit(_)) => self.handle_submit(command).await,
+            Some(v1::ui_command::Command::InvokeSkill(_)) => {
+                self.handle_invoke_skill(command).await
+            }
             Some(v1::ui_command::Command::QueuePrompt(_)) => {
                 self.handle_queue_prompt(command).await
             }

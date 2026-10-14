@@ -27,7 +27,9 @@ pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
 /// Upper bound for `max_tool_rounds` and `tool_loop_rounds`. Zero is rejected.
 const MAX_TOOL_ROUNDS_LIMIT: u32 = 10000;
 
-const THINKING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// Thinking levels accepted by config and `set_thinking`.
+pub(crate) const THINKING_LEVELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4097);

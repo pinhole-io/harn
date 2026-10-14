@@ -131,7 +131,7 @@ Slash commands in the composer:
 
 Session commands are available when the `sessions` plugin is enabled.
 
-A skill is a directory `<id>/SKILL.md`. The directory name and the file name match without case. The command id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The body becomes the prompt.
+A skill is a directory `<id>/SKILL.md`. The directory name and the file name match without case. The command id is lowercase letters, digits, and `-`. Optional front matter holds `description`. The server expands the body when a client invokes the skill.
 
 | Directory | Role |
 | --- | --- |
@@ -139,6 +139,8 @@ A skill is a directory `<id>/SKILL.md`. The directory name and the file name mat
 | `<workspace>/.harn/skills` | Project skills |
 
 A project skill with the same id replaces the user skill. The workspace is the server workdir. `HARN_WORKSPACE` replaces it. An empty value uses the directory that started the server.
+
+`GET /v1/skills` returns id and description only. `harn skills` prints that list. `harn skill ID [args]` expands the body and starts a turn. The TUI slash picker uses the same catalog and posts `InvokeSkill`.
 
 ## Conversations
 
@@ -220,6 +222,8 @@ Run these against a live server. `--url` defaults to the listen address in confi
 | `harn chat` | Read prompts and print replies |
 | `harn run "query"` | Run one query without interactive user input |
 | `harn submit "text"` | Start one turn |
+| `harn skills` | List skill ids and descriptions |
+| `harn skill ID [args]` | Expand a skill and start one turn |
 | `harn cancel` | Cancel the active turn |
 | `harn event follow` | Print the log, then follow new frames |
 | `harn event consume` | Print one event after `--after`, then exit |
@@ -666,6 +670,8 @@ All routes are on the loopback listener.
 | `GET` | `/health` | JSON `{"ok":true}` |
 | `GET` | `/v1/info` | Protobuf `ServerInfo` |
 | `GET` | `/v1/models` | Protobuf `ModelList` |
+| `GET` | `/v1/skills` | Protobuf `SkillList` |
+| `GET` | `/v1/paths` | Protobuf `PathList` for the mention picker |
 | `GET` | `/v1/events?after=N` | Length-prefixed event stream |
 | `POST` | `/v1/command` | Protobuf `UiCommand`, response `CommandAck` |
 | `GET` | `/v1/conversations` | Visible `ConversationList` |
@@ -685,7 +691,7 @@ Dispatcher routes use `Content-Type: application/json`.
 
 Each event frame is 4 little-endian length bytes plus one `AgentEventEnvelope`. The payload cap is 1 MiB. `after` asks for frames with a sequence greater than that value.
 
-`UiCommand` carries `hello`, `ping`, `send`, `submit`, `cancel`, `set_model`, or `set_thinking`.
+`UiCommand` carries `hello`, `ping`, `send`, `submit`, `invoke_skill`, `cancel`, `set_model`, or `set_thinking`.
 One turn may be in flight per conversation.
 A second `submit` is rejected only within that conversation.
 

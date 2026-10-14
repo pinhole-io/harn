@@ -18,6 +18,7 @@ mod shell;
 pub(crate) use file::required_str;
 #[cfg(test)]
 pub(super) use file::{FileTool, Kind, MAX_FILE_BYTES};
+pub(crate) use list::mention_paths;
 pub(crate) use patch::header_paths;
 pub(crate) use plugin::{ID, ToolsCore};
 

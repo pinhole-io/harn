@@ -21,6 +21,10 @@ message ServerInfo {
   string leaf_id = 8;
   // True when the optional sessions plugin is enabled.
   bool sessions_enabled = 9;
+  // Effective context window for `model`.
+  uint32 context_tokens = 10;
+  // Reasoning levels the active model accepts, in preference order.
+  repeated string reasoning_levels = 11;
 }
 
 message CommandAck {
@@ -170,11 +174,35 @@ message ApprovalAnswer {
 message ModelInfo {
   string id = 1;
   uint32 context_tokens = 2;
+  // Reasoning levels this model accepts, in preference order.
+  repeated string reasoning_levels = 3;
+  // True when the id names an embedding model.
+  bool embedding = 4;
 }
 
 message ModelList {
   repeated string models = 1;
   repeated ModelInfo details = 2;
+}
+
+message SkillInfo {
+  string id = 1;
+  string description = 2;
+}
+
+message SkillList {
+  repeated SkillInfo skills = 1;
+}
+
+message PathList {
+  // Workspace-relative paths. Directories end with `/`.
+  repeated string paths = 1;
+}
+
+message InvokeSkill {
+  string id = 1;
+  // Optional text appended after the skill body.
+  string args = 2;
 }
 
 enum PluginSettingType {
@@ -291,6 +319,7 @@ message UiCommand {
     CancelPending cancel_pending = 18;
     SubAgentCancel sub_agent_cancel = 19;
     SubAgentResume sub_agent_resume = 20;
+    InvokeSkill invoke_skill = 21;
   }
 }
 

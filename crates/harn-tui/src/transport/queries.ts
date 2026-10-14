@@ -21,11 +21,15 @@ import {
   CreateConversationSchema,
   type ModelList,
   ModelListSchema,
+  type PathList,
+  PathListSchema,
   PluginSettingUpdateSchema,
   type PluginSettingValue,
   PluginSettingValueSchema,
   type ServerInfo,
   ServerInfoSchema,
+  type SkillList,
+  SkillListSchema,
 } from '../gen/harn_pb'
 import { CONVERSATION_SNAPSHOT_RESPONSE_LIMIT, PROTOBUF_CONTENT_TYPE } from './constants'
 import { ClientError } from './errors'
@@ -40,6 +44,16 @@ export async function fetchInfo(baseUrl: string, signal?: AbortSignal): Promise<
 export async function listModels(baseUrl: string, signal?: AbortSignal): Promise<ModelList> {
   const bytes = await request(baseUrl, '/v1/models', { method: 'GET', signal })
   return fromBinary(ModelListSchema, bytes)
+}
+
+export async function listSkills(baseUrl: string, signal?: AbortSignal): Promise<SkillList> {
+  const bytes = await request(baseUrl, '/v1/skills', { method: 'GET', signal })
+  return fromBinary(SkillListSchema, bytes)
+}
+
+export async function listPaths(baseUrl: string, signal?: AbortSignal): Promise<PathList> {
+  const bytes = await request(baseUrl, '/v1/paths', { method: 'GET', signal })
+  return fromBinary(PathListSchema, bytes)
 }
 
 export async function fetchConfig(baseUrl: string, signal?: AbortSignal): Promise<ConfigView> {

@@ -1,15 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { wrapPickerIndex } from '../../components/overlays/pickerNavigation'
+import { listSkills } from '../../transport/queries'
 import { composerSize } from '../../rendering/labels'
-import { promptProblem } from '../chat'
 import { helpText, resolveSlash, slashChoice, slashItems, slashQuery } from './catalog'
-import { BUILTIN_SKILLS, loadSkills } from './skills'
 import type { SlashItem, SlashRun, SlashSkill } from './types'
 
 type SlashHost = {
+  url: string
   busy: boolean
   pickerOpen: boolean
-  workspace: string
   sessionsEnabled: boolean
   onHelp: (text: string) => void
   onConfig: () => void
@@ -21,7 +20,7 @@ type SlashHost = {
   onBranch: () => void
   onTree: () => void
   onError: (message: string) => void
-  onSkill: (display: string, submitted: string) => void
+  onSkill: (display: string, id: string, args: string) => void
 }
 
 export function useSlash(host: SlashHost): {
@@ -38,9 +37,7 @@ export function useSlash(host: SlashHost): {
 } {
   const [draft, setDraft] = useState('')
   const [held, setHeld] = useState<string | null>(null)
-  const [skills, setSkills] = useState<SlashSkill[]>(() =>
-    loadSkills(process.env, BUILTIN_SKILLS, host.workspace),
-  )
+  const [skills, setSkills] = useState<SlashSkill[]>([])
   const [selected, setSelected] = useState(0)
   const hostRef = useRef(host)
   hostRef.current = host
@@ -64,13 +61,23 @@ export function useSlash(host: SlashHost): {
   }, [query])
 
   useEffect(() => {
-    setSkills(loadSkills(process.env, BUILTIN_SKILLS, host.workspace))
-  }, [host.workspace])
-
-  useEffect(() => {
-    if (!open) return
-    setSkills(loadSkills(process.env, BUILTIN_SKILLS, hostRef.current.workspace))
-  }, [open])
+    let alive = true
+    void listSkills(host.url)
+      .then((list) => {
+        if (!alive) return
+        setSkills(
+          list.skills
+            .filter((skill) => skill.id.trim())
+            .map((skill) => ({ id: skill.id, description: skill.description })),
+        )
+      })
+      .catch(() => {
+        if (alive) setSkills([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [host.url, open])
 
   function apply(action: SlashRun): void {
     const current = hostRef.current
@@ -115,12 +122,7 @@ export function useSlash(host: SlashHost): {
       current.onTree()
       return
     }
-    const problem = promptProblem(action.submitted)
-    if (problem) {
-      current.onError(problem)
-      return
-    }
-    current.onSkill(action.display, action.submitted)
+    current.onSkill(action.display, action.id, action.args)
   }
 
   return {

@@ -31,7 +31,8 @@ pub(super) use gate::{registry_from, registry_from_excluding};
 #[cfg(test)]
 pub(super) use hub::write_slot;
 pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
-pub(crate) use limits::{ContextWindows, ModelBudget};
+pub(crate) use limits::{ContextWindows, ModelBudget, model_budget};
+pub(crate) use settings::is_embedding_model;
 pub(crate) use manager::{
     ConversationManager, ConversationManagerConfig, ConversationManagerError, RuntimeProfile,
     valid_conversation_id,

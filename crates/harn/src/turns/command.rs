@@ -13,7 +13,8 @@ use tracing::Instrument;
 use super::hub::write_slot;
 use super::hub::{ActiveTurn, Job, PendingJob, TurnHub};
 use super::limits::{
-    INVALID_IMAGE, INVALID_MODEL, INVALID_THINKING, NO_TURN, TURN_FAILED, TURN_IN_PROGRESS,
+    INVALID_IMAGE, INVALID_MODEL, INVALID_SKILL, INVALID_THINKING, NO_TURN, TURN_FAILED,
+    TURN_IN_PROGRESS,
 };
 use super::session::{lock_session, prompt_ok};
 use crate::plugins::sessions::StoredImage;
@@ -295,6 +296,36 @@ impl TurnHub {
             .map(|active| active.command_id.clone())
     }
 
+    /// Expand a skill into a submit prompt. The body stays on the server.
+    pub(super) async fn handle_invoke_skill(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if !valid_token(&command.source) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let (id, args) = match &command.command {
+            Some(v1::ui_command::Command::InvokeSkill(invoke)) => {
+                (invoke.id.clone(), invoke.args.clone())
+            }
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        let Some(prompt) = crate::prompting::skill_prompt(&id, &args) else {
+            return self.reject_stored(&command.command_id, INVALID_SKILL).await;
+        };
+        let submit = UiCommand {
+            command_id: command.command_id,
+            source: command.source,
+            conversation_id: command.conversation_id,
+            command: Some(v1::ui_command::Command::Submit(v1::Submit {
+                text: prompt,
+                unattended: false,
+                images: Vec::new(),
+            })),
+        };
+        self.handle_submit(submit).await
+    }
+
     pub(super) async fn handle_submit(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
@@ -523,6 +554,13 @@ impl TurnHub {
                 .reject_stored(&command.command_id, INVALID_THINKING)
                 .await;
         };
+        let model = self.current_model();
+        let allowed = crate::server::catalog::reasoning_levels(&model);
+        if !allowed.iter().any(|item| item == &level) {
+            return self
+                .reject_stored(&command.command_id, INVALID_THINKING)
+                .await;
+        }
         let inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {

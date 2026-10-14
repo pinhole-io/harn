@@ -289,6 +289,15 @@ async fn shell_when(
 /// directory's children. The result skips junk directories and stops at 500
 /// entries.
 pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
+    list_capped(dir, max_depth, MAX_LIST_ENTRIES).await
+}
+
+/// List a directory inside bubblewrap with a caller-chosen entry cap.
+pub async fn list_capped(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Listing, String> {
     ensure_available()?;
     let depth = max_depth.min(MAX_DEPTH).saturating_add(1);
     let control = Control::create_existing(dir, Some(depth))?;
@@ -297,7 +306,7 @@ pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
     match result.exit_code {
         // `find` returns 1 when it cannot read one entry. The listing is still
         // usable, so accept 1 and parse what the walk produced.
-        Some(0 | 1) => Ok(parse_listing(&result.stdout)),
+        Some(0 | 1) => Ok(parse_listing(&result.stdout, max_entries.max(1))),
         Some(2) => Err("not found".to_string()),
         Some(3) => Err("not a directory".to_string()),
         _ => Err("sandbox failed".to_string()),
@@ -424,7 +433,7 @@ async fn run_read_only(
     }
 }
 
-fn parse_listing(stdout: &str) -> Listing {
+fn parse_listing(stdout: &str, max_entries: usize) -> Listing {
     let mut entries = Vec::new();
     for record in stdout.split('\0') {
         if record.is_empty() {
@@ -442,8 +451,8 @@ fn parse_listing(stdout: &str) -> Listing {
         });
     }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    let truncated = entries.len() > MAX_LIST_ENTRIES;
-    entries.truncate(MAX_LIST_ENTRIES);
+    let truncated = entries.len() > max_entries;
+    entries.truncate(max_entries);
     Listing { entries, truncated }
 }
 

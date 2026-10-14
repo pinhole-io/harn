@@ -116,6 +116,15 @@ mod tests {
             session_id: String::new(),
             leaf_id: String::new(),
             sessions_enabled: false,
+            context_tokens: 128_000,
+            reasoning_levels: vec![
+                "none".into(),
+                "minimal".into(),
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ],
         }
     }
 

@@ -22,6 +22,7 @@ import {
   cancelAgent,
   EventStream,
   fetchInfo,
+  invokeSkill,
   isAbort,
   openEventStreamWithRetry,
   queuePrompt,
@@ -64,7 +65,7 @@ export type TurnRunnerController = {
   onConversationSelected: (id: string) => void
   resumeTurn: (id: string, commandId: string) => void
   resetQuestionTracking: () => void
-  startSkillTurn: (display: string, submitted: string) => void
+  startSkillTurn: (display: string, id: string, args: string) => void
   submitPrompt: (
     text: string,
     images: ImageAttachment[],
@@ -245,10 +246,13 @@ export function useTurnRunner({
     )
   }
 
-  function startSkillTurn(display: string, submitted: string): void {
+  function startSkillTurn(display: string, skillId: string, args: string): void {
     if (busyRef.current) return
     busyRef.current = true
-    void runTurn(display, submitted)
+    void runTurn(display, display, runtime.conversationIdRef.current, undefined, [], {
+      id: skillId,
+      args,
+    })
   }
 
   async function runTurn(
@@ -257,6 +261,7 @@ export function useTurnRunner({
     id = runtime.conversationIdRef.current,
     resumeCommand?: string,
     images: readonly ImageAttachment[] = [],
+    skill?: { id: string; args: string },
   ): Promise<void> {
     if (!id || runnersRef.current.has(id)) return
     const stop = new AbortController()
@@ -332,7 +337,9 @@ export function useTurnRunner({
       stream = await EventStream.open(url, id, after, stop.signal)
       let commandId = resumeCommand
       if (!resumeCommand) {
-        const ack = await submitWhenIdle(url, id, submitted, images, stop.signal)
+        const ack = skill
+          ? await invokeSkill(url, id, skill.id, skill.args, stop.signal)
+          : await submitWhenIdle(url, id, submitted, images, stop.signal)
         if (!ack.accepted) {
           const reason = ack.error.trim() || 'rejected'
           warn('submit rejected', {

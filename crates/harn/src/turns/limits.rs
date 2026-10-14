@@ -14,6 +14,7 @@ pub(super) const SUMMARY_SYSTEM: &str = "Summarize the earlier conversation. Kee
 pub(super) const TURN_IN_PROGRESS: &str = "turn in progress";
 pub(super) const INVALID_MODEL: &str = "invalid model";
 pub(super) const INVALID_THINKING: &str = "invalid thinking level";
+pub(super) const INVALID_SKILL: &str = "unknown skill";
 pub(super) const INVALID_IMAGE: &str = "invalid image";
 pub(super) const NO_TURN: &str = "no turn";
 pub(super) const TURN_CANCELLED: &str = "turn cancelled";
@@ -69,7 +70,8 @@ pub(crate) fn model_budget(model: &str, known: Option<u32>) -> ModelBudget {
     }
 }
 
-fn guess_context(model: &str) -> u32 {
+/// Name-based window when the catalog omits `context_length`.
+pub(crate) fn guess_context(model: &str) -> u32 {
     let name = model
         .rsplit(':')
         .next()

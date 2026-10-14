@@ -1,7 +1,6 @@
 export type SlashSkill = {
   id: string
   description: string
-  body: string
 }
 
 export type SlashItem = {
@@ -33,5 +32,5 @@ export type SlashRun =
   | { kind: 'fork' }
   | { kind: 'branch' }
   | { kind: 'tree' }
-  | { kind: 'skill'; display: string; submitted: string }
+  | { kind: 'skill'; id: string; args: string; display: string }
   | { kind: 'unknown' }

@@ -27,28 +27,20 @@ test('the composer labels stay static', () => {
     'openai:gpt-6-luna · high · Tab · agent running · Ctrl+A',
   )
   expect(TOKEN_LABEL).toBe('0 tokens')
-  expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash')).toBe(64_000)
+  expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash')).toBe(0)
   expect(contextWindowTokens('openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(
     1_048_576,
   )
-  expect(contextWindowTokens('openai:gpt-6-luna')).toBe(128_000)
-  expect(contextFillPercent(53_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(83)
-  expect(contextFillPercent(9_300, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(1)
-  expect(
-    contextFillPercent(9_300, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'pending'),
-  ).toBeUndefined()
+  expect(contextWindowTokens('openai:gpt-6-luna', 128_000)).toBe(128_000)
+  expect(contextFillPercent(53_000, undefined, 64_000)).toBe(83)
+  expect(contextFillPercent(9_300, undefined, 1_048_576)).toBe(1)
+  expect(contextFillPercent(9_300, undefined, null, 'pending')).toBeUndefined()
   expect(meterLabel(undefined, undefined, undefined, null, 'pending')).toBe('0 / ?')
-  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'pending')).toBe(
-    '9.3k / ?',
-  )
-  expect(meterLabel(undefined, undefined)).toBe('0 / 64k')
-  expect(meterLabel(12_400, 8_200, 'openai:gpt-6-luna', null, 'failed')).toBe('12k / 128k 10%')
-  expect(meterLabel(53_000, 50_000, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'ready')).toBe(
-    '53k / 64k 83%',
-  )
-  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576, 'ready')).toBe(
-    '9.3k / 1.0M 1%',
-  )
+  expect(meterLabel(9_300, 0, undefined, null, 'pending')).toBe('9.3k / ?')
+  expect(meterLabel(undefined, undefined, undefined, 64_000)).toBe('0 / 64k')
+  expect(meterLabel(12_400, 8_200, undefined, 128_000, 'failed')).toBe('12k / 128k 10%')
+  expect(meterLabel(53_000, 50_000, undefined, 64_000, 'ready')).toBe('53k / 64k 83%')
+  expect(meterLabel(9_300, 0, undefined, 1_048_576, 'ready')).toBe('9.3k / 1.0M 1%')
   expect(composerPlaceholder(false)).toBe('Accepting all tool requests...')
   expect(composerPlaceholder(true)).toBe('Working...')
   expect(composerHint(false)).toBe('Enter send · Shift+Enter newline')

@@ -8,9 +8,9 @@ use clap::{Args, Parser, Subcommand};
 use harn::{
     CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, consume_event,
     examples::chat::{chat, run_query},
-    fetch_info, fetch_session, follow_events, init_tracing, parse_meta, plugin_report, post_branch,
-    post_cancel, post_compact, post_fork, post_hello, post_new_session, post_ping, post_send,
-    post_submit, serve_config,
+    fetch_info, fetch_session, fetch_skills, follow_events, init_tracing, parse_meta, plugin_report,
+    post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session, post_ping,
+    post_send, post_skill, post_submit, serve_config,
 };
 
 #[derive(Parser)]
@@ -94,6 +94,22 @@ enum Command {
         source: SourceArgs,
         /// Prompt text. Quote the text when it contains spaces.
         text: String,
+    },
+    /// List skill ids and descriptions.
+    Skills {
+        #[command(flatten)]
+        url: UrlArgs,
+    },
+    /// Expand a skill and start one model turn.
+    Skill {
+        #[command(flatten)]
+        url: UrlArgs,
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Skill id from `harn skills`.
+        id: String,
+        /// Optional text appended after the skill body.
+        args: Option<String>,
     },
     /// Cancel the active turn.
     Cancel {
@@ -297,6 +313,28 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             println!(
                 "{}",
                 post_submit(&resolve_url(url.url)?, &text, &source.source).await?
+            );
+            Ok(())
+        }
+        Command::Skills { url } => {
+            println!("{}", fetch_skills(&resolve_url(url.url)?).await?);
+            Ok(())
+        }
+        Command::Skill {
+            url,
+            source,
+            id,
+            args,
+        } => {
+            println!(
+                "{}",
+                post_skill(
+                    &resolve_url(url.url)?,
+                    &id,
+                    args.as_deref().unwrap_or(""),
+                    &source.source
+                )
+                .await?
             );
             Ok(())
         }
