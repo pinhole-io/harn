@@ -3,16 +3,23 @@
 //! Loopback clients can call `GET /v1/models`, the same as the other routes.
 //! Harn reads `SUPERGLUE_GATEWAY_KEY` and calls the gateway. The key is not logged.
 //! A huge catalog is cut at [`MAX_MODELS`]. The body is model ids and known windows.
+//!
+//! Prefer [`SUPERGLUE_GATEWAY_ORIGIN_URL`] so the catalog skips Cloudflare. The
+//! public `https://gateway.myharn.sh/v1/models` path has been observed to drop
+//! `context_length` and return a different model set than the origin.
 
 use std::collections::HashMap;
 
 use harn_protocol::v1::ModelInfo;
 use serde_json::Value;
 
-/// Gateway catalog. The host is the running Harn gateway.
-const GATEWAY_MODELS: &str = "https://gateway.myharn.sh/v1/models";
+/// Fallback when no gateway URL is set in the environment.
+const DEFAULT_GATEWAY_MODELS: &str = "https://gateway.myharn.sh/v1/models";
 
 const GATEWAY_KEY: &str = "SUPERGLUE_GATEWAY_KEY";
+const GATEWAY_MODELS_URL: &str = "SUPERGLUE_GATEWAY_MODELS_URL";
+const GATEWAY_ORIGIN_URL: &str = "SUPERGLUE_GATEWAY_ORIGIN_URL";
+const GATEWAY_URL: &str = "SUPERGLUE_GATEWAY_URL";
 
 /// Most ids returned by one catalog call.
 pub(crate) const MAX_MODELS: usize = 512;
@@ -72,14 +79,12 @@ pub(crate) fn catalog_from_body(body: &Value) -> Result<ModelCatalog, &'static s
 /// Fetch the catalog. The error string is safe to log.
 pub(crate) async fn fetch_model_catalog() -> Result<ModelCatalog, String> {
     let key = gateway_key().map_err(str::to_string)?;
+    let url = catalog_url();
     let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
         .map_err(|err| crate::fault::safe_error(&err))?;
     let authorization = format!("Bearer {key}");
     let bytes = match http
-        .get_with_headers(
-            GATEWAY_MODELS,
-            Some(&[("authorization", authorization.as_str())]),
-        )
+        .get_with_headers(&url, Some(&[("authorization", authorization.as_str())]))
         .await
     {
         Ok(bytes) => bytes,
@@ -90,6 +95,35 @@ pub(crate) async fn fetch_model_catalog() -> Result<ModelCatalog, String> {
         Err(_) => return Err("model catalog failed".to_string()),
     };
     catalog_from_body(&body).map_err(str::to_string)
+}
+
+/// Catalog URL. Origin first, then public gateway, then the default host.
+fn catalog_url() -> String {
+    if let Some(url) = env_url(GATEWAY_MODELS_URL) {
+        return url;
+    }
+    if let Some(base) = env_url(GATEWAY_ORIGIN_URL).or_else(|| env_url(GATEWAY_URL)) {
+        return join_models_path(&base);
+    }
+    DEFAULT_GATEWAY_MODELS.to_string()
+}
+
+fn env_url(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok()?.trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn join_models_path(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1/models") {
+        base.to_string()
+    } else {
+        format!("{base}/v1/models")
+    }
 }
 
 fn context_tokens(entry: &Value) -> Option<u32> {
@@ -121,8 +155,26 @@ fn safe_gateway_error(err: &impl std::fmt::Display, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_MODELS, catalog_from_body, model_catalog, safe_gateway_error};
+    use super::{
+        MAX_MODELS, catalog_from_body, join_models_path, model_catalog, safe_gateway_error,
+    };
     use serde_json::json;
+
+    #[test]
+    fn models_path_appends_once() {
+        assert_eq!(
+            join_models_path("http://44.239.208.178"),
+            "http://44.239.208.178/v1/models"
+        );
+        assert_eq!(
+            join_models_path("http://44.239.208.178/v1/models"),
+            "http://44.239.208.178/v1/models"
+        );
+        assert_eq!(
+            join_models_path("https://gateway.myharn.sh/"),
+            "https://gateway.myharn.sh/v1/models"
+        );
+    }
 
     #[test]
     fn model_ids_skip_bad_names_and_cap() {
