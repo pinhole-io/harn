@@ -13,7 +13,7 @@ use crate::turns::{Hook, TurnError, TurnPlugin};
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
 Use profile `explorer` for read-only workspace investigation (`read` and `ls` only). \
 Public-web search stays on this turn; a child cannot use the headed browser, \
-`web_search`, or `agentic_crawl`. Use profile `generic` for tasks that may use \
+`web_search`, `fetch`, or `agentic_crawl`. Use profile `generic` for tasks that may use \
 the parent's approved tools. Spawn accepts one `tasks` array with one to four \
 labeled tasks. Wait accepts `id` or `ids` (array or JSON array string). \
 Child agents cannot spawn agents or ask the user directly.";
@@ -339,6 +339,7 @@ mod tests {
         assert!(AGENTS_DESCRIPTION.contains("read-only workspace investigation"));
         assert!(AGENTS_DESCRIPTION.contains("cannot use the headed browser"));
         assert!(AGENTS_DESCRIPTION.contains("web_search"));
+        assert!(AGENTS_DESCRIPTION.contains("fetch"));
         assert!(AGENTS_DESCRIPTION.contains("agentic_crawl"));
     }
 

@@ -37,6 +37,7 @@ const READY_PROMPT: &str = "\
 - Use `web_search` for bounded public-web result snippets.
 - Use the pages `web_search` returns. A page about the same term in another field is a source.
 - Prefer snippets when they answer the ask. Use `fetch` when a page body is needed; it returns Markdown, not raw HTML.
+- Prefer `fetch` before `agentic_crawl` for a read-only page body.
 - Write the report from the snippets and fetched text you already have. Do not fetch many full pages when a few snippets are enough.
 - Use `agentic_crawl` on a direct result URL from `web_search`. \
 `agentic_crawl` opens one visible browser window for this conversation.
@@ -1363,6 +1364,7 @@ username = "username-ref"
         assert!(initial.contains("`web_search` for bounded"));
         assert!(initial.contains("returns Markdown"));
         assert!(initial.contains("Prefer snippets"));
+        assert!(initial.contains("Prefer `fetch` before `agentic_crawl`"));
         activation.close().await;
     }
 
