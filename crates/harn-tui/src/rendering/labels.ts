@@ -31,6 +31,9 @@ export function usageLabel(prompt: number | undefined): string {
   return `${formatTokenCount(prompt ?? 0)} tokens`
 }
 
+/** Catalog has not answered yet. The meter shows `?` instead of a name guess. */
+export type ContextWindowSource = 'pending' | 'ready' | 'failed'
+
 /** Context window size used for the meter. Matches server `model_budget`. */
 export function contextWindowTokens(
   model: string | undefined,
@@ -53,7 +56,9 @@ export function contextFillPercent(
   prompt: number | undefined,
   model: string | undefined,
   known?: number | null,
+  source: ContextWindowSource = 'ready',
 ): number | undefined {
+  if (source === 'pending') return undefined
   if (prompt === undefined || prompt <= 0) return undefined
   const window = contextWindowTokens(model, known)
   if (window <= 0) return undefined
@@ -65,10 +70,12 @@ export function meterLabel(
   _cached: number | undefined,
   model?: string,
   known?: number | null,
+  source: ContextWindowSource = 'ready',
 ): string {
   const used = formatTokenCount(prompt ?? 0)
+  if (source === 'pending') return `${used} / ?`
   const window = formatTokenCount(contextWindowTokens(model, known))
-  const fill = contextFillPercent(prompt, model, known)
+  const fill = contextFillPercent(prompt, model, known, source)
   return fill === undefined ? `${used} / ${window}` : `${used} / ${window} ${fill}%`
 }
 

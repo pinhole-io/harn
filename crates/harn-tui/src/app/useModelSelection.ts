@@ -51,6 +51,8 @@ export type ModelSelectionController = {
   enabled: string[] | null
   /** Published context window for the current model, when the catalog has one. */
   contextTokens: number | null
+  /** Catalog fetch state. Pending shows `?` on the meter. */
+  catalogStatus: 'pending' | 'ready' | 'failed'
   picker: ModelPickerState
   pluginConfig: PluginConfigState | null
   isPickerOpen: () => boolean
@@ -109,6 +111,7 @@ export function useModelSelection({
   const [thinking, setThinkingName] = useState('none')
   const [enabled, setEnabled] = useState<string[] | null>(() => readEnabledModels())
   const [windows, setWindows] = useState<Record<string, number>>({})
+  const [catalogStatus, setCatalogStatus] = useState<'pending' | 'ready' | 'failed'>('pending')
   const [picker, setPicker] = useState<ModelPickerState>(null)
   const [pluginConfig, setPluginConfig] = useState<PluginConfigState | null>(null)
   const hostRef = useRef(host)
@@ -139,14 +142,16 @@ export function useModelSelection({
     }
     windowsRef.current = next
     setWindows(next)
+    setCatalogStatus('ready')
   }
 
   async function loadCatalog(): Promise<void> {
+    setCatalogStatus('pending')
     try {
       const list = await listModels(url)
       rememberCatalog(list)
     } catch {
-      // Keep the name guess until a later catalog call succeeds.
+      setCatalogStatus('failed')
     }
   }
 
@@ -451,6 +456,7 @@ export function useModelSelection({
     thinking,
     enabled,
     contextTokens,
+    catalogStatus,
     picker,
     pluginConfig,
     isPickerOpen: () => pickerRef.current !== null,

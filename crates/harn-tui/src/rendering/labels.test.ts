@@ -34,12 +34,19 @@ test('the composer labels stay static', () => {
   expect(contextWindowTokens('openai:gpt-6-luna')).toBe(128_000)
   expect(contextFillPercent(53_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(83)
   expect(contextFillPercent(9_300, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(1)
+  expect(
+    contextFillPercent(9_300, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'pending'),
+  ).toBeUndefined()
+  expect(meterLabel(undefined, undefined, undefined, null, 'pending')).toBe('0 / ?')
+  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'pending')).toBe(
+    '9.3k / ?',
+  )
   expect(meterLabel(undefined, undefined)).toBe('0 / 64k')
-  expect(meterLabel(12_400, 8_200, 'openai:gpt-6-luna')).toBe('12k / 128k 10%')
-  expect(meterLabel(53_000, 50_000, 'openrouter:deepseek/deepseek-v4.1-flash')).toBe(
+  expect(meterLabel(12_400, 8_200, 'openai:gpt-6-luna', null, 'failed')).toBe('12k / 128k 10%')
+  expect(meterLabel(53_000, 50_000, 'openrouter:deepseek/deepseek-v4.1-flash', null, 'ready')).toBe(
     '53k / 64k 83%',
   )
-  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576)).toBe(
+  expect(meterLabel(9_300, 0, 'openrouter:deepseek/deepseek-v4.1-flash', 1_048_576, 'ready')).toBe(
     '9.3k / 1.0M 1%',
   )
   expect(composerPlaceholder(false)).toBe('Accepting all tool requests...')

@@ -262,6 +262,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
         status={link}
         usage={conversations.session.usage}
         contextTokens={models.contextTokens}
+        catalogStatus={models.catalogStatus}
         prefill={branches.branchDraft?.text}
         prefillImages={branches.branchDraft?.images}
         slash={slash.open}

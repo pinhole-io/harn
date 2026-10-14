@@ -17,6 +17,7 @@ import {
 } from '../../features/attachments'
 import { slashPending } from '../../features/commands/catalog'
 import {
+  type ContextWindowSource,
   composerHint,
   composerPlaceholder,
   composerSize,
@@ -35,6 +36,7 @@ export function Composer({
   status,
   usage,
   contextTokens,
+  catalogStatus = 'ready',
   prefillImages,
   slash = false,
   mention = false,
@@ -55,6 +57,7 @@ export function Composer({
   status: 'connected' | 'offline'
   usage: { prompt: number; cached: number } | null
   contextTokens?: number | null
+  catalogStatus?: ContextWindowSource
   prefillImages?: ImageAttachment[]
   slash?: boolean
   mention?: boolean
@@ -222,7 +225,7 @@ export function Composer({
         }}
       >
         <text fg={theme.textFaint}>
-          {meterLabel(usage?.prompt, usage?.cached, model, contextTokens)}
+          {meterLabel(usage?.prompt, usage?.cached, model, contextTokens, catalogStatus)}
         </text>
       </box>
       <box
