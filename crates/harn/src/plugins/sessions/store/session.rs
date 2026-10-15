@@ -194,8 +194,34 @@ impl Session {
         images: Vec<StoredImage>,
         command_id: &str,
     ) -> Result<String, SessionError> {
+        self.append_user_entry(text, None, images, command_id)
+    }
+
+    /// Store a short transcript line and a longer model prompt (skill invoke).
+    pub(crate) fn append_user_with_model_text(
+        &mut self,
+        text: &str,
+        model_text: &str,
+        command_id: &str,
+    ) -> Result<String, SessionError> {
+        let model_text = if model_text == text {
+            None
+        } else {
+            Some(model_text.to_string())
+        };
+        self.append_user_entry(text, model_text, Vec::new(), command_id)
+    }
+
+    fn append_user_entry(
+        &mut self,
+        text: &str,
+        model_text: Option<String>,
+        images: Vec<StoredImage>,
+        command_id: &str,
+    ) -> Result<String, SessionError> {
         self.push(Body::User {
             text: text.to_string(),
+            model_text,
             images,
             command_id: command_id.to_string(),
         })

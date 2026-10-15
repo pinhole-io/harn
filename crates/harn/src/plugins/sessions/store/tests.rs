@@ -169,6 +169,46 @@ fn conversation_summary_has_normalized_bounded_preview_and_activity() {
 }
 
 #[test]
+fn skill_invoke_keeps_slash_line_for_clients_and_body_for_the_model() {
+    let root = temp_root("skill-display");
+    let mut session = Session::disk(&root, "/work");
+    let display = "/story about a dog";
+    let body = "# Pirate Story\n\nTell the story.\n\nabout a dog";
+    must(
+        session.append_user_with_model_text(display, body, "cmd-1"),
+        "skill user",
+    );
+    let projection = session.projection();
+    assert_eq!(projection.messages.len(), 1);
+    assert_eq!(projection.messages[0].text, body);
+    let snapshot = session.snapshot();
+    let user = some(snapshot.entries.first(), "entry");
+    match &user.body {
+        Some(harn_protocol::v1::session_entry::Body::User(entry)) => {
+            assert_eq!(entry.text, display);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+    assert_eq!(session.preview(), display);
+    let path = some(session.path(), "path").to_path_buf();
+    let text = must(fs::read_to_string(&path), "read");
+    assert!(text.contains("\"text\":\"/story about a dog\""));
+    assert!(text.contains("\"modelText\":"));
+    assert!(text.contains("Pirate Story"));
+    let loaded = Session::resume(&root, "/work");
+    assert_eq!(loaded.projection().messages[0].text, body);
+    let loaded_snap = loaded.snapshot();
+    let loaded_user = some(loaded_snap.entries.first(), "loaded entry");
+    match &loaded_user.body {
+        Some(harn_protocol::v1::session_entry::Body::User(entry)) => {
+            assert_eq!(entry.text, display);
+        }
+        other => panic!("unexpected body: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_bad_header_starts_a_fresh_session_and_leaves_the_file() {
     let root = temp_root("bad");
     let dir = root.join(encode_cwd("/work"));

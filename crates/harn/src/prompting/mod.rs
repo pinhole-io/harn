@@ -7,7 +7,7 @@ pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot,
 pub(crate) use rules::{harn_home, workspace_root};
 pub(crate) use skills::{
     SkillOrigin, SkillTier, SkillWriteError, delete_skill, load_skill_catalog, skill_detail,
-    skill_prompt, upsert_skill,
+    skill_display, skill_prompt, upsert_skill,
 };
 
 #[cfg(test)]

@@ -81,7 +81,10 @@ pub(crate) struct Entry {
 pub(crate) enum Body {
     /// Text from the caller.
     User {
+        /// Transcript text shown to the user.
         text: String,
+        /// Model history text when it differs from [`Self::User::text`] (skill body).
+        model_text: Option<String>,
         images: Vec<StoredImage>,
         /// Client command that wrote this entry. Empty on older files.
         command_id: String,
@@ -228,6 +231,12 @@ pub(super) enum JsonLine {
 pub(super) enum JsonMessage {
     User {
         text: String,
+        #[serde(
+            default,
+            rename = "modelText",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model_text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<JsonImage>,
         #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
@@ -335,6 +344,7 @@ impl Entry {
         match &self.body {
             Body::User {
                 text,
+                model_text,
                 images,
                 command_id,
             } => JsonLine::Message {
@@ -343,6 +353,7 @@ impl Entry {
                 timestamp,
                 message: JsonMessage::User {
                     text: text.clone(),
+                    model_text: model_text.clone(),
                     images: images.iter().map(json_image).collect(),
                     command_id: command_id.clone(),
                 },
@@ -535,10 +546,12 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
     match message {
         JsonMessage::User {
             text,
+            model_text,
             images,
             command_id,
         } => Ok(Body::User {
             text,
+            model_text,
             images: if images.len() > MAX_STORED_IMAGE_COUNT {
                 return Err(());
             } else {
@@ -734,6 +747,7 @@ mod tests {
             timestamp: Timestamp::now().to_string(),
             body: Body::User {
                 text: "describe this".to_string(),
+                model_text: None,
                 images: vec![image()],
                 command_id: String::new(),
             },
@@ -761,6 +775,7 @@ mod tests {
         for body in [
             Body::User {
                 text: "hi".to_string(),
+                model_text: None,
                 images: Vec::new(),
                 command_id: "cmd-user".to_string(),
             },
@@ -819,10 +834,12 @@ mod tests {
         match restored.body {
             Body::User {
                 text,
+                model_text,
                 command_id,
                 images,
             } => {
                 assert_eq!(text, "hi");
+                assert!(model_text.is_none());
                 assert!(command_id.is_empty());
                 assert!(images.is_empty());
             }

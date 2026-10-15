@@ -296,7 +296,7 @@ impl TurnHub {
             .map(|active| active.command_id.clone())
     }
 
-    /// Expand a skill into a submit prompt. The body stays on the server.
+    /// Expand a skill into a model prompt. The transcript keeps the slash line.
     pub(super) async fn handle_invoke_skill(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
@@ -313,17 +313,12 @@ impl TurnHub {
         let Some(prompt) = crate::prompting::skill_prompt(&id, &args) else {
             return self.reject_stored(&command.command_id, INVALID_SKILL).await;
         };
-        let submit = UiCommand {
-            command_id: command.command_id,
-            source: command.source,
-            conversation_id: command.conversation_id,
-            command: Some(v1::ui_command::Command::Submit(v1::Submit {
-                text: prompt,
-                unattended: false,
-                images: Vec::new(),
-            })),
-        };
-        self.handle_submit(submit).await
+        if !prompt_ok(&prompt) {
+            return self.reject_stored(&command.command_id, INVALID_FIELD).await;
+        }
+        let display = crate::prompting::skill_display(&id, &args);
+        self.start_prompt_turn(command, display, prompt, Vec::new(), false)
+            .await
     }
 
     pub(super) async fn handle_submit(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
@@ -346,6 +341,19 @@ impl TurnHub {
             Ok(images) => images,
             Err(reason) => return self.reject_stored(&command.command_id, reason).await,
         };
+        let display = prompt.clone();
+        self.start_prompt_turn(command, display, prompt, images, unattended)
+            .await
+    }
+
+    async fn start_prompt_turn(
+        self: &Arc<Self>,
+        command: UiCommand,
+        display: String,
+        prompt: String,
+        images: Vec<StoredImage>,
+        unattended: bool,
+    ) -> CommandOutcome {
         let event_images = images
             .iter()
             .map(|image| harn_protocol::v1::ImageAttachment {
@@ -377,18 +385,27 @@ impl TurnHub {
                 let _ =
                     log.append_stored(SOURCE_SERVER, prompt_cancelled_event(&pending.command_id));
             }
-            if let Some(session) = inner.session.as_ref()
-                && let Err(err) = lock_session(session).append_user_with_images(
-                    &prompt,
-                    images.clone(),
-                    &command.command_id,
-                )
-            {
-                return CommandOutcome::Ack(
-                    log.rejection(&command.command_id, err.client_reason()),
-                );
+            if let Some(session) = inner.session.as_ref() {
+                let stored = if display == prompt {
+                    lock_session(session).append_user_with_images(
+                        &display,
+                        images.clone(),
+                        &command.command_id,
+                    )
+                } else {
+                    lock_session(session).append_user_with_model_text(
+                        &display,
+                        &prompt,
+                        &command.command_id,
+                    )
+                };
+                if let Err(err) = stored {
+                    return CommandOutcome::Ack(
+                        log.rejection(&command.command_id, err.client_reason()),
+                    );
+                }
             }
-            let event = user_prompt_event_with_images(&prompt, &command.command_id, &event_images);
+            let event = user_prompt_event_with_images(&display, &command.command_id, &event_images);
             let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
                 Ok(ack) => ack,
                 Err(reason) => return CommandOutcome::BadRequest(reason),

@@ -247,10 +247,15 @@ fn visible(entries: &[&Entry]) -> Vec<Visible> {
     let mut messages = Vec::new();
     for entry in entries {
         match &entry.body {
-            Body::User { text, images, .. } => messages.push(Visible {
+            Body::User {
+                text,
+                model_text,
+                images,
+                ..
+            } => messages.push(Visible {
                 id: entry.id.clone(),
                 role: ProjectedRole::User,
-                text: text.clone(),
+                text: model_text.clone().unwrap_or_else(|| text.clone()),
                 images: images.clone(),
             }),
             Body::Assistant { text, .. } => messages.push(Visible {

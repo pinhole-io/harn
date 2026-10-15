@@ -100,13 +100,25 @@ pub(crate) fn skill_detail(id: &str) -> Option<(Skill, SkillOrigin)> {
 /// Expand a skill into a submit prompt. `None` when the id is unknown.
 pub(crate) fn skill_prompt(id: &str, args: &str) -> Option<String> {
     let skills = load_skills();
-    let skill = skills.iter().find(|skill| skill.id == id)?;
+    let key = id.trim().to_ascii_lowercase();
+    let skill = skills.iter().find(|skill| skill.id == key)?;
     let body = skill.body.trim();
     let extra = args.trim();
     if extra.is_empty() {
         Some(body.to_string())
     } else {
         Some(format!("{body}\n\n{extra}"))
+    }
+}
+
+/// Short slash line shown in the transcript for one skill invoke.
+pub(crate) fn skill_display(id: &str, args: &str) -> String {
+    let id = id.trim().to_ascii_lowercase();
+    let args = args.trim();
+    if args.is_empty() {
+        format!("/{id}")
+    } else {
+        format!("/{id} {args}")
     }
 }
 
@@ -423,7 +435,7 @@ fn render_skill_file(description: &str, body: &str) -> String {
 mod tests {
     use super::{
         CatalogSkill, MAX_FILE_BYTES, MAX_SKILLS, Skill, SkillOrigin, SkillWriteError,
-        delete_skill_in_dir, load_skills_from, upsert_skill_in_dir, valid_skill_id,
+        delete_skill_in_dir, load_skills_from, skill_display, upsert_skill_in_dir, valid_skill_id,
     };
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -547,6 +559,8 @@ mod tests {
         let body = skills[0].skill.body.trim();
         let extra = "focus on tests";
         assert_eq!(format!("{body}\n\n{extra}"), "Body.\n\nfocus on tests");
+        assert_eq!(skill_display("Story", "about a dog"), "/story about a dog");
+        assert_eq!(skill_display("story", ""), "/story");
     }
 
     #[test]
