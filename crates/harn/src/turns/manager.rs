@@ -777,7 +777,8 @@ async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
     }
 }
 
-fn session_handle(session: Conversation) -> SessionHandle {
+fn session_handle(mut session: Conversation) -> SessionHandle {
+    session.defer_disk();
     Arc::new(std::sync::Mutex::new(session))
 }
 

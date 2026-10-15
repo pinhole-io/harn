@@ -25,6 +25,7 @@ struct MockPorqueTurns {
     prepare_fails: AtomicBool,
     persist_fails: AtomicBool,
     ensure_count: AtomicUsize,
+    prepare_count: AtomicUsize,
     persisted: Mutex<Vec<PersistedTurn>>,
 }
 
@@ -51,6 +52,7 @@ impl PorqueTurns for MockPorqueTurns {
 
     fn prepare<'a>(&'a self, _session_id: Uuid, _input: &'a str) -> PorqueFuture<'a, PreparedTurn> {
         Box::pin(async move {
+            self.prepare_count.fetch_add(1, Ordering::Relaxed);
             if self.prepare_fails.load(Ordering::Relaxed) {
                 return Err(PorqueTurnsError("prepare failed".to_string()));
             }
@@ -239,6 +241,25 @@ async fn injects_context_and_persists_the_matching_packet() {
             context_marker: 41,
         }]
     );
+}
+
+#[tokio::test]
+async fn primed_prepare_is_reused_by_contribute_prompt() {
+    let turns = Arc::new(MockPorqueTurns::default());
+    let plugin = runtime_plugin(&turns);
+    plugin.prime_prompt("hello");
+    let context = PromptContext {
+        user_text: "hello",
+        system_note: "",
+        current_time: jiff::Timestamp::now(),
+    };
+    let mut slots = PromptSlots::new();
+    match plugin.contribute_prompt(&context, &mut slots).await {
+        Ok(()) => {}
+        Err(error) => panic!("prompt contribution failed: {error}"),
+    }
+    assert_eq!(turns.prepare_count.load(Ordering::Relaxed), 1);
+    assert_eq!(turns.ensure_count.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

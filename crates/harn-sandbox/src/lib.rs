@@ -107,7 +107,7 @@ NR < start { next }
 }
 END {
   if (nextline > 0) printf "__HARN_NEXT__=%d\n", nextline > "/dev/stderr"
-}' -- "$HARN_PATH""#;
+}' "$HARN_PATH""#;
 
 const READ_ALL_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
 if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi

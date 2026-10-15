@@ -22,6 +22,7 @@ struct Script {
     chunks: Vec<String>,
     calls: Arc<AtomicUsize>,
     system: Arc<Mutex<String>>,
+    thinking: Arc<Mutex<Vec<String>>>,
 }
 
 fn chooser_messages(request: &CompletionRequest<'_>) -> bool {
@@ -46,10 +47,12 @@ impl Completer for Script {
                 })
             });
         }
+        let thinking_level = request.thinking.to_string();
         let CompletionRequest { prompt, lane, .. } = request;
         let chunks = self.chunks.clone();
         let calls = Arc::clone(&self.calls);
         let system = Arc::clone(&self.system);
+        let thinking = Arc::clone(&self.thinking);
         let system_prompt = prompt.joined();
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -57,6 +60,7 @@ impl Completer for Script {
                 let mut slot = system.lock().await;
                 *slot = system_prompt;
             }
+            thinking.lock().await.push(thinking_level);
             let mut full = String::new();
             for chunk in chunks {
                 full.push_str(&chunk);
@@ -291,6 +295,7 @@ fn script(chunks: &[&str]) -> (Arc<Script>, Arc<AtomicUsize>, Arc<Mutex<String>>
         chunks: chunks.iter().map(|chunk| (*chunk).to_string()).collect(),
         calls: Arc::clone(&calls),
         system: Arc::clone(&system),
+        thinking: Arc::new(Mutex::new(Vec::new())),
     });
     (completer, calls, system)
 }
@@ -660,6 +665,31 @@ async fn set_thinking_changes_the_level_for_the_next_turn() {
     assert!(!bad.accepted);
     assert_eq!(bad.error, INVALID_THINKING);
     assert_eq!(hub.current_thinking(), "high");
+}
+
+#[tokio::test]
+async fn summary_uses_no_thinking_and_the_turn_keeps_the_selected_level() {
+    let (completer, _, _) = script(&["ok"]);
+    let (hub, mut live) = hub(Arc::clone(&completer) as Arc<dyn Completer>, Vec::new()).await;
+    let mut windows = std::collections::HashMap::new();
+    windows.insert(hub.current_model(), 20_000);
+    hub.context_windows.replace(windows);
+    let changed = ack_of(hub.handle(set_thinking_command("t-think", "high", "cli")).await);
+    assert!(changed.accepted);
+    let first = ack_of(
+        hub.handle(submit_command("s1", &"y".repeat(12_000), "cli")).await,
+    );
+    assert!(first.accepted, "{}", first.error);
+    let _ = wait_kind(&mut live, "assistant").await;
+    let second = ack_of(hub.handle(submit_command("s2", &"x".repeat(4_000), "cli")).await);
+    assert!(second.accepted, "{}", second.error);
+    let _ = wait_kind(&mut live, "assistant").await;
+    let levels = completer.thinking.lock().await.clone();
+    assert!(
+        levels.iter().any(|level| level == "none"),
+        "summary thinking: {levels:?}"
+    );
+    assert_eq!(levels.last().map(String::as_str), Some("high"));
 }
 
 #[tokio::test]

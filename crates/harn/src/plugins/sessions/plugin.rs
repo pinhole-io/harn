@@ -25,7 +25,11 @@ impl Sessions {
 
     fn from_session(session: Conversation) -> Self {
         Self {
-            session: Arc::new(Mutex::new(session)),
+            session: Arc::new(Mutex::new({
+                let mut session = session;
+                session.defer_disk();
+                session
+            })),
         }
     }
 }

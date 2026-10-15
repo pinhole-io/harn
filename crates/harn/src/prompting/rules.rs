@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -28,27 +30,82 @@ struct Catalog {
     body_bytes: usize,
 }
 
+/// Stable rules and path-matched rules for one turn.
+pub(crate) struct RuleBlocks {
+    pub(crate) stable: Option<String>,
+    pub(crate) matched: Option<String>,
+}
+
+struct CacheEntry {
+    user_dir: PathBuf,
+    project_dir: PathBuf,
+    user_stamp: String,
+    project_stamp: String,
+    catalog: Arc<Catalog>,
+}
+
+fn catalog_cache() -> &'static Mutex<Option<CacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 /// Render the rules that apply to one user turn.
-pub(crate) fn active_rules(user_text: &str) -> Option<String> {
-    let catalog = load(&user_rules_dir(), &project_rules_dir());
-    render_rules(&catalog, user_text)
+pub(crate) fn active_rules(user_text: &str) -> RuleBlocks {
+    blocks_for(user_text, &user_rules_dir(), &project_rules_dir())
+}
+
+pub(crate) fn blocks_for(user_text: &str, user_dir: &Path, project_dir: &Path) -> RuleBlocks {
+    let catalog = cached_catalog(user_dir, project_dir);
+    split_rules(&catalog, user_text)
 }
 
 #[cfg(test)]
 fn render(base: &str, user_text: &str, user_dir: &Path, project_dir: &Path) -> String {
-    let catalog = load(user_dir, project_dir);
-    let Some(rules) = render_rules(&catalog, user_text) else {
+    let blocks = blocks_for(user_text, user_dir, project_dir);
+    let Some(rules) = join_blocks(&blocks) else {
         return base.to_string();
     };
     format!("{base}\n\n{rules}")
 }
 
-fn render_rules(catalog: &Catalog, user_text: &str) -> Option<String> {
-    let chosen = catalog.choose(user_text);
+fn split_rules(catalog: &Catalog, user_text: &str) -> RuleBlocks {
+    let stable = catalog.always_rules();
+    let matched = catalog.matched_rules(user_text);
+    if !stable.is_empty() || !matched.is_empty() {
+        tracing::debug!(
+            stable = stable.len(),
+            matched = matched.len(),
+            "prompt rules"
+        );
+    }
+    RuleBlocks {
+        stable: format_rules(&stable),
+        matched: format_rules(&matched),
+    }
+}
+
+#[cfg(test)]
+fn join_blocks(blocks: &RuleBlocks) -> Option<String> {
+    match (&blocks.stable, &blocks.matched) {
+        (None, None) => None,
+        (Some(stable), None) => Some(stable.clone()),
+        (None, Some(matched)) => Some(matched.clone()),
+        (Some(stable), Some(matched)) => {
+            let mut joined = stable.clone();
+            if let Some(rest) = matched.strip_prefix("## Active rules\n") {
+                joined.push_str(rest);
+            } else {
+                joined.push_str(matched);
+            }
+            Some(joined)
+        }
+    }
+}
+
+fn format_rules(chosen: &[&Rule]) -> Option<String> {
     if chosen.is_empty() {
         return None;
     }
-    tracing::debug!(rules = chosen.len(), "prompt rules");
     let mut prompt = String::from("## Active rules\n");
     for rule in chosen {
         prompt.push_str("\n### ");
@@ -60,6 +117,68 @@ fn render_rules(catalog: &Catalog, user_text: &str) -> Option<String> {
         prompt.push('\n');
     }
     Some(prompt)
+}
+
+fn cached_catalog(user_dir: &Path, project_dir: &Path) -> Arc<Catalog> {
+    let user_stamp = directory_stamp(user_dir);
+    let project_stamp = directory_stamp(project_dir);
+    let guard = match catalog_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(entry) = guard.as_ref()
+        && entry.user_dir == user_dir
+        && entry.project_dir == project_dir
+        && entry.user_stamp == user_stamp
+        && entry.project_stamp == project_stamp
+    {
+        return Arc::clone(&entry.catalog);
+    }
+    drop(guard);
+    let catalog = Arc::new(load(user_dir, project_dir));
+    let mut guard = match catalog_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = Some(CacheEntry {
+        user_dir: user_dir.to_path_buf(),
+        project_dir: project_dir.to_path_buf(),
+        user_stamp,
+        project_stamp,
+        catalog: Arc::clone(&catalog),
+    });
+    catalog
+}
+
+fn directory_stamp(dir: &Path) -> String {
+    let mut parts = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return format!("missing:{}", dir.display());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !supported(name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        parts.push(format!("{}:{modified}:{}", path.display(), meta.len()));
+    }
+    parts.sort();
+    parts.join("\n")
 }
 
 fn user_rules_dir() -> PathBuf {
@@ -293,27 +412,24 @@ fn safe_label(raw: &str) -> Option<String> {
 }
 
 impl Catalog {
-    fn choose(&self, user_text: &str) -> Vec<&Rule> {
+    fn always_rules(&self) -> Vec<&Rule> {
+        self.rules
+            .values()
+            .filter(|rule| rule.always_apply)
+            .collect()
+    }
+
+    fn matched_rules(&self, user_text: &str) -> Vec<&Rule> {
         let mentions = mentions(user_text);
-        let mut out = Vec::new();
-        for rule in self.rules.values() {
-            if rule.always_apply {
-                out.push(rule);
-            }
-        }
-        for rule in self.rules.values() {
-            if rule.always_apply {
-                continue;
-            }
-            if rule
-                .paths
-                .iter()
-                .any(|pattern| mentions.iter().any(|path| path_matches(pattern, path)))
-            {
-                out.push(rule);
-            }
-        }
-        out
+        self.rules
+            .values()
+            .filter(|rule| !rule.always_apply)
+            .filter(|rule| {
+                rule.paths
+                    .iter()
+                    .any(|pattern| mentions.iter().any(|path| path_matches(pattern, path)))
+            })
+            .collect()
     }
 }
 
@@ -508,6 +624,51 @@ mod tests {
         assert!(prompt.contains("Kept."));
         assert!(!prompt.contains("SECRET_BODY"));
         assert!(!prompt.contains("xxx"));
+    }
+
+    #[test]
+    fn always_apply_is_stable_and_a_path_rule_is_matched() {
+        let dir = scratch("split");
+        let missing = scratch("split-missing");
+        assert!(write_rule(
+            &dir,
+            "brief.md",
+            "---\nid: brief\ncategory: style\nalwaysApply: true\n---\nBe brief.\n"
+        ));
+        assert!(write_rule(
+            &dir,
+            "rust.md",
+            "---\nid: rust\npaths: [\"src/**/*.rs\"]\n---\nUse Result.\n"
+        ));
+        let blocks = blocks_for("see @src/main.rs please", &missing, &dir);
+        let stable = blocks.stable.expect("stable rules");
+        let matched = blocks.matched.expect("matched rules");
+        assert!(stable.contains("Be brief."));
+        assert!(!stable.contains("Use Result."));
+        assert!(matched.contains("Use Result."));
+        assert!(!matched.contains("Be brief."));
+    }
+
+    #[test]
+    fn a_cached_catalog_reloads_when_the_file_changes() {
+        let dir = scratch("reload");
+        let missing = scratch("reload-missing");
+        assert!(write_rule(
+            &dir,
+            "brief.md",
+            "---\nid: brief\nalwaysApply: true\n---\nOne.\n"
+        ));
+        let first = blocks_for("hello", &missing, &dir);
+        assert!(first.stable.expect("first").contains("One."));
+        assert!(write_rule(
+            &dir,
+            "brief.md",
+            "---\nid: brief\nalwaysApply: true\n---\nTwo lines now.\n"
+        ));
+        let second = blocks_for("hello", &missing, &dir);
+        let stable = second.stable.expect("second");
+        assert!(stable.contains("Two lines now."));
+        assert!(!stable.contains("One."));
     }
 
     #[test]

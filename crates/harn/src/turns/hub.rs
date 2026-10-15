@@ -10,7 +10,7 @@ use super::control::{RunState, VerifierRegistry, WorkflowRegistry};
 use super::gate::ToolBus;
 use super::limits::{COMPACT_FAILED, ContextWindows};
 use super::plugin::{RuntimeToolState, SessionHandle, TurnPlugin};
-use super::session::{apply_slots, lock_session};
+use super::session::{apply_slots, commit_session, lock_session};
 use crate::plugins::sessions::StoredImage;
 use crate::plugins::user_input::InputBroker;
 use crate::server::log::{CommandOutcome, EventLog, INVALID_COMMAND_ID};
@@ -351,7 +351,12 @@ impl TurnHub {
         let copy = lock_session(session)
             .fork_copy(entry_id)
             .map_err(|err| err.client_reason())?;
-        Ok(Arc::new(std::sync::Mutex::new(copy)))
+        drop(inner);
+        let handle = Arc::new(std::sync::Mutex::new(copy));
+        commit_session(&handle)
+            .await
+            .map_err(|err| err.client_reason())?;
+        Ok(handle)
     }
 
     /// Model name used for the next completion.

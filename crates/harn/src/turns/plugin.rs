@@ -419,6 +419,15 @@ pub(crate) trait TurnPlugin: Send + Sync {
         Router::new()
     }
 
+    /// Start slow prompt work before the model call.
+    ///
+    /// The default does nothing. A plugin that overrides this stores the task
+    /// and finishes it in [`TurnPlugin::contribute_prompt`].
+    fn prime_prompt(&self, _user_text: &str) {}
+
+    /// Abort prompt work that [`TurnPlugin::prime_prompt`] started.
+    fn cancel_prompt(&self) {}
+
     /// Add content to the ordered prompt slots.
     fn contribute_prompt<'a>(
         &'a self,
@@ -749,6 +758,13 @@ pub(crate) async fn run_hook(
         }
     }
     Ok(())
+}
+
+/// Abort prompt work started by [`TurnPlugin::prime_prompt`].
+pub(crate) fn cancel_prompt(plugins: &[Arc<dyn TurnPlugin>]) {
+    for plugin in plugins {
+        plugin.cancel_prompt();
+    }
 }
 
 /// Ask every plugin to contribute to the prompt slots in plugin order.

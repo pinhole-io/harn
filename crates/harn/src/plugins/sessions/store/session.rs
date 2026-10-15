@@ -29,6 +29,9 @@ pub(crate) struct Session {
     pub(super) sealed: bool,
     pub(super) persist: Persist,
     pub(super) pending: Vec<(String, StoredPending)>,
+    pub(super) defer_disk: bool,
+    pub(super) disk_busy: bool,
+    pub(super) pending_disk: Option<super::persistence::PendingDisk>,
 }
 
 /// Assistant fields stored on one reply entry.
@@ -104,6 +107,10 @@ impl Session {
             visibility,
             origin,
         )
+    }
+
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -280,7 +287,9 @@ impl Session {
         }
         self.sync(true, &line)?;
         self.bytes = self.bytes.saturating_add(extra);
-        self.pending.push((id, pending));
+        self.pending.push((id.clone(), pending));
+        self.note_pending_rollback(&id, extra);
+        let _ = self.refresh_list();
         Ok(())
     }
 
@@ -312,6 +321,8 @@ impl Session {
         }
         self.sync(true, &encoded)?;
         self.bytes = self.bytes.saturating_add(extra);
+        self.note_pending_rollback(&id, extra);
+        let _ = self.refresh_list();
         Ok(true)
     }
 
@@ -427,6 +438,9 @@ impl Session {
             sealed: false,
             persist: self.persist.clone(),
             pending: self.pending.clone(),
+            defer_disk: self.defer_disk,
+            disk_busy: false,
+            pending_disk: None,
         };
         next.reindex();
         if matches!(next.persist, Persist::Disk { .. }) {
@@ -485,7 +499,14 @@ impl Session {
             sealed: false,
             persist,
             pending: Vec::new(),
+            defer_disk: false,
+            disk_busy: false,
+            pending_disk: None,
         }
+    }
+
+    pub(crate) fn defer_disk(&mut self) {
+        self.defer_disk = true;
     }
 
     fn push(&mut self, body: Body) -> Result<String, SessionError> {
@@ -522,6 +543,8 @@ impl Session {
             self.bytes = self.bytes.saturating_sub(extra);
             return Err(err);
         }
+        self.note_leaf_rollback(&id, extra);
+        let _ = self.refresh_list();
         Ok(id)
     }
 

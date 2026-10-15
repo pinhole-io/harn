@@ -48,11 +48,15 @@ impl TurnHub {
             let Some(session) = inner.session.as_ref() else {
                 return Ok(());
             };
-            if let Err(err) = lock_session(session).append_compaction(
+            let session = session.clone();
+            if let Err(err) = lock_session(&session).append_compaction(
                 &summary,
                 cut.first_kept_id.as_deref(),
                 cut.tokens_before,
             ) {
+                return Err(TurnStop::Static(err.client_reason()));
+            }
+            if let Err(err) = commit_session(&session).await {
                 return Err(TurnStop::Static(err.client_reason()));
             }
         }
@@ -89,7 +93,7 @@ impl TurnHub {
         let tools = superglue::tools::ToolRegistry::new();
         let lane = Arc::new(PieceLane::new());
         let model = self.current_model();
-        let thinking = self.current_thinking();
+        let thinking = "none".to_string();
         let reply = self
             .completer
             .complete(CompletionRequest {
@@ -205,6 +209,11 @@ impl TurnHub {
                 let reason = err.client_reason();
                 return self.fail_claim(&command.command_id, reason).await;
             }
+            if let Err(err) = commit_session(&session).await {
+                return self
+                    .fail_claim(&command.command_id, err.client_reason())
+                    .await;
+            }
             let session = lock_session(&session);
             apply_slots(
                 &self.model,
@@ -252,6 +261,11 @@ impl TurnHub {
             if let Err(err) = result {
                 let reason = err.client_reason();
                 return self.fail_claim(&command.command_id, reason).await;
+            }
+            if let Err(err) = commit_session(&session).await {
+                return self
+                    .fail_claim(&command.command_id, err.client_reason())
+                    .await;
             }
             let session = lock_session(&session);
             apply_slots(
@@ -332,6 +346,11 @@ impl TurnHub {
                 let reason = err.client_reason();
                 return self.fail_claim(&command.command_id, reason).await;
             }
+            if let Err(err) = commit_session(&session).await {
+                return self
+                    .fail_claim(&command.command_id, err.client_reason())
+                    .await;
+            }
         }
         self.finish_ok(&command.command_id, "compact").await
     }
@@ -369,6 +388,30 @@ pub(super) fn empty_projection() -> Projection {
         model: None,
         thinking: None,
     }
+}
+
+pub(super) async fn commit_session(
+    session: &SessionHandle,
+) -> Result<(), crate::plugins::sessions::SessionError> {
+    let pending = {
+        let mut guard = lock_session(session);
+        guard.take_pending_disk()
+    };
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    let rollback = pending.rollback();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::plugins::sessions::apply_pending_disk(pending)
+    })
+    .await
+    .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
+    let mut guard = lock_session(session);
+    if result.is_err() {
+        guard.rollback_disk(&rollback);
+    }
+    guard.finish_disk();
+    result
 }
 
 pub(super) fn lock_session(session: &SessionHandle) -> std::sync::MutexGuard<'_, Session> {

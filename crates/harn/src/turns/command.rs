@@ -16,7 +16,7 @@ use super::limits::{
     INVALID_IMAGE, INVALID_MODEL, INVALID_SKILL, INVALID_THINKING, NO_TURN, TURN_FAILED,
     TURN_IN_PROGRESS,
 };
-use super::session::{lock_session, prompt_ok};
+use super::session::{commit_session, lock_session, prompt_ok};
 use crate::plugins::sessions::StoredImage;
 use crate::server::log::{
     CommandOutcome, INVALID_COMMAND_ID, INVALID_FIELD, SOURCE_SERVER, valid_command_id, valid_token,
@@ -155,23 +155,22 @@ impl TurnHub {
                 log.rejection(&command.command_id, "pending prompts too large"),
             );
         }
-        if let Some(session) = inner.session.as_ref()
-            && lock_session(session)
-                .append_pending(crate::plugins::sessions::StoredPending {
-                    command_id: command.command_id.clone(),
-                    mode: match mode {
-                        v1::PromptMode::Steer => "steer".to_string(),
-                        _ => "queue".to_string(),
-                    },
-                    target_command_id: target_command_id.clone(),
-                    text: text.clone(),
-                    images: images.clone(),
-                })
-                .is_err()
-        {
-            return CommandOutcome::Ack(
-                log.rejection(&command.command_id, "failed to persist pending prompt"),
-            );
+        if let Some(session) = inner.session.clone() {
+            let stored = lock_session(&session).append_pending(crate::plugins::sessions::StoredPending {
+                command_id: command.command_id.clone(),
+                mode: match mode {
+                    v1::PromptMode::Steer => "steer".to_string(),
+                    _ => "queue".to_string(),
+                },
+                target_command_id: target_command_id.clone(),
+                text: text.clone(),
+                images: images.clone(),
+            });
+            if stored.is_err() || commit_session(&session).await.is_err() {
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, "failed to persist pending prompt"),
+                );
+            }
         }
         let event = prompt_queued_event(&command.command_id, mode);
         let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
@@ -217,8 +216,9 @@ impl TurnHub {
             );
         };
         inner.pending.remove(index);
-        if let Some(session) = inner.session.as_ref() {
-            let _ = lock_session(session).finish_pending(&cancel.command_id, true);
+        if let Some(session) = inner.session.clone() {
+            let _ = lock_session(&session).finish_pending(&cancel.command_id, true);
+            let _ = commit_session(&session).await;
         }
         let event = prompt_cancelled_event(&cancel.command_id);
         let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
@@ -357,7 +357,7 @@ impl TurnHub {
         let event_images = images
             .iter()
             .map(|image| harn_protocol::v1::ImageAttachment {
-                data: image.data.clone(),
+                data: image.data.as_ref().to_vec(),
                 media_type: image.media_type.clone(),
                 filename: image.filename.clone(),
             })
@@ -379,27 +379,33 @@ impl TurnHub {
             // A live submit wins over orphaned queued prompts. Those queues can
             // remain after the TUI detached, and would otherwise block forever.
             while let Some(pending) = inner.pending.pop_front() {
-                if let Some(session) = inner.session.as_ref() {
-                    let _ = lock_session(session).finish_pending(&pending.command_id, true);
+                if let Some(session) = inner.session.clone() {
+                    let _ = lock_session(&session).finish_pending(&pending.command_id, true);
+                    let _ = commit_session(&session).await;
                 }
                 let _ =
                     log.append_stored(SOURCE_SERVER, prompt_cancelled_event(&pending.command_id));
             }
-            if let Some(session) = inner.session.as_ref() {
+            if let Some(session) = inner.session.clone() {
                 let stored = if display == prompt {
-                    lock_session(session).append_user_with_images(
+                    lock_session(&session).append_user_with_images(
                         &display,
                         images.clone(),
                         &command.command_id,
                     )
                 } else {
-                    lock_session(session).append_user_with_model_text(
+                    lock_session(&session).append_user_with_model_text(
                         &display,
                         &prompt,
                         &command.command_id,
                     )
                 };
                 if let Err(err) = stored {
+                    return CommandOutcome::Ack(
+                        log.rejection(&command.command_id, err.client_reason()),
+                    );
+                }
+                if let Err(err) = commit_session(&session).await {
                     return CommandOutcome::Ack(
                         log.rejection(&command.command_id, err.client_reason()),
                     );
@@ -466,28 +472,28 @@ impl TurnHub {
             return None;
         }
         let pending = inner.pending.pop_front()?;
-        if let Some(session) = inner.session.as_ref() {
-            let _ = lock_session(session).finish_pending(&pending.command_id, false);
+        if let Some(session) = inner.session.clone() {
+            let _ = lock_session(&session).finish_pending(&pending.command_id, false);
+            let _ = commit_session(&session).await;
         }
         let images = pending
             .images
             .iter()
             .map(|image| harn_protocol::v1::ImageAttachment {
-                data: image.data.clone(),
+                data: image.data.as_ref().to_vec(),
                 media_type: image.media_type.clone(),
                 filename: image.filename.clone(),
             })
             .collect::<Vec<_>>();
-        if let Some(session) = inner.session.as_ref()
-            && lock_session(session)
-                .append_user_with_images(
-                    &pending.prompt,
-                    pending.images.clone(),
-                    &pending.command_id,
-                )
-                .is_err()
-        {
-            return None;
+        if let Some(session) = inner.session.clone() {
+            let stored = lock_session(&session).append_user_with_images(
+                &pending.prompt,
+                pending.images.clone(),
+                &pending.command_id,
+            );
+            if stored.is_err() || commit_session(&session).await.is_err() {
+                return None;
+            }
         }
         let mut log = self.log.lock().await;
         let _ = log.append_stored(
@@ -537,10 +543,13 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Some(session) = inner.session.as_ref()
-            && let Err(err) = lock_session(session).append_model(&model)
-        {
-            return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+        if let Some(session) = inner.session.clone() {
+            if let Err(err) = lock_session(&session).append_model(&model) {
+                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+            }
+            if let Err(err) = commit_session(&session).await {
+                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+            }
         }
         write_slot(&self.model, &model);
         tracing::info!(model = %model, "model set");
@@ -589,10 +598,13 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Some(session) = inner.session.as_ref()
-            && let Err(err) = lock_session(session).append_thinking(&level)
-        {
-            return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+        if let Some(session) = inner.session.clone() {
+            if let Err(err) = lock_session(&session).append_thinking(&level) {
+                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+            }
+            if let Err(err) = commit_session(&session).await {
+                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+            }
         }
         write_slot(&self.thinking, &level);
         tracing::info!(thinking = %level, "thinking set");
@@ -677,7 +689,7 @@ fn validate_images(images: &[v1::ImageAttachment]) -> Result<Vec<StoredImage>, &
             return Err(INVALID_IMAGE);
         }
         validated.push(StoredImage {
-            data: image.data.clone(),
+            data: Arc::from(image.data.clone()),
             media_type: image.media_type.clone(),
             filename: image.filename.clone(),
         });
@@ -817,28 +829,28 @@ impl TurnHub {
         }
         inner.active = None;
         let pending = inner.pending.pop_front()?;
-        if let Some(session) = inner.session.as_ref() {
-            let _ = lock_session(session).finish_pending(&pending.command_id, false);
+        if let Some(session) = inner.session.clone() {
+            let _ = lock_session(&session).finish_pending(&pending.command_id, false);
+            let _ = commit_session(&session).await;
         }
         let images = pending
             .images
             .iter()
             .map(|image| harn_protocol::v1::ImageAttachment {
-                data: image.data.clone(),
+                data: image.data.as_ref().to_vec(),
                 media_type: image.media_type.clone(),
                 filename: image.filename.clone(),
             })
             .collect::<Vec<_>>();
-        if let Some(session) = inner.session.as_ref()
-            && lock_session(session)
-                .append_user_with_images(
-                    &pending.prompt,
-                    pending.images.clone(),
-                    &pending.command_id,
-                )
-                .is_err()
-        {
-            return None;
+        if let Some(session) = inner.session.clone() {
+            let stored = lock_session(&session).append_user_with_images(
+                &pending.prompt,
+                pending.images.clone(),
+                &pending.command_id,
+            );
+            if stored.is_err() || commit_session(&session).await.is_err() {
+                return None;
+            }
         }
         let mut log = self.log.lock().await;
         let _ = log.append_stored(

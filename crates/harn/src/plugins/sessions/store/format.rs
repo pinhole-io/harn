@@ -2,6 +2,8 @@
 //!
 //! The names follow pi. The message body is harn's. Pi cannot read the file.
 
+use std::sync::Arc;
+
 use base64::Engine;
 use harn_protocol::v1;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ const MAX_STORED_IMAGE_PIXELS: usize = 16_000_000;
 /// Image bytes stored with a user message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredImage {
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Arc<[u8]>,
     pub(crate) media_type: String,
     pub(crate) filename: String,
 }
@@ -622,7 +624,7 @@ fn stored_image(image: JsonImage) -> Option<StoredImage> {
         return None;
     }
     Some(StoredImage {
-        data,
+        data: Arc::from(data),
         media_type: image.media_type,
         filename: image.filename,
     })
@@ -655,7 +657,7 @@ fn valid_filename(filename: &str) -> bool {
 
 pub(super) fn proto_image(image: &StoredImage) -> v1::ImageAttachment {
     v1::ImageAttachment {
-        data: image.data.clone(),
+        data: image.data.as_ref().to_vec(),
         media_type: image.media_type.clone(),
         filename: image.filename.clone(),
     }
@@ -722,6 +724,8 @@ pub(super) fn non_empty(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{Body, Entry, StoredImage, entry_from_line};
     use base64::Engine;
     use jiff::Timestamp;
@@ -731,7 +735,7 @@ mod tests {
             data: match base64::engine::general_purpose::STANDARD.decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
             ) {
-                Ok(data) => data,
+                Ok(data) => Arc::from(data),
                 Err(err) => panic!("test image: {err}"),
             },
             media_type: "image/png".to_string(),

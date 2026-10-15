@@ -8,12 +8,22 @@ use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::control::FailureTracker;
 use super::hub::{Finished, Job, TurnHub, TurnStop};
 use super::limits::{DELTA_IDLE_MS, ENCODE_FAILED, TURN_CANCELLED};
-use super::plugin::{Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, run_hook, run_prompt};
-use super::session::{empty_projection, lock_session, phase_name, to_turn};
+use super::plugin::{
+    Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, cancel_prompt, run_hook, run_prompt,
+};
+use super::session::{commit_session, empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
 use crate::plugins::sessions::{AssistantDraft, ToolDraft};
 use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
 use crate::server::log::SOURCE_SERVER;
+
+struct CancelPrime(Vec<Arc<dyn super::plugin::TurnPlugin>>);
+
+impl Drop for CancelPrime {
+    fn drop(&mut self) {
+        cancel_prompt(&self.0);
+    }
+}
 
 struct ActiveToolState<'a>(&'a super::plugin::RuntimeToolState);
 
@@ -47,11 +57,16 @@ impl TurnHub {
     }
 
     async fn run_turn_inner(&self, job: Job) {
+        let plugins = self.inner.lock().await.plugins.clone();
+        for plugin in &plugins {
+            plugin.prime_prompt(&job.prompt);
+        }
+        let _cancel_prime = CancelPrime(plugins.clone());
         if let Err(reason) = self.maybe_compact(&job.cancel).await {
             self.store_error(&job.command_id, reason.as_str()).await;
             return;
         }
-        let (plugins, projection, tools) = {
+        let (projection, tools) = {
             let inner = self.inner.lock().await;
             let projection = inner
                 .session
@@ -63,7 +78,7 @@ impl TurnHub {
             } else {
                 &self.tools
             };
-            (inner.plugins.clone(), projection, tools)
+            (projection, tools)
         };
         let context = PromptContext {
             user_text: &job.prompt,
@@ -368,10 +383,12 @@ impl TurnHub {
                 cached_tokens: reply.usage.as_ref().map(|usage| usage.cached_tokens),
                 command_id: command_id.to_string(),
             };
-            if let Some(session) = inner.session.as_ref()
-                && let Err(err) = lock_session(session).append_assistant(draft)
-            {
-                tracing::warn!(reason = err.client_reason(), "session append failed");
+            if let Some(session) = inner.session.clone() {
+                if let Err(err) = lock_session(&session).append_assistant(draft) {
+                    tracing::warn!(reason = err.client_reason(), "session append failed");
+                } else if let Err(err) = commit_session(&session).await {
+                    tracing::warn!(reason = err.client_reason(), "session append failed");
+                }
             }
         }
         let prompt_tokens = reply.usage.as_ref().map(|usage| usage.prompt_tokens);
@@ -408,11 +425,11 @@ impl TurnHub {
 
     async fn store_tool(&self, piece: &ToolPiece) -> Result<(), &'static str> {
         let inner = self.inner.lock().await;
-        let Some(session) = inner.session.as_ref() else {
+        let Some(session) = inner.session.clone() else {
             return Ok(());
         };
         let command_id = self.bus.command().await.unwrap_or_default();
-        lock_session(session)
+        lock_session(&session)
             .append_tool(ToolDraft {
                 name: piece.name.clone(),
                 phase: phase_name(piece.point).to_string(),
@@ -421,6 +438,9 @@ impl TurnHub {
                 arguments: piece.arguments.clone(),
                 command_id,
             })
+            .map_err(|err| err.client_reason())?;
+        commit_session(&session)
+            .await
             .map_err(|err| err.client_reason())?;
         Ok(())
     }

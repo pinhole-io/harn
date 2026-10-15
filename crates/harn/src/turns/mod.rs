@@ -43,6 +43,8 @@ pub(crate) use plugin::{
     PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, TurnError, TurnPlugin,
     catalog_with, start_plugins_for_runtime, valid_plugin_id,
 };
+#[cfg(test)]
+pub(crate) use plugin::TurnDone;
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 #[cfg(any(test, feature = "porque", feature = "charlotte"))]
 pub(crate) use settings::PluginSettingDefault;

@@ -19,20 +19,18 @@ fn slots_keep_cached_content_before_volatile_content() {
         },
         slots,
     )
-    .build()
-    {
+    .build_with_rules(super::rules::RuleBlocks {
+        stable: None,
+        matched: None,
+    }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),
     };
 
-    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "stable"]);
+    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "stable", "session"]);
     assert_eq!(
         prompt.volatile,
-        [
-            "dynamic",
-            "Current date and time: 2026-09-29T14:58:00Z",
-            "session"
-        ]
+        ["dynamic", "Current date and time: 2026-09-29T14:58:00Z"]
     );
 }
 
@@ -63,15 +61,48 @@ fn core_context_stays_in_volatile_blocks() {
         },
         PromptSlots::new(),
     )
-    .build()
-    {
+    .build_with_rules(super::rules::RuleBlocks {
+        stable: None,
+        matched: None,
+    }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),
     };
 
-    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT]);
+    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "Session context."]);
     assert!(prompt.cached[0].contains("You are Harn, an agent."));
     assert!(prompt.cached[0].contains("Be direct with the user."));
-    assert!(prompt.volatile[0].contains("Current date and time:"));
-    assert_eq!(prompt.volatile[1], "Session context.");
+    assert_eq!(
+        prompt.volatile,
+        ["Current date and time: 2026-09-29T14:58:00Z"]
+    );
+}
+
+#[test]
+fn always_apply_rules_are_cached_and_path_rules_are_volatile() {
+    let Ok(current_time) = "2026-09-29T14:58:00Z".parse::<Timestamp>() else {
+        panic!("test timestamp must be valid");
+    };
+    let prompt = match PromptBuilder::new(
+        PromptContext {
+            user_text: "see @src/main.rs",
+            system_note: "Session context.",
+            current_time,
+        },
+        PromptSlots::new(),
+    )
+    .build_with_rules(super::rules::RuleBlocks {
+        stable: Some("## Active rules\n\n### brief (style)\n\nBe brief.\n".to_string()),
+        matched: Some("## Active rules\n\n### rust (general)\n\nUse Result.\n".to_string()),
+    }) {
+        Ok(prompt) => prompt,
+        Err(err) => panic!("prompt: {err}"),
+    };
+
+    assert_eq!(prompt.cached.len(), 3);
+    assert!(prompt.cached[1].contains("Be brief."));
+    assert_eq!(prompt.cached[2], "Session context.");
+    assert!(prompt.volatile[0].contains("Use Result."));
+    assert!(prompt.volatile[1].contains("Current date and time:"));
+    assert!(!prompt.cached.iter().any(|block| block.contains("Use Result.")));
 }

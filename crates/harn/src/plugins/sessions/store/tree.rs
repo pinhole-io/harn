@@ -46,7 +46,6 @@ pub(crate) struct Cut {
 }
 
 struct Visible {
-    id: String,
     role: ProjectedRole,
     text: String,
     images: Vec<StoredImage>,
@@ -83,7 +82,7 @@ impl Session {
     pub(crate) fn plan_cut(&self) -> Result<Cut, SessionError> {
         let path = self.walk(self.leaf_id.as_deref());
         let context = context_entries(&path);
-        let messages = visible(&context);
+        let messages = cut_visible(&context);
         if messages.is_empty() {
             return Err(SessionError::NothingToCompact);
         }
@@ -182,18 +181,33 @@ impl Session {
         // Use the durable projection only. Assistant `prompt_tokens` include
         // in-turn tool traffic that never re-enters the next request, and that
         // inflation was forcing compaction that wiped visible history.
-        let projection = self.projection();
-        let mut tokens = estimate_tokens(&projection.system_note);
-        for message in &projection.messages {
-            tokens = tokens.saturating_add(estimate_tokens(&message.text));
-            tokens = tokens.saturating_add(message.images.iter().map(image_tokens).sum::<u32>());
+        let path = self.walk(self.leaf_id.as_deref());
+        let context = context_entries(&path);
+        let mut tokens = estimate_tokens(&system_note(&context));
+        for entry in &context {
+            match &entry.body {
+                Body::User {
+                    text,
+                    model_text,
+                    images,
+                    ..
+                } => {
+                    let shown = model_text.as_deref().unwrap_or(text.as_str());
+                    tokens = tokens.saturating_add(estimate_tokens(shown));
+                    tokens = tokens.saturating_add(images.iter().map(image_tokens).sum::<u32>());
+                }
+                Body::Assistant { text, .. } => {
+                    tokens = tokens.saturating_add(estimate_tokens(text));
+                }
+                _ => {}
+            }
         }
         tokens
     }
 }
 
 /// Keep the last user message and everything after it.
-fn force_tail_cut(messages: &[Visible], tokens_before: u32) -> Result<Cut, SessionError> {
+fn force_tail_cut(messages: &[CutMessage], tokens_before: u32) -> Result<Cut, SessionError> {
     if messages.len() < 2 {
         return Err(SessionError::NothingToCompact);
     }
@@ -243,6 +257,40 @@ fn context_entries<'a>(path: &[&'a Entry]) -> Vec<&'a Entry> {
     out
 }
 
+struct CutMessage {
+    id: String,
+    role: ProjectedRole,
+    text: String,
+    image_names: Vec<String>,
+}
+
+fn cut_visible(entries: &[&Entry]) -> Vec<CutMessage> {
+    let mut messages = Vec::new();
+    for entry in entries {
+        match &entry.body {
+            Body::User {
+                text,
+                model_text,
+                images,
+                ..
+            } => messages.push(CutMessage {
+                id: entry.id.clone(),
+                role: ProjectedRole::User,
+                text: model_text.clone().unwrap_or_else(|| text.clone()),
+                image_names: images.iter().map(|image| image.filename.clone()).collect(),
+            }),
+            Body::Assistant { text, .. } => messages.push(CutMessage {
+                id: entry.id.clone(),
+                role: ProjectedRole::Assistant,
+                text: text.clone(),
+                image_names: Vec::new(),
+            }),
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn visible(entries: &[&Entry]) -> Vec<Visible> {
     let mut messages = Vec::new();
     for entry in entries {
@@ -253,13 +301,11 @@ fn visible(entries: &[&Entry]) -> Vec<Visible> {
                 images,
                 ..
             } => messages.push(Visible {
-                id: entry.id.clone(),
                 role: ProjectedRole::User,
                 text: model_text.clone().unwrap_or_else(|| text.clone()),
                 images: images.clone(),
             }),
             Body::Assistant { text, .. } => messages.push(Visible {
-                id: entry.id.clone(),
                 role: ProjectedRole::Assistant,
                 text: text.clone(),
                 images: Vec::new(),
@@ -306,7 +352,7 @@ fn latest_thinking(path: &[&Entry]) -> Option<String> {
     level
 }
 
-fn join_visible(messages: &[Visible]) -> String {
+fn join_visible(messages: &[CutMessage]) -> String {
     let mut parts = Vec::new();
     for message in messages {
         let role = match message.role {
@@ -315,7 +361,7 @@ fn join_visible(messages: &[Visible]) -> String {
         };
         parts.push(format!(
             "{role}: {}",
-            display_text(&message.text, &message.images)
+            display_names(&message.text, &message.image_names)
         ));
     }
     parts.join("\n")
@@ -330,6 +376,19 @@ fn entry_text(entry: &Entry) -> Option<String> {
         Body::Model { model } => Some(format!("model {model}")),
         Body::Thinking { level } => Some(format!("thinking {level}")),
     }
+}
+
+fn display_names(text: &str, image_names: &[String]) -> String {
+    let mut displayed = text.to_string();
+    for name in image_names {
+        if !displayed.is_empty() {
+            displayed.push('\n');
+        }
+        displayed.push_str("[image: ");
+        displayed.push_str(name);
+        displayed.push(']');
+    }
+    displayed
 }
 
 fn display_text(text: &str, images: &[StoredImage]) -> String {

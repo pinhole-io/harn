@@ -37,6 +37,7 @@ pub(crate) enum PromptSlot {
 pub(crate) struct PromptSlots {
     stable_plugin: Vec<String>,
     dynamic_plugin: Vec<String>,
+    cached_core: Vec<String>,
     core_volatile: Vec<String>,
     contribution_count: usize,
     total_bytes: usize,
@@ -48,6 +49,7 @@ impl PromptSlots {
         let mut slots = Self {
             stable_plugin: Vec::new(),
             dynamic_plugin: Vec::new(),
+            cached_core: Vec::new(),
             core_volatile: Vec::new(),
             contribution_count: 0,
             total_bytes: 0,
@@ -86,7 +88,23 @@ impl PromptSlots {
         MAX_PROMPT_BYTES.saturating_sub(self.total_bytes)
     }
 
+    fn add_cached(&mut self, text: &str) -> Result<(), &'static str> {
+        self.charge(text)?;
+        if !text.is_empty() {
+            self.cached_core.push(text.to_string());
+        }
+        Ok(())
+    }
+
     fn add_core(&mut self, text: &str) -> Result<(), &'static str> {
+        self.charge(text)?;
+        if !text.is_empty() {
+            self.core_volatile.push(text.to_string());
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, text: &str) -> Result<(), &'static str> {
         if text.is_empty() {
             return Ok(());
         }
@@ -98,16 +116,9 @@ impl PromptSlots {
             return Err(PROMPT_TOO_LARGE);
         }
         self.total_bytes = next_bytes;
-        self.core_volatile.push(text.to_string());
         Ok(())
     }
 
-    fn take(&mut self, slot: PromptSlot) -> Vec<String> {
-        match slot {
-            PromptSlot::StablePlugin => std::mem::take(&mut self.stable_plugin),
-            PromptSlot::DynamicPlugin => std::mem::take(&mut self.dynamic_plugin),
-        }
-    }
 }
 
 /// Structured system prompt blocks for the model provider.
@@ -150,17 +161,35 @@ impl<'a> PromptBuilder<'a> {
         Self { context, slots }
     }
 
+    /// Render explicit rule blocks. Tests use this to avoid the process rule directories.
+    #[cfg(test)]
+    pub(super) fn build_with_rules(
+        self,
+        rules: rules::RuleBlocks,
+    ) -> Result<PromptBlocks, &'static str> {
+        self.finish(rules)
+    }
+
     /// Render stable blocks before the conversation and volatile blocks after it.
-    pub(crate) fn build(mut self) -> Result<PromptBlocks, &'static str> {
-        if let Some(rules) = rules::active_rules(self.context.user_text) {
-            self.slots.add_core(&rules)?;
+    pub(crate) fn build(self) -> Result<PromptBlocks, &'static str> {
+        let rules = rules::active_rules(self.context.user_text);
+        self.finish(rules)
+    }
+
+    fn finish(mut self, rules: rules::RuleBlocks) -> Result<PromptBlocks, &'static str> {
+        if let Some(stable) = rules.stable {
+            self.slots.add_cached(&stable)?;
+        }
+        self.slots.add_cached(self.context.system_note)?;
+        if let Some(matched) = rules.matched {
+            self.slots.add_core(&matched)?;
         }
         let current_time = format!("Current date and time: {}", self.context.current_time);
         self.slots.add_core(&current_time)?;
-        self.slots.add_core(self.context.system_note)?;
-        let cached = self.slots.take(PromptSlot::StablePlugin);
-        let mut volatile = self.slots.take(PromptSlot::DynamicPlugin);
-        volatile.extend(self.slots.core_volatile);
+        let mut cached = std::mem::take(&mut self.slots.stable_plugin);
+        cached.extend(std::mem::take(&mut self.slots.cached_core));
+        let mut volatile = std::mem::take(&mut self.slots.dynamic_plugin);
+        volatile.extend(std::mem::take(&mut self.slots.core_volatile));
         Ok(PromptBlocks { cached, volatile })
     }
 }

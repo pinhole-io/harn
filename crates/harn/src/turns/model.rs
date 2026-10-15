@@ -325,7 +325,7 @@ mod tests {
             role: TurnRole::User,
             text: "describe".to_string(),
             images: vec![StoredImage {
-                data: b"image".to_vec(),
+                data: Arc::<[u8]>::from(&b"image"[..]),
                 media_type: "image/png".to_string(),
                 filename: "one.png".to_string(),
             }],
