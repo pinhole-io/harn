@@ -186,27 +186,15 @@ impl TurnHub {
         workflow: &WorkflowSpec,
     ) -> Result<Finished, TurnStop> {
         let mut prompt = with_workflow_prompt(prompt, workflow);
-        let plan_tools = intersect_tools(tools, &["plan"]).await;
-        let has_plan = !plan_tools.list_specs().await.is_empty();
-        if has_plan {
-            prompt.volatile.push(
-                "This turn can answer, and it can save a plan. The only tool is `plan`. \
-Do not claim you opened a file, listed a directory, or ran a command. \
-A plan id is real only when `plan` returns it. Do not invent one."
-                    .to_string(),
-            );
-        } else {
-            prompt.volatile.push(
-                "No tools are available on this turn. Answer from knowledge only. \
-Do not claim you opened a file or listed a directory. Do not write a tool call. \
-Do not invent a saved plan id."
-                    .to_string(),
-            );
-        }
+        let answer_tools = intersect_tools(tools, &["plan", "skill"]).await;
+        let names = answer_tools.list_specs().await;
+        let has_plan = names.iter().any(|spec| spec.name == "plan");
+        let has_skill = names.iter().any(|spec| spec.name == "skill");
+        prompt.volatile.push(answer_lane_note(has_plan, has_skill));
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
-        let rounds = if has_plan { 2 } else { 0 };
-        let tools = if has_plan {
-            plan_tools
+        let rounds = if has_plan || has_skill { 2 } else { 0 };
+        let tools = if has_plan || has_skill {
+            answer_tools
         } else {
             superglue::tools::ToolRegistry::new()
         };
@@ -755,6 +743,29 @@ Do not spawn agents for that search. \
 Cite each file path and URL you use. \
 Do not edit files, run commands, or change workspace state. \
 You may record findings with the `plan` tool. Do not invent a plan id.";
+
+fn answer_lane_note(has_plan: bool, has_skill: bool) -> String {
+    match (has_plan, has_skill) {
+        (true, true) => "This turn can answer, save a plan, or manage a Harn skill. \
+The tools are `plan` and `skill`. \
+Do not claim you opened a file, listed a directory, or ran a command. \
+A plan id is real only when `plan` returns it. Do not invent one. \
+A Harn skill is saved only when `skill` returns ok. Do not write skill files by hand."
+            .to_string(),
+        (true, false) => "This turn can answer, and it can save a plan. The only tool is `plan`. \
+Do not claim you opened a file, listed a directory, or ran a command. \
+A plan id is real only when `plan` returns it. Do not invent one."
+            .to_string(),
+        (false, true) => "This turn can answer, and it can manage a Harn skill. The only tool is `skill`. \
+Do not claim you opened a file, listed a directory, or ran a command. \
+A Harn skill is saved only when `skill` returns ok. Do not write skill files by hand."
+            .to_string(),
+        (false, false) => "No tools are available on this turn. Answer from knowledge only. \
+Do not claim you opened a file or listed a directory. Do not write a tool call. \
+Do not invent a saved plan id."
+            .to_string(),
+    }
+}
 
 pub(crate) async fn intersect_tools<N>(
     source: &superglue::tools::ToolRegistry,

@@ -1368,6 +1368,54 @@ async fn answer_lane_keeps_only_the_plan_tool() {
 }
 
 #[tokio::test]
+async fn answer_lane_keeps_plan_and_skill_tools() {
+    let path = std::env::temp_dir().join(format!(
+        "harn-answer-skill-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let last_names = Arc::new(Mutex::new(Vec::new()));
+    let last_prompt = Arc::new(Mutex::new(String::new()));
+    let completer = Arc::new(ToolNameProbe {
+        calls: Arc::clone(&calls),
+        last_names: Arc::clone(&last_names),
+        last_prompt: Arc::clone(&last_prompt),
+        chooser_reply: r#"{"workflow_id":"chat","lane":"answer"}"#,
+        reply: "done".to_string(),
+    });
+    let (hub, mut live) = hub(
+        completer,
+        vec![
+            Arc::new(crate::plugins::plan::Plans::new(path)),
+            Arc::new(crate::plugins::skills::Skills::new()),
+        ],
+    )
+    .await;
+    let _ = ack_of(
+        hub.handle(submit_command(
+            "c1",
+            "create a pirate-story skill",
+            "cli",
+        ))
+        .await,
+    );
+    let _ = wait_kind(&mut live, "assistant").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut names = last_names.lock().await.clone();
+    names.sort();
+    assert_eq!(names, vec!["plan".to_string(), "skill".to_string()]);
+    let prompt = last_prompt.lock().await.clone();
+    assert!(
+        prompt.contains("The tools are `plan` and `skill`"),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
 async fn invented_plan_id_is_marked_unsaved() {
     let path = std::env::temp_dir().join(format!(
         "harn-invented-plan-{}-{}.json",

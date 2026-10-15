@@ -81,7 +81,7 @@ pub(crate) fn chooser_prompt(registry: &WorkflowRegistry, request: &str) -> Stri
 Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|research|plan_execute\"}.\n\
 Use workflow_id \"chat\" when unsure.\n\
 Lane guide:\n\
-- answer: chat and explanations. The plan tool can save a plan. No workspace tools.\n\
+- answer: chat and explanations. The plan tool can save a plan. The skill tool can manage Harn skills. No workspace file tools.\n\
 - read: questions about this project, repo, codebase, or workspace. Read-only tools.\n\
 - tool_loop: small tasks that may change files or run a short command, and saved plans.\n\
 - code: implement or fix code. Tests must pass before the work is done.\n\
@@ -89,6 +89,7 @@ Lane guide:\n\
 - plan_execute: multi-step work that must run in this turn. Drafted steps are saved with the plan tool.\n\
 Prefer read for questions about this project, repo, codebase, or workspace.\n\
 Prefer answer for a concept that needs no files and no saved plan.\n\
+Prefer answer when the user asks to create, update, delete, list, or inspect a Harn skill.\n\
 Prefer code when the user asks to change, fix, or implement code.\n\
 Prefer tool_loop when the user asks to create, revise, show, or execute a saved plan.\n\
 Prefer plan_execute when the user wants those steps carried out now.\n\
@@ -226,6 +227,8 @@ mod tests {
 
         let prompt = chooser_prompt(&registry, "fix the bug");
         assert!(prompt.contains("answer|read|tool_loop|code|research|plan_execute"));
+        assert!(prompt.contains("skill tool can manage Harn skills"));
+        assert!(prompt.contains("Prefer answer when the user asks to create, update, delete, list, or inspect a Harn skill."));
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
             Some(Lane::Read)
