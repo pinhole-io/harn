@@ -140,7 +140,9 @@ A skill is a directory `<id>/SKILL.md`. The directory name and the file name mat
 
 A project skill with the same id replaces the user skill. The workspace is the server workdir. `HARN_WORKSPACE` replaces it. An empty value uses the directory that started the server.
 
-`GET /v1/skills` returns id and description only. `harn skills` prints that list. `harn skill ID [args]` expands the body and starts a turn. The TUI slash picker uses the same catalog and posts `InvokeSkill`.
+`GET /v1/skills` returns id, description, and tier. The body stays on the server until `GET /v1/skills/{id}` or an invoke. `PUT /v1/skills/{id}` creates or replaces a skill at an explicit `user` or `project` tier. `DELETE /v1/skills/{id}?tier=user|project` removes only that tier.
+
+`harn skills` prints the catalog. `harn skill show ID` prints one body. `harn skill set ID --tier user|project` writes a skill (body from `--body-file` or stdin). `harn skill rm ID --tier user|project` deletes one tier. `harn skill ID [args]` expands the body and starts a turn. The TUI slash picker uses the catalog and posts `InvokeSkill`.
 
 ## Conversations
 
@@ -222,7 +224,10 @@ Run these against a live server. `--url` defaults to the listen address in confi
 | `harn chat` | Read prompts and print replies |
 | `harn run "query"` | Run one query without interactive user input |
 | `harn submit "text"` | Start one turn |
-| `harn skills` | List skill ids and descriptions |
+| `harn skills` | List skill ids, descriptions, and tiers |
+| `harn skill show ID` | Print one skill body |
+| `harn skill set ID --tier user` or `project` | Create or replace a skill |
+| `harn skill rm ID --tier user` or `project` | Delete a skill at one tier |
 | `harn skill ID [args]` | Expand a skill and start one turn |
 | `harn cancel` | Cancel the active turn |
 | `harn event follow` | Print the log, then follow new frames |
@@ -671,6 +676,9 @@ All routes are on the loopback listener.
 | `GET` | `/v1/info` | Protobuf `ServerInfo` |
 | `GET` | `/v1/models` | Protobuf `ModelList` |
 | `GET` | `/v1/skills` | Protobuf `SkillList` |
+| `GET` | `/v1/skills/{id}` | Protobuf `SkillDetail` |
+| `PUT` | `/v1/skills/{id}` | Protobuf `SkillUpsert`, response `SkillWriteResult` |
+| `DELETE` | `/v1/skills/{id}?tier=user` or `project` | Empty body on success |
 | `GET` | `/v1/paths` | Protobuf `PathList` for the mention picker |
 | `GET` | `/v1/events?after=N` | Length-prefixed event stream |
 | `POST` | `/v1/command` | Protobuf `UiCommand`, response `CommandAck` |

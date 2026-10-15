@@ -40,6 +40,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/info", get(info))
         .route("/v1/models", get(models))
         .route("/v1/skills", get(skills))
+        .route(
+            "/v1/skills/{id}",
+            get(skill_view).put(upsert_skill).delete(delete_skill),
+        )
         .route("/v1/paths", get(paths))
         .route("/v1/config", get(config_view).put(update_config))
         .route("/v1/config/core", put(update_core_config))
@@ -127,14 +131,120 @@ async fn models(State(state): State<AppState>) -> Response {
 }
 
 async fn skills() -> Response {
-    let skills = crate::prompting::load_skills()
+    let skills = crate::prompting::load_skill_catalog()
         .into_iter()
-        .map(|skill| harn_protocol::v1::SkillInfo {
-            id: skill.id,
-            description: skill.description,
+        .map(|entry| harn_protocol::v1::SkillInfo {
+            id: entry.skill.id,
+            description: entry.skill.description,
+            tier: skill_origin_to_proto(entry.origin) as i32,
         })
         .collect();
     protobuf(harn_protocol::v1::SkillList { skills }.encode_to_vec())
+}
+
+async fn skill_view(Path(id): Path<String>) -> Response {
+    let Some((skill, origin)) = crate::prompting::skill_detail(&id) else {
+        return text(StatusCode::NOT_FOUND, "skill not found");
+    };
+    protobuf(
+        harn_protocol::v1::SkillDetail {
+            id: skill.id,
+            description: skill.description,
+            body: skill.body,
+            tier: skill_origin_to_proto(origin) as i32,
+        }
+        .encode_to_vec(),
+    )
+}
+
+async fn upsert_skill(Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let request = match decode_message::<v1::SkillUpsert>(&body) {
+        Ok(request) => request,
+        Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+    };
+    let Some(tier) = proto_to_skill_tier(request.tier) else {
+        return text(StatusCode::BAD_REQUEST, "skill tier is required");
+    };
+    match crate::prompting::upsert_skill(tier, &id, &request.description, &request.body) {
+        Ok(()) => protobuf(
+            v1::SkillWriteResult {
+                saved: true,
+                tier: skill_tier_to_proto(tier) as i32,
+            }
+            .encode_to_vec(),
+        ),
+        Err(error) => skill_write_error(error),
+    }
+}
+
+async fn delete_skill(Path(id): Path<String>, RawQuery(query): RawQuery) -> Response {
+    let Some(tier) = parse_skill_tier_query(query.as_deref()) else {
+        return text(StatusCode::BAD_REQUEST, "skill tier is required");
+    };
+    match crate::prompting::delete_skill(tier, &id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => skill_write_error(error),
+    }
+}
+
+fn skill_write_error(error: crate::prompting::SkillWriteError) -> Response {
+    let status = match error {
+        crate::prompting::SkillWriteError::InvalidId
+        | crate::prompting::SkillWriteError::InvalidBody
+        | crate::prompting::SkillWriteError::NoWorkspace => StatusCode::BAD_REQUEST,
+        crate::prompting::SkillWriteError::TooLarge | crate::prompting::SkillWriteError::CapReached => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        crate::prompting::SkillWriteError::NotFound => StatusCode::NOT_FOUND,
+        crate::prompting::SkillWriteError::Io => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    text(status, error.as_str())
+}
+
+fn skill_origin_to_proto(origin: crate::prompting::SkillOrigin) -> v1::SkillTier {
+    match origin {
+        crate::prompting::SkillOrigin::Builtin => v1::SkillTier::Unspecified,
+        crate::prompting::SkillOrigin::User => v1::SkillTier::User,
+        crate::prompting::SkillOrigin::Project => v1::SkillTier::Project,
+    }
+}
+
+fn skill_tier_to_proto(tier: crate::prompting::SkillTier) -> v1::SkillTier {
+    match tier {
+        crate::prompting::SkillTier::User => v1::SkillTier::User,
+        crate::prompting::SkillTier::Project => v1::SkillTier::Project,
+    }
+}
+
+fn proto_to_skill_tier(value: i32) -> Option<crate::prompting::SkillTier> {
+    match value {
+        value if value == v1::SkillTier::User as i32 => Some(crate::prompting::SkillTier::User),
+        value if value == v1::SkillTier::Project as i32 => {
+            Some(crate::prompting::SkillTier::Project)
+        }
+        _ => None,
+    }
+}
+
+fn parse_skill_tier_query(query: Option<&str>) -> Option<crate::prompting::SkillTier> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "tier" {
+            continue;
+        }
+        return match value {
+            "user" => Some(crate::prompting::SkillTier::User),
+            "project" => Some(crate::prompting::SkillTier::Project),
+            _ => None,
+        };
+    }
+    None
 }
 
 async fn paths() -> Response {

@@ -185,13 +185,39 @@ message ModelList {
   repeated ModelInfo details = 2;
 }
 
+enum SkillTier {
+  SKILL_TIER_UNSPECIFIED = 0;
+  SKILL_TIER_USER = 1;
+  SKILL_TIER_PROJECT = 2;
+}
+
 message SkillInfo {
   string id = 1;
   string description = 2;
+  // Tier that wins for this id in the catalog.
+  SkillTier tier = 3;
 }
 
 message SkillList {
   repeated SkillInfo skills = 1;
+}
+
+message SkillDetail {
+  string id = 1;
+  string description = 2;
+  string body = 3;
+  SkillTier tier = 4;
+}
+
+message SkillUpsert {
+  string description = 1;
+  string body = 2;
+  SkillTier tier = 3;
+}
+
+message SkillWriteResult {
+  bool saved = 1;
+  SkillTier tier = 2;
 }
 
 message PathList {

@@ -6,11 +6,12 @@ use std::process::Command as Process;
 use clap::{Args, Parser, Subcommand};
 
 use harn::{
-    CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, consume_event,
+    CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, SkillTierArg,
+    consume_event,
     examples::chat::{chat, run_query},
-    fetch_info, fetch_session, fetch_skills, follow_events, init_tracing, parse_meta, plugin_report,
-    post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session, post_ping,
-    post_send, post_skill, post_submit, serve_config,
+    delete_skill, fetch_info, fetch_session, fetch_skill, fetch_skills, follow_events, init_tracing,
+    parse_meta, plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello,
+    post_new_session, post_ping, post_send, post_skill, post_submit, put_skill, serve_config,
 };
 
 #[derive(Parser)]
@@ -100,16 +101,14 @@ enum Command {
         #[command(flatten)]
         url: UrlArgs,
     },
-    /// Expand a skill and start one model turn.
+    /// Show, set, delete, or invoke a skill.
     Skill {
         #[command(flatten)]
         url: UrlArgs,
         #[command(flatten)]
         source: SourceArgs,
-        /// Skill id from `harn skills`.
-        id: String,
-        /// Optional text appended after the skill body.
-        args: Option<String>,
+        #[command(subcommand)]
+        command: SkillCommand,
     },
     /// Cancel the active turn.
     Cancel {
@@ -130,6 +129,40 @@ enum Command {
         #[command(subcommand)]
         command: EventCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommand {
+    /// Print one skill body and tier.
+    Show {
+        /// Skill id from `harn skills`.
+        id: String,
+    },
+    /// Create or replace a skill file.
+    Set {
+        /// Skill id. Lowercase letters, digits, and `-`.
+        id: String,
+        /// Write target: `user` or `project`.
+        #[arg(long, value_enum)]
+        tier: SkillTierArg,
+        /// One-line description stored in front matter.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Read the body from this file. Omit to read stdin.
+        #[arg(long, value_name = "PATH")]
+        body_file: Option<PathBuf>,
+    },
+    /// Delete a skill at one tier.
+    Rm {
+        /// Skill id from `harn skills`.
+        id: String,
+        /// Delete target: `user` or `project`.
+        #[arg(long, value_enum)]
+        tier: SkillTierArg,
+    },
+    /// Expand a skill and start one model turn.
+    #[command(external_subcommand)]
+    Invoke(Vec<String>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,6 +245,10 @@ enum CliError {
     BunMissing,
     #[error("failed to start the tui: {0}")]
     TuiSpawn(#[source] std::io::Error),
+    #[error("failed to read skill body: {0}")]
+    SkillBody(#[source] std::io::Error),
+    #[error("skill id is required")]
+    SkillIdRequired,
 }
 
 #[tokio::main]
@@ -323,21 +360,8 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
         Command::Skill {
             url,
             source,
-            id,
-            args,
-        } => {
-            println!(
-                "{}",
-                post_skill(
-                    &resolve_url(url.url)?,
-                    &id,
-                    args.as_deref().unwrap_or(""),
-                    &source.source
-                )
-                .await?
-            );
-            Ok(())
-        }
+            command,
+        } => dispatch_skill(url.url, source.source, command).await,
         Command::Cancel { url } => {
             println!(
                 "{}",
@@ -347,6 +371,60 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
         }
         Command::Session { url, command } => dispatch_session(url.url, command).await,
         Command::Event { url, command } => dispatch_event(url.url, command).await,
+    }
+}
+
+async fn dispatch_skill(
+    url: Option<String>,
+    source: String,
+    command: SkillCommand,
+) -> Result<(), CliError> {
+    let url = resolve_url(url)?;
+    match command {
+        SkillCommand::Show { id } => {
+            println!("{}", fetch_skill(&url, &id).await?);
+            Ok(())
+        }
+        SkillCommand::Set {
+            id,
+            tier,
+            description,
+            body_file,
+        } => {
+            let body = read_skill_body(body_file.as_deref())?;
+            println!(
+                "{}",
+                put_skill(&url, &id, tier, &description, &body).await?
+            );
+            Ok(())
+        }
+        SkillCommand::Rm { id, tier } => {
+            println!("{}", delete_skill(&url, &id, tier).await?);
+            Ok(())
+        }
+        SkillCommand::Invoke(parts) => {
+            let mut parts = parts.into_iter();
+            let id = parts.next().ok_or(CliError::SkillIdRequired)?;
+            let args = parts.collect::<Vec<_>>().join(" ");
+            println!("{}", post_skill(&url, &id, &args, &source).await?);
+            Ok(())
+        }
+    }
+}
+
+fn read_skill_body(path: Option<&Path>) -> Result<String, CliError> {
+    match path {
+        Some(path) if path.as_os_str() != "-" => {
+            std::fs::read_to_string(path).map_err(CliError::SkillBody)
+        }
+        _ => {
+            use std::io::Read as _;
+            let mut body = String::new();
+            std::io::stdin()
+                .read_to_string(&mut body)
+                .map_err(CliError::SkillBody)?;
+            Ok(body)
+        }
     }
 }
 
@@ -419,7 +497,8 @@ async fn dispatch_event(url: Option<String>, command: EventCommand) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, CliError, Command, DEFAULT_SOURCE, EventCommand, SessionCommand, launch_tui_at,
+        Cli, CliError, Command, DEFAULT_SOURCE, EventCommand, SessionCommand, SkillCommand,
+        SkillTierArg, launch_tui_at,
     };
     use clap::Parser;
 
@@ -489,6 +568,62 @@ mod tests {
             }
             Some(_) => panic!("expected server"),
             None => panic!("expected server"),
+        }
+    }
+
+    #[test]
+    fn skill_show_set_and_invoke_parse() {
+        let show = parse(&["harn", "skill", "show", "debug"]);
+        match show.command {
+            Some(Command::Skill { command, .. }) => match command {
+                SkillCommand::Show { id } => assert_eq!(id, "debug"),
+                other => panic!("expected show: {other:?}"),
+            },
+            other => panic!("expected skill: {other:?}"),
+        }
+
+        let set = parse(&[
+            "harn",
+            "skill",
+            "set",
+            "debug",
+            "--tier",
+            "project",
+            "--description",
+            "Local",
+            "--body-file",
+            "skill.md",
+        ]);
+        match set.command {
+            Some(Command::Skill { command, .. }) => match command {
+                SkillCommand::Set {
+                    id,
+                    tier,
+                    description,
+                    body_file,
+                } => {
+                    assert_eq!(id, "debug");
+                    assert_eq!(tier, SkillTierArg::Project);
+                    assert_eq!(description, "Local");
+                    assert_eq!(
+                        body_file.as_deref().map(|path| path.to_string_lossy().into_owned()),
+                        Some("skill.md".into())
+                    );
+                }
+                other => panic!("expected set: {other:?}"),
+            },
+            other => panic!("expected skill: {other:?}"),
+        }
+
+        let invoke = parse(&["harn", "skill", "debug", "focus on tests"]);
+        match invoke.command {
+            Some(Command::Skill { command, .. }) => match command {
+                SkillCommand::Invoke(parts) => {
+                    assert_eq!(parts, ["debug", "focus on tests"]);
+                }
+                other => panic!("expected invoke: {other:?}"),
+            },
+            other => panic!("expected skill: {other:?}"),
         }
     }
 

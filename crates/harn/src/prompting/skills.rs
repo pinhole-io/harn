@@ -21,12 +21,80 @@ pub(crate) struct Skill {
     pub(crate) body: String,
 }
 
+/// Where a catalog entry came from after the merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkillOrigin {
+    Builtin,
+    User,
+    Project,
+}
+
+/// Write target for create, update, and delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkillTier {
+    User,
+    Project,
+}
+
+/// Failure while creating, updating, or deleting a skill file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkillWriteError {
+    InvalidId,
+    InvalidBody,
+    TooLarge,
+    CapReached,
+    NotFound,
+    NoWorkspace,
+    Io,
+}
+
+impl SkillWriteError {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidId => "invalid skill id",
+            Self::InvalidBody => "invalid skill body",
+            Self::TooLarge => "skill file is too large",
+            Self::CapReached => "skill catalog is full",
+            Self::NotFound => "skill not found",
+            Self::NoWorkspace => "workspace is unavailable",
+            Self::Io => "skill write failed",
+        }
+    }
+}
+
+/// Catalog entry with the tier that won for this id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogSkill {
+    pub(crate) skill: Skill,
+    pub(crate) origin: SkillOrigin,
+}
+
 /// Built-in skill bodies. Empty until a catalog is shipped.
 pub(crate) const BUILTIN_SKILLS: &[Skill] = &[];
 
 /// Built-ins, then the user directory, then the project directory.
 pub(crate) fn load_skills() -> Vec<Skill> {
+    load_skill_catalog()
+        .into_iter()
+        .map(|entry| entry.skill)
+        .collect()
+}
+
+/// Catalog with the origin that won for each id.
+pub(crate) fn load_skill_catalog() -> Vec<CatalogSkill> {
     load_skills_from(BUILTIN_SKILLS, &user_skills_dir(), &project_skills_dir())
+}
+
+/// Effective skill and origin after the merge. `None` when the id is unknown.
+pub(crate) fn skill_detail(id: &str) -> Option<(Skill, SkillOrigin)> {
+    let key = id.trim().to_ascii_lowercase();
+    load_skill_catalog().into_iter().find_map(|entry| {
+        if entry.skill.id == key {
+            Some((entry.skill, entry.origin))
+        } else {
+            None
+        }
+    })
 }
 
 /// Expand a skill into a submit prompt. `None` when the id is unknown.
@@ -42,16 +110,42 @@ pub(crate) fn skill_prompt(id: &str, args: &str) -> Option<String> {
     }
 }
 
-fn load_skills_from(builtins: &[Skill], user_dir: &Path, project_dir: &Path) -> Vec<Skill> {
+/// Create or replace a skill at one tier.
+pub(crate) fn upsert_skill(
+    tier: SkillTier,
+    id: &str,
+    description: &str,
+    body: &str,
+) -> Result<(), SkillWriteError> {
+    let dir = tier_dir(tier)?;
+    let key = id.trim().to_ascii_lowercase();
+    let catalog = load_skills();
+    let exists = catalog.iter().any(|skill| skill.id == key);
+    upsert_skill_in_dir(&dir, id, description, body, catalog.len(), exists)
+}
+
+/// Delete a skill directory at one tier.
+pub(crate) fn delete_skill(tier: SkillTier, id: &str) -> Result<(), SkillWriteError> {
+    let dir = tier_dir(tier)?;
+    delete_skill_in_dir(&dir, id)
+}
+
+fn load_skills_from(builtins: &[Skill], user_dir: &Path, project_dir: &Path) -> Vec<CatalogSkill> {
     let mut by_id = BTreeMap::new();
     for skill in builtins {
         if let Some(parsed) = accept_skill(&skill.id, &skill.description, &skill.body) {
-            by_id.insert(parsed.id.clone(), parsed);
+            by_id.insert(
+                parsed.id.clone(),
+                CatalogSkill {
+                    skill: parsed,
+                    origin: SkillOrigin::Builtin,
+                },
+            );
         }
     }
-    load_skill_dir(&mut by_id, user_dir);
+    load_skill_dir(&mut by_id, user_dir, SkillOrigin::User);
     if !project_dir.as_os_str().is_empty() {
-        load_skill_dir(&mut by_id, project_dir);
+        load_skill_dir(&mut by_id, project_dir, SkillOrigin::Project);
     }
     by_id.into_values().collect()
 }
@@ -64,7 +158,20 @@ fn project_skills_dir() -> PathBuf {
     workspace_root().join(".harn").join("skills")
 }
 
-fn load_skill_dir(by_id: &mut BTreeMap<String, Skill>, dir: &Path) {
+fn tier_dir(tier: SkillTier) -> Result<PathBuf, SkillWriteError> {
+    match tier {
+        SkillTier::User => Ok(user_skills_dir()),
+        SkillTier::Project => {
+            let root = workspace_root();
+            if root.as_os_str().is_empty() {
+                return Err(SkillWriteError::NoWorkspace);
+            }
+            Ok(root.join(".harn").join("skills"))
+        }
+    }
+}
+
+fn load_skill_dir(by_id: &mut BTreeMap<String, CatalogSkill>, dir: &Path, origin: SkillOrigin) {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return;
     };
@@ -106,7 +213,13 @@ fn load_skill_dir(by_id: &mut BTreeMap<String, Skill>, dir: &Path) {
         let Some(parsed) = parse_skill_file(&id, &text) else {
             continue;
         };
-        by_id.insert(parsed.id.clone(), parsed);
+        by_id.insert(
+            parsed.id.clone(),
+            CatalogSkill {
+                skill: parsed,
+                origin,
+            },
+        );
     }
 }
 
@@ -216,9 +329,102 @@ fn front_field(block: &str, key: &str) -> String {
     String::new()
 }
 
+fn upsert_skill_in_dir(
+    dir: &Path,
+    id: &str,
+    description: &str,
+    body: &str,
+    merged_len: usize,
+    exists: bool,
+) -> Result<(), SkillWriteError> {
+    let Some(skill) = accept_skill(id, description, body) else {
+        let name = id.trim().to_ascii_lowercase();
+        if !valid_skill_id(&name) {
+            return Err(SkillWriteError::InvalidId);
+        }
+        return Err(SkillWriteError::InvalidBody);
+    };
+    if description_invalid(&skill.description) {
+        return Err(SkillWriteError::InvalidBody);
+    }
+    let rendered = render_skill_file(&skill.description, &skill.body);
+    if rendered.len() as u64 > MAX_FILE_BYTES {
+        return Err(SkillWriteError::TooLarge);
+    }
+    if !exists && merged_len >= MAX_SKILLS {
+        return Err(SkillWriteError::CapReached);
+    }
+    ensure_writable_dir(dir)?;
+    let skill_dir = dir.join(&skill.id);
+    if skill_dir.exists() {
+        let meta = std::fs::symlink_metadata(&skill_dir).map_err(|_| SkillWriteError::Io)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(SkillWriteError::Io);
+        }
+    } else {
+        std::fs::create_dir(&skill_dir).map_err(|_| SkillWriteError::Io)?;
+        let meta = std::fs::symlink_metadata(&skill_dir).map_err(|_| SkillWriteError::Io)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            let _ = std::fs::remove_dir(&skill_dir);
+            return Err(SkillWriteError::Io);
+        }
+    }
+    let dest = skill_dir.join("SKILL.md");
+    let tmp = skill_dir.join(".SKILL.md.tmp");
+    std::fs::write(&tmp, rendered.as_bytes()).map_err(|_| SkillWriteError::Io)?;
+    std::fs::rename(&tmp, &dest).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        SkillWriteError::Io
+    })?;
+    Ok(())
+}
+
+fn delete_skill_in_dir(dir: &Path, id: &str) -> Result<(), SkillWriteError> {
+    let name = id.trim().to_ascii_lowercase();
+    if !valid_skill_id(&name) {
+        return Err(SkillWriteError::InvalidId);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return Err(SkillWriteError::NotFound);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SkillWriteError::NotFound);
+    }
+    let skill_dir = dir.join(&name);
+    let Ok(child_meta) = std::fs::symlink_metadata(&skill_dir) else {
+        return Err(SkillWriteError::NotFound);
+    };
+    if child_meta.file_type().is_symlink() || !child_meta.file_type().is_dir() {
+        return Err(SkillWriteError::NotFound);
+    }
+    std::fs::remove_dir_all(&skill_dir).map_err(|_| SkillWriteError::Io)
+}
+
+fn ensure_writable_dir(dir: &Path) -> Result<(), SkillWriteError> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|_| SkillWriteError::Io)?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| SkillWriteError::Io)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SkillWriteError::Io);
+    }
+    Ok(())
+}
+
+fn description_invalid(description: &str) -> bool {
+    description.contains('\0') || description.contains('\n') || description.contains('\r')
+}
+
+fn render_skill_file(description: &str, body: &str) -> String {
+    format!("---\ndescription: {description}\n---\n{body}\n")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Skill, load_skills_from, valid_skill_id};
+    use super::{
+        CatalogSkill, MAX_FILE_BYTES, MAX_SKILLS, Skill, SkillOrigin, SkillWriteError,
+        delete_skill_in_dir, load_skills_from, upsert_skill_in_dir, valid_skill_id,
+    };
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -263,12 +469,14 @@ mod tests {
         assert_eq!(
             skills
                 .iter()
-                .map(|skill| skill.id.as_str())
+                .map(|entry| entry.skill.id.as_str())
                 .collect::<Vec<_>>(),
             ["debug", "plan"]
         );
-        assert_eq!(skills[0].description, "Local debug");
-        assert_eq!(skills[0].body, "Look here.");
+        assert_eq!(skills[0].skill.description, "Local debug");
+        assert_eq!(skills[0].skill.body, "Look here.");
+        assert_eq!(skills[0].origin, SkillOrigin::User);
+        assert_eq!(skills[1].origin, SkillOrigin::Builtin);
     }
 
     #[test]
@@ -294,13 +502,16 @@ mod tests {
         assert_eq!(
             skills
                 .iter()
-                .map(|skill| skill.id.as_str())
+                .map(|entry| entry.skill.id.as_str())
                 .collect::<Vec<_>>(),
             ["debug", "plan"]
         );
-        assert_eq!(skills[0].description, "Project debug");
-        assert_eq!(skills[0].body, "Project body.");
-        assert!(!skills.iter().any(|skill| skill.body.contains("Secret")));
+        assert_eq!(skills[0].skill.description, "Project debug");
+        assert_eq!(skills[0].skill.body, "Project body.");
+        assert_eq!(skills[0].origin, SkillOrigin::Project);
+        assert!(!skills
+            .iter()
+            .any(|entry| entry.skill.body.contains("Secret")));
     }
 
     #[test]
@@ -312,10 +523,13 @@ mod tests {
         let skills = load_skills_from(&[], Path::new("/missing"), &project);
         assert_eq!(
             skills,
-            [Skill {
-                id: "story".into(),
-                description: String::new(),
-                body: "Tell a story like a pirate".into(),
+            [CatalogSkill {
+                skill: Skill {
+                    id: "story".into(),
+                    description: String::new(),
+                    body: "Tell a story like a pirate".into(),
+                },
+                origin: SkillOrigin::Project,
             }]
         );
     }
@@ -330,8 +544,67 @@ mod tests {
         write_skill(&user, "debug", "Body.\n");
         let skills = load_skills_from(&[], &user, Path::new(""));
         assert_eq!(skills.len(), 1);
-        let body = skills[0].body.trim();
+        let body = skills[0].skill.body.trim();
         let extra = "focus on tests";
         assert_eq!(format!("{body}\n\n{extra}"), "Body.\n\nfocus on tests");
+    }
+
+    #[test]
+    fn upsert_and_delete_respect_tier_shadowing() {
+        let root = scratch("crud-shadow");
+        let user = root.join("user");
+        let project = root.join("project");
+        upsert_skill_in_dir(&user, "debug", "User", "User body.", 0, false).expect("user");
+        upsert_skill_in_dir(&project, "debug", "Project", "Project body.", 1, true)
+            .expect("project");
+        let skills = load_skills_from(&[], &user, &project);
+        assert_eq!(skills[0].skill.body, "Project body.");
+        assert_eq!(skills[0].origin, SkillOrigin::Project);
+        delete_skill_in_dir(&project, "debug").expect("delete project");
+        let skills = load_skills_from(&[], &user, &project);
+        assert_eq!(skills[0].skill.body, "User body.");
+        assert_eq!(skills[0].origin, SkillOrigin::User);
+    }
+
+    #[test]
+    fn upsert_rejects_invalid_id_empty_body_and_oversize() {
+        let dir = scratch("crud-validate");
+        assert_eq!(
+            upsert_skill_in_dir(&dir, "-bad", "", "Body.", 0, false),
+            Err(SkillWriteError::InvalidId)
+        );
+        assert_eq!(
+            upsert_skill_in_dir(&dir, "debug", "", "   ", 0, false),
+            Err(SkillWriteError::InvalidBody)
+        );
+        let huge = "x".repeat((MAX_FILE_BYTES as usize) + 1);
+        assert_eq!(
+            upsert_skill_in_dir(&dir, "debug", "", &huge, 0, false),
+            Err(SkillWriteError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn upsert_refuses_symlink_skill_dir() {
+        let root = scratch("crud-symlink");
+        let dir = root.join("skills");
+        fs::create_dir_all(&dir).expect("skills");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        symlink(&outside, dir.join("debug")).expect("symlink");
+        assert_eq!(
+            upsert_skill_in_dir(&dir, "debug", "", "Body.", 0, false),
+            Err(SkillWriteError::Io)
+        );
+    }
+
+    #[test]
+    fn upsert_rejects_new_id_when_catalog_is_full() {
+        let dir = scratch("crud-cap");
+        assert_eq!(
+            upsert_skill_in_dir(&dir, "extra", "", "Body.", MAX_SKILLS, false),
+            Err(SkillWriteError::CapReached)
+        );
+        upsert_skill_in_dir(&dir, "extra", "", "Body.", MAX_SKILLS, true).expect("overwrite");
     }
 }

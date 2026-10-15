@@ -300,14 +300,104 @@ pub async fn fetch_skills(base_url: &str) -> Result<String, ClientError> {
         .skills
         .into_iter()
         .map(|skill| {
+            let tier = skill_tier_label(skill.tier);
             if skill.description.is_empty() {
-                format!("/{}", one_line(&skill.id))
+                format!("/{}  [{tier}]", one_line(&skill.id))
             } else {
-                format!("/{}  {}", one_line(&skill.id), one_line(&skill.description))
+                format!(
+                    "/{}  {}  [{tier}]",
+                    one_line(&skill.id),
+                    one_line(&skill.description)
+                )
             }
         })
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// Print one skill body and tier.
+pub async fn fetch_skill(base_url: &str, id: &str) -> Result<String, ClientError> {
+    let path = format!("/v1/skills/{}", encode_path_segment(id));
+    tracing::debug!(path = %path, "client request");
+    let url = endpoint(base_url, &path)?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let detail = decode_message::<v1::SkillDetail>(&bytes)?;
+    Ok(format!(
+        "id={} tier={}\ndescription={}\n\n{}",
+        one_line(&detail.id),
+        skill_tier_label(detail.tier),
+        one_line(&detail.description),
+        detail.body.trim_end()
+    ))
+}
+
+/// Create or replace a skill at one tier.
+pub async fn put_skill(
+    base_url: &str,
+    id: &str,
+    tier: SkillTierArg,
+    description: &str,
+    body: &str,
+) -> Result<String, ClientError> {
+    let path = format!("/v1/skills/{}", encode_path_segment(id));
+    tracing::debug!(path = %path, "client request");
+    let url = endpoint(base_url, &path)?;
+    let request = v1::SkillUpsert {
+        description: description.to_string(),
+        body: body.to_string(),
+        tier: tier.to_proto() as i32,
+    };
+    let response = short_client()?
+        .put(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    let result = decode_message::<v1::SkillWriteResult>(&bytes)?;
+    Ok(format!(
+        "saved={} tier={}",
+        result.saved,
+        skill_tier_label(result.tier)
+    ))
+}
+
+/// Delete a skill at one tier.
+pub async fn delete_skill(base_url: &str, id: &str, tier: SkillTierArg) -> Result<String, ClientError> {
+    let path = format!(
+        "/v1/skills/{}?tier={}",
+        encode_path_segment(id),
+        tier.as_str()
+    );
+    tracing::debug!(path = %path, "client request");
+    let url = endpoint(base_url, &path)?;
+    let response = short_client()?
+        .delete(url)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if status.as_u16() == 204 {
+        return Ok(format!("deleted id={} tier={}", one_line(id), tier.as_str()));
+    }
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(format!("deleted id={} tier={}", one_line(id), tier.as_str()))
 }
 
 /// Expand a skill and start one model turn.
@@ -319,6 +409,69 @@ pub async fn post_skill(
 ) -> Result<String, ClientError> {
     let command = invoke_skill_command(new_command_id().as_str(), id, args, source);
     post_command(base_url, &command).await
+}
+
+/// Skill write target for CLI and HTTP clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SkillTierArg {
+    /// `$HARN_HOME/skills`
+    User,
+    /// `<workspace>/.harn/skills`
+    Project,
+}
+
+impl SkillTierArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+
+    pub(crate) const fn to_proto(self) -> v1::SkillTier {
+        match self {
+            Self::User => v1::SkillTier::User,
+            Self::Project => v1::SkillTier::Project,
+        }
+    }
+}
+
+impl std::str::FromStr for SkillTierArg {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "user" => Ok(Self::User),
+            "project" => Ok(Self::Project),
+            _ => Err(()),
+        }
+    }
+}
+
+fn skill_tier_label(tier: i32) -> &'static str {
+    if tier == v1::SkillTier::User as i32 {
+        "user"
+    } else if tier == v1::SkillTier::Project as i32 {
+        "project"
+    } else {
+        "builtin"
+    }
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
 }
 
 /// Print the active session id, leaf, and entry count.
