@@ -668,6 +668,7 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
                 .join("plans")
                 .join("registry.json"),
         )),
+        Arc::new(crate::plugins::skills::Skills::new()),
         Arc::new(crate::plugins::sessions::Sessions::new(
             context.session_root.clone(),
             context.workspace.clone(),
@@ -942,7 +943,7 @@ mod tests {
     #[test]
     fn catalog_report_marks_unknown_ids() {
         let report = plugin_report(&["missing".to_string()]);
-        let mut expected = vec!["tools-core", "fetch", "plan", "sessions"];
+        let mut expected = vec!["tools-core", "fetch", "plan", "skills", "sessions"];
         #[cfg(feature = "porque")]
         expected.push("porque");
         #[cfg(feature = "charlotte")]

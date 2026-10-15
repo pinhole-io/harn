@@ -267,6 +267,7 @@ fn approval_detail(tool: &str) -> String {
         "plan" => {
             "This tool can create, update, and delete saved implementation plans.".to_string()
         }
+        "skill" => "This tool can create, update, and delete skill files.".to_string(),
         _ => "This tool is not in the default read-only set.".to_string(),
     }
 }

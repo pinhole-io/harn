@@ -10,5 +10,6 @@ pub(crate) mod plan;
 pub(crate) mod porque;
 pub(crate) mod processes;
 pub(crate) mod sessions;
+pub(crate) mod skills;
 pub(crate) mod tools_core;
 pub(crate) mod user_input;
