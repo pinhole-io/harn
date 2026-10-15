@@ -5,13 +5,15 @@ use super::{list, patch, path, shell};
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024;
+const DEFAULT_READ_START: u64 = 1;
+const DEFAULT_READ_COUNT: u64 = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Read,
     List,
+    Grep,
     Write,
-    Create,
     ApplyPatch,
     Delete,
     Shell,
@@ -30,32 +32,44 @@ impl Tool for FileTool {
         let (name, description, schema) = match self.kind {
             Kind::Read => (
                 "read",
-                "Read a text file. A relative path starts at the workspace root. Do not pass a directory. Use ls to list a directory.",
-                path_schema(),
+                "Read a line window from a text file. A relative path starts at the workspace root. \
+Line 1 is the start of the file. Default start is 1. Default count is 200. There is no maximum count. \
+Returned text stops at 256 KiB. Do not pass a directory. Use ls to list a directory.",
+                read_schema(),
             ),
             Kind::List => (
                 "ls",
-                "List files and directories. A relative path starts at the workspace root. Shallow by default. Pass paths to list up to 8 directories.",
+                "List files and directories. A relative path starts at the workspace root. \
+Pass path or paths, not both; paths wins when both are sent. Default depth is 2 \
+(children and grandchildren). Maximum depth is 8. Pass paths to list up to 8 directories.",
                 list::schema(),
+            ),
+            Kind::Grep => (
+                "grep",
+                "Search workspace text with ripgrep. pattern is a regex. Optional path defaults to `.` \
+and may be a file or directory. Optional glob is one ripgrep glob. \
+Smart case: an all-lowercase pattern is case-insensitive; a pattern with an uppercase letter is case-sensitive. \
+Respects gitignore, skips hidden and binary files. Returns up to 200 matches.",
+                grep_schema(),
             ),
             Kind::Write => (
                 "write",
-                "Create or replace a text file. A relative path starts at the workspace root.",
-                content_schema(),
-            ),
-            Kind::Create => (
-                "create",
-                "Create a text file that does not already exist.",
+                "Create or replace a whole text file. A relative path starts at the workspace root. \
+Creates the file when it is missing. Replaces the entire file when it exists. \
+Use apply_patch for a partial edit.",
                 content_schema(),
             ),
             Kind::ApplyPatch => (
                 "apply_patch",
-                "Apply one patch that updates, adds, or deletes workspace files. Patch must be: *** Begin Patch / *** Update File: path / @@ / context / -old / +new / *** End Patch. Each body line starts with a space, '-', or '+'. @@ is optional seek context, not a unified-diff range.",
+                "Apply one patch that updates, adds, or deletes workspace files. \
+Use this to change part of an existing file, or to add and delete files in one patch. \
+Patch must be: *** Begin Patch / *** Update File: path / @@ / context / -old / +new / *** End Patch. \
+Each body line starts with a space, '-', or '+'. @@ is optional seek context, not a unified-diff range.",
                 patch_schema(),
             ),
             Kind::Delete => (
                 "delete",
-                "Delete one file. A relative path starts at the workspace root.",
+                "Delete one file. A relative path starts at the workspace root. Not a directory.",
                 path_schema(),
             ),
             Kind::Shell => (
@@ -78,8 +92,8 @@ impl Tool for FileTool {
         let result = match self.kind {
             Kind::Read => read_file(&self.root, &arguments, self.sandbox).await,
             Kind::List => list::list_dir(&self.root, &arguments, self.sandbox).await,
-            Kind::Write => write_file(&self.root, &arguments, false, self.sandbox).await,
-            Kind::Create => write_file(&self.root, &arguments, true, self.sandbox).await,
+            Kind::Grep => grep_files(&self.root, &arguments, self.sandbox).await,
+            Kind::Write => write_file(&self.root, &arguments, self.sandbox).await,
             Kind::ApplyPatch => patch::apply(&self.root, &arguments, self.sandbox).await,
             Kind::Delete => delete_file(&self.root, &arguments, self.sandbox).await,
             Kind::Shell => shell::run(&self.root, &arguments, self.sandbox, &self.host_bins).await,
@@ -97,15 +111,24 @@ fn shell_description(
 ) -> &'static str {
     match sandbox {
         harn_sandbox::SandboxType::Host => {
-            "Run a shell command as the server user in the workspace root. The process inherits the server environment. Stdout and stderr each stop at 256 KiB. A destructive command waits for approval."
+            "Run one shell command that must exit, as the server user in the workspace root. \
+The process inherits the server environment. Stops at 30 seconds. \
+Stdout and stderr each stop at 256 KiB. A destructive command waits for approval. \
+A process that stays up is process_start."
         }
         harn_sandbox::SandboxType::Bubblewrap | harn_sandbox::SandboxType::Off
             if bins.allows("docker") =>
         {
-            "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB. One docker command can run on the host. docker allows version, ps, images, build, and run. run mounts only the workspace and sets the container network to none."
+            "Run one shell command that must exit in the workspace root. Stops at 30 seconds. \
+Sandbox has no network. Stdout and stderr each stop at 256 KiB. \
+One docker command can run on the host. docker allows version, ps, images, build, and run. \
+run mounts only the workspace and sets the container network to none. \
+A process that stays up is process_start."
         }
         harn_sandbox::SandboxType::Bubblewrap | harn_sandbox::SandboxType::Off => {
-            "Run a shell command in the workspace root. Stdout and stderr each stop at 256 KiB."
+            "Run one shell command that must exit in the workspace root. Stops at 30 seconds. \
+Sandbox has no network. Stdout and stderr each stop at 256 KiB. \
+A process that stays up is process_start."
         }
     }
 }
@@ -114,7 +137,8 @@ fn shell_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {"command": {"type": "string"}},
-        "required": ["command"]
+        "required": ["command"],
+        "additionalProperties": false
     })
 }
 
@@ -122,7 +146,52 @@ fn path_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {"path": {"type": "string"}},
-        "required": ["path"]
+        "required": ["path"],
+        "additionalProperties": false
+    })
+}
+
+fn read_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "start": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "First line to read. Line 1 is the start of the file. Default is 1."
+            },
+            "count": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Number of lines to return. Default is 200. No maximum."
+            }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+    })
+}
+
+fn grep_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Ripgrep regex. Smart case applies."
+            },
+            "path": {
+                "type": "string",
+                "description": "File or directory to search. Relative paths start at the workspace root. Default is `.`."
+            },
+            "glob": {
+                "type": "string",
+                "description": "One ripgrep glob, for example `*.rs`."
+            }
+        },
+        "required": ["pattern"],
+        "additionalProperties": false
     })
 }
 
@@ -133,7 +202,8 @@ fn content_schema() -> serde_json::Value {
             "path": {"type": "string"},
             "content": {"type": "string"}
         },
-        "required": ["path", "content"]
+        "required": ["path", "content"],
+        "additionalProperties": false
     })
 }
 
@@ -146,7 +216,8 @@ fn patch_schema() -> serde_json::Value {
                 "description": "*** Begin Patch\\n*** Update File: relative/path\\n@@\\n context\\n-old\\n+new\\n*** End Patch"
             }
         },
-        "required": ["patch"]
+        "required": ["patch"],
+        "additionalProperties": false
     })
 }
 
@@ -156,18 +227,83 @@ async fn read_file(
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
-    let text = match sandbox {
-        harn_sandbox::SandboxType::Off => read_text(&path)?,
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path).await?,
+    let start = optional_u64(arguments, "start")?.unwrap_or(DEFAULT_READ_START);
+    let count = optional_u64(arguments, "count")?.unwrap_or(DEFAULT_READ_COUNT);
+    if start == 0 || count == 0 {
+        return Err("invalid arguments".to_string());
+    }
+    let window = match sandbox {
+        harn_sandbox::SandboxType::Off => harn_sandbox::read_host(&path, start, count)?,
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(&path, start, count).await?,
         harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     };
-    Ok(serde_json::json!({"ok": true, "text": text}))
+    let mut value = serde_json::Map::new();
+    value.insert("ok".to_string(), serde_json::json!(true));
+    value.insert("text".to_string(), serde_json::json!(window.text));
+    value.insert("start".to_string(), serde_json::json!(window.start));
+    value.insert("lines".to_string(), serde_json::json!(window.lines));
+    if let Some(next) = window.next {
+        value.insert("next".to_string(), serde_json::json!(next));
+    }
+    Ok(serde_json::Value::Object(value))
+}
+
+async fn grep_files(
+    root: &Path,
+    arguments: &serde_json::Value,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<serde_json::Value, String> {
+    let pattern = required_str(arguments, "pattern")?;
+    if pattern.is_empty() || pattern.contains('\0') || pattern.contains('\n') {
+        return Err("invalid pattern".to_string());
+    }
+    let raw_path = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(".");
+    let path = path::resolve(root, raw_path).map_err(ToString::to_string)?;
+    let glob = match arguments.get("glob").and_then(serde_json::Value::as_str) {
+        Some(glob) if !glob.is_empty() => {
+            if glob.contains('\0') || glob.contains('\n') {
+                return Err("invalid glob".to_string());
+            }
+            Some(glob)
+        }
+        Some(_) => return Err("invalid glob".to_string()),
+        None => None,
+    };
+    let root = root
+        .canonicalize()
+        .map_err(|_| "invalid path".to_string())?;
+    let result = match sandbox {
+        harn_sandbox::SandboxType::Off => harn_sandbox::grep_host(&path, pattern, glob)?,
+        harn_sandbox::SandboxType::Bubblewrap => {
+            harn_sandbox::grep(&path, pattern, glob).await?
+        }
+        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
+    };
+    let matches: Vec<_> = result
+        .matches
+        .into_iter()
+        .map(|item| {
+            serde_json::json!({
+                "path": display_path(&root, &item.path),
+                "line": item.line,
+                "text": item.text,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "ok": true,
+        "matches": matches,
+        "truncated": result.truncated,
+    }))
 }
 
 async fn write_file(
     root: &Path,
     arguments: &serde_json::Value,
-    create_only: bool,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
     let path = resolve_arg(root, arguments)?;
@@ -176,24 +312,16 @@ async fn write_file(
         return Err("file too large".to_string());
     }
     match sandbox {
-        harn_sandbox::SandboxType::Off => write_host(&path, content, create_only)?,
-        harn_sandbox::SandboxType::Bubblewrap if create_only => {
-            harn_sandbox::create(&path, content).await?;
-        }
+        harn_sandbox::SandboxType::Off => write_host(&path, content)?,
         harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(&path, content).await?,
         harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     }
     Ok(serde_json::json!({"ok": true}))
 }
 
-fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
+fn write_host(path: &Path, content: &str) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if create_only {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
+    options.write(true).create(true).truncate(true);
     let mut file = options.open(path).map_err(|err| io_message(&err))?;
     std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|err| io_message(&err))?;
     Ok(())
@@ -224,6 +352,24 @@ fn resolve_arg(root: &Path, arguments: &serde_json::Value) -> Result<PathBuf, St
     path::resolve(root, raw).map_err(ToString::to_string)
 }
 
+fn display_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+fn optional_u64(arguments: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+    match arguments.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|number| *number > 0)
+            .map(Some)
+            .ok_or_else(|| "invalid arguments".to_string()),
+    }
+}
+
 pub(crate) fn required_str<'a>(
     arguments: &'a serde_json::Value,
     key: &str,
@@ -232,15 +378,6 @@ pub(crate) fn required_str<'a>(
         Some(value) => Ok(value),
         None => Err("invalid arguments".to_string()),
     }
-}
-
-fn read_text(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|err| io_message(&err))?;
-    if !meta.is_file() {
-        return Err("not a file".to_string());
-    }
-    let buf = std::fs::read(path).map_err(|err| io_message(&err))?;
-    String::from_utf8(buf).map_err(|_| "not utf-8".to_string())
 }
 
 fn io_message(err: &std::io::Error) -> String {

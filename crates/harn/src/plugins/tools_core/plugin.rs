@@ -82,8 +82,8 @@ impl ToolsCore {
         [
             (Kind::Read, harn_sandbox::SandboxType::Bubblewrap),
             (Kind::List, harn_sandbox::SandboxType::Bubblewrap),
+            (Kind::Grep, harn_sandbox::SandboxType::Bubblewrap),
             (Kind::Write, harn_sandbox::SandboxType::Bubblewrap),
-            (Kind::Create, harn_sandbox::SandboxType::Bubblewrap),
             (Kind::ApplyPatch, harn_sandbox::SandboxType::Bubblewrap),
             (Kind::Delete, harn_sandbox::SandboxType::Bubblewrap),
             (

@@ -248,7 +248,7 @@ impl ApprovalGate {
 
 fn default_decision(tool: &str) -> PolicyDecision {
     match tool {
-        "read" | "ls" | "process_list" | "process_status" | "ask_user" | "plan" => {
+        "read" | "ls" | "grep" | "process_list" | "process_status" | "ask_user" | "plan" => {
             PolicyDecision::Allow
         }
         _ => PolicyDecision::Ask,
@@ -261,7 +261,7 @@ fn approval_detail(tool: &str) -> String {
         "shell" | "process_start" | "process_restart" => {
             "This tool can execute a command.".to_string()
         }
-        "write" | "create" | "apply_patch" | "delete" => {
+        "write" | "apply_patch" | "delete" => {
             "This tool can change workspace files.".to_string()
         }
         "plan" => {

@@ -453,8 +453,8 @@ fn known_harn_tool(name: &str) -> bool {
         name,
         "read"
             | "ls"
+            | "grep"
             | "write"
-            | "create"
             | "apply_patch"
             | "delete"
             | "shell"

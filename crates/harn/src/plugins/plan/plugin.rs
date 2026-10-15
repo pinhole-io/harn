@@ -18,10 +18,13 @@ A plan id is real only when the saved-plan list names it, or a `plan` result in 
 Do not tell the user a plan was created, updated, or rewritten until that result returns the id. \
 Do not invent a plan id. Do not put the plan only in the chat. \
 If this turn has no `plan` tool, say that a saved plan cannot be written on this turn. \
-When the user asks to create or revise a plan and the tool is available, call `commit` or `update` before the reply. \
+When the user asks to create a plan and the tool is available, call `commit` before the reply. \
+When the user asks to revise a whole plan, call `update`. \
+A full overview rewrite is `replace_overview`. A spot overview edit is `replace_excerpt`. \
+Use `append_overview` only for new overview text at the end. Use `add_note` for notes. \
 Use `delete` to remove a plan the user no longer wants. \
 When the user asks to execute a saved plan, `get` that id and do its tasks. \
-Mark finished tasks with `update_task` and set the plan status with `set_status`. \
+Mark finished tasks with `update_task` (task status) and set the plan status with `set_status` (plan status). \
 Do not say the plan or its tasks are completed until `update_task` and `set_status` return that status.";
 
 pub(crate) struct Plans {

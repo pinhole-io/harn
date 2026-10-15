@@ -571,7 +571,7 @@ fn preview(text: &str) -> String {
 async fn read_existing(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<String, String> {
     match sandbox {
         harn_sandbox::SandboxType::Off => read_host(path),
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read(path).await,
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read_all(path).await,
         harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
     }
 }
@@ -580,7 +580,7 @@ async fn path_exists(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<
     match sandbox {
         harn_sandbox::SandboxType::Off => Ok(path.exists()),
         harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
-        harn_sandbox::SandboxType::Bubblewrap => match harn_sandbox::read(path).await {
+        harn_sandbox::SandboxType::Bubblewrap => match harn_sandbox::read_all(path).await {
             Ok(_) => Ok(true),
             Err(message) if message == "not found" => Ok(false),
             Err(message) if message == "not a file" => Ok(true),

@@ -646,7 +646,7 @@ impl ConversationManager {
         }
         let selection = match profile {
             RuntimeProfile::Primary => ToolSelection::All,
-            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
+            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls", "grep"]),
             RuntimeProfile::Generic => {
                 ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
             }
@@ -667,7 +667,7 @@ impl ConversationManager {
         };
         let unattended_selection = match profile {
             RuntimeProfile::Primary => ToolSelection::AllExcept(&["ask_user"]),
-            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls"]),
+            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls", "grep"]),
             RuntimeProfile::Generic => {
                 ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
             }
@@ -756,7 +756,7 @@ impl TurnPlugin for ProfileInstructions {
             let text = match self.0 {
                 RuntimeProfile::Explorer => {
                     "You are the Explorer child agent. Investigate the workspace using only \
-read-only tools. Do not edit files, run commands, or fetch network resources. \
+read, ls, and grep. Do not edit files, run commands, or fetch network resources. \
 Return concise findings and cite relevant paths."
                 }
                 RuntimeProfile::Generic => {

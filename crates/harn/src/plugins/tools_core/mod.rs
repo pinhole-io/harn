@@ -3,8 +3,8 @@
 //! A loopback client can submit a prompt. The model can then call these tools.
 //! A relative path starts at the workspace root. An absolute path is used as given.
 //! A file over 256 KiB is rejected.
-//! `ls` lists a directory. It does not return file contents.
-//! `shell` runs a command in the workspace root.
+//! `read` returns a line window. `ls` lists a directory. `grep` searches with ripgrep.
+//! `write` creates or replaces a whole file. `shell` runs a command that must exit.
 //! Each tool carries a [`harn_sandbox::SandboxType`]. `Off` uses the host.
 //! An error is a short JSON value and does not include file contents.
 

@@ -46,26 +46,34 @@ impl Tool for AskUser {
                     "prompt": {"type": "string"},
                     "kind": {
                         "type": "string",
-                        "enum": ["text", "boolean", "select"]
+                        "enum": ["text", "boolean", "select"],
+                        "description": "Question kind. options is required for select only. default applies only to boolean."
                     },
-                    "default": {"type": "boolean"},
+                    "default": {
+                        "type": "boolean",
+                        "description": "Default for kind boolean only."
+                    },
                     "options": {
                         "type": "array",
+                        "description": "Choices for kind select only. Required when kind is select.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "value": {"type": "string"},
                                 "label": {"type": "string"}
                             },
-                            "required": ["value", "label"]
+                            "required": ["value", "label"],
+                            "additionalProperties": false
                         }
                     }
                 },
-                "required": ["prompt", "kind"]
+                "required": ["prompt", "kind"],
+                "additionalProperties": false
             }),
         )
         .with_description(
-            "Ask the user one bounded text, boolean, or single-choice question and wait for the answer.",
+            "Ask the user one bounded text, boolean, or single-choice question and wait for the answer. \
+options is required for select only. default is a boolean and applies only to boolean.",
         )
     }
 

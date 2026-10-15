@@ -53,7 +53,9 @@ impl Tool for DispatchTool {
             name: "dispatch".to_string(),
             description: Some(
                 "Start a request in a new conversation now or on a durable schedule. \
-Use one stable id for idempotency. Provide interval_ms or an RFC 5545 rrule for repeats."
+Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
+Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
+timezone is valid only with rrule. wake_at_ms is the start time; omit it to start now."
                     .to_string(),
             ),
             static_tool: false,
@@ -90,7 +92,9 @@ impl Tool for SchedulesTool {
         ToolSpec {
             name: "schedules".to_string(),
             description: Some(
-                "List, pause, resume, or cancel durable dispatcher schedules.".to_string(),
+                "List, pause, resume, or cancel durable dispatcher schedules. \
+list rejects id. pause, resume, and cancel require the dispatch id."
+                    .to_string(),
             ),
             static_tool: false,
             parameters_schema: json!({
@@ -101,7 +105,12 @@ impl Tool for SchedulesTool {
                         "type": "string",
                         "enum": ["list", "pause", "resume", "cancel"]
                     },
-                    "id": {"type": "string", "minLength": 1, "maxLength": 128}
+                    "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Dispatch id. Required for pause, resume, and cancel. Rejected by list."
+                    }
                 },
                 "required": ["action"]
             }),
@@ -148,13 +157,34 @@ fn dispatch_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Stable idempotency id. Also the schedules tool id."
+            },
             "name": {"type": ["string", "null"], "maxLength": 128},
             "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
-            "wake_at_ms": {"type": ["integer", "null"], "minimum": 0},
-            "interval_ms": {"type": ["integer", "null"], "minimum": 60000},
-            "rrule": {"type": ["string", "null"], "maxLength": 4096},
-            "timezone": {"type": ["string", "null"], "maxLength": 128}
+            "wake_at_ms": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Start time in milliseconds. Omit to start now."
+            },
+            "interval_ms": {
+                "type": ["integer", "null"],
+                "minimum": 60000,
+                "description": "Repeat interval. Do not combine with rrule."
+            },
+            "rrule": {
+                "type": ["string", "null"],
+                "maxLength": 4096,
+                "description": "RFC 5545 recurrence. Do not combine with interval_ms."
+            },
+            "timezone": {
+                "type": ["string", "null"],
+                "maxLength": 128,
+                "description": "Timezone for rrule only."
+            }
         },
         "required": ["id", "prompt"]
     })

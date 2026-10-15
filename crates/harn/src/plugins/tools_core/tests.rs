@@ -84,8 +84,8 @@ async fn each_file_operation() {
     let note = dir.0.join("note.txt");
 
     let created = call(
-        tool(&tools, "create"),
-        serde_json::json!({"path": "note.txt", "content": "alpha"}),
+        tool(&tools, "write"),
+        serde_json::json!({"path": "note.txt", "content": "alpha\n"}),
     )
     .await;
     assert_eq!(
@@ -93,15 +93,19 @@ async fn each_file_operation() {
         Some(true),
         "{created}"
     );
-    assert_eq!(read_fixture(&note), "alpha");
+    assert_eq!(read_fixture(&note), "alpha\n");
 
     let again = call(
-        tool(&tools, "create"),
-        serde_json::json!({"path": "note.txt", "content": "nope"}),
+        tool(&tools, "write"),
+        serde_json::json!({"path": "note.txt", "content": "nope\n"}),
     )
     .await;
-    assert_error(&again, "already exists");
-    assert_eq!(read_fixture(&note), "alpha");
+    assert_eq!(
+        again.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{again}"
+    );
+    assert_eq!(read_fixture(&note), "nope\n");
 
     let read = call(
         tool(&tools, "read"),
@@ -110,8 +114,17 @@ async fn each_file_operation() {
     .await;
     assert_eq!(
         read.get("text").and_then(serde_json::Value::as_str),
-        Some("alpha")
+        Some("nope\n")
     );
+    assert_eq!(
+        read.get("start").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        read.get("lines").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    assert!(read.get("next").is_none());
 
     let replaced = call(
         tool(&tools, "write"),
@@ -219,6 +232,84 @@ async fn each_file_operation() {
     .await;
     assert_error(&too_big, "file too large");
     assert!(!dir.0.join("big.txt").exists());
+}
+
+#[tokio::test]
+async fn read_returns_a_line_window() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let dir = temp_dir();
+    write_fixture(&dir.0.join("lines.txt"), "one\ntwo\nthree\nfour\n");
+    let core = ToolsCore::new(dir.0.clone());
+    let tools = core.tools();
+    let window = call(
+        tool(&tools, "read"),
+        serde_json::json!({"path": "lines.txt", "start": 2, "count": 2}),
+    )
+    .await;
+    assert_eq!(
+        window.get("text").and_then(serde_json::Value::as_str),
+        Some("two\nthree\n"),
+        "{window}"
+    );
+    assert_eq!(
+        window.get("start").and_then(serde_json::Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        window.get("lines").and_then(serde_json::Value::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        window.get("next").and_then(serde_json::Value::as_u64),
+        Some(4)
+    );
+}
+
+#[tokio::test]
+async fn grep_finds_workspace_matches() {
+    if !bubblewrap_available() {
+        return;
+    }
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .is_none_or(|status| !status.success())
+    {
+        return;
+    }
+    let dir = temp_dir();
+    write_fixture(&dir.0.join("note.txt"), "alpha\nbeta alpha\ngamma\n");
+    let core = ToolsCore::new(dir.0.clone());
+    let tools = core.tools();
+    let result = call(
+        tool(&tools, "grep"),
+        serde_json::json!({"pattern": "alpha", "path": "."}),
+    )
+    .await;
+    assert_eq!(
+        result.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "{result}"
+    );
+    let matches = result
+        .get("matches")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(matches.len(), 2, "{result}");
+    assert_eq!(
+        matches[0].get("path").and_then(serde_json::Value::as_str),
+        Some("note.txt")
+    );
+    assert_eq!(
+        matches[0].get("line").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
 }
 
 #[tokio::test]
@@ -392,9 +483,9 @@ async fn shell_off_keeps_output_past_the_old_byte_cap() {
 }
 
 #[tokio::test]
-async fn read_off_keeps_a_file_past_the_old_byte_cap() {
+async fn read_off_stops_at_the_byte_cap() {
     let dir = temp_dir();
-    let huge = "x".repeat(MAX_FILE_BYTES as usize + 8);
+    let huge = format!("{}\n", "x".repeat(MAX_FILE_BYTES as usize + 8));
     write_fixture(&dir.0.join("big.txt"), &huge);
     let tool = FileTool {
         root: Arc::new(dir.0.clone()),
@@ -402,16 +493,20 @@ async fn read_off_keeps_a_file_past_the_old_byte_cap() {
         sandbox: harn_sandbox::SandboxType::Off,
         host_bins: harn_sandbox::HostBins::docker(),
     };
-    let value = call(&tool, serde_json::json!({"path": "big.txt"})).await;
+    let value = call(
+        &tool,
+        serde_json::json!({"path": "big.txt", "start": 1, "count": 10}),
+    )
+    .await;
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(text.len() <= MAX_FILE_BYTES as usize, "{value}");
     assert_eq!(
-        value.get("text").and_then(serde_json::Value::as_str),
-        Some(huge.as_str()),
-        "read length {}",
-        value
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .map(str::len)
-            .unwrap_or(0)
+        value.get("next").and_then(serde_json::Value::as_u64),
+        Some(1),
+        "{value}"
     );
 }
 

@@ -11,11 +11,14 @@ use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
-Use profile `explorer` for read-only workspace investigation (`read` and `ls` only). \
-Public-web search stays on this turn; a child cannot use the headed browser, \
-`web_search`, `fetch`, or `agentic_crawl`. Use profile `generic` for tasks that may use \
-the parent's approved tools. Spawn accepts one `tasks` array with one to four \
-labeled tasks. Wait accepts `id` or `ids` (array or JSON array string). \
+Spawn with `tasks` (one to four labeled tasks) or with singular `label`, `profile`, and `prompt`. \
+Do not send both forms. \
+Use profile `explorer` for read-only workspace investigation (`read`, `ls`, and `grep` only). \
+Use profile `generic` for workspace tools except `agents`, `ask_user`, `dispatch`, and `schedules`. \
+A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
+Harn `fetch` is available to `generic` only when Charlotte is off. \
+`list` returns a JSON array. `spawn` returns `{agents}`. \
+`wait` with `id` returns one record. `wait` with `ids` (array or JSON array string) returns `{agents}`. \
 Child agents cannot spawn agents or ask the user directly.";
 
 pub(crate) struct Agents {
@@ -232,7 +235,7 @@ impl Tool for AgentsTool {
                     .resume(&self.parent_id, id, prompt)
                     .await
                     .map_err(invalid)?;
-                serde_json::to_value(record).map_err(|_| invalid("agent result unavailable"))
+                Ok(public_record(&record))
             }
             _ => Err(invalid("unknown agent action")),
         }
@@ -336,11 +339,13 @@ mod tests {
 
     #[test]
     fn description_keeps_public_web_search_on_the_parent() {
-        assert!(AGENTS_DESCRIPTION.contains("read-only workspace investigation"));
-        assert!(AGENTS_DESCRIPTION.contains("cannot use the headed browser"));
+        assert!(AGENTS_DESCRIPTION.contains("`read`, `ls`, and `grep`"));
+        assert!(AGENTS_DESCRIPTION.contains("headed browser"));
         assert!(AGENTS_DESCRIPTION.contains("web_search"));
-        assert!(AGENTS_DESCRIPTION.contains("fetch"));
         assert!(AGENTS_DESCRIPTION.contains("agentic_crawl"));
+        assert!(AGENTS_DESCRIPTION.contains("Charlotte is off"));
+        assert!(AGENTS_DESCRIPTION.contains("tasks"));
+        assert!(AGENTS_DESCRIPTION.contains("singular"));
     }
 
     #[test]

@@ -36,10 +36,10 @@ const READY_PROMPT: &str = "\
 ## Charlotte web tools
 - Use `web_search` for bounded public-web result snippets.
 - Use the pages `web_search` returns. A page about the same term in another field is a source.
-- Prefer snippets when they answer the ask. Use `fetch` when a page body is needed; it returns Markdown, not raw HTML.
-- Prefer `fetch` before `agentic_crawl` for a read-only page body.
+- Prefer snippets when they answer the ask. Use `fetch` when a page body is needed; it returns Markdown for HTML, or capped plain text.
+- Prefer `fetch` before `agentic_crawl` for a static page body.
 - Write the report from the snippets and fetched text you already have. Do not fetch many full pages when a few snippets are enough.
-- Use `agentic_crawl` on a direct result URL from `web_search`. \
+- Use `agentic_crawl` for a headed walk, form fill, login, or JS-heavy page on a direct result URL from `web_search`. \
 `agentic_crawl` opens one visible browser window for this conversation.
 - Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
 - Do not spawn agents for public-web search; keep those calls on this turn.

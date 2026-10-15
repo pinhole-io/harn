@@ -83,10 +83,33 @@ const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Sandy requires a byte count. This value does not cut a real read or shell.
 const UNBOUNDED_OUTPUT: usize = usize::MAX;
 const MAX_LIST_ENTRIES: usize = 500;
+const MAX_GREP_MATCHES: usize = 200;
 const MAX_DEPTH: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const NEXT_MARKER: &str = "__HARN_NEXT__=";
 
 const READ_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+IFS= read -r HARN_START < ./harn-start || exit 1
+IFS= read -r HARN_COUNT < ./harn-count || exit 1
+if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
+if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
+awk -v start="$HARN_START" -v count="$HARN_COUNT" -v max=262144 '
+BEGIN { n = 0; bytes = 0; nextline = 0 }
+NR < start { next }
+{
+  if (count > 0 && n >= count) { nextline = NR; exit }
+  line = $0 "\n"
+  len = length(line)
+  if (bytes + len > max) { nextline = NR; exit }
+  printf "%s", line
+  bytes += len
+  n++
+}
+END {
+  if (nextline > 0) printf "__HARN_NEXT__=%d\n", nextline > "/dev/stderr"
+}' -- "$HARN_PATH""#;
+
+const READ_ALL_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
 if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
 if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
 cat -- "$HARN_PATH""#;
@@ -109,12 +132,100 @@ if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
 if [ ! -d "$HARN_PATH" ]; then echo notdir >&2; exit 3; fi
 find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .tox -o -name .mypy_cache -o -name .pytest_cache -o -name vendor \) -prune \) -o -printf '%y\t%p\0'"#;
 
-/// Read a text file inside bubblewrap.
-pub async fn read(path: &Path) -> Result<String, String> {
+const GREP_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+IFS= read -r HARN_PATTERN < ./harn-pattern || exit 1
+if ! command -v rg >/dev/null 2>&1; then echo missing-rg >&2; exit 4; fi
+if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
+set -- rg -n --color=never --no-heading --with-filename -m 1000000
+if [ -f ./harn-glob ]; then
+  IFS= read -r HARN_GLOB < ./harn-glob || exit 1
+  set -- "$@" --glob "$HARN_GLOB"
+fi
+set -- "$@" -- "$HARN_PATTERN" "$HARN_PATH"
+"$@"
+status=$?
+if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then exit 0; fi
+exit 5"#;
+
+/// One line window from [`read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    /// Selected text. Ends with a newline when the source line did.
+    pub text: String,
+    /// First line number in the window. Line 1 is the start of the file.
+    pub start: u64,
+    /// Number of lines in `text`.
+    pub lines: u64,
+    /// Next line number when more content remains. `None` at end of file.
+    pub next: Option<u64>,
+}
+
+/// One match from [`grep`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepMatch {
+    /// Absolute path of the matching file.
+    pub path: PathBuf,
+    /// 1-based line number.
+    pub line: u64,
+    /// Matching line text without the trailing newline.
+    pub text: String,
+}
+
+/// A capped ripgrep result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrepResult {
+    /// Matches in ripgrep order.
+    pub matches: Vec<GrepMatch>,
+    /// `true` when more matches exist beyond the cap.
+    pub truncated: bool,
+}
+
+/// Read a line window from a text file inside bubblewrap.
+///
+/// `start` is the first line. Line 1 is the start of the file.
+/// `count` is how many lines to return. The returned text stops at 256 KiB.
+pub async fn read(path: &Path, start: u64, count: u64) -> Result<ReadWindow, String> {
+    ensure_available()?;
+    if start == 0 {
+        return Err("invalid start".to_string());
+    }
+    if count == 0 {
+        return Err("invalid count".to_string());
+    }
+    let control = Control::create_read(path, start, count)?;
+    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
+    let result = run_read_only(&policy, &control.target, READ_CMD).await?;
+    match result.exit_code {
+        Some(0) => Ok(parse_read_window(&result.stdout, &result.stderr, start)),
+        Some(2) => Err("not found".to_string()),
+        Some(3) => Err("not a file".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+/// Read a line window from the host filesystem.
+pub fn read_host(path: &Path, start: u64, count: u64) -> Result<ReadWindow, String> {
+    if start == 0 {
+        return Err("invalid start".to_string());
+    }
+    if count == 0 {
+        return Err("invalid count".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|err| io_message(&err))?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    let file = std::fs::File::open(path).map_err(|err| io_message(&err))?;
+    let reader = std::io::BufReader::new(file);
+    select_line_window(reader, start, count)
+}
+
+/// Read a whole text file inside bubblewrap. Used by apply_patch.
+pub async fn read_all(path: &Path) -> Result<String, String> {
     ensure_available()?;
     let control = Control::create_existing(path, None)?;
-    let policy = read_only_policy(&control.dir, UNBOUNDED_OUTPUT)?;
-    let result = run_read_only(&policy, &control.target, READ_CMD).await?;
+    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
+    let result = run_read_only(&policy, &control.target, READ_ALL_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(result.stdout),
         Some(2) => Err("not found".to_string()),
@@ -128,9 +239,64 @@ pub async fn write(path: &Path, content: &str) -> Result<(), String> {
     store(path, content, false).await
 }
 
-/// Create a text file that does not already exist.
+/// Create a text file that does not already exist. Used by apply_patch Add File.
 pub async fn create(path: &Path, content: &str) -> Result<(), String> {
     store(path, content, true).await
+}
+
+/// Search workspace text with ripgrep inside bubblewrap.
+pub async fn grep(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
+    ensure_available()?;
+    validate_grep_inputs(pattern, glob)?;
+    let control = Control::create_grep(path, pattern, glob)?;
+    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
+    let result = run_read_only(&policy, &control.target, GREP_CMD).await?;
+    match result.exit_code {
+        Some(0) => Ok(parse_grep_output(&result.stdout)),
+        Some(2) => Err("not found".to_string()),
+        Some(4) => Err("ripgrep is not available".to_string()),
+        Some(5) => Err("sandbox failed".to_string()),
+        _ => Err("sandbox failed".to_string()),
+    }
+}
+
+/// Search workspace text with ripgrep on the host.
+pub fn grep_host(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
+    validate_grep_inputs(pattern, glob)?;
+    if !path.exists() {
+        return Err("not found".to_string());
+    }
+    let status = std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        _ => return Err("ripgrep is not available".to_string()),
+    }
+    let mut command = std::process::Command::new("rg");
+    command
+        .arg("-n")
+        .arg("--color=never")
+        .arg("--no-heading")
+        .arg("--with-filename")
+        .arg("-m")
+        .arg("1000000");
+    if let Some(glob) = glob {
+        command.arg("--glob").arg(glob);
+    }
+    command.arg("--").arg(pattern).arg(path);
+    let output = command
+        .output()
+        .map_err(|_| "ripgrep is not available".to_string())?;
+    match output.status.code() {
+        Some(0) | Some(1) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(parse_grep_output(&stdout))
+        }
+        _ => Err("sandbox failed".to_string()),
+    }
 }
 
 /// Delete one file inside bubblewrap.
@@ -464,18 +630,42 @@ struct Control {
 impl Control {
     fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, String> {
         let target = normalize_path(path)?;
-        Self::create_for_target(target, body, depth)
+        Self::create_for_target(target, body, depth, None, None, None)
     }
 
     fn create_existing(path: &Path, depth: Option<usize>) -> Result<Self, String> {
         let target = path.canonicalize().map_err(|_| "not found".to_string())?;
-        Self::create_for_target(target, None, depth)
+        Self::create_for_target(target, None, depth, None, None, None)
+    }
+
+    fn create_read(path: &Path, start: u64, count: u64) -> Result<Self, String> {
+        let target = path.canonicalize().map_err(|_| "not found".to_string())?;
+        Self::create_for_target(
+            target,
+            None,
+            None,
+            Some((start, count)),
+            None,
+            None,
+        )
+    }
+
+    fn create_grep(path: &Path, pattern: &str, glob: Option<&str>) -> Result<Self, String> {
+        let target = if path.exists() {
+            path.canonicalize().map_err(|_| "not found".to_string())?
+        } else {
+            normalize_path(path)?
+        };
+        Self::create_for_target(target, None, None, None, Some(pattern), glob)
     }
 
     fn create_for_target(
         target: PathBuf,
         body: Option<&str>,
         depth: Option<usize>,
+        read_window: Option<(u64, u64)>,
+        pattern: Option<&str>,
+        glob: Option<&str>,
     ) -> Result<Self, String> {
         let bytes = path_bytes(&target)?;
         let dir = fresh_dir()?;
@@ -487,6 +677,16 @@ impl Control {
         }
         if let Some(depth) = depth {
             write_bytes(&dir.join("harn-depth"), format!("{depth}\n").as_bytes())?;
+        }
+        if let Some((start, count)) = read_window {
+            write_bytes(&dir.join("harn-start"), format!("{start}\n").as_bytes())?;
+            write_bytes(&dir.join("harn-count"), format!("{count}\n").as_bytes())?;
+        }
+        if let Some(pattern) = pattern {
+            write_bytes(&dir.join("harn-pattern"), format!("{pattern}\n").as_bytes())?;
+        }
+        if let Some(glob) = glob {
+            write_bytes(&dir.join("harn-glob"), format!("{glob}\n").as_bytes())?;
         }
         Ok(Self { dir, target })
     }
@@ -534,6 +734,118 @@ fn control_root() -> PathBuf {
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|_| "sandbox failed".to_string())
+}
+
+fn validate_grep_inputs(pattern: &str, glob: Option<&str>) -> Result<(), String> {
+    if pattern.is_empty() || pattern.contains('\0') || pattern.contains('\n') {
+        return Err("invalid pattern".to_string());
+    }
+    if let Some(glob) = glob
+        && (glob.is_empty() || glob.contains('\0') || glob.contains('\n'))
+    {
+        return Err("invalid glob".to_string());
+    }
+    Ok(())
+}
+
+fn parse_read_window(stdout: &str, stderr: &str, start: u64) -> ReadWindow {
+    let next = stderr.lines().rev().find_map(|line| {
+        line.strip_prefix(NEXT_MARKER)
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    let lines = if stdout.is_empty() {
+        0
+    } else {
+        u64::try_from(stdout.lines().count()).unwrap_or(u64::MAX)
+    };
+    ReadWindow {
+        text: stdout.to_string(),
+        start,
+        lines,
+        next,
+    }
+}
+
+fn select_line_window<R: std::io::BufRead>(
+    reader: R,
+    start: u64,
+    count: u64,
+) -> Result<ReadWindow, String> {
+    let mut text = String::new();
+    let mut lines = 0_u64;
+    let mut next = None;
+    let mut bytes = 0_usize;
+    for (index, line) in reader.lines().enumerate() {
+        let line_number = u64::try_from(index)
+            .map_err(|_| "invalid start".to_string())?
+            .saturating_add(1);
+        if line_number < start {
+            continue;
+        }
+        if count > 0 && lines >= count {
+            next = Some(line_number);
+            break;
+        }
+        let line = line.map_err(|_| "not utf-8".to_string())?;
+        let mut chunk = line;
+        chunk.push('\n');
+        if bytes.saturating_add(chunk.len()) > MAX_FILE_BYTES {
+            next = Some(line_number);
+            break;
+        }
+        bytes = bytes.saturating_add(chunk.len());
+        text.push_str(&chunk);
+        lines = lines.saturating_add(1);
+    }
+    Ok(ReadWindow {
+        text,
+        start,
+        lines,
+        next,
+    })
+}
+
+fn parse_grep_output(stdout: &str) -> GrepResult {
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut bytes = 0_usize;
+    for raw in stdout.lines() {
+        if matches.len() >= MAX_GREP_MATCHES {
+            truncated = true;
+            break;
+        }
+        let Some((path, rest)) = raw.split_once(':') else {
+            continue;
+        };
+        let Some((line_text, text)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line) = line_text.parse::<u64>() else {
+            continue;
+        };
+        let entry_bytes = raw.len().saturating_add(1);
+        if bytes.saturating_add(entry_bytes) > MAX_FILE_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes = bytes.saturating_add(entry_bytes);
+        matches.push(GrepMatch {
+            path: PathBuf::from(path),
+            line,
+            text: text.to_string(),
+        });
+    }
+    if !truncated && stdout.lines().count() > matches.len() && matches.len() >= MAX_GREP_MATCHES {
+        truncated = true;
+    }
+    GrepResult { matches, truncated }
+}
+
+fn io_message(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "not found".to_string(),
+        _ => "sandbox failed".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -628,16 +940,72 @@ mod tests {
         }
         let dir = temp_dir();
         let file = dir.0.join("note.txt");
-        match write(&file, "after").await {
+        match write(&file, "after\n").await {
             Ok(()) => {}
             Err(err) => panic!("write: {err}"),
         }
-        let text = match read(&file).await {
-            Ok(text) => text,
+        let window = match read(&file, 1, 200).await {
+            Ok(window) => window,
             Err(err) => panic!("read: {err}"),
         };
-        assert_eq!(text, "after");
-        assert_eq!(read_text(&file), "after");
+        assert_eq!(window.text, "after\n");
+        assert_eq!(window.start, 1);
+        assert_eq!(window.lines, 1);
+        assert_eq!(window.next, None);
+        assert_eq!(read_text(&file), "after\n");
+    }
+
+    #[tokio::test]
+    async fn read_window_returns_a_slice_when_bwrap_is_present() {
+        if !BubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let file = dir.0.join("lines.txt");
+        match write(&file, "one\ntwo\nthree\nfour\n").await {
+            Ok(()) => {}
+            Err(err) => panic!("write: {err}"),
+        }
+        let window = match read(&file, 2, 2).await {
+            Ok(window) => window,
+            Err(err) => panic!("read: {err}"),
+        };
+        assert_eq!(window.text, "two\nthree\n");
+        assert_eq!(window.start, 2);
+        assert_eq!(window.lines, 2);
+        assert_eq!(window.next, Some(4));
+    }
+
+    #[tokio::test]
+    async fn grep_finds_matches_when_rg_and_bwrap_are_present() {
+        if !BubblewrapSandbox.is_available() {
+            return;
+        }
+        if std::process::Command::new("rg")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .is_none_or(|status| !status.success())
+        {
+            return;
+        }
+        let dir = temp_dir();
+        let file = dir.0.join("note.txt");
+        match write(&file, "alpha\nbeta alpha\ngamma\n").await {
+            Ok(()) => {}
+            Err(err) => panic!("write: {err}"),
+        }
+        let result = match grep(&dir.0, "alpha", None).await {
+            Ok(result) => result,
+            Err(err) => panic!("grep: {err}"),
+        };
+        assert_eq!(result.matches.len(), 2);
+        assert_eq!(result.matches[0].line, 1);
+        assert_eq!(result.matches[0].text, "alpha");
+        assert_eq!(result.matches[1].line, 2);
+        assert!(!result.truncated);
     }
 
     #[tokio::test]

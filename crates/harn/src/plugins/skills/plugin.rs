@@ -18,7 +18,7 @@ const SKILLS_PROMPT: &str = "\
 Harn skills live only in the Harn skill catalog. Manage them only with the `skill` tool. \
 A skill is a reusable prompt body the user can invoke later by id (for example /pirate-story). \
 When the user asks to create, update, delete, list, or inspect a skill, use only the `skill` tool. \
-Do not use `write`, `create`, `apply_patch`, `shell`, `ls`, or `ask_user` for skill work. \
+Do not use `write`, `apply_patch`, `shell`, `ls`, `grep`, or `ask_user` for skill work. \
 Do not write files under `.cursor/skills`, `.claude/skills`, `docs/skills`, `~/.cursor`, or any other product skill path. \
 Do not invent a skill file location. Do not ask where a skill should live. \
 Default: Harn skills only. Write a Cursor, Claude, Codex, or other product skill file only when the user names that product or path. \
@@ -33,7 +33,8 @@ Use this for any skill request unless the user names another product skill forma
 Do not write skill files with other tools. \
 Actions: list, get, upsert, delete. \
 upsert and delete require tier user or project. \
-A project skill with the same id replaces the user skill.";
+A project skill with the same id wins lookup over a user skill. The user file stays. \
+Deleting the project tier reveals the user skill again.";
 
 pub(crate) struct Skills;
 

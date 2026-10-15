@@ -589,7 +589,7 @@ The default `processes` plugin adds five model-callable tools:
 
 | Tool | Effect |
 | --- | --- |
-| `process_start` | Start a shell command and return an opaque process id |
+| `process_start` | Start a command that stays up and return an opaque process id. Use this instead of `shell` for a long-running process |
 | `process_list` | List process ids and states for the current conversation |
 | `process_stop` | Stop one process |
 | `process_restart` | Stop and start one process with its original command |
@@ -636,13 +636,13 @@ The built-in file plugin id is `tools-core`. Each file tool runs in bubblewrap. 
 
 | Tool | Effect |
 | --- | --- |
-| `read` | Read one text file, at most 256 KiB |
-| `ls` | List names under a directory |
-| `write` | Create or replace one text file |
-| `create` | Create one text file that does not exist |
+| `read` | Read a line window from one text file. Default is 200 lines from line 1. Returned text stops at 256 KiB |
+| `ls` | List names under a directory. Default depth is 2 |
+| `grep` | Search workspace text with ripgrep. Up to 200 matches |
+| `write` | Create or replace one whole text file |
 | `apply_patch` | Update, add, or delete files with one patch document |
 | `delete` | Delete one file |
-| `shell` | Run one command in the workspace root. With `shell_host`, the command runs as the server user |
+| `shell` | Run one command that must exit in the workspace root. With `shell_host`, the command runs as the server user. A process that stays up is `process_start` |
 
 `apply_patch` uses this document shape:
 

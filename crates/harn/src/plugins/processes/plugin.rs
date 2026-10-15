@@ -69,12 +69,13 @@ impl Tool for ProcessTool {
         let (name, description, schema) = match self.kind {
             ProcessKind::Start => (
                 "process_start",
-                "Start a long-running command in the workspace sandbox. Return its opaque process id.",
+                "Start a command that stays up in the workspace sandbox and return its opaque process id. \
+Use this instead of shell for a long-running process. shell is for a command that must exit.",
                 command_schema(),
             ),
             ProcessKind::List => (
                 "process_list",
-                "List background process ids and states for this conversation.",
+                "List background process ids and states for this conversation. Does not return command text.",
                 empty_schema(),
             ),
             ProcessKind::Stop => (

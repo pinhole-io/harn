@@ -36,20 +36,21 @@ pub(super) fn schema() -> Value {
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Directory path. A relative path starts at the workspace root. Default is `.`."
+                "description": "Directory path. A relative path starts at the workspace root. Default is `.`. Do not send path when paths is set; paths wins when both are sent."
             },
             "paths": {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 1,
                 "maxItems": MAX_PATHS,
-                "description": "Up to 8 directories in one call."
+                "description": "Up to 8 directories in one call. Wins over path when both are sent."
             },
             "max_depth": {
                 "type": "integer",
-                "description": "Max recursion depth. Default is 2. Maximum is 8."
+                "description": "Max recursion depth. Default is 2 (children and grandchildren). Maximum is 8."
             }
-        }
+        },
+        "additionalProperties": false
     })
 }
 
