@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::turns::{PolicyDecision, Rule};
 
 mod store;
-pub(crate) use store::ConfigFileStore;
+pub(crate) use store::{ConfigFileStore, CoreSettings};
 
 /// Default model. A name with no provider prefix uses OpenAI.
 pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
@@ -23,6 +23,33 @@ pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10000;
 
 /// Default ToolLoop lane budget for the built-in chat workflow.
 pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
+
+/// Default width of one orchestrate batch.
+pub const DEFAULT_MAX_PARALLEL_AGENTS: u32 = 3;
+
+/// Highest accepted `max_parallel_agents`.
+pub const MAX_PARALLEL_AGENTS_LIMIT: u32 = 5;
+
+/// Default fresh attempts after a failed swarm task.
+pub const DEFAULT_TASK_RETRIES: u32 = 2;
+
+/// Default tool rounds for one swarm task.
+pub const DEFAULT_TASK_MAX_STEPS: u32 = 32;
+
+/// Default token ceiling for one swarm task.
+pub const DEFAULT_TASK_MAX_TOKENS: u32 = 64_000;
+
+/// Default wall time for one swarm task, in seconds.
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// Default tool rounds for one swarm run.
+pub const DEFAULT_RUN_MAX_STEPS: u32 = 128;
+
+/// Default token ceiling for one swarm run.
+pub const DEFAULT_RUN_MAX_TOKENS: u32 = 256_000;
+
+/// Default wall time for one swarm run, in seconds.
+pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 2 * 60 * 60;
 
 /// Upper bound for `max_tool_rounds` and `tool_loop_rounds`. Zero is rejected.
 const MAX_TOOL_ROUNDS_LIMIT: u32 = 10000;
@@ -56,6 +83,10 @@ pub struct Config {
     pub host_bins: Vec<String>,
     /// Run the shell tool as the server user. Destructive commands still ask.
     pub shell_host: bool,
+    /// `single` hides child agents. `orchestrate` makes the lead delegate.
+    pub coordination: CoordinationMode,
+    /// Caps for an orchestrate run. A swarm spends many times one chat.
+    pub swarm: SwarmLimits,
     /// Rules for model-triggered tool capabilities.
     pub capabilities: CapabilityConfig,
     /// Non-sensitive plugin values loaded from `config.toml`.
@@ -147,6 +178,105 @@ pub enum ConfigError {
     /// A config update could not be persisted.
     #[error("failed to write config: {0}")]
     Write(String),
+    /// `coordination` is not `single` or `orchestrate`.
+    #[error("invalid coordination mode")]
+    InvalidCoordination,
+    /// `max_parallel_agents` is outside 1 through 5.
+    #[error("invalid parallel agent cap")]
+    InvalidParallelAgents,
+    /// A swarm step, token, time, or retry cap is outside its range.
+    #[error("invalid swarm limit")]
+    InvalidSwarmLimit,
+}
+
+/// Who does the work on a user turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinationMode {
+    /// The primary agent keeps its tools and cannot spawn children.
+    Single,
+    /// The primary agent only delegates to children.
+    Orchestrate,
+}
+
+impl CoordinationMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "single" => Some(Self::Single),
+            "orchestrate" => Some(Self::Orchestrate),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Orchestrate => "orchestrate",
+        }
+    }
+}
+
+/// One numeric swarm cap stored in the config file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwarmLimitField {
+    MaxParallel,
+    TaskRetries,
+    TaskMaxSteps,
+    TaskMaxTokens,
+    TaskTimeout,
+    RunMaxSteps,
+    RunMaxTokens,
+    RunTimeout,
+}
+
+pub(crate) fn validate_swarm_limit(field: SwarmLimitField, value: u64) -> Result<u64, ConfigError> {
+    match field {
+        SwarmLimitField::MaxParallel => valid_parallel(value)
+            .map(u64::from)
+            .ok_or(ConfigError::InvalidParallelAgents),
+        SwarmLimitField::TaskRetries => ranged_u32(value, 0, 8).map(u64::from),
+        SwarmLimitField::TaskMaxSteps => ranged_u32(value, 1, MAX_TOOL_ROUNDS_LIMIT).map(u64::from),
+        SwarmLimitField::TaskMaxTokens => ranged_u32(value, 1, 1_000_000).map(u64::from),
+        SwarmLimitField::TaskTimeout => ranged_u64(value, 1, 86_400),
+        SwarmLimitField::RunMaxSteps => ranged_u32(value, 1, MAX_TOOL_ROUNDS_LIMIT).map(u64::from),
+        SwarmLimitField::RunMaxTokens => ranged_u32(value, 1, 2_000_000).map(u64::from),
+        SwarmLimitField::RunTimeout => ranged_u64(value, 1, 86_400),
+    }
+}
+
+/// Per-task and per-run ceilings for an orchestrate run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwarmLimits {
+    /// Tasks started together. The hard cap is 5.
+    pub max_parallel_agents: u32,
+    /// Fresh attempts after a failed task.
+    pub task_retries: u32,
+    /// Tool rounds for one task.
+    pub task_max_steps: u32,
+    /// Token ceiling for one task.
+    pub task_max_tokens: u32,
+    /// Wall time for one task, in seconds.
+    pub task_timeout_secs: u64,
+    /// Tool rounds for one run.
+    pub run_max_steps: u32,
+    /// Token ceiling for one run.
+    pub run_max_tokens: u32,
+    /// Wall time for one run, in seconds.
+    pub run_timeout_secs: u64,
+}
+
+impl Default for SwarmLimits {
+    fn default() -> Self {
+        Self {
+            max_parallel_agents: DEFAULT_MAX_PARALLEL_AGENTS,
+            task_retries: DEFAULT_TASK_RETRIES,
+            task_max_steps: DEFAULT_TASK_MAX_STEPS,
+            task_max_tokens: DEFAULT_TASK_MAX_TOKENS,
+            task_timeout_secs: DEFAULT_TASK_TIMEOUT_SECS,
+            run_max_steps: DEFAULT_RUN_MAX_STEPS,
+            run_max_tokens: DEFAULT_RUN_MAX_TOKENS,
+            run_timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -168,6 +298,24 @@ struct FileConfig {
     host_bins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shell_host: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_parallel_agents: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_retries: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_max_steps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_max_steps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<FileCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +352,15 @@ struct Layers<'a> {
     tool_loop_rounds_env: Option<&'a str>,
     host_bins_env: Option<&'a str>,
     shell_host_env: Option<&'a str>,
+    coordination_env: Option<&'a str>,
+    max_parallel_env: Option<&'a str>,
+    task_retries_env: Option<&'a str>,
+    task_max_steps_env: Option<&'a str>,
+    task_max_tokens_env: Option<&'a str>,
+    task_timeout_env: Option<&'a str>,
+    run_max_steps_env: Option<&'a str>,
+    run_max_tokens_env: Option<&'a str>,
+    run_timeout_env: Option<&'a str>,
 }
 
 impl Default for Config {
@@ -227,6 +384,8 @@ impl Default for Config {
             tool_loop_rounds: DEFAULT_TOOL_LOOP_ROUNDS,
             host_bins: vec!["docker".to_string()],
             shell_host: false,
+            coordination: CoordinationMode::Single,
+            swarm: SwarmLimits::default(),
             capabilities: CapabilityConfig::default(),
             plugin_settings: crate::turns::PluginSettings::new(),
             file_path: None,
@@ -259,6 +418,15 @@ impl Config {
         let tool_loop_rounds_env = env_nonempty("HARN_TOOL_LOOP_ROUNDS");
         let host_bins_env = env_nonempty("HARN_HOST_BINS");
         let shell_host_env = env_nonempty("HARN_SHELL_HOST");
+        let coordination_env = env_nonempty("HARN_COORDINATION");
+        let max_parallel_env = env_nonempty("HARN_MAX_PARALLEL_AGENTS");
+        let task_retries_env = env_nonempty("HARN_TASK_RETRIES");
+        let task_max_steps_env = env_nonempty("HARN_TASK_MAX_STEPS");
+        let task_max_tokens_env = env_nonempty("HARN_TASK_MAX_TOKENS");
+        let task_timeout_env = env_nonempty("HARN_TASK_TIMEOUT_SECS");
+        let run_max_steps_env = env_nonempty("HARN_RUN_MAX_STEPS");
+        let run_max_tokens_env = env_nonempty("HARN_RUN_MAX_TOKENS");
+        let run_timeout_env = env_nonempty("HARN_RUN_TIMEOUT_SECS");
         let mut config = from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
@@ -272,6 +440,15 @@ impl Config {
             tool_loop_rounds_env: tool_loop_rounds_env.as_deref(),
             host_bins_env: host_bins_env.as_deref(),
             shell_host_env: shell_host_env.as_deref(),
+            coordination_env: coordination_env.as_deref(),
+            max_parallel_env: max_parallel_env.as_deref(),
+            task_retries_env: task_retries_env.as_deref(),
+            task_max_steps_env: task_max_steps_env.as_deref(),
+            task_max_tokens_env: task_max_tokens_env.as_deref(),
+            task_timeout_env: task_timeout_env.as_deref(),
+            run_max_steps_env: run_max_steps_env.as_deref(),
+            run_max_tokens_env: run_max_tokens_env.as_deref(),
+            run_timeout_env: run_timeout_env.as_deref(),
         })?;
         config.file_path = path;
         Ok(config)
@@ -313,6 +490,13 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
     if let Some(value) = layers.shell_host_env {
         apply_shell_host(&mut config.shell_host, value)?;
     }
+    if let Some(value) = layers.coordination_env {
+        apply_coordination(&mut config.coordination, value)?;
+    }
+    if let Some(value) = layers.max_parallel_env {
+        apply_parallel(&mut config.swarm.max_parallel_agents, value)?;
+    }
+    apply_swarm_env(&mut config.swarm, &layers)?;
     apply_cli(&mut config, layers.host, layers.port, layers.model)?;
     Ok(config)
 }
@@ -320,6 +504,7 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
 fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     let file: FileConfig =
         toml::from_str(text).map_err(|err| ConfigError::Invalid(crate::fault::safe_error(&err)))?;
+    apply_swarm_file(&mut config.swarm, &file)?;
     if let Some(value) = file.listen {
         apply_listen(&mut config.listen, &value, false)?;
     }
@@ -345,6 +530,13 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     }
     if let Some(value) = file.shell_host {
         config.shell_host = value;
+    }
+    if let Some(value) = file.coordination {
+        apply_coordination(&mut config.coordination, &value)?;
+    }
+    if let Some(value) = file.max_parallel_agents {
+        config.swarm.max_parallel_agents =
+            valid_parallel(value).ok_or(ConfigError::InvalidParallelAgents)?;
     }
     if let Some(capabilities) = file.capabilities {
         config.capabilities = parse_capabilities(capabilities)?;
@@ -494,6 +686,119 @@ fn apply_tool_rounds(
     let parsed: u64 = value.parse().map_err(|_| ConfigError::InvalidToolRounds)?;
     *slot = valid_tool_rounds(parsed).ok_or(ConfigError::InvalidToolRounds)?;
     Ok(())
+}
+
+fn apply_coordination(slot: &mut CoordinationMode, value: &str) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    *slot = CoordinationMode::parse(value).ok_or(ConfigError::InvalidCoordination)?;
+    Ok(())
+}
+
+fn apply_parallel(slot: &mut u32, value: &str) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| ConfigError::InvalidParallelAgents)?;
+    *slot = valid_parallel(parsed).ok_or(ConfigError::InvalidParallelAgents)?;
+    Ok(())
+}
+
+fn valid_parallel(value: u64) -> Option<u32> {
+    let width = u32::try_from(value).ok()?;
+    (1..=MAX_PARALLEL_AGENTS_LIMIT)
+        .contains(&width)
+        .then_some(width)
+}
+
+fn apply_swarm_file(limits: &mut SwarmLimits, file: &FileConfig) -> Result<(), ConfigError> {
+    if let Some(value) = file.task_retries {
+        limits.task_retries = ranged_u32(value, 0, 8)?;
+    }
+    if let Some(value) = file.task_max_steps {
+        limits.task_max_steps = ranged_u32(value, 1, MAX_TOOL_ROUNDS_LIMIT)?;
+    }
+    if let Some(value) = file.task_max_tokens {
+        limits.task_max_tokens = ranged_u32(value, 1, 1_000_000)?;
+    }
+    if let Some(value) = file.task_timeout_secs {
+        limits.task_timeout_secs = ranged_u64(value, 1, 86_400)?;
+    }
+    if let Some(value) = file.run_max_steps {
+        limits.run_max_steps = ranged_u32(value, 1, MAX_TOOL_ROUNDS_LIMIT)?;
+    }
+    if let Some(value) = file.run_max_tokens {
+        limits.run_max_tokens = ranged_u32(value, 1, 2_000_000)?;
+    }
+    if let Some(value) = file.run_timeout_secs {
+        limits.run_timeout_secs = ranged_u64(value, 1, 86_400)?;
+    }
+    Ok(())
+}
+
+fn apply_swarm_env(limits: &mut SwarmLimits, layers: &Layers<'_>) -> Result<(), ConfigError> {
+    if let Some(value) = layers.task_retries_env {
+        apply_ranged_u32(&mut limits.task_retries, value, 0, 8)?;
+    }
+    if let Some(value) = layers.task_max_steps_env {
+        apply_ranged_u32(&mut limits.task_max_steps, value, 1, MAX_TOOL_ROUNDS_LIMIT)?;
+    }
+    if let Some(value) = layers.task_max_tokens_env {
+        apply_ranged_u32(&mut limits.task_max_tokens, value, 1, 1_000_000)?;
+    }
+    if let Some(value) = layers.task_timeout_env {
+        apply_ranged_u64(&mut limits.task_timeout_secs, value, 1, 86_400)?;
+    }
+    if let Some(value) = layers.run_max_steps_env {
+        apply_ranged_u32(&mut limits.run_max_steps, value, 1, MAX_TOOL_ROUNDS_LIMIT)?;
+    }
+    if let Some(value) = layers.run_max_tokens_env {
+        apply_ranged_u32(&mut limits.run_max_tokens, value, 1, 2_000_000)?;
+    }
+    if let Some(value) = layers.run_timeout_env {
+        apply_ranged_u64(&mut limits.run_timeout_secs, value, 1, 86_400)?;
+    }
+    Ok(())
+}
+
+fn apply_ranged_u32(slot: &mut u32, value: &str, min: u32, max: u32) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let parsed: u64 = value.parse().map_err(|_| ConfigError::InvalidSwarmLimit)?;
+    *slot = ranged_u32(parsed, min, max)?;
+    Ok(())
+}
+
+fn apply_ranged_u64(slot: &mut u64, value: &str, min: u64, max: u64) -> Result<(), ConfigError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let parsed: u64 = value.parse().map_err(|_| ConfigError::InvalidSwarmLimit)?;
+    *slot = ranged_u64(parsed, min, max)?;
+    Ok(())
+}
+
+fn ranged_u32(value: u64, min: u32, max: u32) -> Result<u32, ConfigError> {
+    let value = u32::try_from(value).map_err(|_| ConfigError::InvalidSwarmLimit)?;
+    if value < min || value > max {
+        return Err(ConfigError::InvalidSwarmLimit);
+    }
+    Ok(value)
+}
+
+fn ranged_u64(value: u64, min: u64, max: u64) -> Result<u64, ConfigError> {
+    if value < min || value > max {
+        return Err(ConfigError::InvalidSwarmLimit);
+    }
+    Ok(value)
 }
 
 fn apply_tool_loop_rounds(
@@ -682,7 +987,7 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ConfigError, Layers, config_path, from_layers};
+    use super::{Config, ConfigError, CoordinationMode, Layers, config_path, from_layers};
 
     fn layers<'a>(file: Option<&'a str>) -> Layers<'a> {
         Layers {
@@ -698,6 +1003,15 @@ mod tests {
             tool_loop_rounds_env: None,
             host_bins_env: None,
             shell_host_env: None,
+            coordination_env: None,
+            max_parallel_env: None,
+            task_retries_env: None,
+            task_max_steps_env: None,
+            task_max_tokens_env: None,
+            task_timeout_env: None,
+            run_max_steps_env: None,
+            run_max_tokens_env: None,
+            run_timeout_env: None,
         }
     }
 
@@ -993,6 +1307,54 @@ mod tests {
         assert!(config.capabilities.skip_approvals);
         assert!(config.capabilities.rules.is_empty());
         assert!(!Config::default().capabilities.skip_approvals);
+    }
+
+    #[test]
+    fn coordination_defaults_to_single_and_env_wins() {
+        let config = match from_layers(layers(None)) {
+            Ok(config) => config,
+            Err(err) => panic!("defaults: {err}"),
+        };
+        assert_eq!(config.coordination, CoordinationMode::Single);
+        assert_eq!(config.swarm.max_parallel_agents, 3);
+        assert_eq!(config.swarm.task_retries, 2);
+        let file_only = match from_layers(layers(Some(
+            "coordination = \"orchestrate\"\nmax_parallel_agents = 4\ntask_retries = 1\n",
+        ))) {
+            Ok(config) => config,
+            Err(err) => panic!("file: {err}"),
+        };
+        assert_eq!(file_only.coordination, CoordinationMode::Orchestrate);
+        assert_eq!(file_only.swarm.max_parallel_agents, 4);
+        assert_eq!(file_only.swarm.task_retries, 1);
+        let mut with_env = layers(Some("max_parallel_agents = 4\n"));
+        with_env.max_parallel_env = Some("2");
+        with_env.coordination_env = Some("orchestrate");
+        let config = match from_layers(with_env) {
+            Ok(config) => config,
+            Err(err) => panic!("env: {err}"),
+        };
+        assert_eq!(config.coordination, CoordinationMode::Orchestrate);
+        assert_eq!(config.swarm.max_parallel_agents, 2);
+    }
+
+    #[test]
+    fn parallel_cap_outside_one_through_five_is_invalid() {
+        let zero = match from_layers(layers(Some("max_parallel_agents = 0\n"))) {
+            Ok(_) => panic!("zero was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(zero, ConfigError::InvalidParallelAgents);
+        let high = match from_layers(layers(Some("max_parallel_agents = 6\n"))) {
+            Ok(_) => panic!("six was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(high, ConfigError::InvalidParallelAgents);
+        let mode = match from_layers(layers(Some("coordination = \"both\"\n"))) {
+            Ok(_) => panic!("unknown mode was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(mode, ConfigError::InvalidCoordination);
     }
 
     #[test]

@@ -46,11 +46,23 @@ impl ToolsCore {
         self.shell_host = shell_host;
         self
     }
+
+    fn with_root(&self, root: PathBuf) -> Self {
+        Self {
+            root: Arc::new(root),
+            host_bins: self.host_bins.clone(),
+            shell_host: self.shell_host,
+        }
+    }
 }
 
 impl TurnPlugin for ToolsCore {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    fn for_workspace(&self, workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
+        Some(Arc::new(self.with_root(workspace.to_path_buf())))
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

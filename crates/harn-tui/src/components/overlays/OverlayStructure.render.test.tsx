@@ -51,8 +51,7 @@ test('model and plugin overlays use the shared header and body structure', async
       schedules={[]}
       onClose={() => undefined}
       onSave={async () => undefined}
-      onSaveSkipApprovals={async () => undefined}
-      onSaveShellHost={async () => undefined}
+      onSaveCore={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -73,8 +72,7 @@ test('tool approvals open on the core settings page', async () => {
       initialPage="core"
       onClose={() => undefined}
       onSave={async () => undefined}
-      onSaveSkipApprovals={async () => undefined}
-      onSaveShellHost={async () => undefined}
+      onSaveCore={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -95,14 +93,44 @@ test('host shell shows on when enabled', async () => {
       initialPage="core"
       onClose={() => undefined}
       onSave={async () => undefined}
-      onSaveSkipApprovals={async () => undefined}
-      onSaveShellHost={async () => undefined}
+      onSaveCore={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
 
   expect(core).toContain('Host shell')
   expect(core).toContain('on · file')
+})
+
+test('core settings lists the swarm coordination fields', async () => {
+  const core = await capture(
+    <PluginSettings
+      view={create(ConfigViewSchema, {
+        core: { coordination: 'orchestrate', maxParallelAgents: 4, taskRetries: 0 },
+      })}
+      models={[]}
+      schedules={[]}
+      initialPage="core"
+      onClose={() => undefined}
+      onSave={async () => undefined}
+      onSaveCore={async () => undefined}
+      onScheduleAction={async () => undefined}
+    />,
+    80,
+    28,
+  )
+
+  expect(core).toContain('Coordination')
+  expect(core).toContain('orchestrate')
+  expect(core).toContain('Max parallel agents')
+  expect(core).toContain('4')
+  expect(core).toContain('Task retries')
+  expect(core).toContain('Task step cap')
+  expect(core).toContain('Task token cap')
+  expect(core).toContain('Task time cap (seconds)')
+  expect(core).toContain('Run step cap')
+  expect(core).toContain('Run token cap')
+  expect(core).toContain('Run time cap (seconds)')
 })
 
 test('prompt and progress overlays fit their shared shells', async () => {

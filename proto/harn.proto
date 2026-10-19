@@ -288,6 +288,24 @@ message CoreConfig {
   bool skip_approvals = 1;
   // Shell runs as the server user. Destructive commands still ask.
   bool shell_host = 2;
+  // `single` or `orchestrate`. Absent means `single`.
+  optional string coordination = 3;
+  // Tasks started together. Absent means 3. The hard cap is 5.
+  optional uint32 max_parallel_agents = 4;
+  // Fresh attempts after a failed task. Absent means 2. Zero is valid.
+  optional uint32 task_retries = 5;
+  // Tool rounds for one task. Absent means 32.
+  optional uint32 task_max_steps = 6;
+  // Token ceiling for one task. Absent means 64000.
+  optional uint32 task_max_tokens = 7;
+  // Wall time for one task, in seconds. Absent means 1800.
+  optional uint32 task_timeout_secs = 8;
+  // Tool rounds for one run. Absent means 128.
+  optional uint32 run_max_steps = 9;
+  // Token ceiling for one run. Absent means 256000.
+  optional uint32 run_max_tokens = 10;
+  // Wall time for one run, in seconds. Absent means 7200.
+  optional uint32 run_timeout_secs = 11;
 }
 
 message ConfigView {
@@ -299,6 +317,15 @@ message ConfigView {
 message CoreConfigUpdate {
   optional bool skip_approvals = 1;
   optional bool shell_host = 2;
+  optional string coordination = 3;
+  optional uint32 max_parallel_agents = 4;
+  optional uint32 task_retries = 5;
+  optional uint32 task_max_steps = 6;
+  optional uint32 task_max_tokens = 7;
+  optional uint32 task_timeout_secs = 8;
+  optional uint32 run_max_steps = 9;
+  optional uint32 run_max_tokens = 10;
+  optional uint32 run_timeout_secs = 11;
 }
 
 message PluginSettingUpdate {

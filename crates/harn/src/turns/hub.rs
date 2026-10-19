@@ -124,6 +124,10 @@ pub(crate) struct TurnHub {
     pub(super) allow_plan_execute: bool,
     /// Published context windows from the model catalog.
     pub(super) context_windows: ContextWindows,
+    /// `orchestrate` on the primary runtime. Children stay `single`.
+    pub(super) coordination: crate::config::CoordinationMode,
+    /// Child-agent coordinator. Empty on a hub that cannot spawn.
+    pub(super) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -152,6 +156,8 @@ pub(crate) struct TurnHubConfig {
     pub(crate) skip_approvals: bool,
     pub(crate) allow_plan_execute: bool,
     pub(crate) context_windows: ContextWindows,
+    pub(crate) coordination: crate::config::CoordinationMode,
+    pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
 }
 
 impl TurnHub {
@@ -175,6 +181,8 @@ impl TurnHub {
             skip_approvals,
             allow_plan_execute,
             context_windows,
+            coordination,
+            agents,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -219,6 +227,8 @@ impl TurnHub {
             skip_approvals,
             allow_plan_execute,
             context_windows,
+            coordination,
+            agents,
         }
     }
 

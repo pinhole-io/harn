@@ -1,6 +1,17 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useEffect, useMemo, useState } from 'react'
 import {
+  COORDINATION_CHOICES,
+  CORE_NUMBERS,
+  type CoreConfigPatch,
+  type CoreNumberSpec,
+  coreCoordination,
+  coreNumber,
+  coreNumberPatch,
+  coreNumberSpec,
+  parseCoreNumber,
+} from '../../features/plugins/coreSettings'
+import {
   type DispatchSchedule,
   type ScheduleAction,
   scheduleActionLabel,
@@ -38,6 +49,9 @@ type Page =
   | { kind: 'core' }
   | { kind: 'confirm-skip-approvals' }
   | { kind: 'confirm-shell-host' }
+  | { kind: 'confirm-orchestrate' }
+  | { kind: 'core-choices' }
+  | { kind: 'core-edit'; key: string }
   | { kind: 'settings'; pluginId: string }
   | { kind: 'schedules'; pluginId: string }
   | { kind: 'schedule'; pluginId: string; scheduleId: string }
@@ -50,6 +64,13 @@ type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSched
 const CORE = 'core'
 const SKIP_APPROVALS = 'skip_approvals'
 const SHELL_HOST = 'shell_host'
+const COORDINATION = 'coordination'
+const CORE_ITEMS = [
+  SKIP_APPROVALS,
+  SHELL_HOST,
+  COORDINATION,
+  ...CORE_NUMBERS.map((item) => item.key),
+]
 const SKIP_APPROVALS_WARNING =
   'Every tool call runs without a prompt and ignores deny rules. The sandbox and path limits still apply.'
 const SHELL_HOST_WARNING =
@@ -62,8 +83,7 @@ export function PluginSettings({
   initialPage = 'plugins',
   onClose,
   onSave,
-  onSaveSkipApprovals,
-  onSaveShellHost,
+  onSaveCore,
   onScheduleAction,
 }: {
   view: ConfigView
@@ -72,8 +92,7 @@ export function PluginSettings({
   initialPage?: 'plugins' | 'core'
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
-  onSaveSkipApprovals: (skipApprovals: boolean) => Promise<void>
-  onSaveShellHost: (shellHost: boolean) => Promise<void>
+  onSaveCore: (update: CoreConfigPatch) => Promise<void>
   onScheduleAction: (id: string, action: ScheduleAction) => Promise<void>
 }) {
   const dimensions = useTerminalDimensions()
@@ -84,6 +103,7 @@ export function PluginSettings({
   const topItems: readonly ListItem[] = useMemo(() => [CORE, ...plugins], [plugins])
   const skipApprovals = view.core?.skipApprovals ?? false
   const shellHost = view.core?.shellHost ?? false
+  const coordination = coreCoordination(view)
   const [page, setPage] = useState<Page>({ kind: initialPage })
   const [selected, setSelected] = useState(0)
   const [draft, setDraft] = useState('')
@@ -101,8 +121,13 @@ export function PluginSettings({
   const choices = setting ? settingChoices(setting, models) : []
   const items: readonly ListItem[] = (() => {
     if (page.kind === 'plugins') return topItems
-    if (page.kind === 'core') return [SKIP_APPROVALS, SHELL_HOST]
-    if (page.kind === 'confirm-skip-approvals' || page.kind === 'confirm-shell-host') {
+    if (page.kind === 'core') return CORE_ITEMS
+    if (page.kind === 'core-choices') return [...COORDINATION_CHOICES]
+    if (
+      page.kind === 'confirm-skip-approvals' ||
+      page.kind === 'confirm-shell-host' ||
+      page.kind === 'confirm-orchestrate'
+    ) {
       return ['confirm']
     }
     if (page.kind === 'settings') return plugin?.settings ?? []
@@ -125,7 +150,13 @@ export function PluginSettings({
       if (page.kind === 'plugins') onClose()
       else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
         setPage({ kind: 'plugins' })
-      } else if (page.kind === 'confirm-skip-approvals' || page.kind === 'confirm-shell-host') {
+      } else if (
+        page.kind === 'confirm-skip-approvals' ||
+        page.kind === 'confirm-shell-host' ||
+        page.kind === 'confirm-orchestrate' ||
+        page.kind === 'core-choices' ||
+        page.kind === 'core-edit'
+      ) {
         setPage({ kind: 'core' })
       } else if (page.kind === 'schedule') {
         setPage({ kind: 'schedules', pluginId: page.pluginId })
@@ -137,7 +168,7 @@ export function PluginSettings({
       setMessage('')
       return
     }
-    if (page.kind === 'edit' || saving) return
+    if (page.kind === 'edit' || page.kind === 'core-edit' || saving) return
     if (key.name === 'up' || key.name === 'down') {
       key.preventDefault()
       setSelected((index) => clamp(index + (key.name === 'up' ? -1 : 1), items.length))
@@ -171,7 +202,7 @@ export function PluginSettings({
       const selectedItem = items[active]
       if (selectedItem === SKIP_APPROVALS) {
         if (skipApprovals) {
-          void saveSkipApprovals(false)
+          void saveCore({ skipApprovals: false })
         } else {
           setMessage(SKIP_APPROVALS_WARNING)
           setPage({ kind: 'confirm-skip-approvals' })
@@ -180,21 +211,51 @@ export function PluginSettings({
       }
       if (selectedItem === SHELL_HOST) {
         if (shellHost) {
-          void saveShellHost(false)
+          void saveCore({ shellHost: false })
         } else {
           setMessage(SHELL_HOST_WARNING)
           setPage({ kind: 'confirm-shell-host' })
         }
+        return
+      }
+      if (selectedItem === COORDINATION) {
+        const choiceIndex = COORDINATION_CHOICES.indexOf(
+          coordination === 'orchestrate' ? 'orchestrate' : 'single',
+        )
+        setSelected(Math.max(0, choiceIndex))
+        setPage({ kind: 'core-choices' })
+        return
+      }
+      const spec = typeof selectedItem === 'string' ? coreNumberSpec(selectedItem) : undefined
+      if (spec) {
+        setDraft(String(coreNumber(view, spec)))
+        setPage({ kind: 'core-edit', key: spec.key })
       }
       return
     }
     if (page.kind === 'confirm-skip-approvals') {
-      void saveSkipApprovals(true)
+      void saveCore({ skipApprovals: true })
       return
     }
     if (page.kind === 'confirm-shell-host') {
-      void saveShellHost(true)
+      void saveCore({ shellHost: true })
       return
+    }
+    if (page.kind === 'confirm-orchestrate') {
+      void saveCore({ coordination: 'orchestrate' })
+      return
+    }
+    if (page.kind === 'core-choices') {
+      const choice = COORDINATION_CHOICES[active]
+      if (!choice) return
+      if (choice === 'orchestrate') {
+        setMessage(
+          'The lead only delegates. It does not read, edit, search, or run commands. Restart Harn after you save.',
+        )
+        setPage({ kind: 'confirm-orchestrate' })
+        return
+      }
+      void saveCore({ coordination: choice })
     }
     if (page.kind === 'schedules') {
       const selectedSchedule = schedules[active]
@@ -282,11 +343,11 @@ export function PluginSettings({
     }
   }
 
-  async function saveSkipApprovals(value: boolean): Promise<void> {
+  async function saveCore(update: CoreConfigPatch): Promise<void> {
     setSaving(true)
     setMessage('')
     try {
-      await onSaveSkipApprovals(value)
+      await onSaveCore(update)
       setMessage('Saved. Restart Harn to apply this setting.')
       setPage({ kind: 'core' })
     } catch (error) {
@@ -296,18 +357,13 @@ export function PluginSettings({
     }
   }
 
-  async function saveShellHost(value: boolean): Promise<void> {
-    setSaving(true)
-    setMessage('')
-    try {
-      await onSaveShellHost(value)
-      setMessage('Saved. Restart Harn to apply this setting.')
-      setPage({ kind: 'core' })
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Setting save failed.')
-    } finally {
-      setSaving(false)
+  async function submitCoreDraft(spec: CoreNumberSpec): Promise<void> {
+    const value = parseCoreNumber(spec, draft)
+    if (typeof value === 'string') {
+      setMessage(value)
+      return
     }
+    await saveCore(coreNumberPatch(spec, value))
   }
 
   async function submitDraft(): Promise<void> {
@@ -367,7 +423,7 @@ export function PluginSettings({
         }}
       />
       <ModalBody>
-        {page.kind === 'edit' ? (
+        {page.kind === 'edit' || page.kind === 'core-edit' ? (
           <box
             style={{
               flexDirection: 'column',
@@ -379,7 +435,9 @@ export function PluginSettings({
           >
             <box style={{ flexGrow: 1, minHeight: 0, overflow: 'hidden', width: '100%' }}>
               <text bg={theme.surface} fg={theme.textMuted} wrapMode="word" truncate>
-                {setting?.description ?? ''}
+                {page.kind === 'core-edit'
+                  ? (coreNumberSpec(page.key)?.description ?? '')
+                  : (setting?.description ?? '')}
               </text>
             </box>
             <box
@@ -396,7 +454,14 @@ export function PluginSettings({
                 value={draft}
                 placeholder="Value"
                 onInput={setDraft}
-                onSubmit={() => void submitDraft()}
+                onSubmit={() => {
+                  if (page.kind === 'core-edit') {
+                    const spec = coreNumberSpec(page.key)
+                    if (spec) void submitCoreDraft(spec)
+                    return
+                  }
+                  void submitDraft()
+                }}
                 textColor={theme.text}
                 cursorColor={theme.paletteSelection}
                 backgroundColor={theme.surfaceRaised}
@@ -421,7 +486,7 @@ export function PluginSettings({
             ) : (
               shown.map((item, index) => {
                 const marked = start + index === active
-                const row = rowText(page, item, skipApprovals, shellHost)
+                const row = rowText(page, item, view, skipApprovals, shellHost, coordination)
                 const background = marked ? theme.paletteSelection : theme.surface
                 return (
                   <box
@@ -477,6 +542,9 @@ function pageTitle(
   if (page.kind === 'core') return 'Core settings'
   if (page.kind === 'confirm-skip-approvals') return 'Skip tool approvals?'
   if (page.kind === 'confirm-shell-host') return 'Enable host shell?'
+  if (page.kind === 'confirm-orchestrate') return 'Use orchestrate mode?'
+  if (page.kind === 'core-choices') return 'Coordination'
+  if (page.kind === 'core-edit') return coreNumberSpec(page.key)?.label ?? 'Edit setting'
   if (page.kind === 'settings') return plugin?.id ?? 'Plugin settings'
   if (page.kind === 'schedules') return 'Dispatcher schedules'
   if (page.kind === 'schedule') return schedule?.name ?? schedule?.id ?? 'Schedule'
@@ -488,8 +556,10 @@ function pageTitle(
 function rowText(
   page: Page,
   item: ListItem,
+  view: ConfigView,
   skipApprovals: boolean,
   shellHost: boolean,
+  coordination: string,
 ): { key: string; label: string; detail: string } {
   if (page.kind === 'plugins' && item === CORE) {
     return { key: CORE, label: CORE, detail: 'server' }
@@ -500,6 +570,15 @@ function rowText(
         key: SHELL_HOST,
         label: 'Host shell',
         detail: shellHost ? 'on · file' : 'off',
+      }
+    }
+    if (item === COORDINATION) {
+      return { key: COORDINATION, label: 'Coordination', detail: coordination }
+    }
+    if (typeof item === 'string') {
+      const spec = coreNumberSpec(item)
+      if (spec) {
+        return { key: spec.key, label: spec.label, detail: String(coreNumber(view, spec)) }
       }
     }
     return {
@@ -513,6 +592,9 @@ function rowText(
   }
   if (page.kind === 'confirm-shell-host') {
     return { key: 'confirm', label: 'Turn on: host shell', detail: '' }
+  }
+  if (page.kind === 'confirm-orchestrate') {
+    return { key: 'confirm', label: 'Turn on: orchestrate', detail: '' }
   }
   if (page.kind === 'plugins' && typeof item !== 'string' && 'settings' in item) {
     return { key: item.id, label: item.id, detail: item.enabled ? 'enabled' : 'disabled' }

@@ -31,6 +31,9 @@ pub(super) async fn run(
     if command.is_empty() || command.contains('\0') {
         return Err("invalid command".to_string());
     }
+    if command_pushes(command) {
+        return Err("git push is denied".to_string());
+    }
     let cwd = root
         .canonicalize()
         .map_err(|_| "invalid path".to_string())?;
@@ -150,4 +153,29 @@ fn read_all(mut reader: impl Read) -> Result<String, String> {
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// True when a shell segment invokes `git push`.
+pub(super) fn command_pushes(command: &str) -> bool {
+    command.split(['\n', ';', '|', '&']).any(|segment| {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let git = tokens
+            .iter()
+            .any(|token| *token == "git" || token.ends_with("/git"));
+        git && tokens.iter().any(|token| *token == "push")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_pushes;
+
+    #[test]
+    fn git_push_is_denied_and_other_git_commands_are_not() {
+        assert!(command_pushes("git push"));
+        assert!(command_pushes("git -C ../repo push origin main"));
+        assert!(command_pushes("echo ok && git push"));
+        assert!(!command_pushes("git status"));
+        assert!(!command_pushes("git merge --no-ff harn/task"));
+    }
 }

@@ -1,4 +1,5 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
+import type { CoreConfigPatch } from '../features/plugins/coreSettings'
 import {
   type DispatchSchedule,
   parseSchedule,
@@ -87,7 +88,7 @@ export async function updatePluginSetting(
 
 export async function updateCoreConfig(
   baseUrl: string,
-  update: { skipApprovals?: boolean; shellHost?: boolean },
+  update: CoreConfigPatch,
   signal?: AbortSignal,
 ): Promise<ConfigUpdateResult> {
   const body = toBinary(CoreConfigUpdateSchema, create(CoreConfigUpdateSchema, update))

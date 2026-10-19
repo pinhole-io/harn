@@ -58,8 +58,7 @@ type OverlayModels = Pick<
   | 'pluginConfig'
   | 'reasoningLevels'
   | 'savePluginSetting'
-  | 'saveShellHost'
-  | 'saveSkipApprovals'
+  | 'saveCoreConfig'
   | 'thinking'
   | 'toggleModel'
 >
@@ -163,8 +162,7 @@ export function AppOverlays({
           initialPage={models.pluginConfig.initialPage}
           onClose={models.closePluginSettings}
           onSave={models.savePluginSetting}
-          onSaveSkipApprovals={models.saveSkipApprovals}
-          onSaveShellHost={models.saveShellHost}
+          onSaveCore={models.saveCoreConfig}
           onScheduleAction={models.changeSchedule}
         />
       ) : null}

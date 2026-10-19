@@ -11,14 +11,19 @@ use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
-Spawn with `tasks` (one to four labeled tasks) or with singular `label`, `profile`, and `prompt`. \
+Spawn with `tasks` (one to five briefs) or with singular `label`, `profile`, and `prompt`. \
 Do not send both forms. \
+In orchestrate mode a brief is required: `role`, `objective`, `scope`, `allowed_tools`, \
+`output_format`, `definition_of_done`, `dependency`, and `depends_on`. \
+Roles are `explorer`, `implementer`, `tester`, and `reviewer`. \
+`log` returns the append-only run timeline. \
 Use profile `explorer` for read-only workspace investigation (`read`, `ls`, and `grep` only). \
 Use profile `generic` for workspace tools except `agents`, `ask_user`, `dispatch`, and `schedules`. \
 A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
 Harn `fetch` is available to `generic` only when Charlotte is off. \
 `list` returns a JSON array. `spawn` returns `{agents}`. \
 `wait` with `id` returns one record. `wait` with `ids` (array or JSON array string) returns `{agents}`. \
+`status`, `wait`, `cancel`, and `resume` accept the spawn `id` or the `task_id`. \
 Child agents cannot spawn agents or ask the user directly.";
 
 pub(crate) struct Agents {
@@ -109,64 +114,7 @@ impl Tool for AgentsTool {
             name: "agents".to_string(),
             description: Some(AGENTS_DESCRIPTION.to_string()),
             static_tool: false,
-            parameters_schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["spawn", "list", "status", "wait", "cancel", "resume"]
-                    },
-                    "id": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "One agent id for status, wait, cancel, or resume."
-                    },
-                    "ids": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 16,
-                        "items": {"type": "string", "maxLength": 128},
-                        "description": "One or more agent ids for wait (or a JSON array string)."
-                    },
-                    "label": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 32,
-                        "description": "A short unique display label. Spaces are allowed."
-                    },
-                    "profile": {"type": "string", "enum": ["explorer", "generic"]},
-                    "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
-                    "tasks": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 4,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "label": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "maxLength": 32,
-                                    "description": "A short unique display label. Spaces are allowed."
-                                },
-                                "profile": {
-                                    "type": "string",
-                                    "enum": ["explorer", "generic"]
-                                },
-                                "prompt": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "maxLength": 16384
-                                }
-                            },
-                            "required": ["label", "profile", "prompt"]
-                        }
-                    }
-                },
-                "required": ["action"]
-            }),
+            parameters_schema: agents_parameters(self.coordinator.orchestrates_now()),
         }
     }
 
@@ -177,6 +125,15 @@ impl Tool for AgentsTool {
             .ok_or_else(|| invalid("action is required"))?;
         match action {
             "spawn" => {
+                if self.coordinator.orchestrates().await {
+                    let briefs = swarm_briefs(&arguments)?;
+                    let agents = self
+                        .coordinator
+                        .enqueue(&self.parent_id, briefs)
+                        .await
+                        .map_err(invalid)?;
+                    return Ok(json!({ "agents": agents }));
+                }
                 let tasks = spawn_tasks(&arguments)?;
                 let records = self
                     .coordinator
@@ -227,6 +184,9 @@ impl Tool for AgentsTool {
                     .map_err(invalid)?;
                 Ok(public_record(&record))
             }
+            "log" => Ok(json!({
+                "log": self.coordinator.log_text(&self.parent_id).await
+            })),
             "resume" => {
                 let id = required_string(&arguments, "id")?;
                 let prompt = required_string(&arguments, "prompt")?;
@@ -242,6 +202,20 @@ impl Tool for AgentsTool {
     }
 }
 
+fn swarm_briefs(arguments: &Value) -> Result<Vec<super::swarm::Brief>, ToolInvokeError> {
+    let Some(tasks) = arguments.get("tasks") else {
+        return Ok(vec![super::swarm::parse_brief(arguments).map_err(invalid)?]);
+    };
+    let tasks = tasks
+        .as_array()
+        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 5)
+        .ok_or_else(|| invalid("spawn exceeds the parallel cap"))?;
+    tasks
+        .iter()
+        .map(|task| super::swarm::parse_brief(task).map_err(invalid))
+        .collect()
+}
+
 fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
     let Some(tasks) = arguments.get("tasks") else {
         return Ok(vec![spawn_task(arguments)?]);
@@ -254,8 +228,8 @@ fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
     }
     let tasks = tasks
         .as_array()
-        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 4)
-        .ok_or_else(|| invalid("spawn requires one to four tasks"))?;
+        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 5)
+        .ok_or_else(|| invalid("spawn exceeds the parallel cap"))?;
     let tasks = tasks
         .iter()
         .map(spawn_task)
@@ -329,6 +303,136 @@ fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
     Ok(ids)
 }
 
+fn agents_parameters(orchestrate: bool) -> Value {
+    let brief = brief_fields();
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log"]
+            },
+            "id": {
+                "type": "string",
+                "maxLength": 128,
+                "description": "One agent id for status, wait, cancel, or resume."
+            },
+            "ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {"type": "string", "maxLength": 128},
+                "description": "One or more agent ids for wait (or a JSON array string)."
+            },
+            "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "description": "A short unique display label. Spaces are allowed."
+            },
+            "profile": {"type": "string", "enum": ["explorer", "generic"]},
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "label": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 32,
+                            "description": "A short unique display label. Spaces are allowed."
+                        },
+                        "profile": {"type": "string", "enum": ["explorer", "generic"]},
+                        "prompt": {"type": "string", "minLength": 1, "maxLength": 16384}
+                    },
+                    "required": ["label"]
+                }
+            }
+        },
+        "required": ["action"]
+    });
+    merge_fields(&mut schema["properties"], &brief);
+    merge_fields(
+        &mut schema["properties"]["tasks"]["items"]["properties"],
+        &brief,
+    );
+    if orchestrate {
+        let required = json!([
+            "label",
+            "role",
+            "objective",
+            "scope",
+            "allowed_tools",
+            "output_format",
+            "definition_of_done",
+            "dependency",
+            "depends_on"
+        ]);
+        schema["properties"]["tasks"]["items"]["required"] = required.clone();
+        schema["allOf"] = json!([{
+            "if": {
+                "properties": {"action": {"const": "spawn"}},
+                "required": ["action"],
+                "not": {"required": ["tasks"]}
+            },
+            "then": {"required": required}
+        }]);
+    }
+    schema
+}
+
+fn brief_fields() -> Value {
+    json!({
+        "role": {
+            "type": "string",
+            "enum": ["explorer", "implementer", "tester", "reviewer"]
+        },
+        "objective": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "scope": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+        },
+        "allowed_tools": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64}
+        },
+        "output_format": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "definition_of_done": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "dependency": {
+            "type": "string",
+            "enum": ["independent", "dependent"],
+            "description": "Set this to independent or dependent. Omit it for one independent worker."
+        },
+        "depends_on": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            "description": "Task ids this task waits on. Use an empty array when dependency is independent."
+        }
+    })
+}
+
+fn merge_fields(target: &mut Value, fields: &Value) {
+    let Some(target) = target.as_object_mut() else {
+        return;
+    };
+    let Some(fields) = fields.as_object() else {
+        return;
+    };
+    for (key, value) in fields {
+        target.insert(key.clone(), value.clone());
+    }
+}
+
 fn invalid(message: &str) -> ToolInvokeError {
     ToolInvokeError::handler(message, Some("agents".to_string()))
 }
@@ -336,6 +440,50 @@ fn invalid(message: &str) -> ToolInvokeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_schema_keeps_label_as_the_only_task_requirement() {
+        let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        let tool = AgentsTool {
+            coordinator,
+            parent_id: "aa".to_string(),
+        };
+        let schema = tool.spec().parameters_schema;
+        assert_eq!(
+            schema["properties"]["tasks"]["items"]["required"],
+            json!(["label"])
+        );
+        assert!(schema.get("allOf").is_none());
+        assert!(schema["properties"].get("dependency").is_some());
+        assert!(schema["properties"].get("role").is_some());
+    }
+
+    #[tokio::test]
+    async fn orchestrate_schema_requires_a_brief_on_spawn() {
+        let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                std::path::PathBuf::from("."),
+            )
+            .await;
+        let tool = AgentsTool {
+            coordinator,
+            parent_id: "aa".to_string(),
+        };
+        let schema = tool.spec().parameters_schema;
+        let task_required = schema["properties"]["tasks"]["items"]["required"]
+            .as_array()
+            .expect("task required");
+        assert!(task_required.iter().any(|item| item == "dependency"));
+        assert!(task_required.iter().any(|item| item == "role"));
+        let singular = schema["allOf"][0]["then"]["required"]
+            .as_array()
+            .expect("singular required");
+        assert!(singular.iter().any(|item| item == "objective"));
+        assert!(singular.iter().any(|item| item == "depends_on"));
+    }
 
     #[test]
     fn description_keeps_public_web_search_on_the_parent() {

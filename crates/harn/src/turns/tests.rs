@@ -377,6 +377,8 @@ async fn hub_with_options(
         skip_approvals,
         allow_plan_execute: true,
         context_windows: super::ContextWindows::new(),
+        coordination: crate::config::CoordinationMode::Single,
+        agents: None,
     }));
     (hub, live)
 }

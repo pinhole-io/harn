@@ -123,6 +123,13 @@ test('core config query puts skip approvals to the core route', async () => {
     ).resolves.toEqual(result)
     expect(path).toBe('PUT /v1/config/core')
     expect(fromBinary(CoreConfigUpdateSchema, updateBody).skipApprovals).toBe(true)
+    await updateCoreConfig('http://localhost:3000', {
+      coordination: 'orchestrate',
+      maxParallelAgents: 4,
+    })
+    const swarm = fromBinary(CoreConfigUpdateSchema, updateBody)
+    expect(swarm.coordination).toBe('orchestrate')
+    expect(swarm.maxParallelAgents).toBe(4)
   } finally {
     globalThis.fetch = previous
   }

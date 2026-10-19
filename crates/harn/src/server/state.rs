@@ -74,6 +74,8 @@ pub(crate) struct ModelBoot<'a> {
     pub(crate) thinking: &'a str,
     pub(crate) max_tool_rounds: u32,
     pub(crate) tool_loop_rounds: u32,
+    pub(crate) coordination: crate::config::CoordinationMode,
+    pub(crate) swarm: crate::config::SwarmLimits,
     pub(crate) capabilities: &'a crate::config::CapabilityConfig,
     pub(crate) plugin_settings: &'a PluginSettings,
     pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
@@ -89,6 +91,8 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         thinking,
         max_tool_rounds,
         tool_loop_rounds,
+        coordination,
+        swarm,
         capabilities,
         plugin_settings,
         config_store,
@@ -186,6 +190,8 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         BootExtras {
             max_tool_rounds,
             tool_loop_rounds,
+            coordination,
+            swarm,
             capabilities,
             agent_coordinator: Some(Arc::clone(&context.agents)),
             dispatcher_coordinator,
@@ -215,6 +221,8 @@ pub(crate) async fn boot_with(
         BootExtras {
             max_tool_rounds: crate::config::DEFAULT_MAX_TOOL_ROUNDS,
             tool_loop_rounds: crate::config::DEFAULT_TOOL_LOOP_ROUNDS,
+            coordination: crate::config::CoordinationMode::Single,
+            swarm: crate::config::SwarmLimits::default(),
             capabilities: &crate::config::CapabilityConfig::default(),
             agent_coordinator: None,
             dispatcher_coordinator: None,
@@ -237,6 +245,8 @@ async fn boot_with_shared(
     let BootExtras {
         max_tool_rounds,
         tool_loop_rounds,
+        coordination,
+        swarm,
         capabilities,
         agent_coordinator,
         dispatcher_coordinator,
@@ -244,6 +254,15 @@ async fn boot_with_shared(
         config_store,
         host_bins,
     } = extras;
+    if let Some(agents) = &agent_coordinator {
+        agents
+            .configure(
+                coordination,
+                swarm,
+                crate::prompting::workspace_root().to_path_buf(),
+            )
+            .await;
+    }
     let server_id = new_server_id();
     let version = env!("CARGO_PKG_VERSION");
     let mut log = EventLog::new();
@@ -328,6 +347,8 @@ async fn boot_with_shared(
         tool_loop_rounds,
         host_bins,
         context_windows: context_windows.clone(),
+        coordination,
+        swarm,
     })
     .await
     {
@@ -384,6 +405,8 @@ async fn boot_with_shared(
         skip_approvals: approval_policy.skips_approvals(),
         allow_plan_execute: true,
         context_windows: context_windows.clone(),
+        coordination,
+        agents: agent_coordinator.clone(),
     }));
     Ok(AppState {
         server_id,
@@ -410,6 +433,8 @@ async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
 struct BootExtras<'a> {
     max_tool_rounds: u32,
     tool_loop_rounds: u32,
+    coordination: crate::config::CoordinationMode,
+    swarm: crate::config::SwarmLimits,
     capabilities: &'a crate::config::CapabilityConfig,
     agent_coordinator: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     dispatcher_coordinator: Option<Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,

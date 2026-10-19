@@ -1,0 +1,174 @@
+import type { ConfigView } from '../../gen/harn_pb'
+
+/** One core-menu write. An omitted field keeps the saved value. */
+export type CoreConfigPatch = {
+  skipApprovals?: boolean
+  shellHost?: boolean
+  coordination?: string
+  maxParallelAgents?: number
+  taskRetries?: number
+  taskMaxSteps?: number
+  taskMaxTokens?: number
+  taskTimeoutSecs?: number
+  runMaxSteps?: number
+  runMaxTokens?: number
+  runTimeoutSecs?: number
+}
+
+export const COORDINATION_CHOICES = ['single', 'orchestrate'] as const
+
+export type CoreNumberSpec = {
+  key: string
+  label: string
+  description: string
+  min: number
+  max: number
+  fallback: number
+  field: keyof CoreConfigPatch
+}
+
+export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
+  {
+    key: 'max_parallel_agents',
+    label: 'Max parallel agents',
+    description: 'Tasks started together. Use 1 through 5.',
+    min: 1,
+    max: 5,
+    fallback: 3,
+    field: 'maxParallelAgents',
+  },
+  {
+    key: 'task_retries',
+    label: 'Task retries',
+    description: 'Fresh attempts after a failed task. Use 0 through 8.',
+    min: 0,
+    max: 8,
+    fallback: 2,
+    field: 'taskRetries',
+  },
+  {
+    key: 'task_max_steps',
+    label: 'Task step cap',
+    description: 'Tool rounds for one task. Use 1 through 10000.',
+    min: 1,
+    max: 10000,
+    fallback: 32,
+    field: 'taskMaxSteps',
+  },
+  {
+    key: 'task_max_tokens',
+    label: 'Task token cap',
+    description: 'Token ceiling for one task. Use 1 through 1000000.',
+    min: 1,
+    max: 1_000_000,
+    fallback: 64_000,
+    field: 'taskMaxTokens',
+  },
+  {
+    key: 'task_timeout_secs',
+    label: 'Task time cap (seconds)',
+    description: 'Wall time for one task, in seconds. Use 1 through 86400.',
+    min: 1,
+    max: 86_400,
+    fallback: 1800,
+    field: 'taskTimeoutSecs',
+  },
+  {
+    key: 'run_max_steps',
+    label: 'Run step cap',
+    description: 'Tool rounds for one run. Use 1 through 10000.',
+    min: 1,
+    max: 10000,
+    fallback: 128,
+    field: 'runMaxSteps',
+  },
+  {
+    key: 'run_max_tokens',
+    label: 'Run token cap',
+    description: 'Token ceiling for one run. Use 1 through 2000000.',
+    min: 1,
+    max: 2_000_000,
+    fallback: 256_000,
+    field: 'runMaxTokens',
+  },
+  {
+    key: 'run_timeout_secs',
+    label: 'Run time cap (seconds)',
+    description: 'Wall time for one run, in seconds. Use 1 through 86400.',
+    min: 1,
+    max: 86_400,
+    fallback: 7200,
+    field: 'runTimeoutSecs',
+  },
+]
+
+export function coreNumberSpec(key: string): CoreNumberSpec | undefined {
+  return CORE_NUMBERS.find((item) => item.key === key)
+}
+
+export function coreCoordination(view: ConfigView): string {
+  const value = view.core?.coordination?.trim()
+  return value ? value : 'single'
+}
+
+export function coreNumber(view: ConfigView, spec: CoreNumberSpec): number {
+  const value = readCoreNumber(view, spec.field)
+  return typeof value === 'number' ? value : spec.fallback
+}
+
+export function coreNumberPatch(spec: CoreNumberSpec, value: number): CoreConfigPatch {
+  switch (spec.field) {
+    case 'maxParallelAgents':
+      return { maxParallelAgents: value }
+    case 'taskRetries':
+      return { taskRetries: value }
+    case 'taskMaxSteps':
+      return { taskMaxSteps: value }
+    case 'taskMaxTokens':
+      return { taskMaxTokens: value }
+    case 'taskTimeoutSecs':
+      return { taskTimeoutSecs: value }
+    case 'runMaxSteps':
+      return { runMaxSteps: value }
+    case 'runMaxTokens':
+      return { runMaxTokens: value }
+    case 'runTimeoutSecs':
+      return { runTimeoutSecs: value }
+    default:
+      return {}
+  }
+}
+
+export function parseCoreNumber(spec: CoreNumberSpec, draft: string): number | string {
+  if (!/^\d+$/.test(draft.trim())) return `Enter a whole number from ${spec.min} to ${spec.max}.`
+  const value = Number(draft.trim())
+  if (!Number.isSafeInteger(value) || value < spec.min || value > spec.max) {
+    return `Enter a whole number from ${spec.min} to ${spec.max}.`
+  }
+  return value
+}
+
+function readCoreNumber(view: ConfigView, field: keyof CoreConfigPatch): number | undefined {
+  const core = view.core
+  if (!core) return undefined
+  switch (field) {
+    case 'maxParallelAgents':
+      return core.maxParallelAgents
+    case 'taskRetries':
+      return core.taskRetries
+    case 'taskMaxSteps':
+      return core.taskMaxSteps
+    case 'taskMaxTokens':
+      return core.taskMaxTokens
+    case 'taskTimeoutSecs':
+      return core.taskTimeoutSecs
+    case 'runMaxSteps':
+      return core.runMaxSteps
+    case 'runMaxTokens':
+      return core.runMaxTokens
+    case 'runTimeoutSecs':
+      return core.runTimeoutSecs
+    default:
+      return undefined
+  }
+}

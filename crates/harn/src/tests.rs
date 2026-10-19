@@ -545,6 +545,7 @@ async fn core_config_route_persists_skip_approvals() {
     let update = CoreConfigUpdate {
         skip_approvals: Some(true),
         shell_host: None,
+        ..Default::default()
     };
     let (status, body) = call(
         &app,
@@ -576,6 +577,7 @@ async fn core_config_route_persists_skip_approvals() {
     let update = CoreConfigUpdate {
         skip_approvals: None,
         shell_host: Some(true),
+        ..Default::default()
     };
     let (status, _) = call(
         &app,
@@ -607,6 +609,80 @@ async fn core_config_route_persists_skip_approvals() {
 
     if let Err(error) = std::fs::remove_dir_all(directory) {
         panic!("remove core config route directory: {error}");
+    }
+}
+
+#[tokio::test]
+async fn core_config_route_persists_swarm_settings() {
+    let mut state = match boot_state().await {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "harn-core-swarm-route-{}-{}",
+        std::process::id(),
+        unique_test_suffix()
+    ));
+    let path = directory.join("config.toml");
+    let store = match crate::config::ConfigFileStore::load(path.clone()) {
+        Ok(store) => store,
+        Err(error) => panic!("config store: {error}"),
+    };
+    state.config_store = Some(Arc::new(store));
+    let app = router(state);
+
+    let (status, body) = call(&app, get("/v1/config")).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = match ConfigView::decode(body.as_slice()) {
+        Ok(view) => view,
+        Err(error) => panic!("decode config view: {error}"),
+    };
+    let core = view.core.expect("core settings");
+    assert_eq!(core.coordination.as_deref(), Some("single"));
+    assert_eq!(core.max_parallel_agents, Some(3));
+    assert_eq!(core.task_retries, Some(2));
+
+    let update = CoreConfigUpdate {
+        coordination: Some("orchestrate".to_string()),
+        max_parallel_agents: Some(4),
+        task_retries: Some(1),
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            update.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read persisted config: {error}"),
+    };
+    assert!(text.contains("coordination = \"orchestrate\""));
+    assert!(text.contains("max_parallel_agents = 4"));
+    assert!(text.contains("task_retries = 1"));
+
+    let rejected = CoreConfigUpdate {
+        max_parallel_agents: Some(9),
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            rejected.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    if let Err(error) = std::fs::remove_dir_all(directory) {
+        panic!("remove core swarm route directory: {error}");
     }
 }
 

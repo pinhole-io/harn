@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{ConfigError, FileCapabilities, FileConfig, MAX_CONFIG_BYTES, read_config_text};
+use super::{
+    ConfigError, CoordinationMode, DEFAULT_MAX_PARALLEL_AGENTS, DEFAULT_RUN_MAX_STEPS,
+    DEFAULT_RUN_MAX_TOKENS, DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_TASK_MAX_STEPS,
+    DEFAULT_TASK_MAX_TOKENS, DEFAULT_TASK_RETRIES, DEFAULT_TASK_TIMEOUT_SECS, FileCapabilities,
+    FileConfig, MAX_CONFIG_BYTES, SwarmLimitField, read_config_text, validate_swarm_limit,
+};
 use crate::turns::{PluginRegistry, PluginSettingValue, PluginSettings};
 
 /// Synchronized owner of the mutable file layer.
@@ -74,6 +79,57 @@ impl ConfigFileStore {
         })
     }
 
+    /// File values for the core settings menu. A missing swarm field uses its default.
+    pub(crate) fn core_settings(&self) -> Result<CoreSettings, ConfigError> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
+        Ok(CoreSettings {
+            skip_approvals: file
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.skip_approvals),
+            shell_host: file.shell_host.unwrap_or(false),
+            coordination: file
+                .coordination
+                .clone()
+                .unwrap_or_else(|| CoordinationMode::Single.as_str().to_string()),
+            max_parallel_agents: file_u32(file.max_parallel_agents, DEFAULT_MAX_PARALLEL_AGENTS),
+            task_retries: file_u32(file.task_retries, DEFAULT_TASK_RETRIES),
+            task_max_steps: file_u32(file.task_max_steps, DEFAULT_TASK_MAX_STEPS),
+            task_max_tokens: file_u32(file.task_max_tokens, DEFAULT_TASK_MAX_TOKENS),
+            task_timeout_secs: file.task_timeout_secs.unwrap_or(DEFAULT_TASK_TIMEOUT_SECS),
+            run_max_steps: file_u32(file.run_max_steps, DEFAULT_RUN_MAX_STEPS),
+            run_max_tokens: file_u32(file.run_max_tokens, DEFAULT_RUN_MAX_TOKENS),
+            run_timeout_secs: file.run_timeout_secs.unwrap_or(DEFAULT_RUN_TIMEOUT_SECS),
+        })
+    }
+
+    pub(crate) fn set_coordination(&self, value: &str) -> Result<(), ConfigError> {
+        let mode = CoordinationMode::parse(value).ok_or(ConfigError::InvalidCoordination)?;
+        let text = mode.as_str().to_string();
+        self.update(|next| next.coordination = Some(text))
+    }
+
+    pub(crate) fn set_swarm_limit(
+        &self,
+        field: SwarmLimitField,
+        value: u64,
+    ) -> Result<(), ConfigError> {
+        let value = validate_swarm_limit(field, value)?;
+        self.update(|next| match field {
+            SwarmLimitField::MaxParallel => next.max_parallel_agents = Some(value),
+            SwarmLimitField::TaskRetries => next.task_retries = Some(value),
+            SwarmLimitField::TaskMaxSteps => next.task_max_steps = Some(value),
+            SwarmLimitField::TaskMaxTokens => next.task_max_tokens = Some(value),
+            SwarmLimitField::TaskTimeout => next.task_timeout_secs = Some(value),
+            SwarmLimitField::RunMaxSteps => next.run_max_steps = Some(value),
+            SwarmLimitField::RunMaxTokens => next.run_max_tokens = Some(value),
+            SwarmLimitField::RunTimeout => next.run_timeout_secs = Some(value),
+        })
+    }
+
     pub(crate) fn set_plugin_setting(
         &self,
         registry: &PluginRegistry,
@@ -109,6 +165,46 @@ impl ConfigFileStore {
         *file = next;
         Ok(())
     }
+}
+
+/// Core menu values read from the file layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoreSettings {
+    pub(crate) skip_approvals: bool,
+    pub(crate) shell_host: bool,
+    pub(crate) coordination: String,
+    pub(crate) max_parallel_agents: u32,
+    pub(crate) task_retries: u32,
+    pub(crate) task_max_steps: u32,
+    pub(crate) task_max_tokens: u32,
+    pub(crate) task_timeout_secs: u64,
+    pub(crate) run_max_steps: u32,
+    pub(crate) run_max_tokens: u32,
+    pub(crate) run_timeout_secs: u64,
+}
+
+impl Default for CoreSettings {
+    fn default() -> Self {
+        Self {
+            skip_approvals: false,
+            shell_host: false,
+            coordination: CoordinationMode::Single.as_str().to_string(),
+            max_parallel_agents: DEFAULT_MAX_PARALLEL_AGENTS,
+            task_retries: DEFAULT_TASK_RETRIES,
+            task_max_steps: DEFAULT_TASK_MAX_STEPS,
+            task_max_tokens: DEFAULT_TASK_MAX_TOKENS,
+            task_timeout_secs: DEFAULT_TASK_TIMEOUT_SECS,
+            run_max_steps: DEFAULT_RUN_MAX_STEPS,
+            run_max_tokens: DEFAULT_RUN_MAX_TOKENS,
+            run_timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
+        }
+    }
+}
+
+fn file_u32(value: Option<u64>, default: u32) -> u32 {
+    value
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(default)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
@@ -337,6 +433,15 @@ mod tests {
             tool_loop_rounds_env: None,
             host_bins_env: None,
             shell_host_env: None,
+            coordination_env: None,
+            max_parallel_env: None,
+            task_retries_env: None,
+            task_max_steps_env: None,
+            task_max_tokens_env: None,
+            task_timeout_env: None,
+            run_max_steps_env: None,
+            run_max_tokens_env: None,
+            run_timeout_env: None,
         }) {
             Ok(config) => config,
             Err(error) => panic!("reload config: {error}"),

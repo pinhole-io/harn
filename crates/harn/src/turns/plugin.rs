@@ -186,6 +186,9 @@ pub(crate) async fn plugins_for_runtime(
     for plugin in plugins {
         let runtime =
             match plugin.id() {
+                "tools-core" => plugin
+                    .for_workspace(&workspace)
+                    .or_else(|| Some(Arc::clone(plugin))),
                 "sessions" => None,
                 "user-input" => Some(Arc::new(crate::plugins::user_input::UserInput::new(
                     Arc::clone(&input),
@@ -391,6 +394,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
 
     /// Build runtime-local state for a conversation when the plugin needs it.
     fn for_runtime(&self, _parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {
+        None
+    }
+
+    /// A copy of this plugin rooted at `workspace`.
+    fn for_workspace(&self, _workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
         None
     }
 

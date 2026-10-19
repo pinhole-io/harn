@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,14 +10,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{CoordinationMode, SwarmLimits};
 use crate::server::log::CommandOutcome;
 use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
 
+use super::swarm::{
+    self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, add_worktree, append_log,
+    apply_report, budget_block, child_prompt, load_run, new_run, new_task, open_run_id, read_log,
+    ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, summary, take_lease,
+};
+
+const SINGLE_MODE: u8 = 0;
+const ORCHESTRATE_MODE: u8 = 1;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
-const MAX_AGENTS_PER_PARENT: usize = 4;
 const MAX_RETAINED_AGENTS: usize = 32;
 const MAX_SERVER_AGENTS: usize = 8;
-const AGENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +143,13 @@ struct AgentHandle {
     cancel: CancellationToken,
 }
 
+#[derive(Clone)]
+struct SwarmSettings {
+    mode: CoordinationMode,
+    limits: SwarmLimits,
+    workspace: PathBuf,
+}
+
 pub(crate) struct AgentCoordinator {
     root: PathBuf,
     manager: Mutex<Option<Weak<ConversationManager>>>,
@@ -143,6 +157,9 @@ pub(crate) struct AgentCoordinator {
     server_slots: Arc<Semaphore>,
     changed: Notify,
     shutdown: CancellationToken,
+    settings: Mutex<SwarmSettings>,
+    mode_flag: AtomicU8,
+    runs: Mutex<()>,
 }
 
 impl AgentCoordinator {
@@ -155,7 +172,155 @@ impl AgentCoordinator {
             server_slots: Arc::new(Semaphore::new(MAX_SERVER_AGENTS)),
             changed: Notify::new(),
             shutdown: CancellationToken::new(),
+            settings: Mutex::new(SwarmSettings {
+                mode: CoordinationMode::Single,
+                limits: SwarmLimits::default(),
+                workspace: PathBuf::from("."),
+            }),
+            mode_flag: AtomicU8::new(SINGLE_MODE),
+            runs: Mutex::new(()),
         })
+    }
+
+    pub(crate) async fn configure(
+        &self,
+        mode: CoordinationMode,
+        limits: SwarmLimits,
+        workspace: PathBuf,
+    ) {
+        *self.settings.lock().await = SwarmSettings {
+            mode,
+            limits,
+            workspace,
+        };
+        self.mode_flag.store(mode_flag(mode), Ordering::Release);
+    }
+
+    pub(crate) async fn orchestrates(&self) -> bool {
+        self.settings.lock().await.mode == CoordinationMode::Orchestrate
+    }
+
+    /// Mode for the tool schema. `spec` cannot wait on the settings lock.
+    pub(crate) fn orchestrates_now(&self) -> bool {
+        self.mode_flag.load(Ordering::Acquire) == ORCHESTRATE_MODE
+    }
+
+    pub(crate) async fn parallel_cap(&self) -> usize {
+        self.settings.lock().await.limits.max_parallel_agents as usize
+    }
+
+    /// Load the open run and take the lease. A live lease leaves the run alone.
+    pub(crate) async fn begin_turn(
+        self: &Arc<Self>,
+        parent_id: &str,
+        owner: &str,
+        request: &str,
+    ) -> Result<String, &'static str> {
+        let _guard = self.runs.lock().await;
+        let (run_id, mut run) = self.open_or_create(parent_id, request)?;
+        let dir = run_dir(&self.root, parent_id, &run_id);
+        take_lease(&dir, owner)?;
+        if let Some(reason) = budget_block(&run, &self.settings.lock().await.limits) {
+            run.status = swarm::RunStatus::Stopped;
+            run.report = format!("Stopped: {reason}.");
+            save_run(&dir, &run)?;
+            let _ = append_log(
+                &dir,
+                &format!(r#"{{"event":"stopped","reason":"{reason}"}}"#),
+            );
+        }
+        Ok(summary(&run))
+    }
+
+    pub(crate) async fn end_turn(&self, parent_id: &str, owner: &str) {
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return;
+        };
+        release_lease(&run_dir(&self.root, parent_id, &run_id), owner);
+    }
+
+    pub(crate) async fn log_text(&self, parent_id: &str) -> String {
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return String::new();
+        };
+        read_log(&run_dir(&self.root, parent_id, &run_id))
+    }
+
+    pub(crate) async fn enqueue(
+        self: &Arc<Self>,
+        parent_id: &str,
+        briefs: Vec<Brief>,
+    ) -> Result<Vec<serde_json::Value>, &'static str> {
+        let _guard = self.runs.lock().await;
+        let settings = self.settings.lock().await.clone();
+        if briefs.is_empty() || briefs.len() > settings.limits.max_parallel_agents as usize {
+            return Err("spawn exceeds the parallel cap");
+        }
+        for brief in &briefs {
+            for scope in &brief.scope {
+                if !scope_within(&settings.workspace, scope) {
+                    return Err("brief scope escapes the workspace");
+                }
+            }
+        }
+        let (run_id, mut run) = self.open_or_create(parent_id, "")?;
+        if run.status != swarm::RunStatus::Active {
+            return Err("swarm run is stopped");
+        }
+        for brief in briefs {
+            if run
+                .tasks
+                .iter()
+                .any(|task| task.brief.label == brief.label && !task.status.terminal())
+            {
+                return Err("an agent with that label is already active");
+            }
+            let id = unique_id();
+            let _ = append_log(
+                &run_dir(&self.root, parent_id, &run_id),
+                &format!(
+                    r#"{{"event":"enqueue","task":"{id}","role":"{}"}}"#,
+                    brief.role.as_str()
+                ),
+            );
+            run.tasks.push(new_task(id, brief));
+        }
+        save_run(&run_dir(&self.root, parent_id, &run_id), &run)?;
+        drop(settings);
+        self.start_ready(parent_id, &run_id, &mut run).await?;
+        Ok(run
+            .tasks
+            .iter()
+            .map(|task| {
+                serde_json::json!({
+                    "id": swarm::lookup_agent_id(&run, &task.id),
+                    "task_id": task.id,
+                    "label": task.brief.label,
+                    "role": task.brief.role.as_str(),
+                    "status": format!("{:?}", task.status).to_ascii_lowercase(),
+                })
+            })
+            .collect())
+    }
+
+    fn open_or_create(
+        &self,
+        parent_id: &str,
+        request: &str,
+    ) -> Result<(String, SwarmRun), &'static str> {
+        if let Some(run_id) = open_run_id(&self.root, parent_id) {
+            let dir = run_dir(&self.root, parent_id, &run_id);
+            if let Some(run) = load_run(&dir) {
+                return Ok((run_id, run));
+            }
+        }
+        let run_id = unique_id();
+        let run = new_run(run_id.clone(), request);
+        let dir = run_dir(&self.root, parent_id, &run_id);
+        save_run(&dir, &run)?;
+        set_open_run(&self.root, parent_id, &run_id)?;
+        let _ = append_log(&dir, &format!(r#"{{"event":"open","run":"{run_id}"}}"#));
+        Ok((run_id, run))
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -220,7 +385,19 @@ Review them before using them:\n",
         parent_id: &str,
         id: &str,
     ) -> Result<AgentRecord, &'static str> {
-        find_record(&load_records(&self.root, parent_id), id)
+        let id = self.lookup_id(parent_id, id);
+        find_record(&load_records(&self.root, parent_id), &id)
+    }
+
+    /// Accept a child id or the swarm task id from `spawn`.
+    fn lookup_id(&self, parent_id: &str, id: &str) -> String {
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return id.to_string();
+        };
+        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+            return id.to_string();
+        };
+        swarm::lookup_agent_id(&run, id).to_string()
     }
 
     pub(crate) async fn start_many(
@@ -228,8 +405,9 @@ Review them before using them:\n",
         parent_id: &str,
         tasks: Vec<AgentTask>,
     ) -> Result<Vec<AgentRecord>, &'static str> {
-        if tasks.is_empty() || tasks.len() > MAX_AGENTS_PER_PARENT {
-            return Err("spawn requires one to four tasks");
+        let cap = self.parallel_cap().await;
+        if tasks.is_empty() || tasks.len() > cap {
+            return Err("spawn exceeds the parallel cap");
         }
         let mut labels = HashSet::with_capacity(tasks.len());
         for task in &tasks {
@@ -251,7 +429,7 @@ Review them before using them:\n",
             .iter()
             .filter(|record| !record.state.terminal())
             .count();
-        if active.saturating_add(tasks.len()) > MAX_AGENTS_PER_PARENT {
+        if active.saturating_add(tasks.len()) > cap {
             return Err("too many active agents for this conversation");
         }
         let manager = self.manager().await?;
@@ -259,7 +437,7 @@ Review them before using them:\n",
         let mut prepared = Vec::with_capacity(tasks.len());
         for task in tasks {
             let (child_id, runtime) = manager
-                .create_agent(task.profile.runtime_profile())
+                .create_agent(task.profile.runtime_profile(), None)
                 .await
                 .map_err(|_| "agent runtime unavailable")?;
             let record = AgentRecord {
@@ -283,8 +461,7 @@ Review them before using them:\n",
         prune_records(&mut records);
         save_records(&self.root, parent_id, &records)?;
         for (record, runtime, prompt) in &prepared {
-            self.spawn_run(record.clone(), Arc::clone(runtime), prompt.clone())
-                .await?;
+            self.launch_child(record.clone(), Arc::clone(runtime), prompt.clone(), None);
         }
         Ok(prepared.into_iter().map(|(record, _, _)| record).collect())
     }
@@ -296,6 +473,7 @@ Review them before using them:\n",
         prompt: &str,
     ) -> Result<AgentRecord, &'static str> {
         validate_prompt(prompt)?;
+        let id = self.lookup_id(parent_id, id);
         let mut records = load_records(&self.root, parent_id);
         let index = records
             .iter()
@@ -308,7 +486,7 @@ Review them before using them:\n",
             .iter()
             .filter(|record| !record.state.terminal())
             .count()
-            >= MAX_AGENTS_PER_PARENT
+            >= self.parallel_cap().await
         {
             return Err("too many active agents for this conversation");
         }
@@ -327,8 +505,7 @@ Review them before using them:\n",
         records[index].updated_at = timestamp();
         let record = records[index].clone();
         save_records(&self.root, parent_id, &records)?;
-        self.spawn_run(record.clone(), runtime, prompt.to_string())
-            .await?;
+        self.launch_child(record.clone(), runtime, prompt.to_string(), None);
         Ok(record)
     }
 
@@ -337,6 +514,7 @@ Review them before using them:\n",
         parent_id: &str,
         id: &str,
     ) -> Result<AgentRecord, &'static str> {
+        let id = self.lookup_id(parent_id, id);
         let mut records = load_records(&self.root, parent_id);
         let record = records
             .iter_mut()
@@ -350,7 +528,7 @@ Review them before using them:\n",
         record.updated_at = timestamp();
         let result = record.clone();
         save_records(&self.root, parent_id, &records)?;
-        if let Some(handle) = self.active.lock().await.get(id) {
+        if let Some(handle) = self.active.lock().await.get(&id) {
             handle.cancel.cancel();
         }
         self.changed.notify_waiters();
@@ -431,23 +609,116 @@ Review them before using them:\n",
         .await;
     }
 
-    async fn spawn_run(
+    async fn start_ready(
+        self: &Arc<Self>,
+        parent_id: &str,
+        run_id: &str,
+        run: &mut SwarmRun,
+    ) -> Result<(), &'static str> {
+        let settings = self.settings.lock().await.clone();
+        let ids = ready_ids(run, settings.limits.max_parallel_agents);
+        if ids.is_empty() {
+            save_run(&run_dir(&self.root, parent_id, run_id), run)?;
+            return Ok(());
+        }
+        let manager = self.manager().await?;
+        let mut prepared = Vec::new();
+        for id in ids {
+            let Some(task) = run.tasks.iter().find(|task| task.id == id) else {
+                continue;
+            };
+            let launch = task.brief.role.launch();
+            let (workspace, branch) = if !task.worktree.is_empty() {
+                (PathBuf::from(&task.worktree), task.branch.clone())
+            } else if let Some(found) = inherited_worktree(run, &task.brief.depends_on) {
+                found
+            } else if launch.worktree {
+                let tree = add_worktree(&settings.workspace, &task.id)
+                    .map_err(|_| "git worktree add failed")?;
+                (tree.path, tree.branch)
+            } else {
+                (settings.workspace.clone(), String::new())
+            };
+            let prompt = child_prompt(task);
+            let profile = RuntimeProfile::Bounded {
+                tools: launch.tools,
+                instructions: launch.instructions,
+            };
+            let (child_id, runtime) = manager
+                .create_agent(profile, Some(workspace.clone()))
+                .await
+                .map_err(|_| "agent runtime unavailable")?;
+            let record = AgentRecord {
+                id: unique_id(),
+                parent_id: parent_id.to_string(),
+                child_id,
+                label: task.brief.label.clone(),
+                profile: match task.brief.role {
+                    Role::Explorer | Role::Reviewer => AgentProfile::Explorer,
+                    Role::Implementer | Role::Tester => AgentProfile::Generic,
+                },
+                state: AgentState::Queued,
+                run_number: task.retries.saturating_add(1),
+                current_step: "queued".to_string(),
+                result: String::new(),
+                error: String::new(),
+                created_at: timestamp(),
+                updated_at: timestamp(),
+                delivered: false,
+            };
+            prepared.push((task.id.clone(), record, runtime, prompt, workspace, branch));
+        }
+        for (task_id, record, _runtime, _prompt, workspace, branch) in &prepared {
+            if let Some(task) = run.tasks.iter_mut().find(|task| task.id == *task_id) {
+                task.status = TaskStatus::Running;
+                task.agent_id = record.id.clone();
+                task.worktree = workspace.display().to_string();
+                task.branch = branch.clone();
+            }
+        }
+        let dir = run_dir(&self.root, parent_id, run_id);
+        save_run(&dir, run)?;
+        let mut records = load_records(&self.root, parent_id);
+        records.extend(
+            prepared
+                .iter()
+                .map(|(_, record, _, _, _, _)| record.clone()),
+        );
+        prune_records(&mut records);
+        save_records(&self.root, parent_id, &records)?;
+        for (task_id, record, runtime, prompt, _, _) in prepared {
+            let _ = append_log(
+                &dir,
+                &format!(
+                    r#"{{"event":"start","task":"{task_id}","agent":"{}"}}"#,
+                    record.id
+                ),
+            );
+            self.launch_child(record, runtime, prompt, Some(task_id));
+        }
+        Ok(())
+    }
+
+    fn launch_child(
         self: &Arc<Self>,
         record: AgentRecord,
         runtime: Arc<TurnHub>,
         prompt: String,
-    ) -> Result<(), &'static str> {
+        task_id: Option<String>,
+    ) {
         let cancel = CancellationToken::new();
-        self.active.lock().await.insert(
-            record.id.clone(),
-            AgentHandle {
-                cancel: cancel.clone(),
-            },
-        );
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
-            let permit = coordinator.server_slots.acquire().await;
-            if permit.is_err() {
+            let timeout = std::time::Duration::from_secs(
+                coordinator.settings.lock().await.limits.task_timeout_secs,
+            );
+            coordinator.active.lock().await.insert(
+                record.id.clone(),
+                AgentHandle {
+                    cancel: cancel.clone(),
+                },
+            );
+            let Ok(_permit) = coordinator.server_slots.acquire().await else {
                 coordinator
                     .finish(
                         &record,
@@ -456,14 +727,23 @@ Review them before using them:\n",
                         "agent capacity unavailable",
                     )
                     .await;
+                if let Some(task_id) = &task_id {
+                    coordinator
+                        .note_swarm(
+                            &record.parent_id,
+                            task_id,
+                            None,
+                            "agent capacity unavailable",
+                        )
+                        .await;
+                }
                 return;
-            }
-            let _permit = permit.ok();
+            };
             coordinator
                 .update(&record, AgentState::Running, "running", "", "")
                 .await;
             let result = tokio::time::timeout(
-                AGENT_TIMEOUT,
+                timeout,
                 run_child(
                     runtime,
                     prompt,
@@ -475,21 +755,132 @@ Review them before using them:\n",
                 ),
             )
             .await;
-            let (state, output, error) = match result {
-                Ok(Ok(text)) => (AgentState::Completed, text, String::new()),
+            let (state, output, error, report) = match result {
+                Ok(Ok(report)) => (
+                    AgentState::Completed,
+                    report.text.clone(),
+                    String::new(),
+                    Some(report),
+                ),
                 Ok(Err(message)) if message == "cancelled" => {
-                    (AgentState::Cancelled, String::new(), message)
+                    (AgentState::Cancelled, String::new(), message, None)
                 }
-                Ok(Err(message)) => (AgentState::Failed, String::new(), message),
+                Ok(Err(message)) => (AgentState::Failed, String::new(), message, None),
                 Err(_) => (
                     AgentState::Failed,
                     String::new(),
                     "agent timed out".to_string(),
+                    None,
                 ),
             };
             coordinator.finish(&record, state, &output, &error).await;
+            if let Some(task_id) = task_id {
+                let parent_id = record.parent_id.clone();
+                let follow = Arc::clone(&coordinator);
+                tokio::spawn(async move {
+                    follow
+                        .note_swarm(&parent_id, &task_id, report, &error)
+                        .await;
+                });
+            }
         });
-        Ok(())
+    }
+
+    async fn note_swarm(
+        self: &Arc<Self>,
+        parent_id: &str,
+        task_id: &str,
+        report: Option<ChildReport>,
+        error: &str,
+    ) {
+        let _guard = self.runs.lock().await;
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return;
+        };
+        let dir = run_dir(&self.root, parent_id, &run_id);
+        let Some(mut run) = load_run(&dir) else {
+            return;
+        };
+        let limits = self.settings.lock().await.limits;
+        let report = report.unwrap_or(ChildReport {
+            text: error.to_string(),
+            tools: Vec::new(),
+            shell_ok: false,
+            shell_failed: true,
+            prompt_tokens: 0,
+            steps: 0,
+        });
+        let effect = apply_report(&mut run, task_id, &report, &limits);
+        let _ = append_log(
+            &dir,
+            &format!(
+                r#"{{"event":"result","task":"{task_id}","steps":{},"tokens":{}}}"#,
+                report.steps, report.prompt_tokens
+            ),
+        );
+        if let GateEffect::Stopped { reason } = &effect {
+            let _ = append_log(
+                &dir,
+                &format!(r#"{{"event":"stopped","reason":"{reason}"}}"#),
+            );
+        }
+        let branches: Vec<String> = run
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.brief.role == Role::Implementer
+                    && task.status == TaskStatus::Verified
+                    && !task.branch.is_empty()
+                    && !run.merged.iter().any(|merged| merged == &task.branch)
+            })
+            .map(|task| task.branch.clone())
+            .collect();
+        let _ = save_run(&dir, &run);
+        drop(_guard);
+        for branch in branches {
+            self.merge_verified(parent_id, &run_id, &branch).await;
+        }
+        let _guard = self.runs.lock().await;
+        if let Some(mut run) = load_run(&dir) {
+            let _ = self.start_ready(parent_id, &run_id, &mut run).await;
+        }
+    }
+
+    async fn merge_verified(self: &Arc<Self>, parent_id: &str, run_id: &str, branch: &str) {
+        let workspace = self.settings.lock().await.workspace.clone();
+        let approved = match self.manager().await {
+            Ok(manager) => match manager.runtime(parent_id).await {
+                Ok(runtime) => runtime.approve_merge(branch).await.unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        let dir = run_dir(&self.root, parent_id, run_id);
+        if !approved {
+            let _ = append_log(&dir, r#"{"event":"merge_refused"}"#);
+            return;
+        }
+        match swarm::merge_branch(&workspace, branch) {
+            Ok(()) => {
+                if let Some(mut run) = load_run(&dir) {
+                    run.merged.push(branch.to_string());
+                    let _ = save_run(&dir, &run);
+                }
+                let _ = append_log(
+                    &dir,
+                    &format!(r#"{{"event":"merged","branch":"{branch}"}}"#),
+                );
+            }
+            Err(error) => {
+                let _ = append_log(
+                    &dir,
+                    &format!(
+                        r#"{{"event":"merge_failed","error":"{}"}}"#,
+                        error.replace('"', "'")
+                    ),
+                );
+            }
+        }
     }
 
     async fn manager(&self) -> Result<Arc<ConversationManager>, &'static str> {
@@ -589,7 +980,7 @@ async fn run_child(
     parent_id: String,
     agent_id: String,
     shutdown: CancellationToken,
-) -> Result<String, String> {
+) -> Result<ChildReport, String> {
     let command_id = unique_id();
     let mut subscription = runtime.subscribe(0).await;
     let command = v1::UiCommand {
@@ -609,6 +1000,11 @@ async fn run_child(
     if !accepted {
         return Err("child turn was rejected".to_string());
     }
+    let mut tools = Vec::new();
+    let mut shell_ok = false;
+    let mut shell_failed = false;
+    let mut prompt_tokens = 0u32;
+    let mut steps = 0u32;
     loop {
         let event = if let Some(event) = subscription.replay.pop() {
             event
@@ -643,7 +1039,17 @@ async fn run_child(
         };
         match body {
             v1::agent_event::Event::Assistant(reply) if reply.command_id == command_id => {
-                return Ok(reply.text);
+                if let Some(tokens) = reply.prompt_tokens {
+                    prompt_tokens = prompt_tokens.max(tokens);
+                }
+                return Ok(ChildReport {
+                    text: reply.text,
+                    tools,
+                    shell_ok,
+                    shell_failed,
+                    prompt_tokens,
+                    steps,
+                });
             }
             v1::agent_event::Event::Error(error) if error.command_id == command_id => {
                 return Err(error.message);
@@ -656,12 +1062,42 @@ async fn run_child(
                 coordinator.forward_input(&parent_id, request).await;
             }
             v1::agent_event::Event::Tool(tool) if tool.command_id == command_id => {
+                if tool.phase == v1::ToolPhase::Result as i32 {
+                    steps = steps.saturating_add(1);
+                    tools.push(tool.name.clone());
+                    if tool.name == "shell" {
+                        if tool.ok {
+                            shell_ok = true;
+                        } else {
+                            shell_failed = true;
+                        }
+                    }
+                }
                 coordinator
                     .tool_step(&parent_id, &agent_id, &tool.name)
                     .await;
             }
             _ => {}
         }
+    }
+}
+
+fn inherited_worktree(run: &SwarmRun, depends_on: &[String]) -> Option<(PathBuf, String)> {
+    for id in depends_on {
+        let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
+            continue;
+        };
+        if !task.worktree.is_empty() {
+            return Some((PathBuf::from(&task.worktree), task.branch.clone()));
+        }
+    }
+    None
+}
+
+fn mode_flag(mode: CoordinationMode) -> u8 {
+    match mode {
+        CoordinationMode::Single => SINGLE_MODE,
+        CoordinationMode::Orchestrate => ORCHESTRATE_MODE,
     }
 }
 

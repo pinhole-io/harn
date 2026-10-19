@@ -3,6 +3,7 @@ import { type RefObject, useEffect, useRef, useState } from 'react'
 import { plain } from '../features/chat'
 import { availableModels, toggleEnabled } from '../features/models/models'
 import { reasoningForModel } from '../features/models/reasoning'
+import type { CoreConfigPatch } from '../features/plugins/coreSettings'
 import type { DispatchSchedule, ScheduleAction } from '../features/plugins/schedules'
 import type { ModelChoice, SettingValue } from '../features/plugins/settings'
 import type { ConfigView, ConversationSnapshot, ModelList, ServerInfo } from '../gen/harn_pb'
@@ -80,8 +81,7 @@ export type ModelSelectionController = {
   openPluginSettings: (initialPage?: 'plugins' | 'core') => void
   closePluginSettings: () => void
   savePluginSetting: (pluginId: string, key: string, value: SettingValue) => Promise<void>
-  saveSkipApprovals: (skipApprovals: boolean) => Promise<void>
-  saveShellHost: (shellHost: boolean) => Promise<void>
+  saveCoreConfig: (update: CoreConfigPatch) => Promise<void>
   changeSchedule: (id: string, action: ScheduleAction) => Promise<void>
   openModels: (fromCommands: boolean) => void
   openEnabled: () => void
@@ -401,15 +401,8 @@ export function useModelSelection({
     setPluginConfig((current) => (current ? { ...current, view } : null))
   }
 
-  async function saveSkipApprovals(skipApprovals: boolean): Promise<void> {
-    const result = await updateCoreConfig(url, { skipApprovals })
-    if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
-    const view = await fetchConfig(url)
-    setPluginConfig((current) => (current ? { ...current, view } : null))
-  }
-
-  async function saveShellHost(shellHost: boolean): Promise<void> {
-    const result = await updateCoreConfig(url, { shellHost })
+  async function saveCoreConfig(update: CoreConfigPatch): Promise<void> {
+    const result = await updateCoreConfig(url, update)
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
     const view = await fetchConfig(url)
     setPluginConfig((current) => (current ? { ...current, view } : null))
@@ -525,8 +518,7 @@ export function useModelSelection({
     openPluginSettings,
     closePluginSettings,
     savePluginSetting,
-    saveSkipApprovals,
-    saveShellHost,
+    saveCoreConfig,
     changeSchedule,
     openModels,
     openEnabled,

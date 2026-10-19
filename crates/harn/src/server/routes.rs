@@ -195,9 +195,8 @@ fn skill_write_error(error: crate::prompting::SkillWriteError) -> Response {
         crate::prompting::SkillWriteError::InvalidId
         | crate::prompting::SkillWriteError::InvalidBody
         | crate::prompting::SkillWriteError::NoWorkspace => StatusCode::BAD_REQUEST,
-        crate::prompting::SkillWriteError::TooLarge | crate::prompting::SkillWriteError::CapReached => {
-            StatusCode::PAYLOAD_TOO_LARGE
-        }
+        crate::prompting::SkillWriteError::TooLarge
+        | crate::prompting::SkillWriteError::CapReached => StatusCode::PAYLOAD_TOO_LARGE,
         crate::prompting::SkillWriteError::NotFound => StatusCode::NOT_FOUND,
         crate::prompting::SkillWriteError::Io => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -253,18 +252,15 @@ async fn paths() -> Response {
 }
 
 async fn config_view(State(state): State<AppState>) -> Response {
-    let (file, skip_approvals, shell_host) = match &state.config_store {
-        Some(store) => match (
-            store.plugin_settings(),
-            store.skip_approvals(),
-            store.shell_host(),
-        ) {
-            (Ok(settings), Ok(skip_approvals), Ok(shell_host)) => {
-                (settings, skip_approvals, shell_host)
-            }
+    let (file, core) = match &state.config_store {
+        Some(store) => match (store.plugin_settings(), store.core_settings()) {
+            (Ok(settings), Ok(core)) => (settings, core),
             _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
         },
-        None => (crate::turns::PluginSettings::new(), false, false),
+        None => (
+            crate::turns::PluginSettings::new(),
+            crate::config::CoreSettings::default(),
+        ),
     };
     let resolved = match state.plugin_registry.resolve_settings(&file) {
         Ok(settings) => settings,
@@ -298,10 +294,7 @@ async fn config_view(State(state): State<AppState>) -> Response {
     protobuf(
         v1::ConfigView {
             plugins,
-            core: Some(v1::CoreConfig {
-                skip_approvals,
-                shell_host,
-            }),
+            core: Some(core_config_message(&core)),
         }
         .encode_to_vec(),
     )
@@ -327,29 +320,28 @@ async fn update_core_config(
     };
     if let Some(skip_approvals) = request.skip_approvals {
         if let Err(error) = store.set_skip_approvals(skip_approvals) {
-            return match error {
-                crate::ConfigError::TooLarge => {
-                    text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
-                }
-                _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
-            };
+            return core_write_error(error);
         }
         tracing::warn!(skip_approvals, "tool approval setting saved");
     }
     if let Some(shell_host) = request.shell_host {
         if let Err(error) = store.set_shell_host(shell_host) {
-            return match error {
-                crate::ConfigError::TooLarge => {
-                    text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
-                }
-                _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
-            };
+            return core_write_error(error);
         }
         if shell_host {
             tracing::warn!(shell_host, "host shell setting saved");
         } else {
             tracing::info!(shell_host, "host shell setting saved");
         }
+    }
+    if let Some(coordination) = request.coordination.as_deref() {
+        if let Err(error) = store.set_coordination(coordination) {
+            return core_write_error(error);
+        }
+        tracing::info!(coordination, "coordination setting saved");
+    }
+    if let Err(error) = save_swarm_limits(store, &request) {
+        return core_write_error(error);
     }
     protobuf(
         v1::ConfigUpdateResult {
@@ -358,6 +350,83 @@ async fn update_core_config(
         }
         .encode_to_vec(),
     )
+}
+
+fn core_config_message(core: &crate::config::CoreSettings) -> v1::CoreConfig {
+    v1::CoreConfig {
+        skip_approvals: core.skip_approvals,
+        shell_host: core.shell_host,
+        coordination: Some(core.coordination.clone()),
+        max_parallel_agents: Some(core.max_parallel_agents),
+        task_retries: Some(core.task_retries),
+        task_max_steps: Some(core.task_max_steps),
+        task_max_tokens: Some(core.task_max_tokens),
+        task_timeout_secs: u32::try_from(core.task_timeout_secs).ok(),
+        run_max_steps: Some(core.run_max_steps),
+        run_max_tokens: Some(core.run_max_tokens),
+        run_timeout_secs: u32::try_from(core.run_timeout_secs).ok(),
+    }
+}
+
+fn core_write_error(error: crate::ConfigError) -> Response {
+    match error {
+        crate::ConfigError::TooLarge => {
+            text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
+        }
+        crate::ConfigError::InvalidCoordination
+        | crate::ConfigError::InvalidParallelAgents
+        | crate::ConfigError::InvalidSwarmLimit => {
+            text(StatusCode::BAD_REQUEST, "invalid core setting")
+        }
+        _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+    }
+}
+
+fn save_swarm_limits(
+    store: &crate::config::ConfigFileStore,
+    request: &v1::CoreConfigUpdate,
+) -> Result<(), crate::ConfigError> {
+    use crate::config::SwarmLimitField;
+    let fields = [
+        (
+            request.max_parallel_agents.map(u64::from),
+            SwarmLimitField::MaxParallel,
+        ),
+        (
+            request.task_retries.map(u64::from),
+            SwarmLimitField::TaskRetries,
+        ),
+        (
+            request.task_max_steps.map(u64::from),
+            SwarmLimitField::TaskMaxSteps,
+        ),
+        (
+            request.task_max_tokens.map(u64::from),
+            SwarmLimitField::TaskMaxTokens,
+        ),
+        (
+            request.task_timeout_secs.map(u64::from),
+            SwarmLimitField::TaskTimeout,
+        ),
+        (
+            request.run_max_steps.map(u64::from),
+            SwarmLimitField::RunMaxSteps,
+        ),
+        (
+            request.run_max_tokens.map(u64::from),
+            SwarmLimitField::RunMaxTokens,
+        ),
+        (
+            request.run_timeout_secs.map(u64::from),
+            SwarmLimitField::RunTimeout,
+        ),
+    ];
+    for (value, field) in fields {
+        if let Some(value) = value {
+            store.set_swarm_limit(field, value)?;
+        }
+    }
+    Ok(())
 }
 
 async fn update_config(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
