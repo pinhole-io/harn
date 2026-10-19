@@ -16,8 +16,9 @@ use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
 
 use super::swarm::{
     self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, add_worktree, append_log,
-    apply_report, budget_block, child_prompt, load_run, new_run, new_task, open_run_id, read_log,
-    ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, summary, take_lease,
+    apply_report, budget_block, child_prompt, finished, load_run, new_run, new_task, open_run_id,
+    read_log, ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error,
+    summary, take_lease,
 };
 
 const SINGLE_MODE: u8 = 0;
@@ -217,7 +218,12 @@ impl AgentCoordinator {
         request: &str,
     ) -> Result<String, &'static str> {
         let _guard = self.runs.lock().await;
-        let (run_id, mut run) = self.open_or_create(parent_id, request)?;
+        let (run_id, run) = self.open_or_create(parent_id, request)?;
+        let (run_id, mut run) = if run.status == swarm::RunStatus::Active && !finished(&run) {
+            (run_id, run)
+        } else {
+            self.fresh_run(parent_id, request)?
+        };
         let dir = run_dir(&self.root, parent_id, &run_id);
         take_lease(&dir, owner)?;
         if let Some(reason) = budget_block(&run, &self.settings.lock().await.limits) {
@@ -265,7 +271,7 @@ impl AgentCoordinator {
         }
         let (run_id, mut run) = self.open_or_create(parent_id, "")?;
         if run.status != swarm::RunStatus::Active {
-            return Err("swarm run is stopped");
+            return Err(stop_error(&run.report));
         }
         for brief in briefs {
             if run
@@ -314,6 +320,14 @@ impl AgentCoordinator {
                 return Ok((run_id, run));
             }
         }
+        self.fresh_run(parent_id, request)
+    }
+
+    fn fresh_run(
+        &self,
+        parent_id: &str,
+        request: &str,
+    ) -> Result<(String, SwarmRun), &'static str> {
         let run_id = unique_id();
         let run = new_run(run_id.clone(), request);
         let dir = run_dir(&self.root, parent_id, &run_id);
@@ -640,9 +654,13 @@ Review them before using them:\n",
                 (settings.workspace.clone(), String::new())
             };
             let prompt = child_prompt(task);
-            let profile = RuntimeProfile::Bounded {
-                tools: launch.tools,
-                instructions: launch.instructions,
+            let profile = if task.brief.role == Role::Generic {
+                RuntimeProfile::Generic
+            } else {
+                RuntimeProfile::Bounded {
+                    tools: launch.tools,
+                    instructions: launch.instructions,
+                }
             };
             let (child_id, runtime) = manager
                 .create_agent(profile, Some(workspace.clone()))
@@ -655,7 +673,7 @@ Review them before using them:\n",
                 label: task.brief.label.clone(),
                 profile: match task.brief.role {
                     Role::Explorer | Role::Reviewer => AgentProfile::Explorer,
-                    Role::Implementer | Role::Tester => AgentProfile::Generic,
+                    Role::Generic | Role::Implementer | Role::Tester => AgentProfile::Generic,
                 },
                 state: AgentState::Queued,
                 run_number: task.retries.saturating_add(1),
@@ -1191,4 +1209,106 @@ fn unique_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{nanos:x}{:x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn explorer_brief(label: &str) -> Brief {
+        swarm::parse_brief(&serde_json::json!({
+            "label": label,
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "allowed_tools": ["read"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited",
+            "dependency": "dependent",
+            "depends_on": ["not-ready"]
+        }))
+        .expect("brief")
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_does_not_block_the_next_turn() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-fresh-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        let parent = "parent";
+        let mut old = new_run("old-run".to_string(), "old request");
+        old.status = swarm::RunStatus::Stopped;
+        save_run(&run_dir(&root, parent, "old-run"), &old).expect("save");
+        set_open_run(&root, parent, "old-run").expect("current");
+
+        let summary = coordinator
+            .begin_turn(parent, "turn-1", "review the crate")
+            .await
+            .expect("begin");
+        assert!(summary.contains("Active"));
+        let run_id = open_run_id(&root, parent).expect("open");
+        assert_ne!(run_id, "old-run");
+        let run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        assert_eq!(run.status, swarm::RunStatus::Active);
+        assert_eq!(run.request, "review the crate");
+        let old = load_run(&run_dir(&root, parent, "old-run")).expect("old");
+        assert_eq!(old.status, swarm::RunStatus::Stopped);
+
+        let spawned = coordinator
+            .enqueue(parent, vec![explorer_brief("look")])
+            .await
+            .expect("spawn");
+        assert_eq!(spawned.len(), 1);
+
+        let mut run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        run.status = swarm::RunStatus::Stopped;
+        run.report = "Stopped: run step cap.".to_string();
+        save_run(&run_dir(&root, parent, &run_id), &run).expect("stop");
+        assert_eq!(
+            coordinator
+                .enqueue(parent, vec![explorer_brief("again")])
+                .await,
+            Err("swarm run is stopped: run step cap")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_finished_active_run_opens_a_new_run() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-terminal-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        let parent = "parent";
+        let mut old = new_run("old-run".to_string(), "old request");
+        old.tasks
+            .push(new_task("task".to_string(), explorer_brief("look")));
+        old.tasks[0].status = swarm::TaskStatus::Failed;
+        save_run(&run_dir(&root, parent, "old-run"), &old).expect("save");
+        set_open_run(&root, parent, "old-run").expect("current");
+
+        coordinator
+            .begin_turn(parent, "turn-2", "review again")
+            .await
+            .expect("begin");
+        let run_id = open_run_id(&root, parent).expect("open");
+        assert_ne!(run_id, "old-run");
+        let run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        assert_eq!(run.status, swarm::RunStatus::Active);
+        assert!(run.tasks.is_empty());
+        let old = load_run(&run_dir(&root, parent, "old-run")).expect("old");
+        assert_eq!(old.tasks[0].status, swarm::TaskStatus::Failed);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

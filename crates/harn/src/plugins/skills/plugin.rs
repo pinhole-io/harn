@@ -272,7 +272,10 @@ fn clip(text: &str, max: usize) -> String {
     if trimmed.chars().count() <= max {
         return trimmed.to_string();
     }
-    let mut out = trimmed.chars().take(max.saturating_sub(1)).collect::<String>();
+    let mut out = trimmed
+        .chars()
+        .take(max.saturating_sub(1))
+        .collect::<String>();
     out.push('…');
     out
 }

@@ -521,9 +521,11 @@ mod tests {
         assert_eq!(skills[0].skill.description, "Project debug");
         assert_eq!(skills[0].skill.body, "Project body.");
         assert_eq!(skills[0].origin, SkillOrigin::Project);
-        assert!(!skills
-            .iter()
-            .any(|entry| entry.skill.body.contains("Secret")));
+        assert!(
+            !skills
+                .iter()
+                .any(|entry| entry.skill.body.contains("Secret"))
+        );
     }
 
     #[test]

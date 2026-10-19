@@ -104,5 +104,10 @@ fn always_apply_rules_are_cached_and_path_rules_are_volatile() {
     assert_eq!(prompt.cached[2], "Session context.");
     assert!(prompt.volatile[0].contains("Use Result."));
     assert!(prompt.volatile[1].contains("Current date and time:"));
-    assert!(!prompt.cached.iter().any(|block| block.contains("Use Result.")));
+    assert!(
+        !prompt
+            .cached
+            .iter()
+            .any(|block| block.contains("Use Result."))
+    );
 }

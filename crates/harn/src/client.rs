@@ -377,7 +377,11 @@ pub async fn put_skill(
 }
 
 /// Delete a skill at one tier.
-pub async fn delete_skill(base_url: &str, id: &str, tier: SkillTierArg) -> Result<String, ClientError> {
+pub async fn delete_skill(
+    base_url: &str,
+    id: &str,
+    tier: SkillTierArg,
+) -> Result<String, ClientError> {
     let path = format!(
         "/v1/skills/{}?tier={}",
         encode_path_segment(id),
@@ -392,12 +396,20 @@ pub async fn delete_skill(base_url: &str, id: &str, tier: SkillTierArg) -> Resul
         .map_err(request_error)?;
     let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
     if status.as_u16() == 204 {
-        return Ok(format!("deleted id={} tier={}", one_line(id), tier.as_str()));
+        return Ok(format!(
+            "deleted id={} tier={}",
+            one_line(id),
+            tier.as_str()
+        ));
     }
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &bytes));
     }
-    Ok(format!("deleted id={} tier={}", one_line(id), tier.as_str()))
+    Ok(format!(
+        "deleted id={} tier={}",
+        one_line(id),
+        tier.as_str()
+    ))
 }
 
 /// Expand a skill and start one model turn.

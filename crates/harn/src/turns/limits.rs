@@ -63,7 +63,9 @@ impl ContextWindows {
 
 /// Budget for compaction. A known catalog window replaces the name guess.
 pub(crate) fn model_budget(model: &str, known: Option<u32>) -> ModelBudget {
-    let context_tokens = known.filter(|n| *n > 0).unwrap_or_else(|| guess_context(model));
+    let context_tokens = known
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| guess_context(model));
     ModelBudget {
         context_tokens,
         output_reserve: context_tokens.min(16_384),

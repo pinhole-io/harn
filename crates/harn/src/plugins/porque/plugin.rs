@@ -369,9 +369,7 @@ impl TurnPlugin for Porque {
         let task = tokio::spawn(async move {
             let ready = state.lock().await.session_ready;
             if !ready {
-                turns
-                    .ensure_session(session_id, &conversation_id)
-                    .await?;
+                turns.ensure_session(session_id, &conversation_id).await?;
                 state.lock().await.session_ready = true;
             }
             turns.prepare(session_id, &input).await

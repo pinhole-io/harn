@@ -52,7 +52,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Tool rounds for one task. Use 1 through 10000.',
     min: 1,
     max: 10000,
-    fallback: 32,
+    fallback: 10_000,
     field: 'taskMaxSteps',
   },
   {
@@ -61,7 +61,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Token ceiling for one task. Use 1 through 1000000.',
     min: 1,
     max: 1_000_000,
-    fallback: 64_000,
+    fallback: 1_000_000,
     field: 'taskMaxTokens',
   },
   {
@@ -70,7 +70,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Wall time for one task, in seconds. Use 1 through 86400.',
     min: 1,
     max: 86_400,
-    fallback: 1800,
+    fallback: 86_400,
     field: 'taskTimeoutSecs',
   },
   {
@@ -79,7 +79,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Tool rounds for one run. Use 1 through 10000.',
     min: 1,
     max: 10000,
-    fallback: 128,
+    fallback: 10_000,
     field: 'runMaxSteps',
   },
   {
@@ -88,7 +88,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Token ceiling for one run. Use 1 through 2000000.',
     min: 1,
     max: 2_000_000,
-    fallback: 256_000,
+    fallback: 2_000_000,
     field: 'runMaxTokens',
   },
   {
@@ -97,7 +97,7 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     description: 'Wall time for one run, in seconds. Use 1 through 86400.',
     min: 1,
     max: 86_400,
-    fallback: 7200,
+    fallback: 86_400,
     field: 'runTimeoutSecs',
   },
 ]

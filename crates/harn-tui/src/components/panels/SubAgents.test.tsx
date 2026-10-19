@@ -19,9 +19,11 @@ function summary(state: SubAgentState): SubAgentSummary {
 
 test('the composer gets a compact sub-agent status', () => {
   expect(subAgentLabel([])).toBe('')
-  expect(subAgentLabel([summary(SubAgentState.RUNNING)])).toBe('agent running · Ctrl+A')
+  expect(subAgentLabel([summary(SubAgentState.RUNNING)])).toBe(
+    'agent running · Ctrl+A (cancel agent)',
+  )
   expect(subAgentLabel([summary(SubAgentState.RUNNING), summary(SubAgentState.QUEUED)])).toBe(
-    '2 agents active · Ctrl+A',
+    '2 agents active · Ctrl+A (cancel agent)',
   )
   expect(subAgentLabel([summary(SubAgentState.COMPLETED)])).toBe('agent completed')
   expect(subAgentLabel([summary(SubAgentState.INTERRUPTED)])).toBe('agent interrupted · Ctrl+R')

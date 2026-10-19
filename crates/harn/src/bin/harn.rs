@@ -7,11 +7,11 @@ use clap::{Args, Parser, Subcommand};
 
 use harn::{
     CliOverrides, ClientError, Config, ConfigError, DEFAULT_SOURCE, ServeError, SkillTierArg,
-    consume_event,
+    consume_event, delete_skill,
     examples::chat::{chat, run_query},
-    delete_skill, fetch_info, fetch_session, fetch_skill, fetch_skills, follow_events, init_tracing,
-    parse_meta, plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello,
-    post_new_session, post_ping, post_send, post_skill, post_submit, put_skill, serve_config,
+    fetch_info, fetch_session, fetch_skill, fetch_skills, follow_events, init_tracing, parse_meta,
+    plugin_report, post_branch, post_cancel, post_compact, post_fork, post_hello, post_new_session,
+    post_ping, post_send, post_skill, post_submit, put_skill, serve_config,
 };
 
 #[derive(Parser)]
@@ -392,10 +392,7 @@ async fn dispatch_skill(
             body_file,
         } => {
             let body = read_skill_body(body_file.as_deref())?;
-            println!(
-                "{}",
-                put_skill(&url, &id, tier, &description, &body).await?
-            );
+            println!("{}", put_skill(&url, &id, tier, &description, &body).await?);
             Ok(())
         }
         SkillCommand::Rm { id, tier } => {
@@ -606,7 +603,9 @@ mod tests {
                     assert_eq!(tier, SkillTierArg::Project);
                     assert_eq!(description, "Local");
                     assert_eq!(
-                        body_file.as_deref().map(|path| path.to_string_lossy().into_owned()),
+                        body_file
+                            .as_deref()
+                            .map(|path| path.to_string_lossy().into_owned()),
                         Some("skill.md".into())
                     );
                 }

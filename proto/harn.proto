@@ -294,17 +294,17 @@ message CoreConfig {
   optional uint32 max_parallel_agents = 4;
   // Fresh attempts after a failed task. Absent means 2. Zero is valid.
   optional uint32 task_retries = 5;
-  // Tool rounds for one task. Absent means 32.
+  // Tool rounds for one task. Absent means 10000.
   optional uint32 task_max_steps = 6;
-  // Token ceiling for one task. Absent means 64000.
+  // Token ceiling for one task. Absent means 1000000.
   optional uint32 task_max_tokens = 7;
-  // Wall time for one task, in seconds. Absent means 1800.
+  // Wall time for one task, in seconds. Absent means 86400.
   optional uint32 task_timeout_secs = 8;
-  // Tool rounds for one run. Absent means 128.
+  // Tool rounds for one run. Absent means 10000.
   optional uint32 run_max_steps = 9;
-  // Token ceiling for one run. Absent means 256000.
+  // Token ceiling for one run. Absent means 2000000.
   optional uint32 run_max_tokens = 10;
-  // Wall time for one run, in seconds. Absent means 7200.
+  // Wall time for one run, in seconds. Absent means 86400.
   optional uint32 run_timeout_secs = 11;
 }
 

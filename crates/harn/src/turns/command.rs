@@ -156,16 +156,17 @@ impl TurnHub {
             );
         }
         if let Some(session) = inner.session.clone() {
-            let stored = lock_session(&session).append_pending(crate::plugins::sessions::StoredPending {
-                command_id: command.command_id.clone(),
-                mode: match mode {
-                    v1::PromptMode::Steer => "steer".to_string(),
-                    _ => "queue".to_string(),
-                },
-                target_command_id: target_command_id.clone(),
-                text: text.clone(),
-                images: images.clone(),
-            });
+            let stored =
+                lock_session(&session).append_pending(crate::plugins::sessions::StoredPending {
+                    command_id: command.command_id.clone(),
+                    mode: match mode {
+                        v1::PromptMode::Steer => "steer".to_string(),
+                        _ => "queue".to_string(),
+                    },
+                    target_command_id: target_command_id.clone(),
+                    text: text.clone(),
+                    images: images.clone(),
+                });
             if stored.is_err() || commit_session(&session).await.is_err() {
                 return CommandOutcome::Ack(
                     log.rejection(&command.command_id, "failed to persist pending prompt"),
@@ -297,7 +298,10 @@ impl TurnHub {
     }
 
     /// Expand a skill into a model prompt. The transcript keeps the slash line.
-    pub(super) async fn handle_invoke_skill(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+    pub(super) async fn handle_invoke_skill(
+        self: &Arc<Self>,
+        command: UiCommand,
+    ) -> CommandOutcome {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
         }
@@ -545,10 +549,14 @@ impl TurnHub {
         }
         if let Some(session) = inner.session.clone() {
             if let Err(err) = lock_session(&session).append_model(&model) {
-                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, err.client_reason()),
+                );
             }
             if let Err(err) = commit_session(&session).await {
-                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, err.client_reason()),
+                );
             }
         }
         write_slot(&self.model, &model);
@@ -600,10 +608,14 @@ impl TurnHub {
         }
         if let Some(session) = inner.session.clone() {
             if let Err(err) = lock_session(&session).append_thinking(&level) {
-                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, err.client_reason()),
+                );
             }
             if let Err(err) = commit_session(&session).await {
-                return CommandOutcome::Ack(log.rejection(&command.command_id, err.client_reason()));
+                return CommandOutcome::Ack(
+                    log.rejection(&command.command_id, err.client_reason()),
+                );
             }
         }
         write_slot(&self.thinking, &level);

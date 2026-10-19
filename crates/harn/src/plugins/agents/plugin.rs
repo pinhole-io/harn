@@ -13,12 +13,14 @@ use crate::turns::{Hook, TurnError, TurnPlugin};
 const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
 Spawn with `tasks` (one to five briefs) or with singular `label`, `profile`, and `prompt`. \
 Do not send both forms. \
-In orchestrate mode a brief is required: `role`, `objective`, `scope`, `allowed_tools`, \
+In orchestrate mode a brief is required: `role`, `objective`, `scope`, \
 `output_format`, `definition_of_done`, `dependency`, and `depends_on`. \
-Roles are `explorer`, `implementer`, `tester`, and `reviewer`. \
+Omit `allowed_tools` to use the role list. \
+Roles are `generic`, `explorer`, `implementer`, `tester`, and `reviewer`. \
+Omit `role` for generic. \
 `log` returns the append-only run timeline. \
-Use profile `explorer` for read-only workspace investigation (`read`, `ls`, and `grep` only). \
-Use profile `generic` for workspace tools except `agents`, `ask_user`, `dispatch`, and `schedules`. \
+Explorer is read-only: `read`, `ls`, and `grep`. \
+Generic uses workspace tools except `agents`, `ask_user`, `dispatch`, and `schedules`. \
 A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
 Harn `fetch` is available to `generic` only when Charlotte is off. \
 `list` returns a JSON array. `spawn` returns `{agents}`. \
@@ -247,8 +249,17 @@ fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
 fn spawn_task(arguments: &Value) -> Result<AgentTask, ToolInvokeError> {
     let label = required_string(arguments, "label")?;
     validate_label(label).map_err(invalid)?;
-    let profile = required_string(arguments, "profile")
-        .and_then(|value| AgentProfile::parse(value).ok_or_else(|| invalid("invalid profile")))?;
+    let profile = match arguments.get("profile") {
+        None => AgentProfile::Generic,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| invalid("invalid profile"))?;
+            AgentProfile::parse(text).ok_or_else(|| invalid("invalid profile"))?
+        }
+    };
     let prompt = required_string(arguments, "prompt")?;
     validate_prompt(prompt).map_err(invalid)?;
     Ok(AgentTask {
@@ -331,7 +342,11 @@ fn agents_parameters(orchestrate: bool) -> Value {
                 "maxLength": 32,
                 "description": "A short unique display label. Spaces are allowed."
             },
-            "profile": {"type": "string", "enum": ["explorer", "generic"]},
+            "profile": {
+                "type": "string",
+                "enum": ["generic", "explorer"],
+                "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+            },
             "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
             "tasks": {
                 "type": "array",
@@ -347,7 +362,11 @@ fn agents_parameters(orchestrate: bool) -> Value {
                             "maxLength": 32,
                             "description": "A short unique display label. Spaces are allowed."
                         },
-                        "profile": {"type": "string", "enum": ["explorer", "generic"]},
+                        "profile": {
+                            "type": "string",
+                            "enum": ["generic", "explorer"],
+                            "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+                        },
                         "prompt": {"type": "string", "minLength": 1, "maxLength": 16384}
                     },
                     "required": ["label"]
@@ -364,10 +383,8 @@ fn agents_parameters(orchestrate: bool) -> Value {
     if orchestrate {
         let required = json!([
             "label",
-            "role",
             "objective",
             "scope",
-            "allowed_tools",
             "output_format",
             "definition_of_done",
             "dependency",
@@ -386,24 +403,38 @@ fn agents_parameters(orchestrate: bool) -> Value {
     schema
 }
 
+fn role_description() -> String {
+    use super::swarm::Role;
+    format!(
+        "Omit this for generic. {} {} {} {} {}",
+        Role::Generic.description(),
+        Role::Explorer.description(),
+        Role::Reviewer.description(),
+        Role::Tester.description(),
+        Role::Implementer.description(),
+    )
+}
+
 fn brief_fields() -> Value {
     json!({
         "role": {
             "type": "string",
-            "enum": ["explorer", "implementer", "tester", "reviewer"]
+            "enum": ["generic", "explorer", "implementer", "tester", "reviewer"],
+            "description": role_description()
         },
         "objective": {"type": "string", "minLength": 1, "maxLength": 4096},
         "scope": {
             "type": "array",
             "minItems": 1,
             "maxItems": 32,
-            "items": {"type": "string", "minLength": 1, "maxLength": 512}
+            "items": {"type": "string", "minLength": 1, "maxLength": 2048}
         },
         "allowed_tools": {
             "type": "array",
             "minItems": 1,
             "maxItems": 16,
-            "items": {"type": "string", "minLength": 1, "maxLength": 64}
+            "items": {"type": "string", "minLength": 1, "maxLength": 64},
+            "description": "Omit this to use the role list. Explorer and reviewer: read, ls, grep. Tester adds shell. Implementer adds write, apply_patch, delete, and shell. Names outside the role are dropped."
         },
         "output_format": {"type": "string", "minLength": 1, "maxLength": 1024},
         "definition_of_done": {"type": "string", "minLength": 1, "maxLength": 1024},
@@ -477,7 +508,14 @@ mod tests {
             .as_array()
             .expect("task required");
         assert!(task_required.iter().any(|item| item == "dependency"));
-        assert!(task_required.iter().any(|item| item == "role"));
+        assert!(!task_required.iter().any(|item| item == "role"));
+        let role_description = schema["properties"]["role"]["description"]
+            .as_str()
+            .expect("role description");
+        assert!(role_description.contains(
+            "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+        ));
+        assert!(role_description.contains("Explorer is read-only: read, ls, and grep."));
         let singular = schema["allOf"][0]["then"]["required"]
             .as_array()
             .expect("singular required");
@@ -525,6 +563,17 @@ mod tests {
         assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[0].label, "Project structure");
         assert_eq!(tasks[2].profile, AgentProfile::Generic);
+    }
+
+    #[test]
+    fn omitted_profile_defaults_to_generic() {
+        let arguments = json!({
+            "action": "spawn",
+            "label": "Inventory",
+            "prompt": "Map the files."
+        });
+        let tasks = spawn_tasks(&arguments).expect("spawn");
+        assert_eq!(tasks[0].profile, AgentProfile::Generic);
     }
 
     #[test]

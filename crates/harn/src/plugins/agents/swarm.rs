@@ -17,6 +17,7 @@ const LEASE_TTL_SECS: u64 = 15 * 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Role {
+    Generic,
     Explorer,
     Implementer,
     Tester,
@@ -26,6 +27,7 @@ pub(crate) enum Role {
 impl Role {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim() {
+            "generic" => Some(Self::Generic),
             "explorer" => Some(Self::Explorer),
             "implementer" => Some(Self::Implementer),
             "tester" => Some(Self::Tester),
@@ -36,6 +38,7 @@ impl Role {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Generic => "generic",
             Self::Explorer => "explorer",
             Self::Implementer => "implementer",
             Self::Tester => "tester",
@@ -43,8 +46,28 @@ impl Role {
         }
     }
 
+    /// Tool sentence shown on the agent type.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Generic => {
+                "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+            }
+            Self::Explorer => "Explorer is read-only: read, ls, and grep.",
+            Self::Reviewer => "Reviewer uses read, ls, and grep.",
+            Self::Tester => "Tester adds shell and does not edit source.",
+            Self::Implementer => "Implementer adds write, apply_patch, delete, and shell.",
+        }
+    }
+
     pub(crate) fn launch(self) -> RoleLaunch {
         match self {
+            Self::Generic => RoleLaunch {
+                tools: &[],
+                instructions: "You are a Generic child agent. Complete only the assigned task. \
+Use the workspace tools within their approval policy. Do not spawn child agents \
+and do not ask the user; return a bounded result for the parent.",
+                worktree: false,
+            },
             Self::Explorer => RoleLaunch {
                 tools: &["read", "ls", "grep"],
                 instructions: "You are the Explorer. Investigate with read, ls, and grep only. \
@@ -198,10 +221,18 @@ pub(crate) enum GateEffect {
 
 pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static str> {
     let label = required_text(value, "label")?;
-    let role = required_text(value, "role")
-        .ok()
-        .and_then(Role::parse)
-        .ok_or("a swarm brief is required")?;
+    let role = match value.get("role") {
+        None => Role::Generic,
+        Some(raw) => {
+            let text = raw
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or("role must be generic, explorer, implementer, tester, or reviewer")?;
+            Role::parse(text)
+                .ok_or("role must be generic, explorer, implementer, tester, or reviewer")?
+        }
+    };
     let objective = required_text(value, "objective")?;
     let output_format = required_text(value, "output_format")?;
     let definition_of_done = required_text(value, "definition_of_done")?;
@@ -220,18 +251,26 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     if scope.is_empty() {
         return Err("scope is required");
     }
-    let allowed_tools = string_list(value, "allowed_tools").unwrap_or_default();
-    if allowed_tools.is_empty() {
-        return Err("a swarm brief is required");
-    }
+    let supplied = string_list(value, "allowed_tools").unwrap_or_default();
     let depends_on = string_list(value, "depends_on").unwrap_or_default();
     let launch = role.launch();
-    if allowed_tools
-        .iter()
-        .any(|name| !launch.tools.contains(&name))
-    {
-        return Err("brief tools exceed the role allowlist");
-    }
+    let allowed_tools: Vec<&str> = if role == Role::Generic {
+        supplied
+            .into_iter()
+            .filter(|name| !matches!(*name, "agents" | "ask_user" | "dispatch" | "schedules"))
+            .collect()
+    } else if supplied.is_empty() {
+        launch.tools.to_vec()
+    } else {
+        let kept: Vec<&str> = supplied
+            .into_iter()
+            .filter(|name| launch.tools.contains(&name))
+            .collect();
+        if kept.is_empty() {
+            return Err(role_tools_error(role));
+        }
+        kept
+    };
     match dependency {
         Dependency::Independent if !depends_on.is_empty() => {
             return Err("an independent task waits on nothing");
@@ -252,7 +291,10 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
         label: label.to_string(),
         role,
         objective: objective.to_string(),
-        scope: scope.into_iter().map(str::to_string).collect(),
+        scope: scope
+            .into_iter()
+            .map(|item| clip_chars(item, MAX_SCOPE_CHARS))
+            .collect(),
         allowed_tools: allowed_tools.into_iter().map(str::to_string).collect(),
         output_format: output_format.to_string(),
         definition_of_done: definition_of_done.to_string(),
@@ -262,7 +304,7 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
 }
 
 pub(crate) fn scope_within(workspace: &Path, scope: &str) -> bool {
-    if scope.is_empty() || scope.contains('\0') || scope.len() > 512 {
+    if scope.is_empty() || scope.contains('\0') {
         return false;
     }
     let path = Path::new(scope);
@@ -288,10 +330,12 @@ pub(crate) fn scope_within(workspace: &Path, scope: &str) -> bool {
 
 pub(crate) fn child_prompt(task: &SwarmTask) -> String {
     let launch = task.brief.role.launch();
-    let tools = if task.brief.allowed_tools.is_empty() {
-        launch.tools.join(", ")
-    } else {
+    let tools = if !task.brief.allowed_tools.is_empty() {
         task.brief.allowed_tools.join(", ")
+    } else if task.brief.role == Role::Generic {
+        "workspace tools except agents, ask_user, dispatch, and schedules".to_string()
+    } else {
+        launch.tools.join(", ")
     };
     let mut text = format!(
         "{}\nObjective: {}\nScope: {}\nAllowed tools: {}\nOutput format: {}\nDefinition of done: {}\n",
@@ -379,6 +423,40 @@ fn deps_met(run: &SwarmRun, task: &SwarmTask) -> bool {
     }
 }
 
+/// Every task has finished. An empty run is still open.
+pub(crate) fn finished(run: &SwarmRun) -> bool {
+    !run.tasks.is_empty() && run.tasks.iter().all(|task| task.status.terminal())
+}
+
+/// Tool error for a run that is no longer active. Worker text stays out.
+pub(crate) fn stop_error(report: &str) -> &'static str {
+    let rest = report.strip_prefix("Stopped: ").unwrap_or("");
+    let reason = rest.split('.').next().unwrap_or("").trim();
+    match reason {
+        "run step cap" => "swarm run is stopped: run step cap",
+        "run token cap" => "swarm run is stopped: run token cap",
+        "run time cap" => "swarm run is stopped: run time cap",
+        "retry cap" => "swarm run is stopped: retry cap",
+        "task step cap" => "swarm run is stopped: task step cap",
+        "task token cap" => "swarm run is stopped: task token cap",
+        _ => "swarm run is stopped",
+    }
+}
+
+fn role_tools_error(role: Role) -> &'static str {
+    match role {
+        Role::Generic => {
+            "generic tools are workspace tools except agents, ask_user, dispatch, and schedules"
+        }
+        Role::Explorer => "explorer tools are read, ls, grep",
+        Role::Reviewer => "reviewer tools are read, ls, grep",
+        Role::Tester => "tester tools are read, ls, grep, shell",
+        Role::Implementer => {
+            "implementer tools are read, ls, grep, write, apply_patch, delete, shell"
+        }
+    }
+}
+
 pub(crate) fn budget_block(run: &SwarmRun, limits: &SwarmLimits) -> Option<String> {
     if run.steps >= limits.run_max_steps {
         return Some("run step cap".to_string());
@@ -410,23 +488,6 @@ pub(crate) fn apply_report(
     run.steps = run.steps.saturating_add(report.steps);
     run.tasks[index].shell_ok = report.shell_ok;
     run.tasks[index].shell_failed = report.shell_failed;
-    if run.tasks[index].tokens >= limits.task_max_tokens
-        || run.tasks[index].steps >= limits.task_max_steps
-    {
-        let reason = if run.tasks[index].tokens >= limits.task_max_tokens {
-            "task token cap"
-        } else {
-            "task step cap"
-        };
-        let failure = failure_text(report);
-        run.tasks[index].status = TaskStatus::Stopped;
-        run.tasks[index].failure = failure.clone();
-        run.status = RunStatus::Stopped;
-        run.report = format!("Stopped: {reason}. {failure}");
-        return GateEffect::Stopped {
-            reason: reason.to_string(),
-        };
-    }
     let role = run.tasks[index].brief.role;
     let passed = role_passed(role, report);
     if passed {
@@ -467,6 +528,7 @@ pub(crate) fn apply_report(
 
 fn role_passed(role: Role, report: &ChildReport) -> bool {
     match role {
+        Role::Generic => !report.text.is_empty(),
         Role::Explorer => {
             report
                 .tools
@@ -778,13 +840,30 @@ fn has_line(text: &str, line: &str) -> bool {
     text.lines().any(|item| item.trim() == line)
 }
 
+const MAX_SCOPE_CHARS: usize = 2_048;
+
+fn clip_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn missing_field(key: &str) -> &'static str {
+    match key {
+        "label" => "label is required",
+        "objective" => "objective is required",
+        "output_format" => "output format is required",
+        "definition_of_done" => "definition of done is required",
+        "role" => "role must be generic, explorer, implementer, tester, or reviewer",
+        _ => "a swarm brief is required",
+    }
+}
+
 fn required_text<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str, &'static str> {
     value
         .get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .ok_or("a swarm brief is required")
+        .ok_or(missing_field(key))
 }
 
 fn string_list<'a>(value: &'a serde_json::Value, key: &str) -> Result<Vec<&'a str>, &'static str> {
@@ -853,7 +932,29 @@ mod tests {
             "label": "Look",
             "role": "explorer"
         });
-        assert_eq!(parse_brief(&missing), Err("a swarm brief is required"));
+        assert_eq!(parse_brief(&missing), Err("objective is required"));
+        let generic = serde_json::json!({
+            "label": "Look",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        let brief = parse_brief(&generic).expect("generic default");
+        assert_eq!(brief.role, Role::Generic);
+        assert!(brief.allowed_tools.is_empty());
+        let unknown_role = serde_json::json!({
+            "label": "Look",
+            "role": "both",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        assert_eq!(
+            parse_brief(&unknown_role),
+            Err("role must be generic, explorer, implementer, tester, or reviewer")
+        );
         let escaped = serde_json::json!({
             "label": "Look",
             "role": "explorer",
@@ -879,6 +980,19 @@ mod tests {
         });
         assert!(parse_brief(&inside).is_ok());
         assert!(scope_within(Path::new("/work"), "src/lib.rs"));
+        let long = "Read the checkout service. ".repeat(40);
+        assert!(scope_within(Path::new("/work"), &long));
+        let wide = serde_json::json!({
+            "label": "Look",
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": [long],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        let brief = parse_brief(&wide).expect("long scope");
+        assert!(brief.scope[0].chars().count() <= 2_048);
+        assert!(!brief.scope[0].is_empty());
     }
 
     #[test]
@@ -1028,14 +1142,16 @@ mod tests {
     }
 
     #[test]
-    fn a_task_token_cap_stops_the_run() {
+    fn a_full_step_budget_does_not_stop_the_run() {
         let limits = SwarmLimits {
-            task_max_tokens: 5,
+            task_max_steps: 32,
             ..SwarmLimits::default()
         };
         let mut run = new_run("run".to_string(), "look");
         run.tasks
             .push(task("a", Role::Explorer, Dependency::Independent, &[]));
+        run.tasks
+            .push(task("b", Role::Explorer, Dependency::Independent, &[]));
         let effect = apply_report(
             &mut run,
             "a",
@@ -1045,13 +1161,52 @@ mod tests {
                 shell_ok: false,
                 shell_failed: false,
                 prompt_tokens: 5,
-                steps: 1,
+                steps: 32,
             },
             &limits,
         );
-        assert!(matches!(effect, GateEffect::Stopped { .. }));
-        assert_eq!(run.status, RunStatus::Stopped);
-        assert!(run.report.contains("task token cap"));
+        assert!(matches!(effect, GateEffect::Continue));
+        assert_eq!(run.status, RunStatus::Active);
+        assert_eq!(run.tasks[0].status, TaskStatus::Verified);
+        assert_eq!(run.tasks[1].status, TaskStatus::Pending);
+    }
+
+    #[test]
+    fn extra_brief_tools_are_dropped_and_an_unusable_list_is_rejected() {
+        let mixed = serde_json::json!({
+            "label": "Look",
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "allowed_tools": ["read", "shell", "plan"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        let brief = parse_brief(&mixed).expect("brief");
+        assert_eq!(brief.allowed_tools, vec!["read".to_string()]);
+        let omitted = serde_json::json!({
+            "label": "Look",
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        let brief = parse_brief(&omitted).expect("brief");
+        assert_eq!(
+            brief.allowed_tools,
+            vec!["read".to_string(), "ls".to_string(), "grep".to_string()]
+        );
+        let none = serde_json::json!({
+            "label": "Look",
+            "role": "reviewer",
+            "objective": "Read the diff.",
+            "scope": ["src/lib.rs"],
+            "allowed_tools": ["shell", "write"],
+            "output_format": "text",
+            "definition_of_done": "a verdict line"
+        });
+        assert_eq!(parse_brief(&none), Err("reviewer tools are read, ls, grep"));
     }
 
     #[test]

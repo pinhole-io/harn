@@ -233,15 +233,15 @@ pub(super) enum JsonLine {
 pub(super) enum JsonMessage {
     User {
         text: String,
-        #[serde(
-            default,
-            rename = "modelText",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, rename = "modelText", skip_serializing_if = "Option::is_none")]
         model_text: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<JsonImage>,
-        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "commandId",
+            skip_serializing_if = "String::is_empty"
+        )]
         command_id: String,
     },
     Assistant {
@@ -264,7 +264,11 @@ pub(super) enum JsonMessage {
             skip_serializing_if = "Option::is_none"
         )]
         cached_tokens: Option<u32>,
-        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "commandId",
+            skip_serializing_if = "String::is_empty"
+        )]
         command_id: String,
     },
     Tool {
@@ -274,7 +278,11 @@ pub(super) enum JsonMessage {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         error: String,
         arguments: String,
-        #[serde(default, rename = "commandId", skip_serializing_if = "String::is_empty")]
+        #[serde(
+            default,
+            rename = "commandId",
+            skip_serializing_if = "String::is_empty"
+        )]
         command_id: String,
     },
 }

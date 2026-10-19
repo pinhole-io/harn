@@ -261,9 +261,7 @@ fn approval_detail(tool: &str) -> String {
         "shell" | "process_start" | "process_restart" => {
             "This tool can execute a command.".to_string()
         }
-        "write" | "apply_patch" | "delete" => {
-            "This tool can change workspace files.".to_string()
-        }
+        "write" | "apply_patch" | "delete" => "This tool can change workspace files.".to_string(),
         "plan" => {
             "This tool can create, update, and delete saved implementation plans.".to_string()
         }

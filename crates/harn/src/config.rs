@@ -34,22 +34,22 @@ pub const MAX_PARALLEL_AGENTS_LIMIT: u32 = 5;
 pub const DEFAULT_TASK_RETRIES: u32 = 2;
 
 /// Default tool rounds for one swarm task.
-pub const DEFAULT_TASK_MAX_STEPS: u32 = 32;
+pub const DEFAULT_TASK_MAX_STEPS: u32 = 10_000;
 
 /// Default token ceiling for one swarm task.
-pub const DEFAULT_TASK_MAX_TOKENS: u32 = 64_000;
+pub const DEFAULT_TASK_MAX_TOKENS: u32 = 1_000_000;
 
 /// Default wall time for one swarm task, in seconds.
-pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60;
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 86_400;
 
 /// Default tool rounds for one swarm run.
-pub const DEFAULT_RUN_MAX_STEPS: u32 = 128;
+pub const DEFAULT_RUN_MAX_STEPS: u32 = 10_000;
 
 /// Default token ceiling for one swarm run.
-pub const DEFAULT_RUN_MAX_TOKENS: u32 = 256_000;
+pub const DEFAULT_RUN_MAX_TOKENS: u32 = 2_000_000;
 
 /// Default wall time for one swarm run, in seconds.
-pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 2 * 60 * 60;
+pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 86_400;
 
 /// Upper bound for `max_tool_rounds` and `tool_loop_rounds`. Zero is rejected.
 const MAX_TOOL_ROUNDS_LIMIT: u32 = 10000;

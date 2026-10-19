@@ -32,11 +32,13 @@ function stateLabel(state: SubAgentState): string {
   }
 }
 
+const CANCEL_HINT = 'Ctrl+A (cancel agent)'
+
 export function subAgentLabel(agents: readonly SubAgentSummary[]): string {
   const active = agents.filter((agent) => !terminal(agent.state))
-  if (active.length > 1) return `${active.length} agents active · Ctrl+A`
+  if (active.length > 1) return `${active.length} agents active · ${CANCEL_HINT}`
   const running = active[0]
-  if (running) return `agent ${stateLabel(running.state)} · Ctrl+A`
+  if (running) return `agent ${stateLabel(running.state)} · ${CANCEL_HINT}`
   const latest = agents.at(-1)
   if (!latest) return ''
   const resume =

@@ -129,11 +129,7 @@ fn catalog_url() -> String {
 
 fn env_url(name: &str) -> Option<String> {
     let value = std::env::var(name).ok()?.trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
+    if value.is_empty() { None } else { Some(value) }
 }
 
 fn join_models_path(base: &str) -> String {
@@ -208,7 +204,10 @@ mod tests {
             entries.push(json!({"id": format!("openai:m{n}")}));
         }
         let catalog = model_catalog(&entries);
-        assert_eq!(catalog.models.first().map(String::as_str), Some("openai:ok"));
+        assert_eq!(
+            catalog.models.first().map(String::as_str),
+            Some("openai:ok")
+        );
         assert_eq!(catalog.models.len(), MAX_MODELS);
         assert!(catalog.models.iter().all(|id| !id.contains(' ')));
         assert_eq!(catalog.details.len(), MAX_MODELS);
@@ -247,7 +246,10 @@ mod tests {
             ]
         );
         assert_eq!(catalog.details.len(), 5);
-        assert_eq!(catalog.details[0].id, "openrouter:deepseek/deepseek-v4.1-flash");
+        assert_eq!(
+            catalog.details[0].id,
+            "openrouter:deepseek/deepseek-v4.1-flash"
+        );
         assert_eq!(catalog.details[0].context_tokens, 1_048_576);
         assert_eq!(catalog.details[1].context_tokens, 128_000);
         let windows = catalog.windows();

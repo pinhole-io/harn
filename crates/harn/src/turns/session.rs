@@ -401,11 +401,10 @@ pub(super) async fn commit_session(
         return Ok(());
     };
     let rollback = pending.rollback();
-    let result = tokio::task::spawn_blocking(move || {
-        crate::plugins::sessions::apply_pending_disk(pending)
-    })
-    .await
-    .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
+    let result =
+        tokio::task::spawn_blocking(move || crate::plugins::sessions::apply_pending_disk(pending))
+            .await
+            .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
     let mut guard = lock_session(session);
     if result.is_err() {
         guard.rollback_disk(&rollback);

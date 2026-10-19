@@ -118,7 +118,6 @@ impl PromptSlots {
         self.total_bytes = next_bytes;
         Ok(())
     }
-
 }
 
 /// Structured system prompt blocks for the model provider.

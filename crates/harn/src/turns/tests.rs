@@ -676,14 +676,21 @@ async fn summary_uses_no_thinking_and_the_turn_keeps_the_selected_level() {
     let mut windows = std::collections::HashMap::new();
     windows.insert(hub.current_model(), 20_000);
     hub.context_windows.replace(windows);
-    let changed = ack_of(hub.handle(set_thinking_command("t-think", "high", "cli")).await);
+    let changed = ack_of(
+        hub.handle(set_thinking_command("t-think", "high", "cli"))
+            .await,
+    );
     assert!(changed.accepted);
     let first = ack_of(
-        hub.handle(submit_command("s1", &"y".repeat(12_000), "cli")).await,
+        hub.handle(submit_command("s1", &"y".repeat(12_000), "cli"))
+            .await,
     );
     assert!(first.accepted, "{}", first.error);
     let _ = wait_kind(&mut live, "assistant").await;
-    let second = ack_of(hub.handle(submit_command("s2", &"x".repeat(4_000), "cli")).await);
+    let second = ack_of(
+        hub.handle(submit_command("s2", &"x".repeat(4_000), "cli"))
+            .await,
+    );
     assert!(second.accepted, "{}", second.error);
     let _ = wait_kind(&mut live, "assistant").await;
     let levels = completer.thinking.lock().await.clone();
@@ -1428,12 +1435,8 @@ async fn answer_lane_keeps_plan_and_skill_tools() {
     )
     .await;
     let _ = ack_of(
-        hub.handle(submit_command(
-            "c1",
-            "create a pirate-story skill",
-            "cli",
-        ))
-        .await,
+        hub.handle(submit_command("c1", "create a pirate-story skill", "cli"))
+            .await,
     );
     let _ = wait_kind(&mut live, "assistant").await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);

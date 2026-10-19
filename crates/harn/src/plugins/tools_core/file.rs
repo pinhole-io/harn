@@ -278,9 +278,7 @@ async fn grep_files(
         .map_err(|_| "invalid path".to_string())?;
     let result = match sandbox {
         harn_sandbox::SandboxType::Off => harn_sandbox::grep_host(&path, pattern, glob)?,
-        harn_sandbox::SandboxType::Bubblewrap => {
-            harn_sandbox::grep(&path, pattern, glob).await?
-        }
+        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::grep(&path, pattern, glob).await?,
         harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
     };
     let matches: Vec<_> = result
