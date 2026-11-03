@@ -33,3 +33,4 @@ swe-bench/.venv/
 swe-bench/evaluation_results/
 swe-bench/outputs/
 
+.harn/
