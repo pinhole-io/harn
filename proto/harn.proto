@@ -290,7 +290,7 @@ message CoreConfig {
   bool shell_host = 2;
   // `single` or `orchestrate`. Absent means `single`.
   optional string coordination = 3;
-  // Tasks started together. Absent means 3. The hard cap is 5.
+  // Tasks started together. Absent means the built-in default.
   optional uint32 max_parallel_agents = 4;
   // Fresh attempts after a failed task. Absent means 2. Zero is valid.
   optional uint32 task_retries = 5;

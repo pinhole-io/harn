@@ -666,8 +666,28 @@ async fn core_config_route_persists_swarm_settings() {
     assert!(text.contains("max_parallel_agents = 4"));
     assert!(text.contains("task_retries = 1"));
 
+    let accepted = CoreConfigUpdate {
+        max_parallel_agents: Some(16),
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            accepted.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read widened config: {error}"),
+    };
+    assert!(text.contains("max_parallel_agents = 16"));
+
     let rejected = CoreConfigUpdate {
-        max_parallel_agents: Some(9),
+        max_parallel_agents: Some(0),
         ..Default::default()
     };
     let (status, _) = call(

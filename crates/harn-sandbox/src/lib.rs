@@ -14,12 +14,17 @@
 //! One allowlisted `docker` command runs on the host when [`HostBins`] permits it.
 //! The Docker socket stays on the host. A refused `docker` command does not start.
 //!
+//! Grep uses the `grep` crate, which is ripgrep as a library. It does not
+//! spawn `rg`. The walk stays under the requested path. A symlink that leaves
+//! that path is skipped. `/` is refused.
+//!
 //! A loopback client can submit a prompt. The model can then call a tool that
 //! uses this crate. The worst input is a path, a body, or a shell command.
 //! A failure is a short string and does not include file contents.
 
 mod command;
 mod docker;
+mod search;
 
 pub use docker::HostBins;
 
@@ -79,11 +84,11 @@ pub struct Listing {
     pub truncated: bool,
 }
 
-const MAX_FILE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Sandy requires a byte count. This value does not cut a real read or shell.
 const UNBOUNDED_OUTPUT: usize = usize::MAX;
 const MAX_LIST_ENTRIES: usize = 500;
-const MAX_GREP_MATCHES: usize = 200;
+pub(crate) const MAX_GREP_MATCHES: usize = 200;
 const MAX_DEPTH: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const NEXT_MARKER: &str = "__HARN_NEXT__=";
@@ -131,21 +136,6 @@ IFS= read -r HARN_DEPTH < ./harn-depth || exit 1
 if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
 if [ ! -d "$HARN_PATH" ]; then echo notdir >&2; exit 3; fi
 find "$HARN_PATH" -mindepth 1 -maxdepth "$HARN_DEPTH" \( -type d \( -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name __pycache__ -o -name dist -o -name build -o -name .tox -o -name .mypy_cache -o -name .pytest_cache -o -name vendor \) -prune \) -o -printf '%y\t%p\0'"#;
-
-const GREP_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
-IFS= read -r HARN_PATTERN < ./harn-pattern || exit 1
-if ! command -v rg >/dev/null 2>&1; then echo missing-rg >&2; exit 4; fi
-if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
-set -- rg -n --color=never --no-heading --with-filename -m 1000000
-if [ -f ./harn-glob ]; then
-  IFS= read -r HARN_GLOB < ./harn-glob || exit 1
-  set -- "$@" --glob "$HARN_GLOB"
-fi
-set -- "$@" -- "$HARN_PATTERN" "$HARN_PATH"
-"$@"
-status=$?
-if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then exit 0; fi
-exit 5"#;
 
 /// One line window from [`read`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,59 +234,26 @@ pub async fn create(path: &Path, content: &str) -> Result<(), String> {
     store(path, content, true).await
 }
 
-/// Search workspace text with ripgrep inside bubblewrap.
+/// Search workspace text with the ripgrep library.
+///
+/// The search does not spawn `rg` and does not enter bubblewrap.
+/// It reads only the requested path. A symlink that leaves that path is skipped.
 pub async fn grep(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
-    ensure_available()?;
     validate_grep_inputs(pattern, glob)?;
-    let control = Control::create_grep(path, pattern, glob)?;
-    let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
-    let result = run_read_only(&policy, &control.target, GREP_CMD).await?;
-    match result.exit_code {
-        Some(0) => Ok(parse_grep_output(&result.stdout)),
-        Some(2) => Err("not found".to_string()),
-        Some(4) => Err("ripgrep is not available".to_string()),
-        Some(5) => Err("sandbox failed".to_string()),
-        _ => Err("sandbox failed".to_string()),
-    }
+    let path = path.to_path_buf();
+    let pattern = pattern.to_string();
+    let glob = glob.map(str::to_string);
+    tokio::task::spawn_blocking(move || search::find(&path, &pattern, glob.as_deref()))
+        .await
+        .map_err(|_| "sandbox failed".to_string())?
 }
 
-/// Search workspace text with ripgrep on the host.
+/// Search workspace text with the ripgrep library.
+///
+/// Same search as [`grep`]. The name stays for callers that select host mode.
 pub fn grep_host(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
     validate_grep_inputs(pattern, glob)?;
-    if !path.exists() {
-        return Err("not found".to_string());
-    }
-    let status = std::process::Command::new("rg")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        _ => return Err("ripgrep is not available".to_string()),
-    }
-    let mut command = std::process::Command::new("rg");
-    command
-        .arg("-n")
-        .arg("--color=never")
-        .arg("--no-heading")
-        .arg("--with-filename")
-        .arg("-m")
-        .arg("1000000");
-    if let Some(glob) = glob {
-        command.arg("--glob").arg(glob);
-    }
-    command.arg("--").arg(pattern).arg(path);
-    let output = command
-        .output()
-        .map_err(|_| "ripgrep is not available".to_string())?;
-    match output.status.code() {
-        Some(0) | Some(1) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            Ok(parse_grep_output(&stdout))
-        }
-        _ => Err("sandbox failed".to_string()),
-    }
+    search::find(path, pattern, glob)
 }
 
 /// Delete one file inside bubblewrap.
@@ -630,33 +587,17 @@ struct Control {
 impl Control {
     fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, String> {
         let target = normalize_path(path)?;
-        Self::create_for_target(target, body, depth, None, None, None)
+        Self::create_for_target(target, body, depth, None)
     }
 
     fn create_existing(path: &Path, depth: Option<usize>) -> Result<Self, String> {
         let target = path.canonicalize().map_err(|_| "not found".to_string())?;
-        Self::create_for_target(target, None, depth, None, None, None)
+        Self::create_for_target(target, None, depth, None)
     }
 
     fn create_read(path: &Path, start: u64, count: u64) -> Result<Self, String> {
         let target = path.canonicalize().map_err(|_| "not found".to_string())?;
-        Self::create_for_target(
-            target,
-            None,
-            None,
-            Some((start, count)),
-            None,
-            None,
-        )
-    }
-
-    fn create_grep(path: &Path, pattern: &str, glob: Option<&str>) -> Result<Self, String> {
-        let target = if path.exists() {
-            path.canonicalize().map_err(|_| "not found".to_string())?
-        } else {
-            normalize_path(path)?
-        };
-        Self::create_for_target(target, None, None, None, Some(pattern), glob)
+        Self::create_for_target(target, None, None, Some((start, count)))
     }
 
     fn create_for_target(
@@ -664,8 +605,6 @@ impl Control {
         body: Option<&str>,
         depth: Option<usize>,
         read_window: Option<(u64, u64)>,
-        pattern: Option<&str>,
-        glob: Option<&str>,
     ) -> Result<Self, String> {
         let bytes = path_bytes(&target)?;
         let dir = fresh_dir()?;
@@ -681,12 +620,6 @@ impl Control {
         if let Some((start, count)) = read_window {
             write_bytes(&dir.join("harn-start"), format!("{start}\n").as_bytes())?;
             write_bytes(&dir.join("harn-count"), format!("{count}\n").as_bytes())?;
-        }
-        if let Some(pattern) = pattern {
-            write_bytes(&dir.join("harn-pattern"), format!("{pattern}\n").as_bytes())?;
-        }
-        if let Some(glob) = glob {
-            write_bytes(&dir.join("harn-glob"), format!("{glob}\n").as_bytes())?;
         }
         Ok(Self { dir, target })
     }
@@ -803,42 +736,6 @@ fn select_line_window<R: std::io::BufRead>(
         lines,
         next,
     })
-}
-
-fn parse_grep_output(stdout: &str) -> GrepResult {
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    let mut bytes = 0_usize;
-    for raw in stdout.lines() {
-        if matches.len() >= MAX_GREP_MATCHES {
-            truncated = true;
-            break;
-        }
-        let Some((path, rest)) = raw.split_once(':') else {
-            continue;
-        };
-        let Some((line_text, text)) = rest.split_once(':') else {
-            continue;
-        };
-        let Ok(line) = line_text.parse::<u64>() else {
-            continue;
-        };
-        let entry_bytes = raw.len().saturating_add(1);
-        if bytes.saturating_add(entry_bytes) > MAX_FILE_BYTES {
-            truncated = true;
-            break;
-        }
-        bytes = bytes.saturating_add(entry_bytes);
-        matches.push(GrepMatch {
-            path: PathBuf::from(path),
-            line,
-            text: text.to_string(),
-        });
-    }
-    if !truncated && stdout.lines().count() > matches.len() && matches.len() >= MAX_GREP_MATCHES {
-        truncated = true;
-    }
-    GrepResult { matches, truncated }
 }
 
 fn io_message(err: &std::io::Error) -> String {
@@ -977,25 +874,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_finds_matches_when_rg_and_bwrap_are_present() {
-        if !BubblewrapSandbox.is_available() {
-            return;
-        }
-        if std::process::Command::new("rg")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()
-            .is_none_or(|status| !status.success())
-        {
-            return;
-        }
+    async fn grep_finds_matches_without_a_host_rg_binary() {
         let dir = temp_dir();
         let file = dir.0.join("note.txt");
-        match write(&file, "alpha\nbeta alpha\ngamma\n").await {
-            Ok(()) => {}
-            Err(err) => panic!("write: {err}"),
+        if let Err(err) = std::fs::write(&file, "alpha\nbeta alpha\ngamma\n") {
+            panic!("fixture: {err}");
         }
         let result = match grep(&dir.0, "alpha", None).await {
             Ok(result) => result,
@@ -1006,6 +889,55 @@ mod tests {
         assert_eq!(result.matches[0].text, "alpha");
         assert_eq!(result.matches[1].line, 2);
         assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn grep_skips_a_symlink_that_leaves_the_root() {
+        let dir = temp_dir();
+        let outside = temp_dir();
+        if let Err(err) = std::fs::write(dir.0.join("note.txt"), "needle-inside\n") {
+            panic!("fixture: {err}");
+        }
+        if let Err(err) = std::fs::write(outside.0.join("secret.txt"), "needle-secret\n") {
+            panic!("fixture: {err}");
+        }
+        if let Err(err) =
+            std::os::unix::fs::symlink(outside.0.join("secret.txt"), dir.0.join("link.txt"))
+        {
+            panic!("symlink: {err}");
+        }
+        let result = match grep(&dir.0, "needle", None).await {
+            Ok(result) => result,
+            Err(err) => panic!("grep: {err}"),
+        };
+        assert_eq!(result.matches.len(), 1, "{result:?}");
+        assert_eq!(result.matches[0].text, "needle-inside");
+    }
+
+    #[tokio::test]
+    async fn grep_glob_keeps_only_matching_files() {
+        let dir = temp_dir();
+        if let Err(err) = std::fs::write(dir.0.join("keep.txt"), "alpha\n") {
+            panic!("fixture: {err}");
+        }
+        if let Err(err) = std::fs::write(dir.0.join("skip.rs"), "alpha\n") {
+            panic!("fixture: {err}");
+        }
+        let result = match grep(&dir.0, "alpha", Some("*.txt")).await {
+            Ok(result) => result,
+            Err(err) => panic!("grep: {err}"),
+        };
+        assert_eq!(result.matches.len(), 1, "{result:?}");
+        assert!(result.matches[0].path.ends_with("keep.txt"), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn grep_refuses_the_host_root() {
+        let err = match grep(Path::new("/"), "alpha", None).await {
+            Ok(_) => panic!("searched /"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "invalid path");
     }
 
     #[tokio::test]

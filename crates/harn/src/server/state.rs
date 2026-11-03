@@ -107,6 +107,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         max_tool_rounds,
     )?;
     let mut context = crate::turns::PluginContext::from_environment();
+    context.agents.recover_interrupted();
     context.host_bins = host_bins;
     context.shell_host = shell_host;
     if shell_host {

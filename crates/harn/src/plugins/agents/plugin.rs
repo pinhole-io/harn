@@ -10,8 +10,7 @@ use super::coordinator::{
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, TurnError, TurnPlugin};
 
-const AGENTS_DESCRIPTION: &str = "Manage durable background sub-agents. \
-Spawn with `tasks` (one to five briefs) or with singular `label`, `profile`, and `prompt`. \
+const AGENTS_DESCRIPTION_REST: &str = "\
 Do not send both forms. \
 In orchestrate mode a brief is required: `role`, `objective`, `scope`, \
 `output_format`, `definition_of_done`, `dependency`, and `depends_on`. \
@@ -27,6 +26,14 @@ Harn `fetch` is available to `generic` only when Charlotte is off. \
 `wait` with `id` returns one record. `wait` with `ids` (array or JSON array string) returns `{agents}`. \
 `status`, `wait`, `cancel`, and `resume` accept the spawn `id` or the `task_id`. \
 Child agents cannot spawn agents or ask the user directly.";
+
+fn agents_description(cap: usize) -> String {
+    format!(
+        "Manage durable background sub-agents. \
+Spawn with `tasks` (one to {cap} briefs) or with singular `label`, `profile`, and `prompt`. \
+{AGENTS_DESCRIPTION_REST}"
+    )
+}
 
 pub(crate) struct Agents {
     coordinator: Arc<AgentCoordinator>,
@@ -112,11 +119,12 @@ struct AgentsTool {
 #[async_trait]
 impl Tool for AgentsTool {
     fn spec(&self) -> ToolSpec {
+        let cap = self.coordinator.parallel_cap_now();
         ToolSpec {
             name: "agents".to_string(),
-            description: Some(AGENTS_DESCRIPTION.to_string()),
+            description: Some(agents_description(cap)),
             static_tool: false,
-            parameters_schema: agents_parameters(self.coordinator.orchestrates_now()),
+            parameters_schema: agents_parameters(self.coordinator.orchestrates_now(), cap),
         }
     }
 
@@ -127,8 +135,9 @@ impl Tool for AgentsTool {
             .ok_or_else(|| invalid("action is required"))?;
         match action {
             "spawn" => {
+                let cap = self.coordinator.parallel_cap().await;
                 if self.coordinator.orchestrates().await {
-                    let briefs = swarm_briefs(&arguments)?;
+                    let briefs = swarm_briefs(&arguments, cap)?;
                     let agents = self
                         .coordinator
                         .enqueue(&self.parent_id, briefs)
@@ -136,7 +145,7 @@ impl Tool for AgentsTool {
                         .map_err(invalid)?;
                     return Ok(json!({ "agents": agents }));
                 }
-                let tasks = spawn_tasks(&arguments)?;
+                let tasks = spawn_tasks(&arguments, cap)?;
                 let records = self
                     .coordinator
                     .start_many(&self.parent_id, tasks)
@@ -204,21 +213,36 @@ impl Tool for AgentsTool {
     }
 }
 
-fn swarm_briefs(arguments: &Value) -> Result<Vec<super::swarm::Brief>, ToolInvokeError> {
+fn bounded_tasks(raw: &Value, cap: usize) -> Result<Vec<Value>, ToolInvokeError> {
+    let tasks = match raw {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => items,
+            _ => return Err(invalid("tasks must be an array")),
+        },
+        _ => return Err(invalid("tasks must be an array")),
+    };
+    if tasks.is_empty() || tasks.len() > cap {
+        return Err(invalid("spawn exceeds the parallel cap"));
+    }
+    Ok(tasks)
+}
+
+fn swarm_briefs(
+    arguments: &Value,
+    cap: usize,
+) -> Result<Vec<super::swarm::Brief>, ToolInvokeError> {
     let Some(tasks) = arguments.get("tasks") else {
         return Ok(vec![super::swarm::parse_brief(arguments).map_err(invalid)?]);
     };
-    let tasks = tasks
-        .as_array()
-        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 5)
-        .ok_or_else(|| invalid("spawn exceeds the parallel cap"))?;
+    let tasks = bounded_tasks(tasks, cap)?;
     tasks
         .iter()
         .map(|task| super::swarm::parse_brief(task).map_err(invalid))
         .collect()
 }
 
-fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
+fn spawn_tasks(arguments: &Value, cap: usize) -> Result<Vec<AgentTask>, ToolInvokeError> {
     let Some(tasks) = arguments.get("tasks") else {
         return Ok(vec![spawn_task(arguments)?]);
     };
@@ -228,10 +252,7 @@ fn spawn_tasks(arguments: &Value) -> Result<Vec<AgentTask>, ToolInvokeError> {
     {
         return Err(invalid("use tasks or singular spawn fields, not both"));
     }
-    let tasks = tasks
-        .as_array()
-        .filter(|tasks| !tasks.is_empty() && tasks.len() <= 5)
-        .ok_or_else(|| invalid("spawn exceeds the parallel cap"))?;
+    let tasks = bounded_tasks(tasks, cap)?;
     let tasks = tasks
         .iter()
         .map(spawn_task)
@@ -314,7 +335,7 @@ fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
     Ok(ids)
 }
 
-fn agents_parameters(orchestrate: bool) -> Value {
+fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
     let brief = brief_fields();
     let mut schema = json!({
         "type": "object",
@@ -351,7 +372,7 @@ fn agents_parameters(orchestrate: bool) -> Value {
             "tasks": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": 5,
+                "maxItems": cap,
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -487,15 +508,21 @@ mod tests {
         assert!(schema.get("allOf").is_none());
         assert!(schema["properties"].get("dependency").is_some());
         assert!(schema["properties"].get("role").is_some());
+        assert_eq!(
+            schema["properties"]["tasks"]["maxItems"].as_u64(),
+            Some(u64::from(crate::config::DEFAULT_MAX_PARALLEL_AGENTS))
+        );
     }
 
     #[tokio::test]
     async fn orchestrate_schema_requires_a_brief_on_spawn() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        let mut limits = crate::config::SwarmLimits::default();
+        limits.max_parallel_agents = 16;
         coordinator
             .configure(
                 crate::config::CoordinationMode::Orchestrate,
-                crate::config::SwarmLimits::default(),
+                limits,
                 std::path::PathBuf::from("."),
             )
             .await;
@@ -503,7 +530,8 @@ mod tests {
             coordinator,
             parent_id: "aa".to_string(),
         };
-        let schema = tool.spec().parameters_schema;
+        let spec = tool.spec();
+        let schema = spec.parameters_schema;
         let task_required = schema["properties"]["tasks"]["items"]["required"]
             .as_array()
             .expect("task required");
@@ -521,17 +549,23 @@ mod tests {
             .expect("singular required");
         assert!(singular.iter().any(|item| item == "objective"));
         assert!(singular.iter().any(|item| item == "depends_on"));
+        assert_eq!(schema["properties"]["tasks"]["maxItems"].as_u64(), Some(16));
+        let description = spec.description.expect("description");
+        assert!(description.contains("one to 16"));
     }
 
     #[test]
     fn description_keeps_public_web_search_on_the_parent() {
-        assert!(AGENTS_DESCRIPTION.contains("`read`, `ls`, and `grep`"));
-        assert!(AGENTS_DESCRIPTION.contains("headed browser"));
-        assert!(AGENTS_DESCRIPTION.contains("web_search"));
-        assert!(AGENTS_DESCRIPTION.contains("agentic_crawl"));
-        assert!(AGENTS_DESCRIPTION.contains("Charlotte is off"));
-        assert!(AGENTS_DESCRIPTION.contains("tasks"));
-        assert!(AGENTS_DESCRIPTION.contains("singular"));
+        let cap = crate::config::DEFAULT_MAX_PARALLEL_AGENTS as usize;
+        let text = agents_description(cap);
+        assert!(text.contains("`read`, `ls`, and `grep`"));
+        assert!(text.contains("headed browser"));
+        assert!(text.contains("web_search"));
+        assert!(text.contains("agentic_crawl"));
+        assert!(text.contains("Charlotte is off"));
+        assert!(text.contains("tasks"));
+        assert!(text.contains("singular"));
+        assert!(text.contains(&format!("one to {cap}")));
     }
 
     #[test]
@@ -557,7 +591,7 @@ mod tests {
             ]
         });
 
-        let Ok(tasks) = spawn_tasks(&arguments) else {
+        let Ok(tasks) = spawn_tasks(&arguments, 16) else {
             panic!("valid batch was rejected");
         };
         assert_eq!(tasks.len(), 3);
@@ -572,7 +606,7 @@ mod tests {
             "label": "Inventory",
             "prompt": "Map the files."
         });
-        let tasks = spawn_tasks(&arguments).expect("spawn");
+        let tasks = spawn_tasks(&arguments, 16).expect("spawn");
         assert_eq!(tasks[0].profile, AgentProfile::Generic);
     }
 
@@ -585,7 +619,7 @@ mod tests {
             "prompt": "Map the project."
         });
 
-        let Ok(tasks) = spawn_tasks(&arguments) else {
+        let Ok(tasks) = spawn_tasks(&arguments, 16) else {
             panic!("valid singular spawn was rejected");
         };
         assert_eq!(tasks.len(), 1);
@@ -601,7 +635,7 @@ mod tests {
             ]
         });
 
-        assert!(spawn_tasks(&arguments).is_err());
+        assert!(spawn_tasks(&arguments, 16).is_err());
     }
 
     #[test]
@@ -613,7 +647,7 @@ mod tests {
             "prompt": "Map the project."
         });
 
-        assert!(spawn_tasks(&arguments).is_err());
+        assert!(spawn_tasks(&arguments, 16).is_err());
     }
 
     #[test]
@@ -632,5 +666,18 @@ mod tests {
         );
         assert!(agent_ids(&json!({})).is_err());
         assert!(agent_ids(&json!({"id": "a", "ids": ["b"]})).is_err());
+    }
+
+    #[test]
+    fn spawn_accepts_tasks_as_a_json_string() {
+        let tasks = r#"[{"label":"project-survey","role":"explorer","objective":"Identify the project.","scope":["README"],"output_format":"Markdown","definition_of_done":"The report names the project.","dependency":"independent","depends_on":[]}]"#;
+        let briefs = swarm_briefs(&json!({"action": "spawn", "tasks": tasks}), 16)
+            .expect("stringified tasks");
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(briefs[0].label, "project-survey");
+        assert_eq!(briefs[0].scope, vec!["README".to_string()]);
+        let err = swarm_briefs(&json!({"action": "spawn", "tasks": "not-json"}), 16)
+            .expect_err("prose tasks");
+        assert!(err.to_string().contains("tasks must be an array"));
     }
 }

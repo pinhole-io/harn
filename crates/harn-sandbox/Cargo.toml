@@ -11,5 +11,7 @@ description = "Bubblewrap file operations for harn tools"
 workspace = true
 
 [dependencies]
+grep = "0.4.1"
+ignore = "0.4.34"
 sandy = { path = "../../../sandy", default-features = false }
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt"] }

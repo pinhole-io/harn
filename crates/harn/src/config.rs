@@ -24,11 +24,8 @@ pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10000;
 /// Default ToolLoop lane budget for the built-in chat workflow.
 pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
 
-/// Default width of one orchestrate batch.
+/// Default width of one orchestrate batch when config omits the value.
 pub const DEFAULT_MAX_PARALLEL_AGENTS: u32 = 3;
-
-/// Highest accepted `max_parallel_agents`.
-pub const MAX_PARALLEL_AGENTS_LIMIT: u32 = 5;
 
 /// Default fresh attempts after a failed swarm task.
 pub const DEFAULT_TASK_RETRIES: u32 = 2;
@@ -181,7 +178,7 @@ pub enum ConfigError {
     /// `coordination` is not `single` or `orchestrate`.
     #[error("invalid coordination mode")]
     InvalidCoordination,
-    /// `max_parallel_agents` is outside 1 through 5.
+    /// `max_parallel_agents` is zero or does not fit in `u32`.
     #[error("invalid parallel agent cap")]
     InvalidParallelAgents,
     /// A swarm step, token, time, or retry cap is outside its range.
@@ -246,7 +243,7 @@ pub(crate) fn validate_swarm_limit(field: SwarmLimitField, value: u64) -> Result
 /// Per-task and per-run ceilings for an orchestrate run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwarmLimits {
-    /// Tasks started together. The hard cap is 5.
+    /// Tasks started together. Config sets the width. The minimum is 1.
     pub max_parallel_agents: u32,
     /// Fresh attempts after a failed task.
     pub task_retries: u32,
@@ -711,9 +708,7 @@ fn apply_parallel(slot: &mut u32, value: &str) -> Result<(), ConfigError> {
 
 fn valid_parallel(value: u64) -> Option<u32> {
     let width = u32::try_from(value).ok()?;
-    (1..=MAX_PARALLEL_AGENTS_LIMIT)
-        .contains(&width)
-        .then_some(width)
+    (width >= 1).then_some(width)
 }
 
 fn apply_swarm_file(limits: &mut SwarmLimits, file: &FileConfig) -> Result<(), ConfigError> {
@@ -1339,17 +1334,17 @@ mod tests {
     }
 
     #[test]
-    fn parallel_cap_outside_one_through_five_is_invalid() {
+    fn parallel_cap_rejects_zero_and_accepts_six() {
         let zero = match from_layers(layers(Some("max_parallel_agents = 0\n"))) {
             Ok(_) => panic!("zero was accepted"),
             Err(err) => err,
         };
         assert_eq!(zero, ConfigError::InvalidParallelAgents);
-        let high = match from_layers(layers(Some("max_parallel_agents = 6\n"))) {
-            Ok(_) => panic!("six was accepted"),
-            Err(err) => err,
+        let six = match from_layers(layers(Some("max_parallel_agents = 6\n"))) {
+            Ok(config) => config,
+            Err(err) => panic!("six was rejected: {err}"),
         };
-        assert_eq!(high, ConfigError::InvalidParallelAgents);
+        assert_eq!(six.swarm.max_parallel_agents, 6);
         let mode = match from_layers(layers(Some("coordination = \"both\"\n"))) {
             Ok(_) => panic!("unknown mode was accepted"),
             Err(err) => err,

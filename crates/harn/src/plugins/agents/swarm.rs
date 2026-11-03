@@ -221,7 +221,7 @@ pub(crate) enum GateEffect {
 
 pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static str> {
     let label = required_text(value, "label")?;
-    let role = match value.get("role") {
+    let role = match value.get("role").or_else(|| value.get("profile")) {
         None => Role::Generic,
         Some(raw) => {
             let text = raw
@@ -233,7 +233,9 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
                 .ok_or("role must be generic, explorer, implementer, tester, or reviewer")?
         }
     };
-    let objective = required_text(value, "objective")?;
+    let objective = required_text(value, "objective")
+        .or_else(|_| required_text(value, "prompt"))
+        .map_err(|_| "objective is required")?;
     let output_format = required_text(value, "output_format")?;
     let definition_of_done = required_text(value, "definition_of_done")?;
     let dependency = match value.get("dependency") {
@@ -254,17 +256,26 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     let supplied = string_list(value, "allowed_tools").unwrap_or_default();
     let depends_on = string_list(value, "depends_on").unwrap_or_default();
     let launch = role.launch();
-    let allowed_tools: Vec<&str> = if role == Role::Generic {
+    let allowed_tools: Vec<String> = if role == Role::Generic {
         supplied
             .into_iter()
-            .filter(|name| !matches!(*name, "agents" | "ask_user" | "dispatch" | "schedules"))
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "agents" | "ask_user" | "dispatch" | "schedules"
+                )
+            })
             .collect()
     } else if supplied.is_empty() {
-        launch.tools.to_vec()
+        launch
+            .tools
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
     } else {
-        let kept: Vec<&str> = supplied
+        let kept: Vec<String> = supplied
             .into_iter()
-            .filter(|name| launch.tools.contains(&name))
+            .filter(|name| launch.tools.contains(&name.as_str()))
             .collect();
         if kept.is_empty() {
             return Err(role_tools_error(role));
@@ -293,13 +304,13 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
         objective: objective.to_string(),
         scope: scope
             .into_iter()
-            .map(|item| clip_chars(item, MAX_SCOPE_CHARS))
+            .map(|item| clip_chars(&item, MAX_SCOPE_CHARS))
             .collect(),
-        allowed_tools: allowed_tools.into_iter().map(str::to_string).collect(),
+        allowed_tools,
         output_format: output_format.to_string(),
         definition_of_done: definition_of_done.to_string(),
         dependency,
-        depends_on: depends_on.into_iter().map(str::to_string).collect(),
+        depends_on,
     })
 }
 
@@ -866,11 +877,24 @@ fn required_text<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str,
         .ok_or(missing_field(key))
 }
 
-fn string_list<'a>(value: &'a serde_json::Value, key: &str) -> Result<Vec<&'a str>, &'static str> {
+fn string_list(value: &serde_json::Value, key: &str) -> Result<Vec<String>, &'static str> {
     let Some(raw) = value.get(key) else {
         return Ok(Vec::new());
     };
-    let items = raw.as_array().ok_or("brief list is invalid")?;
+    let items = match raw {
+        serde_json::Value::Array(items) => items.clone(),
+        serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Array(items)) => items,
+            _ => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Ok(vec![text.to_string()]);
+            }
+        },
+        _ => return Err("brief list is invalid"),
+    };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let text = item
@@ -878,7 +902,7 @@ fn string_list<'a>(value: &'a serde_json::Value, key: &str) -> Result<Vec<&'a st
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .ok_or("brief list is invalid")?;
-        out.push(text);
+        out.push(text.to_string());
     }
     Ok(out)
 }
@@ -1207,6 +1231,53 @@ mod tests {
             "definition_of_done": "a verdict line"
         });
         assert_eq!(parse_brief(&none), Err("reviewer tools are read, ls, grep"));
+    }
+
+    #[test]
+    fn brief_accepts_list_fields_as_json_strings() {
+        let brief = parse_brief(&serde_json::json!({
+            "label": "Project Scout",
+            "role": "explorer",
+            "objective": "Identify the project.",
+            "output_format": "Markdown report",
+            "definition_of_done": "The report names the project.",
+            "dependency": "independent",
+            "depends_on": "[]",
+            "scope": "[\"README\", \"Cargo.toml\"]"
+        }))
+        .expect("string lists");
+        assert_eq!(
+            brief.scope,
+            vec!["README".to_string(), "Cargo.toml".to_string()]
+        );
+        assert!(brief.depends_on.is_empty());
+        let one = parse_brief(&serde_json::json!({
+            "label": "Look",
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": "src/lib.rs",
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        }))
+        .expect("plain scope");
+        assert_eq!(one.scope, vec!["src/lib.rs".to_string()]);
+        let aliased = parse_brief(&serde_json::json!({
+            "label": "Project survey",
+            "profile": "explorer",
+            "prompt": "Identify the project and cite the files you read.",
+            "output_format": "Markdown report",
+            "definition_of_done": "The report names the project.",
+            "dependency": "independent",
+            "depends_on": "[]",
+            "scope": "[\"workspace root\"]"
+        }))
+        .expect("prompt and profile");
+        assert_eq!(aliased.role, Role::Explorer);
+        assert_eq!(
+            aliased.objective,
+            "Identify the project and cite the files you read."
+        );
+        assert_eq!(aliased.scope, vec!["workspace root".to_string()]);
     }
 
     #[test]

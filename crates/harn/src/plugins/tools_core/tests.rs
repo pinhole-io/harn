@@ -269,19 +269,6 @@ async fn read_returns_a_line_window() {
 
 #[tokio::test]
 async fn grep_finds_workspace_matches() {
-    if !bubblewrap_available() {
-        return;
-    }
-    if std::process::Command::new("rg")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()
-        .is_none_or(|status| !status.success())
-    {
-        return;
-    }
     let dir = temp_dir();
     write_fixture(&dir.0.join("note.txt"), "alpha\nbeta alpha\ngamma\n");
     let core = ToolsCore::new(dir.0.clone());

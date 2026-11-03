@@ -22,7 +22,8 @@ export type CoreNumberSpec = {
   label: string
   description: string
   min: number
-  max: number
+  /** Upper bound. Absent means the field has no maximum. */
+  max?: number
   fallback: number
   field: keyof CoreConfigPatch
 }
@@ -31,9 +32,8 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
   {
     key: 'max_parallel_agents',
     label: 'Max parallel agents',
-    description: 'Tasks started together. Use 1 through 5.',
+    description: 'Tasks started together. Use 1 or more.',
     min: 1,
-    max: 5,
     fallback: 3,
     field: 'maxParallelAgents',
   },
@@ -140,11 +140,14 @@ export function coreNumberPatch(spec: CoreNumberSpec, value: number): CoreConfig
 }
 
 export function parseCoreNumber(spec: CoreNumberSpec, draft: string): number | string {
-  if (!/^\d+$/.test(draft.trim())) return `Enter a whole number from ${spec.min} to ${spec.max}.`
+  const range =
+    spec.max === undefined
+      ? `Enter a whole number of ${spec.min} or more.`
+      : `Enter a whole number from ${spec.min} to ${spec.max}.`
+  if (!/^\d+$/.test(draft.trim())) return range
   const value = Number(draft.trim())
-  if (!Number.isSafeInteger(value) || value < spec.min || value > spec.max) {
-    return `Enter a whole number from ${spec.min} to ${spec.max}.`
-  }
+  const aboveMax = spec.max !== undefined && value > spec.max
+  if (!Number.isSafeInteger(value) || value < spec.min || aboveMax) return range
   return value
 }
 

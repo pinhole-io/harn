@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,10 @@ const SINGLE_MODE: u8 = 0;
 const ORCHESTRATE_MODE: u8 = 1;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_RETAINED_AGENTS: usize = 32;
-const MAX_SERVER_AGENTS: usize = 8;
+
+fn server_slots(cap: u32) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(cap as usize))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -155,32 +158,44 @@ pub(crate) struct AgentCoordinator {
     root: PathBuf,
     manager: Mutex<Option<Weak<ConversationManager>>>,
     active: Mutex<HashMap<String, AgentHandle>>,
-    server_slots: Arc<Semaphore>,
+    server_slots: Mutex<Arc<Semaphore>>,
     changed: Notify,
     shutdown: CancellationToken,
     settings: Mutex<SwarmSettings>,
     mode_flag: AtomicU8,
+    /// Width for the tool schema. `spec` cannot wait on the settings lock.
+    cap_flag: AtomicU32,
     runs: Mutex<()>,
 }
 
 impl AgentCoordinator {
     pub(crate) fn new(root: PathBuf) -> Arc<Self> {
-        recover_records(&root);
+        let limits = SwarmLimits::default();
+        let cap = limits.max_parallel_agents;
         Arc::new(Self {
             root,
             manager: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
-            server_slots: Arc::new(Semaphore::new(MAX_SERVER_AGENTS)),
+            server_slots: Mutex::new(server_slots(cap)),
             changed: Notify::new(),
             shutdown: CancellationToken::new(),
             settings: Mutex::new(SwarmSettings {
                 mode: CoordinationMode::Single,
-                limits: SwarmLimits::default(),
+                limits,
                 workspace: PathBuf::from("."),
             }),
             mode_flag: AtomicU8::new(SINGLE_MODE),
+            cap_flag: AtomicU32::new(cap),
             runs: Mutex::new(()),
         })
+    }
+
+    /// Mark agents left running by a dead server as interrupted.
+    ///
+    /// Catalog builds and tests also construct a coordinator. Recovery stays
+    /// on the server boot path so those builds cannot stop a live agent.
+    pub(crate) fn recover_interrupted(&self) {
+        recover_records(&self.root);
     }
 
     pub(crate) async fn configure(
@@ -189,12 +204,15 @@ impl AgentCoordinator {
         limits: SwarmLimits,
         workspace: PathBuf,
     ) {
+        let cap = limits.max_parallel_agents;
         *self.settings.lock().await = SwarmSettings {
             mode,
             limits,
             workspace,
         };
         self.mode_flag.store(mode_flag(mode), Ordering::Release);
+        self.cap_flag.store(cap, Ordering::Release);
+        *self.server_slots.lock().await = server_slots(cap);
     }
 
     pub(crate) async fn orchestrates(&self) -> bool {
@@ -204,6 +222,11 @@ impl AgentCoordinator {
     /// Mode for the tool schema. `spec` cannot wait on the settings lock.
     pub(crate) fn orchestrates_now(&self) -> bool {
         self.mode_flag.load(Ordering::Acquire) == ORCHESTRATE_MODE
+    }
+
+    /// Cap for the tool schema. `spec` cannot wait on the settings lock.
+    pub(crate) fn parallel_cap_now(&self) -> usize {
+        self.cap_flag.load(Ordering::Acquire) as usize
     }
 
     pub(crate) async fn parallel_cap(&self) -> usize {
@@ -270,16 +293,23 @@ impl AgentCoordinator {
             }
         }
         let (run_id, mut run) = self.open_or_create(parent_id, "")?;
-        if run.status != swarm::RunStatus::Active {
+        // A verified wave stays open so the lead can spawn the next wave.
+        // A stopped run stays stopped.
+        if run.status == swarm::RunStatus::Done {
+            run.status = swarm::RunStatus::Active;
+            run.report.clear();
+        } else if run.status != swarm::RunStatus::Active {
             return Err(stop_error(&run.report));
         }
         for brief in briefs {
+            // A live label stays. A finished label can be replaced.
+            // One live label does not reject the rest of the batch.
             if run
                 .tasks
                 .iter()
                 .any(|task| task.brief.label == brief.label && !task.status.terminal())
             {
-                return Err("an agent with that label is already active");
+                continue;
             }
             let id = unique_id();
             let _ = append_log(
@@ -736,7 +766,8 @@ Review them before using them:\n",
                     cancel: cancel.clone(),
                 },
             );
-            let Ok(_permit) = coordinator.server_slots.acquire().await else {
+            let slots = Arc::clone(&*coordinator.server_slots.lock().await);
+            let Ok(_permit) = slots.acquire().await else {
                 coordinator
                     .finish(
                         &record,
@@ -1276,6 +1307,130 @@ mod tests {
                 .await,
             Err("swarm run is stopped: run step cap")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_verified_run_accepts_the_next_wave() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-next-wave-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        let parent = "parent";
+        let mut run = new_run("run".to_string(), "commit and push");
+        run.status = swarm::RunStatus::Done;
+        run.report = "Verified.".to_string();
+        let mut task = new_task("git".to_string(), explorer_brief("git"));
+        task.status = swarm::TaskStatus::Verified;
+        run.tasks.push(task);
+        save_run(&run_dir(&root, parent, "run"), &run).expect("save");
+        set_open_run(&root, parent, "run").expect("current");
+
+        let spawned = coordinator
+            .enqueue(parent, vec![explorer_brief("audit")])
+            .await
+            .expect("next wave");
+        assert!(spawned.iter().any(|task| task["label"] == "audit"));
+        let run = load_run(&run_dir(&root, parent, "run")).expect("run");
+        assert_eq!(run.status, swarm::RunStatus::Active);
+        assert_eq!(run.tasks.len(), 2);
+        assert_eq!(run.tasks[1].brief.label, "audit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_live_label_does_not_block_the_other_brief() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-live-label-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        let parent = "parent";
+        let mut run = new_run("run".to_string(), "commit and push");
+        let mut live = new_task("verify".to_string(), explorer_brief("Verify suites"));
+        live.status = swarm::TaskStatus::Running;
+        let mut failed = new_task("review".to_string(), explorer_brief("Review diff"));
+        failed.status = swarm::TaskStatus::Failed;
+        run.tasks.push(live);
+        run.tasks.push(failed);
+        save_run(&run_dir(&root, parent, "run"), &run).expect("save");
+        set_open_run(&root, parent, "run").expect("current");
+
+        let spawned = coordinator
+            .enqueue(
+                parent,
+                vec![
+                    explorer_brief("Verify suites"),
+                    explorer_brief("Review diff"),
+                ],
+            )
+            .await
+            .expect("replacement");
+        assert!(
+            spawned
+                .iter()
+                .any(|task| task["label"] == "Verify suites" && task["status"] == "running")
+        );
+        assert_eq!(
+            spawned
+                .iter()
+                .filter(|task| task["label"] == "Review diff")
+                .count(),
+            2
+        );
+        let run = load_run(&run_dir(&root, parent, "run")).expect("run");
+        assert_eq!(run.tasks.len(), 3);
+        assert_eq!(run.tasks[0].id, "verify");
+        assert_eq!(run.tasks[0].status, swarm::TaskStatus::Running);
+        assert_eq!(run.tasks[2].brief.label, "Review diff");
+        assert_eq!(run.tasks[2].status, swarm::TaskStatus::Pending);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_does_not_interrupt_a_live_agent() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-recover-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let parent = "aa11";
+        let record = AgentRecord {
+            id: "agent".to_string(),
+            parent_id: parent.to_string(),
+            child_id: "child".to_string(),
+            label: "Verify suites".to_string(),
+            profile: AgentProfile::Generic,
+            state: AgentState::Running,
+            run_number: 1,
+            current_step: "running".to_string(),
+            result: String::new(),
+            error: String::new(),
+            created_at: "0".to_string(),
+            updated_at: "0".to_string(),
+            delivered: false,
+        };
+        save_records(&root, parent, &[record]).expect("save");
+
+        let coordinator = AgentCoordinator::new(root.clone());
+        let kept = load_records(&root, parent);
+        assert_eq!(kept[0].state, AgentState::Running);
+
+        coordinator.recover_interrupted();
+        let recovered = load_records(&root, parent);
+        assert_eq!(recovered[0].state, AgentState::Interrupted);
         let _ = fs::remove_dir_all(&root);
     }
 
