@@ -446,7 +446,9 @@ Interactive activation asks for approval by default. The `skip_approvals` settin
 Charlotte can use origin-bound profiles from [`lockbox`](../lockbox). Install the
 `op` CLI. Enable **Integrate with 1Password CLI** in the 1Password desktop app.
 
-Create a private profile file:
+Generate the file from one vault. See [Generate a profile file](../lockbox/README.md#generate-a-profile-file).
+
+Or create the file by hand:
 
 ```toml
 [[profile]]
