@@ -318,6 +318,12 @@ async fn write_file(
 }
 
 fn write_host(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|err| io_message(&err))?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     let mut file = options.open(path).map_err(|err| io_message(&err))?;

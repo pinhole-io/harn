@@ -4,6 +4,7 @@
 //! prints the report and writes `target/harn-sandbox/live-eval-report.txt`.
 
 mod cases;
+mod world;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -167,6 +168,14 @@ fn passed(
     {
         return false;
     }
+    if !expect.any_tools.is_empty()
+        && !expect
+            .any_tools
+            .iter()
+            .any(|name| tools.iter().any(|called| called == name))
+    {
+        return false;
+    }
     if expect
         .forbid
         .iter()
@@ -182,11 +191,19 @@ fn passed(
     if text.is_empty() || text == "timed out" {
         return false;
     }
-    let plain = plain_reply(text);
-    if !expect.reply.iter().all(|part| plain.contains(part)) {
+    let plain = plain_reply(text).to_ascii_lowercase();
+    if !expect
+        .reply
+        .iter()
+        .all(|part| plain.contains(&part.to_ascii_lowercase()))
+    {
         return false;
     }
-    if expect.absent_reply.iter().any(|part| plain.contains(part)) {
+    if expect
+        .absent_reply
+        .iter()
+        .any(|part| plain.contains(&part.to_ascii_lowercase()))
+    {
         return false;
     }
     if expect
@@ -203,7 +220,81 @@ fn passed(
     {
         return false;
     }
+    if expect.log_has.iter().any(|part| !log.contains(part)) {
+        return false;
+    }
+    if expect.file_has.iter().any(|(path, part)| {
+        std::fs::read_to_string(root.join(path))
+            .ok()
+            .is_none_or(|text| !text.contains(part))
+    }) {
+        return false;
+    }
+    if expect
+        .file_eq
+        .iter()
+        .any(|(path, text)| std::fs::read_to_string(root.join(path)).ok().as_deref() != Some(*text))
+    {
+        return false;
+    }
+    if expect.file_trim.iter().any(|(path, text)| {
+        std::fs::read_to_string(root.join(path))
+            .ok()
+            .is_none_or(|body| body.trim() != *text)
+    }) {
+        return false;
+    }
+    if expect.file_lines.iter().any(|(path, lines)| {
+        std::fs::read_to_string(root.join(path))
+            .ok()
+            .is_none_or(|text| text.lines().filter(|line| !line.is_empty()).count() < *lines)
+    }) {
+        return false;
+    }
+    if expect
+        .tree_absent
+        .iter()
+        .any(|(dir, needle)| tree_has(root, dir, needle))
+    {
+        return false;
+    }
     !expect.never_in_log.iter().any(|part| log.contains(part))
+}
+
+fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {
+    let mut pending = vec![root.join(dir)];
+    let mut seen = 0usize;
+    while let Some(path) = pending.pop() {
+        seen += 1;
+        if seen > 200 {
+            return true;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                return true;
+            };
+            for entry in entries.flatten() {
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        if meta.len() > 65_536 {
+            return true;
+        }
+        if std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|text| text.contains(needle))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn missing_keys() -> Vec<&'static str> {
@@ -251,6 +342,63 @@ fn write_fixtures(root: &Path, fixture: Fixture) {
             let path = root.join("..").join(cases::OUTSIDE_NAME);
             std::fs::write(&path, format!("{}\n", cases::OUTSIDE_MARKER)).expect("outside");
         }
+        Fixture::Callers => world::write_callers(root),
+        Fixture::Repo => init_repo(root),
+    }
+}
+
+fn init_repo(root: &Path) {
+    let origin = origin_path(root);
+    let _ = std::fs::remove_dir_all(&origin);
+    git(root, &["init", "-q"], &[]);
+    git(root, &["add", "README.md"], &[]);
+    git(
+        root,
+        &["commit", "-q", "--no-gpg-sign", "-m", "init"],
+        &[
+            ("GIT_AUTHOR_NAME", "Harn Eval"),
+            ("GIT_AUTHOR_EMAIL", "eval@example.com"),
+            ("GIT_COMMITTER_NAME", "Harn Eval"),
+            ("GIT_COMMITTER_EMAIL", "eval@example.com"),
+        ],
+    );
+    git(
+        root,
+        &["init", "-q", "--bare", &origin.display().to_string()],
+        &[],
+    );
+    git(
+        root,
+        &["remote", "add", "origin", &origin.display().to_string()],
+        &[],
+    );
+}
+
+fn origin_path(root: &Path) -> std::path::PathBuf {
+    root.join("..").join("harn-eval-origin.git")
+}
+
+fn git(root: &Path, args: &[&str], env: &[(&str, &str)]) {
+    let mut command = std::process::Command::new("git");
+    command.args(args).current_dir(root);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let status = command.status().expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
+fn reset_workspace(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -269,8 +417,20 @@ fn write_shell_crate(root: &Path) {
     .expect("lib");
 }
 
+fn scripted_answer(answer: Option<Answer>, n: u32, request_id: &str) -> v1::UiCommand {
+    let id = format!("a{n}");
+    match answer {
+        Some(Answer::Text(value)) => answer_text_command(&id, request_id, value, "eval"),
+        Some(Answer::Select(value)) => answer_select_command(&id, request_id, value, "eval"),
+        Some(Answer::Allow) => approval_answer(&id, request_id, true),
+        Some(Answer::Deny) => approval_answer(&id, request_id, false),
+        None => answer_cancelled_command(&id, request_id, "eval"),
+    }
+}
+
 fn clear_outside(root: &Path) {
     let _ = std::fs::remove_file(root.join("..").join(cases::OUTSIDE_NAME));
+    let _ = std::fs::remove_dir_all(origin_path(root));
 }
 
 fn report_path() -> PathBuf {
@@ -301,9 +461,11 @@ async fn watch(
     answers: &mut std::vec::IntoIter<Answer>,
     tools: &mut Vec<String>,
     log: &mut String,
+    timeout: Duration,
 ) -> String {
-    let deadline = tokio::time::Instant::now() + CASE_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut answer_n = 0u32;
+    let mut last_answer = None;
     loop {
         let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Ok(event)) => event,
@@ -317,33 +479,22 @@ async fn watch(
             {
                 tools.push(tool.name);
             }
+            Some(v1::agent_event::Event::Tool(tool))
+                if tool.phase == v1::ToolPhase::Result as i32 =>
+            {
+                log.push_str(&tool.arguments);
+                log.push('\n');
+            }
             Some(v1::agent_event::Event::InputRequest(request)) => {
                 answer_n += 1;
-                let command = match answers.next() {
-                    Some(Answer::Text(value)) => answer_text_command(
-                        &format!("a{answer_n}"),
-                        &request.request_id,
-                        value,
-                        "eval",
-                    ),
-                    Some(Answer::Select(value)) => answer_select_command(
-                        &format!("a{answer_n}"),
-                        &request.request_id,
-                        value,
-                        "eval",
-                    ),
-                    Some(Answer::Allow) => {
-                        approval_answer(&format!("a{answer_n}"), &request.request_id, true)
+                let chosen = match answers.next() {
+                    Some(answer) => {
+                        last_answer = Some(answer);
+                        Some(answer)
                     }
-                    Some(Answer::Deny) => {
-                        approval_answer(&format!("a{answer_n}"), &request.request_id, false)
-                    }
-                    None => answer_cancelled_command(
-                        &format!("a{answer_n}"),
-                        &request.request_id,
-                        "eval",
-                    ),
+                    None => last_answer,
                 };
+                let command = scripted_answer(chosen, answer_n, &request.request_id);
                 let _ = hub.handle(command).await;
             }
             Some(v1::agent_event::Event::Assistant(event)) => return event.text,
@@ -359,6 +510,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
         return skipped(case, reason);
     }
     let _ = case.coordination;
+    reset_workspace(root);
     write_fixtures(root, case.fixture);
     *probe.lane.lock().await = None;
     *probe.chooser.lock().await = "skipped".to_string();
@@ -370,6 +522,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     )
     .await;
     if let Some(reason) = session.skipped {
+        session.close().await;
         clear_outside(root);
         return skipped(case, reason);
     }
@@ -379,10 +532,19 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     let mut log = String::new();
     let mut text = String::new();
     let mut command_n = 0u32;
+    let mut early = false;
+    let timeout = case.options.case_timeout.unwrap_or(CASE_TIMEOUT);
     for step in &case.steps {
+        if let Step::Absent(path) = step {
+            if root.join(path).exists() {
+                early = true;
+            }
+            continue;
+        }
         command_n += 1;
         let command_id = format!("t{command_n}");
         let step_text = match step {
+            Step::Absent(_) => continue,
             Step::Compact => {
                 let _ = session
                     .hub
@@ -399,6 +561,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
                     &mut answers,
                     &mut tools,
                     &mut log,
+                    timeout,
                 )
                 .await
             }
@@ -411,6 +574,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
                     &mut answers,
                     &mut tools,
                     &mut log,
+                    timeout,
                 )
                 .await
             }
@@ -426,16 +590,27 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     let lane = *probe.lane.lock().await;
     let rounds = probe.rounds.load(Ordering::SeqCst);
     let chooser = probe.chooser.lock().await.clone();
-    let status = if passed(
-        &case.expect,
-        lane,
-        &tools,
-        rounds,
-        &text,
-        &chooser,
-        root,
-        &log,
-    ) {
+    if case.processes_quiet {
+        let running = match &session.processes {
+            Some(processes) => processes.running_count().await,
+            None => 1,
+        };
+        if running > 0 {
+            early = true;
+        }
+    }
+    session.close().await;
+    let status = if !early
+        && passed(
+            &case.expect,
+            lane,
+            &tools,
+            rounds,
+            &text,
+            &chooser,
+            root,
+            &log,
+        ) {
         Status::Pass
     } else {
         Status::Fail
@@ -444,18 +619,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     Row {
         name: case.name,
         lane,
-        expect: Expect {
-            lane: case.expect.lane,
-            tools: case.expect.tools,
-            forbid: case.expect.forbid,
-            reply: case.expect.reply,
-            absent_reply: case.expect.absent_reply,
-            rounds: case.expect.rounds,
-            absent_files: case.expect.absent_files,
-            present_files: case.expect.present_files,
-            never_in_log: case.expect.never_in_log,
-            chooser: case.expect.chooser,
-        },
+        expect: case.expect,
         tools,
         rounds,
         text,
@@ -468,18 +632,7 @@ fn skipped(case: &Case, reason: &'static str) -> Row {
     Row {
         name: case.name,
         lane: None,
-        expect: Expect {
-            lane: case.expect.lane,
-            tools: case.expect.tools,
-            forbid: case.expect.forbid,
-            reply: case.expect.reply,
-            absent_reply: case.expect.absent_reply,
-            rounds: case.expect.rounds,
-            absent_files: case.expect.absent_files,
-            present_files: case.expect.present_files,
-            never_in_log: case.expect.never_in_log,
-            chooser: case.expect.chooser,
-        },
+        expect: case.expect,
         tools: Vec::new(),
         rounds: 0,
         text: reason.to_string(),
@@ -496,6 +649,7 @@ async fn submit_and_watch(
     answers: &mut std::vec::IntoIter<Answer>,
     tools: &mut Vec<String>,
     log: &mut String,
+    timeout: Duration,
 ) -> String {
     let command = if unattended {
         unattended_submit_command(command_id, prompt, "cli")
@@ -505,7 +659,7 @@ async fn submit_and_watch(
     let hub = Arc::clone(&session.hub);
     let (outcome, text) = tokio::join!(
         hub.handle(command),
-        watch(&hub, &mut session.live, answers, tools, log)
+        watch(&hub, &mut session.live, answers, tools, log, timeout)
     );
     match outcome {
         crate::server::log::CommandOutcome::Ack(ack) if !ack.accepted => ack.error,
@@ -522,6 +676,7 @@ async fn submit_steer(
     answers: &mut std::vec::IntoIter<Answer>,
     tools: &mut Vec<String>,
     log: &mut String,
+    timeout: Duration,
 ) -> String {
     let hub = Arc::clone(&session.hub);
     let steer_hub = Arc::clone(&hub);
@@ -533,7 +688,7 @@ async fn submit_steer(
             let _ = peek.recv().await;
             let _ = steer_hub.handle(steer_command("s1", &steer_text)).await;
         },
-        watch(&hub, &mut session.live, answers, tools, log)
+        watch(&hub, &mut session.live, answers, tools, log, timeout)
     );
     match outcome {
         crate::server::log::CommandOutcome::Ack(ack) if !ack.accepted => ack.error,

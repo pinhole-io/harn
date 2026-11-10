@@ -21,6 +21,29 @@ impl Processes {
             registry: ProcessRegistry::new(host_bins),
         }
     }
+
+    pub(crate) async fn running_count(&self) -> usize {
+        self.registry
+            .list()
+            .await
+            .into_iter()
+            .filter(|(_, snapshot)| snapshot.status == harn_sandbox::ProcessStatus::Running)
+            .count()
+    }
+
+    pub(crate) async fn stop_running(&self) {
+        let ids: Vec<String> = self
+            .registry
+            .list()
+            .await
+            .into_iter()
+            .filter(|(_, snapshot)| snapshot.status == harn_sandbox::ProcessStatus::Running)
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            let _ = self.registry.stop(&id).await;
+        }
+    }
 }
 
 impl TurnPlugin for Processes {

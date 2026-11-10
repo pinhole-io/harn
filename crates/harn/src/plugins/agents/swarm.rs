@@ -416,14 +416,55 @@ pub(crate) fn ready_ids(run: &SwarmRun, max_parallel: u32) -> Vec<String> {
         .collect()
 }
 
+/// A start failure must not leave the task pending. `wait` would block on it.
+pub(crate) fn fail_unstarted(run: &mut SwarmRun, ids: &[String], reason: &str) {
+    for task in &mut run.tasks {
+        if ids.iter().any(|id| id == &task.id) && !task.status.terminal() {
+            task.status = TaskStatus::Failed;
+            task.failure = reason.to_string();
+        }
+    }
+    fail_blocked_dependents(run, reason);
+}
+
+fn fail_blocked_dependents(run: &mut SwarmRun, reason: &str) {
+    loop {
+        let blocked: Vec<String> = run
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.status == TaskStatus::Pending
+                    && !task.brief.depends_on.is_empty()
+                    && task.brief.depends_on.iter().all(|token| {
+                        run.tasks.iter().any(|other| {
+                            names_task(other, token)
+                                && other.status.terminal()
+                                && other.status != TaskStatus::Verified
+                        })
+                    })
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        if blocked.is_empty() {
+            break;
+        }
+        for task in &mut run.tasks {
+            if blocked.iter().any(|id| id == &task.id) {
+                task.status = TaskStatus::Failed;
+                task.failure = reason.to_string();
+            }
+        }
+    }
+}
+
 fn deps_met(run: &SwarmRun, task: &SwarmTask) -> bool {
     match task.brief.dependency {
         Dependency::Independent => task.brief.depends_on.is_empty(),
         Dependency::Dependent => {
             !task.brief.depends_on.is_empty()
-                && task.brief.depends_on.iter().all(|id| {
+                && task.brief.depends_on.iter().all(|token| {
                     run.tasks.iter().any(|other| {
-                        other.id == *id
+                        names_task(other, token)
                             && matches!(
                                 other.status,
                                 TaskStatus::AwaitingVerify | TaskStatus::Verified
@@ -432,6 +473,11 @@ fn deps_met(run: &SwarmRun, task: &SwarmTask) -> bool {
                 })
         }
     }
+}
+
+/// `token` is a task id or the task label. A batch can name a sibling by label.
+pub(crate) fn names_task(task: &SwarmTask, token: &str) -> bool {
+    task.id == token || task.brief.label == token
 }
 
 /// Every task has finished. An empty run is still open.
@@ -554,17 +600,22 @@ fn role_passed(role: Role, report: &ChildReport) -> bool {
 }
 
 fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
-    let implementer_ids: Vec<String> = run
+    let implementers: Vec<(String, String)> = run
         .tasks
         .iter()
         .filter(|task| task.brief.role == Role::Implementer)
-        .map(|task| task.id.clone())
+        .map(|task| (task.id.clone(), task.brief.label.clone()))
         .collect();
-    for id in implementer_ids {
+    for (id, label) in implementers {
         let judges: Vec<(Role, TaskStatus, String)> = run
             .tasks
             .iter()
-            .filter(|task| task.brief.depends_on.iter().any(|dep| dep == &id))
+            .filter(|task| {
+                task.brief
+                    .depends_on
+                    .iter()
+                    .any(|dep| dep == &id || dep == &label)
+            })
             .filter(|task| matches!(task.brief.role, Role::Tester | Role::Reviewer))
             .map(|task| (task.brief.role, task.status, task.failure.clone()))
             .collect();
@@ -635,11 +686,11 @@ fn retry_implementer(task: &mut SwarmTask, failure: &str, limits: &SwarmLimits) 
 }
 
 fn reset_judges(run: &mut SwarmRun) {
-    let retrying: Vec<String> = run
+    let retrying: Vec<(String, String)> = run
         .tasks
         .iter()
         .filter(|task| task.brief.role == Role::Implementer && task.status == TaskStatus::Pending)
-        .map(|task| task.id.clone())
+        .map(|task| (task.id.clone(), task.brief.label.clone()))
         .collect();
     for task in &mut run.tasks {
         if !matches!(task.brief.role, Role::Tester | Role::Reviewer) {
@@ -648,12 +699,11 @@ fn reset_judges(run: &mut SwarmRun) {
         if task.status == TaskStatus::Pending {
             continue;
         }
-        if task
-            .brief
-            .depends_on
-            .iter()
-            .any(|id| retrying.iter().any(|retry| retry == id))
-        {
+        if task.brief.depends_on.iter().any(|token| {
+            retrying
+                .iter()
+                .any(|(id, label)| token == id || token == label)
+        }) {
             task.status = TaskStatus::Pending;
             task.agent_id.clear();
             task.result.clear();
@@ -776,6 +826,7 @@ pub(crate) struct Worktree {
 }
 
 pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, String> {
+    require_git_root(repo)?;
     let branch = format!("harn/{task_id}");
     if protected_branch(&branch) {
         return Err("refusing a protected branch".to_string());
@@ -800,6 +851,7 @@ pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, Strin
 
 /// Merge `branch` into the current branch. Never pushes. Refuses `main` and `master`.
 pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
+    require_git_root(repo)?;
     if protected_branch(branch) {
         return Err("refusing a merge of a protected branch".to_string());
     }
@@ -837,6 +889,39 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
 
 fn protected_branch(name: &str) -> bool {
     matches!(name, "main" | "master")
+}
+
+/// The workspace must be the git root. Git walks up to a parent repo otherwise.
+fn require_git_root(repo: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err("workspace is not a git root".to_string());
+    }
+    let reported = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let reported = fs::canonicalize(&reported).unwrap_or(reported);
+    let wanted = fs::canonicalize(repo).map_err(|err| err.to_string())?;
+    if reported != wanted {
+        return Err("workspace is not a git root".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_git_root(repo: &Path) -> bool {
+    require_git_root(repo).is_ok()
+}
+
+/// A branch role cannot start outside a git root. The brief runs as generic.
+pub(crate) fn role_for_workspace(role: Role, git_root: bool) -> Role {
+    if git_root || !role.launch().worktree {
+        role
+    } else {
+        Role::Generic
+    }
 }
 
 fn failure_text(report: &ChildReport) -> String {
@@ -1404,5 +1489,89 @@ mod tests {
         let refused = merge_branch(&root, &tree.branch);
         assert!(refused.is_err(), "{refused:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_add_refuses_a_directory_inside_another_repo() {
+        let root = std::env::temp_dir().join(format!("harn-wt-inner-{}", unix_now()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-b", "dev"]);
+        let inner = root.join("scratch");
+        fs::create_dir_all(&inner).expect("inner");
+        let added = add_worktree(&inner, "task1");
+        assert!(matches!(added, Err(ref message) if message.contains("not a git root")));
+        assert!(!inner.join(".harn").exists());
+        let listed = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("list");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(!text.contains("task1"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_start_fails_the_waiting_dependent() {
+        let mut run = new_run("run".to_string(), "copy");
+        run.tasks.push(task(
+            "writer",
+            Role::Implementer,
+            Dependency::Independent,
+            &[],
+        ));
+        run.tasks.push(task(
+            "copier",
+            Role::Generic,
+            Dependency::Dependent,
+            &["writer"],
+        ));
+        fail_unstarted(
+            &mut run,
+            &["writer".to_string()],
+            "workspace is not a git root",
+        );
+        assert_eq!(run.tasks[0].status, TaskStatus::Failed);
+        assert_eq!(run.tasks[1].status, TaskStatus::Failed);
+        assert_eq!(run.tasks[1].failure, "workspace is not a git root");
+    }
+
+    #[test]
+    fn a_branch_role_becomes_generic_outside_a_git_root() {
+        assert_eq!(role_for_workspace(Role::Implementer, false), Role::Generic);
+        assert_eq!(
+            role_for_workspace(Role::Implementer, true),
+            Role::Implementer
+        );
+        assert_eq!(role_for_workspace(Role::Explorer, false), Role::Explorer);
+    }
+
+    #[test]
+    fn a_label_dependency_starts_after_that_task_is_verified() {
+        let mut run = new_run("run".to_string(), "copy");
+        let mut writer = task("writer-id", Role::Generic, Dependency::Independent, &[]);
+        writer.brief.label = "Write draft".to_string();
+        writer.status = TaskStatus::Verified;
+        let mut copier = task(
+            "copier-id",
+            Role::Generic,
+            Dependency::Dependent,
+            &["Write draft"],
+        );
+        copier.brief.label = "Copy".to_string();
+        run.tasks.push(writer);
+        run.tasks.push(copier);
+        assert_eq!(ready_ids(&run, 4), vec!["copier-id".to_string()]);
     }
 }

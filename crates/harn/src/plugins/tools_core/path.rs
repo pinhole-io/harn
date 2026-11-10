@@ -3,6 +3,7 @@
 //! A relative path starts at `root`.
 //! Absolute paths, parent escapes, and external symlinks are rejected.
 //! An existing path is canonicalized, so a symlink is followed.
+//! A missing directory is joined onto the nearest existing directory inside `root`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -12,7 +13,7 @@ const MAX_SYMLINKS: usize = 8;
 ///
 /// A relative path starts at `root`.
 /// An existing path is canonicalized, so a symlink is followed.
-/// A missing path canonicalizes the parent, then joins the final name.
+/// A missing path canonicalizes the nearest existing directory, then joins the rest.
 pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
     if raw.is_empty() || raw.contains('\0') {
         return Err("invalid path");
@@ -37,14 +38,7 @@ pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
                 ensure_inside(&root, &resolved)?;
                 return Ok(resolved);
             }
-            Err(_) => {
-                let parent = current.parent().ok_or("invalid path")?;
-                let name = current.file_name().ok_or("invalid path")?;
-                let parent = parent.canonicalize().map_err(|_| "invalid path")?;
-                let resolved = parent.join(name);
-                ensure_inside(&root, &resolved)?;
-                return Ok(resolved);
-            }
+            Err(_) => return join_missing(&root, &current),
         }
     }
     Err("path rejected")
@@ -83,10 +77,58 @@ fn push_components(out: &mut PathBuf, path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn join_missing(root: &Path, path: &Path) -> Result<PathBuf, &'static str> {
+    let mut missing = Vec::new();
+    let mut ancestor = path.to_path_buf();
+    loop {
+        if ancestor.as_os_str() == "/" {
+            return Err("invalid path");
+        }
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(_) => {
+                let name = ancestor.file_name().ok_or("invalid path")?.to_os_string();
+                if !ancestor.pop() {
+                    return Err("invalid path");
+                }
+                missing.push(name);
+            }
+        }
+    }
+    let ancestor = ancestor.canonicalize().map_err(|_| "invalid path")?;
+    ensure_inside(root, &ancestor)?;
+    let mut resolved = ancestor;
+    for name in missing.into_iter().rev() {
+        resolved.push(name);
+        ensure_inside(root, &resolved)?;
+    }
+    Ok(resolved)
+}
+
 fn ensure_inside(root: &Path, path: &Path) -> Result<(), &'static str> {
     if path.starts_with(root) {
         Ok(())
     } else {
         Err("path rejected")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    #[test]
+    fn missing_parents_stay_inside_the_root() {
+        let root = std::env::temp_dir().join(format!("harn-path-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let resolved = resolve(&root, "notes/release/checklist.md").expect("path");
+        let root = root.canonicalize().expect("canonical root");
+        assert!(resolved.starts_with(&root), "{resolved:?}");
+        assert!(
+            resolved.ends_with("notes/release/checklist.md"),
+            "{resolved:?}"
+        );
+        assert!(resolve(&root, "../outside.txt").is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

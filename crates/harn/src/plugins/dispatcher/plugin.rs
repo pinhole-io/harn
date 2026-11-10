@@ -37,6 +37,19 @@ impl TurnPlugin for Dispatcher {
         ]
     }
 
+    fn tool_registrations(&self) -> Vec<crate::turns::PluginTool> {
+        self.tools()
+            .into_iter()
+            .map(|tool| {
+                let mut registration = crate::turns::PluginTool::new(tool);
+                if registration.tool.spec().name == "dispatch" {
+                    registration.audit_result = Some(Arc::new(|_request, result| result.clone()));
+                }
+                registration
+            })
+            .collect()
+    }
+
     fn routes(&self) -> PluginRouter {
         super::route::router(Arc::clone(&self.coordinator))
     }

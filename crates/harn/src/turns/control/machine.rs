@@ -61,7 +61,14 @@ const TOOL_LOOP: LoopLane = LoopLane {
 };
 
 /// Matches the approval safe-default read set. `plan` is omitted because it writes plans.
-const READ_LANE_TOOLS: &[&str] = &["read", "ls", "process_list", "process_status", "ask_user"];
+const READ_LANE_TOOLS: &[&str] = &[
+    "read",
+    "ls",
+    "grep",
+    "process_list",
+    "process_status",
+    "ask_user",
+];
 
 const READ_LOOP: LoopLane = LoopLane {
     prompt: "Inspect the workspace with read-only tools. Do not edit files, run commands, \
@@ -127,8 +134,11 @@ impl TurnHub {
             decision.state.budget = super::state::Budget::for_lane(Lane::ToolLoop);
         }
         {
-            let mut slot = self.run_state.lock().await;
-            *slot = Some(decision.state.clone());
+            let previous = self.run_state.lock().await.take();
+            if let Some(previous) = previous {
+                keep_unfinished_plan(previous, &mut decision.state);
+            }
+            *self.run_state.lock().await = Some(decision.state.clone());
         }
         tracing::debug!(
             workflow = %decision.state.workflow_id,
@@ -170,8 +180,15 @@ impl TurnHub {
         state.verified = verify.confidence > 0.0;
         state.verify_evidence = verify.evidence.clone();
         let finished = respond(finished, &state, &verify);
-        state.clear_finished();
-        *self.run_state.lock().await = None;
+        state.pending_approval = None;
+        state.failure_signatures.clear();
+        if (state.step_idx as usize) < state.plan.len() {
+            // The next turn continues this plan instead of drafting again.
+            *self.run_state.lock().await = Some(state);
+        } else {
+            state.clear_finished();
+            *self.run_state.lock().await = None;
+        }
         Ok(finished)
     }
 
@@ -411,7 +428,7 @@ impl TurnHub {
             return Ok(outline_steps(workflow));
         }
         let plan_prompt = draft_prompt(&workflow.prompt, &job.prompt);
-        let messages = {
+        let mut messages = {
             let mut messages = prep.messages.clone();
             messages.push(TurnMessage {
                 role: TurnRole::User,
@@ -432,12 +449,38 @@ impl TurnHub {
         let finished = self
             .drive_limited(
                 job,
+                &TurnPrep {
+                    messages: messages.clone(),
+                },
+                prompt,
+                &tools,
+                workflow.max_rounds.max(1),
+                Arc::clone(&tracker),
+                true,
+            )
+            .await?;
+        if let Some(plan) = parse_plan(&finished.reply.text) {
+            return Ok(plan);
+        }
+        messages.push(TurnMessage {
+            role: TurnRole::Assistant,
+            text: finished.reply.text.clone(),
+            images: Vec::new(),
+        });
+        messages.push(TurnMessage {
+            role: TurnRole::User,
+            text: "That reply is not a plan. Reply with the JSON object only.".to_string(),
+            images: Vec::new(),
+        });
+        let finished = self
+            .drive_limited(
+                job,
                 &TurnPrep { messages },
                 prompt,
                 &tools,
                 workflow.max_rounds.max(1),
                 tracker,
-                false,
+                true,
             )
             .await?;
         parse_plan(&finished.reply.text).ok_or(TurnStop::Static("invalid plan"))
@@ -548,6 +591,22 @@ fn respond(finished: Finished, state: &RunState, verify: &VerifyResult) -> Finis
     let _ = (state, verify);
     // Answer, tool-loop, and research keep the model text. Plan-execute already synthesizes.
     finished
+}
+
+fn keep_unfinished_plan(previous: RunState, next: &mut RunState) {
+    if previous.plan.is_empty() || previous.step_idx as usize >= previous.plan.len() {
+        return;
+    }
+    let remaining = previous.plan.len() - previous.step_idx as usize;
+    next.plan = previous.plan;
+    next.step_idx = previous.step_idx;
+    next.retries = 0;
+    next.saved_plan_id = previous.saved_plan_id;
+    next.saved_task_refs = previous.saved_task_refs;
+    next.saved_plan_error = previous.saved_plan_error;
+    next.notes = previous.notes;
+    next.success_criteria = previous.success_criteria;
+    next.budget.steps_left = remaining as u32;
 }
 
 pub(super) fn synthesize_plan(state: &RunState) -> String {
@@ -720,6 +779,8 @@ Explorer tools: read, ls, grep.\n\
 Reviewer tools: read, ls, grep.\n\
 Tester tools: read, ls, grep, shell.\n\
 Implementer tools: read, ls, grep, write, apply_patch, delete, shell.\n\
+Implementer, tester, and reviewer need a git root. \
+If spawn reports that the workspace is not a git root, spawn role generic instead.\n\
 Omit `allowed_tools` to use that role's list.\n\
 Put the split in the run before the first spawn. The queue on disk is the state.\n\
 An implementer result is not success. A coding task is done only after the tester and a fresh reviewer pass.\n\
@@ -844,6 +905,7 @@ mod tests {
                 .contains("Implementer tools: read, ls, grep, write, apply_patch, delete, shell.")
         );
         assert!(ORCHESTRATE_NOTE.contains("Omit `allowed_tools` to use that role's list."));
+        assert!(ORCHESTRATE_NOTE.contains("workspace is not a git root"));
     }
 
     #[test]
@@ -916,5 +978,54 @@ mod tests {
             decide(&mut state, &verify, false),
             DecideAction::Continue
         ));
+    }
+
+    #[test]
+    fn unfinished_plan_is_kept_for_the_next_turn() {
+        let mut next = RunState {
+            workflow_id: "chat".to_string(),
+            lane: Lane::PlanExecute,
+            task_type: TaskType::Chat,
+            success_criteria: "new".to_string(),
+            verifier_id: "unchecked".to_string(),
+            plan: Vec::new(),
+            step_idx: 0,
+            retries: 4,
+            failure_signatures: Vec::new(),
+            budget: crate::turns::control::state::Budget::for_lane(Lane::PlanExecute),
+            pending_approval: None,
+            notes: String::new(),
+            verified: false,
+            verify_evidence: String::new(),
+            saved_plan_id: None,
+            saved_task_refs: Vec::new(),
+            saved_plan_error: String::new(),
+        };
+        let previous = RunState {
+            plan: vec![Step {
+                id: "2".to_string(),
+                intent: "Write notes/step-2.txt with the text two.".to_string(),
+                tools: vec!["write".to_string()],
+                expected: "the file exists".to_string(),
+                risk: Risk::Write,
+                status: StepStatus::Pending,
+                result: String::new(),
+            }],
+            step_idx: 0,
+            saved_plan_id: Some("plan-1".to_string()),
+            notes: "step 1 is done".to_string(),
+            success_criteria: "both files exist".to_string(),
+            budget: crate::turns::control::state::Budget {
+                steps_left: 0,
+                tokens_left: 1,
+            },
+            ..next.clone()
+        };
+        keep_unfinished_plan(previous, &mut next);
+        assert_eq!(next.plan.len(), 1);
+        assert_eq!(next.step_idx, 0);
+        assert_eq!(next.budget.steps_left, 1);
+        assert_eq!(next.saved_plan_id.as_deref(), Some("plan-1"));
+        assert_eq!(next.notes, "step 1 is done");
     }
 }

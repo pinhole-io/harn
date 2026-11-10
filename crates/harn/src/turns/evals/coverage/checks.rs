@@ -135,7 +135,6 @@ async fn approval_allow_writes_the_file() {
     )
     .await;
     note.bind(&session.hub);
-    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
     let text = submit(&mut session, "write the note", vec![Answer::Allow]).await;
     assert!(text.contains("Plan summary:"), "{text}");
     assert_eq!(

@@ -26,6 +26,11 @@ const ORCHESTRATE_MODE: u8 = 1;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_RETAINED_AGENTS: usize = 32;
 
+struct TaskHit {
+    agent_id: String,
+    open: bool,
+}
+
 fn server_slots(cap: u32) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(cap as usize))
 }
@@ -278,7 +283,7 @@ impl AgentCoordinator {
     pub(crate) async fn enqueue(
         self: &Arc<Self>,
         parent_id: &str,
-        briefs: Vec<Brief>,
+        mut briefs: Vec<Brief>,
     ) -> Result<Vec<serde_json::Value>, &'static str> {
         let _guard = self.runs.lock().await;
         let settings = self.settings.lock().await.clone();
@@ -291,6 +296,10 @@ impl AgentCoordinator {
                     return Err("brief scope escapes the workspace");
                 }
             }
+        }
+        let git_root = swarm::is_git_root(&settings.workspace);
+        for brief in &mut briefs {
+            brief.role = swarm::role_for_workspace(brief.role, git_root);
         }
         let (run_id, mut run) = self.open_or_create(parent_id, "")?;
         // A verified wave stays open so the lead can spawn the next wave.
@@ -429,19 +438,59 @@ Review them before using them:\n",
         parent_id: &str,
         id: &str,
     ) -> Result<AgentRecord, &'static str> {
-        let id = self.lookup_id(parent_id, id);
+        let id = self
+            .resolve_record_id(parent_id, id)
+            .ok_or("agent not found")?;
         find_record(&load_records(&self.root, parent_id), &id)
     }
 
-    /// Accept a child id or the swarm task id from `spawn`.
-    fn lookup_id(&self, parent_id: &str, id: &str) -> String {
-        let Some(run_id) = open_run_id(&self.root, parent_id) else {
-            return id.to_string();
-        };
-        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
-            return id.to_string();
-        };
-        swarm::lookup_agent_id(&run, id).to_string()
+    /// Map an agent id, a swarm task id, or a unique label to the record id.
+    ///
+    /// An open task with no record yet returns `None`. `wait` polls that case.
+    fn resolve_record_id(&self, parent_id: &str, id: &str) -> Option<String> {
+        let records = load_records(&self.root, parent_id);
+        if records.iter().any(|record| record.id == id) {
+            return Some(id.to_string());
+        }
+        if let Some(hit) = self.task_hit(parent_id, id)
+            && hit.open
+        {
+            if hit.agent_id.is_empty() {
+                return None;
+            }
+            return Some(hit.agent_id);
+        }
+        if let Some(record) = records
+            .iter()
+            .rev()
+            .find(|record| record.label == id && !record.state.terminal())
+            .or_else(|| records.iter().rev().find(|record| record.label == id))
+        {
+            return Some(record.id.clone());
+        }
+        self.task_hit(parent_id, id)
+            .filter(|hit| !hit.agent_id.is_empty())
+            .map(|hit| hit.agent_id)
+    }
+
+    fn task_hit(&self, parent_id: &str, id: &str) -> Option<TaskHit> {
+        let run_id = open_run_id(&self.root, parent_id)?;
+        let run = load_run(&run_dir(&self.root, parent_id, &run_id))?;
+        let run_open = matches!(run.status, swarm::RunStatus::Active);
+        let task = run
+            .tasks
+            .iter()
+            .filter(|task| task.id == id || task.brief.label == id)
+            .find(|task| run_open && !task.status.terminal())
+            .or_else(|| {
+                run.tasks
+                    .iter()
+                    .find(|task| task.id == id || task.brief.label == id)
+            })?;
+        Some(TaskHit {
+            agent_id: task.agent_id.clone(),
+            open: run_open && !task.status.terminal(),
+        })
     }
 
     pub(crate) async fn start_many(
@@ -517,7 +566,9 @@ Review them before using them:\n",
         prompt: &str,
     ) -> Result<AgentRecord, &'static str> {
         validate_prompt(prompt)?;
-        let id = self.lookup_id(parent_id, id);
+        let id = self
+            .resolve_record_id(parent_id, id)
+            .ok_or("agent not found")?;
         let mut records = load_records(&self.root, parent_id);
         let index = records
             .iter()
@@ -558,7 +609,9 @@ Review them before using them:\n",
         parent_id: &str,
         id: &str,
     ) -> Result<AgentRecord, &'static str> {
-        let id = self.lookup_id(parent_id, id);
+        let id = self
+            .resolve_record_id(parent_id, id)
+            .ok_or("agent not found")?;
         let mut records = load_records(&self.root, parent_id);
         let record = records
             .iter_mut()
@@ -585,9 +638,16 @@ Review them before using them:\n",
         id: &str,
     ) -> Result<AgentRecord, &'static str> {
         loop {
-            let record = self.status(parent_id, id).await?;
-            if record.state.terminal() {
-                return Ok(record);
+            if let Some(resolved) = self.resolve_record_id(parent_id, id) {
+                let record = find_record(&load_records(&self.root, parent_id), &resolved)?;
+                if record.state.terminal() {
+                    return Ok(record);
+                }
+            } else if !self
+                .task_hit(parent_id, id)
+                .is_some_and(|hit| hit.open && hit.agent_id.is_empty())
+            {
+                return Err("agent not found");
             }
             tokio::select! {
                 _ = self.changed.notified() => {}
@@ -667,8 +727,8 @@ Review them before using them:\n",
         }
         let manager = self.manager().await?;
         let mut prepared = Vec::new();
-        for id in ids {
-            let Some(task) = run.tasks.iter().find(|task| task.id == id) else {
+        for id in &ids {
+            let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
                 continue;
             };
             let launch = task.brief.role.launch();
@@ -677,9 +737,12 @@ Review them before using them:\n",
             } else if let Some(found) = inherited_worktree(run, &task.brief.depends_on) {
                 found
             } else if launch.worktree {
-                let tree = add_worktree(&settings.workspace, &task.id)
-                    .map_err(|_| "git worktree add failed")?;
-                (tree.path, tree.branch)
+                match add_worktree(&settings.workspace, &task.id) {
+                    Ok(tree) => (tree.path, tree.branch),
+                    Err(error) => {
+                        return self.fail_unstarted(parent_id, run_id, run, &ids, &error);
+                    }
+                }
             } else {
                 (settings.workspace.clone(), String::new())
             };
@@ -692,10 +755,19 @@ Review them before using them:\n",
                     instructions: launch.instructions,
                 }
             };
-            let (child_id, runtime) = manager
-                .create_agent(profile, Some(workspace.clone()))
-                .await
-                .map_err(|_| "agent runtime unavailable")?;
+            let (child_id, runtime) =
+                match manager.create_agent(profile, Some(workspace.clone())).await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        return self.fail_unstarted(
+                            parent_id,
+                            run_id,
+                            run,
+                            &ids,
+                            "agent runtime unavailable",
+                        );
+                    }
+                };
             let record = AgentRecord {
                 id: unique_id(),
                 parent_id: parent_id.to_string(),
@@ -745,6 +817,26 @@ Review them before using them:\n",
             self.launch_child(record, runtime, prompt, Some(task_id));
         }
         Ok(())
+    }
+
+    fn fail_unstarted(
+        &self,
+        parent_id: &str,
+        run_id: &str,
+        run: &mut SwarmRun,
+        ids: &[String],
+        error: &str,
+    ) -> Result<(), &'static str> {
+        let reason: &'static str = if error == "workspace is not a git root" {
+            "workspace is not a git root"
+        } else if error == "agent runtime unavailable" {
+            "agent runtime unavailable"
+        } else {
+            "git worktree add failed"
+        };
+        swarm::fail_unstarted(run, ids, reason);
+        save_run(&run_dir(&self.root, parent_id, run_id), run)?;
+        Err(reason)
     }
 
     fn launch_child(
@@ -1133,7 +1225,7 @@ async fn run_child(
 
 fn inherited_worktree(run: &SwarmRun, depends_on: &[String]) -> Option<(PathBuf, String)> {
     for id in depends_on {
-        let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
+        let Some(task) = run.tasks.iter().find(|task| swarm::names_task(task, id)) else {
             continue;
         };
         if !task.worktree.is_empty() {

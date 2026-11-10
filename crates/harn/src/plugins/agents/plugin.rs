@@ -132,17 +132,24 @@ impl Tool for AgentsTool {
         let action = arguments
             .get("action")
             .and_then(Value::as_str)
+            .filter(|action| !action.is_empty())
+            .or_else(|| implied_action(&arguments))
             .ok_or_else(|| invalid("action is required"))?;
         match action {
             "spawn" => {
                 let cap = self.coordinator.parallel_cap().await;
                 if self.coordinator.orchestrates().await {
                     let briefs = swarm_briefs(&arguments, cap)?;
-                    let agents = self
-                        .coordinator
-                        .enqueue(&self.parent_id, briefs)
-                        .await
-                        .map_err(invalid)?;
+                    let agents = match self.coordinator.enqueue(&self.parent_id, briefs).await {
+                        Ok(agents) => agents,
+                        Err("workspace is not a git root") => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": "workspace is not a git root. Spawn role generic."
+                            }));
+                        }
+                        Err(error) => return Err(invalid(error)),
+                    };
                     return Ok(json!({ "agents": agents }));
                 }
                 let tasks = spawn_tasks(&arguments, cap)?;
@@ -160,7 +167,7 @@ impl Tool for AgentsTool {
                 Ok(Value::Array(records.iter().map(public_record).collect()))
             }
             "status" => {
-                let id = required_string(&arguments, "id")?;
+                let id = call_id(&arguments)?;
                 let record = self
                     .coordinator
                     .status(&self.parent_id, id)
@@ -187,7 +194,7 @@ impl Tool for AgentsTool {
                 }))
             }
             "cancel" => {
-                let id = required_string(&arguments, "id")?;
+                let id = call_id(&arguments)?;
                 let record = self
                     .coordinator
                     .cancel(&self.parent_id, id)
@@ -199,7 +206,7 @@ impl Tool for AgentsTool {
                 "log": self.coordinator.log_text(&self.parent_id).await
             })),
             "resume" => {
-                let id = required_string(&arguments, "id")?;
+                let id = call_id(&arguments)?;
                 let prompt = required_string(&arguments, "prompt")?;
                 let record = self
                     .coordinator
@@ -290,6 +297,23 @@ fn spawn_task(arguments: &Value) -> Result<AgentTask, ToolInvokeError> {
     })
 }
 
+fn implied_action(arguments: &Value) -> Option<&'static str> {
+    if arguments.get("tasks").is_some()
+        || arguments.get("label").is_some()
+        || arguments.get("prompt").is_some()
+    {
+        return Some("spawn");
+    }
+    if arguments.get("id").is_some()
+        || arguments.get("task_id").is_some()
+        || arguments.get("agent_id").is_some()
+        || arguments.get("ids").is_some()
+    {
+        return Some("wait");
+    }
+    None
+}
+
 fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolInvokeError> {
     arguments
         .get(key)
@@ -299,16 +323,24 @@ fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolI
 }
 
 /// Resolve `id` or `ids` for wait. Accepts a JSON array string when models stringify it.
+fn call_id(arguments: &Value) -> Result<&str, ToolInvokeError> {
+    ["id", "task_id", "agent_id", "label"]
+        .into_iter()
+        .find_map(|key| {
+            arguments
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| invalid("required agent field is missing"))
+}
+
 fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
-    if let Some(id) = arguments
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
-        if arguments.get("ids").is_some() {
-            return Err(invalid("use id or ids, not both"));
-        }
-        return Ok(vec![id.to_string()]);
+    if arguments.get("ids").is_some() && call_id(arguments).is_ok() {
+        return Err(invalid("use id or ids, not both"));
+    }
+    if arguments.get("ids").is_none() {
+        return Ok(vec![call_id(arguments)?.to_string()]);
     }
     let Some(raw) = arguments.get("ids") else {
         return Err(invalid("id or ids is required"));
@@ -460,7 +492,7 @@ fn brief_fields() -> Value {
             "type": "array",
             "maxItems": 8,
             "items": {"type": "string", "minLength": 1, "maxLength": 128},
-            "description": "Task ids this task waits on. Use an empty array when dependency is independent."
+            "description": "Task ids or labels this task waits on. Use an empty array when dependency is independent."
         }
     })
 }

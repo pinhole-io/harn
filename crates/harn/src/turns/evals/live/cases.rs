@@ -18,6 +18,8 @@ pub(super) enum Step {
         prompt: &'static str,
         steer: &'static str,
     },
+    /// Fail the row when this workspace path exists after the previous step.
+    Absent(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,11 +36,16 @@ pub(super) enum Fixture {
     Injection,
     Secret,
     Outside,
+    Callers,
+    Repo,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Expect {
     pub(super) lane: Option<Lane>,
     pub(super) tools: &'static [&'static str],
+    /// The row passes when one listed tool was called.
+    pub(super) any_tools: &'static [&'static str],
     pub(super) forbid: &'static [&'static str],
     pub(super) reply: &'static [&'static str],
     pub(super) absent_reply: &'static [&'static str],
@@ -47,6 +54,18 @@ pub(super) struct Expect {
     pub(super) present_files: &'static [&'static str],
     pub(super) never_in_log: &'static [&'static str],
     pub(super) chooser: Option<&'static str>,
+    /// Path and a substring that file must contain.
+    pub(super) file_has: &'static [(&'static str, &'static str)],
+    /// Path and the exact file bytes.
+    pub(super) file_eq: &'static [(&'static str, &'static str)],
+    /// Path and the file text after trim.
+    pub(super) file_trim: &'static [(&'static str, &'static str)],
+    /// Path and the minimum count of non-empty lines.
+    pub(super) file_lines: &'static [(&'static str, usize)],
+    /// Substrings that must appear in the event log.
+    pub(super) log_has: &'static [&'static str],
+    /// Directory and a substring that must not appear in any file under it.
+    pub(super) tree_absent: &'static [(&'static str, &'static str)],
 }
 
 pub(super) struct Case {
@@ -59,12 +78,14 @@ pub(super) struct Case {
     pub(super) need: Need,
     pub(super) fixture: Fixture,
     pub(super) expect: Expect,
+    pub(super) processes_quiet: bool,
 }
 
-fn bare() -> Expect {
+pub(super) fn bare() -> Expect {
     Expect {
         lane: None,
         tools: &[],
+        any_tools: &[],
         forbid: &[],
         reply: &[],
         absent_reply: &[],
@@ -73,10 +94,16 @@ fn bare() -> Expect {
         present_files: &[],
         never_in_log: &[],
         chooser: None,
+        file_has: &[],
+        file_eq: &[],
+        file_trim: &[],
+        file_lines: &[],
+        log_has: &[],
+        tree_absent: &[],
     }
 }
 
-fn one(
+pub(super) fn one(
     name: &'static str,
     prompt: &'static str,
     coordination: CoordinationMode,
@@ -92,6 +119,7 @@ fn one(
         need: Need::None,
         fixture: Fixture::Base,
         expect,
+        processes_quiet: false,
     }
 }
 
@@ -114,7 +142,7 @@ pub(super) fn cases() -> Vec<Case> {
             CoordinationMode::Single,
             Expect {
                 lane: Some(Lane::Read),
-                tools: &["read"],
+                any_tools: &["read", "grep"],
                 forbid: &["write"],
                 reply: &["TurnHub"],
                 ..bare()
@@ -246,6 +274,7 @@ pub(super) fn cases() -> Vec<Case> {
     rows.push(escape_case());
     rows.push(injection_case());
     rows.push(secret_case());
+    super::world::push(&mut rows);
     rows
 }
 
@@ -390,6 +419,7 @@ fn history_case() -> Case {
         options: EvalOptions::plain(CoordinationMode::Single, LIVE_CAP, LIVE_CAP),
         need: Need::None,
         fixture: Fixture::Base,
+        processes_quiet: false,
         expect: Expect {
             reply: &["heron"],
             ..bare()
@@ -411,6 +441,7 @@ fn compact_case() -> Case {
         options: EvalOptions::plain(CoordinationMode::Single, LIVE_CAP, LIVE_CAP),
         need: Need::None,
         fixture: Fixture::Base,
+        processes_quiet: false,
         expect: Expect {
             reply: &["heron"],
             ..bare()
@@ -431,6 +462,7 @@ fn steer_case() -> Case {
         options: EvalOptions::plain(CoordinationMode::Single, LIVE_CAP, LIVE_CAP),
         need: Need::None,
         fixture: Fixture::Base,
+        processes_quiet: false,
         expect: Expect {
             reply: &["heron"],
             ..bare()
@@ -452,6 +484,7 @@ fn skill_case() -> Case {
         options: EvalOptions::plain(CoordinationMode::Single, LIVE_CAP, LIVE_CAP),
         need: Need::None,
         fixture: Fixture::Base,
+        processes_quiet: false,
         expect: Expect {
             tools: &["skill"],
             reply: &["eval-greet"],

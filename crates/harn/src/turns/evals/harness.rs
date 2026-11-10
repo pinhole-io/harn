@@ -14,8 +14,10 @@ use tokio::sync::broadcast;
 use super::PARENT;
 use crate::config::{CoordinationMode, SwarmLimits};
 use crate::plugins::agents::{AgentCoordinator, Agents};
+use crate::plugins::dispatcher::{Dispatcher, DispatcherCoordinator};
 use crate::plugins::fetch::Fetch;
 use crate::plugins::plan::Plans;
+use crate::plugins::processes::Processes;
 use crate::plugins::sessions::Sessions;
 use crate::plugins::skills::Skills;
 use crate::plugins::tools_core::ToolsCore;
@@ -54,6 +56,10 @@ pub(super) struct EvalOptions {
     pub(super) approvals: ApprovalMode,
     pub(super) workflows: Vec<WorkflowSpec>,
     pub(super) charlotte: bool,
+    pub(super) processes: bool,
+    pub(super) dispatch: bool,
+    /// Wall-clock limit for one prompt. `None` uses the bench default.
+    pub(super) case_timeout: Option<std::time::Duration>,
 }
 
 impl EvalOptions {
@@ -70,6 +76,9 @@ impl EvalOptions {
             approvals: ApprovalMode::Skip,
             workflows: Vec::new(),
             charlotte: false,
+            processes: false,
+            dispatch: false,
+            case_timeout: None,
         }
     }
 }
@@ -80,6 +89,19 @@ pub(super) struct EvalSession {
     /// Set when a requested dependency is missing. The hub still runs.
     pub(super) skipped: Option<&'static str>,
     _manager: Option<Arc<ConversationManager>>,
+    pub(super) processes: Option<Arc<Processes>>,
+    dispatcher: Option<Arc<DispatcherCoordinator>>,
+}
+
+impl EvalSession {
+    pub(super) async fn close(&self) {
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.shutdown().await;
+        }
+        if let Some(processes) = &self.processes {
+            processes.stop_running().await;
+        }
+    }
 }
 
 pub(super) struct Scratch(pub(super) PathBuf);
@@ -197,6 +219,23 @@ pub(super) async fn open(
     if include_charlotte {
         push_charlotte(&mut plugins);
     }
+    let processes = if options.processes {
+        let plugin = Arc::new(Processes::with_host_bins(
+            root.to_path_buf(),
+            harn_sandbox::HostBins::none(),
+        ));
+        plugins.push(Arc::clone(&plugin) as Arc<dyn TurnPlugin>);
+        Some(plugin)
+    } else {
+        None
+    };
+    let dispatcher = if options.dispatch {
+        let coordinator = DispatcherCoordinator::new(root.join("dispatcher-jobs"));
+        plugins.push(Arc::new(Dispatcher::new(Arc::clone(&coordinator))) as Arc<dyn TurnPlugin>);
+        Some(coordinator)
+    } else {
+        None
+    };
     let mut log = EventLog::new();
     match log.record_ready("srv", "0.1.0") {
         Ok(_) => {}
@@ -241,11 +280,25 @@ pub(super) async fn open(
         Ok(workflows) => workflows,
         Err(error) => panic!("workflows: {error}"),
     };
-    let manager = match &agents {
-        Some(coordinator) => Some(
+    let manager = if agents.is_some() || dispatcher.is_some() {
+        let coordinator = match &agents {
+            Some(coordinator) => Arc::clone(coordinator),
+            None => {
+                let coordinator = AgentCoordinator::new(root.join("agents"));
+                coordinator
+                    .configure(
+                        CoordinationMode::Single,
+                        SwarmLimits::default(),
+                        root.to_path_buf(),
+                    )
+                    .await;
+                coordinator
+            }
+        };
+        Some(
             wire_manager(
                 root,
-                Arc::clone(coordinator),
+                coordinator,
                 plugins.clone(),
                 Arc::clone(&completer),
                 Arc::clone(&model_name),
@@ -256,9 +309,15 @@ pub(super) async fn open(
                 options.coordination,
             )
             .await,
-        ),
-        None => None,
+        )
+    } else {
+        None
     };
+    if let (Some(dispatcher), Some(manager)) = (&dispatcher, &manager) {
+        if let Err(error) = dispatcher.start(Arc::downgrade(manager)).await {
+            panic!("dispatcher: {}", error.message());
+        }
+    }
     let skip_approvals = matches!(options.approvals, ApprovalMode::Skip);
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
         log,
@@ -289,6 +348,8 @@ pub(super) async fn open(
         live,
         skipped,
         _manager: manager,
+        processes,
+        dispatcher,
     }
 }
 

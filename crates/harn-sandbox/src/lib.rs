@@ -8,7 +8,8 @@
 //! set `HARN_PATH` there, because that races with other threads.
 //!
 //! A missing `bwrap` returns an error and does not change the target file.
-//! Network stays off. A write binds only the parent directory as writable.
+//! Network stays off. A write binds the nearest existing directory as writable.
+//! The command creates missing parents inside that directory. It does not bind `/`.
 //! [`shell`] runs the caller command. Its working directory is the only writable root.
 //! A command that wipes `/` or the workspace is refused and does not start.
 //! One allowlisted `docker` command runs on the host when [`HostBins`] permits it.
@@ -28,7 +29,7 @@ mod search;
 
 pub use docker::HostBins;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -120,10 +121,14 @@ if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
 cat -- "$HARN_PATH""#;
 
 const WRITE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
+parent=${HARN_PATH%/*}
+mkdir -p -- "$parent" || exit 1
 cat ./harn-body > "$HARN_PATH""#;
 
 const CREATE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
 if [ -e "$HARN_PATH" ]; then echo exists >&2; exit 17; fi
+parent=${HARN_PATH%/*}
+mkdir -p -- "$parent" || exit 1
 cat ./harn-body > "$HARN_PATH""#;
 
 const DELETE_CMD: &str = r#"IFS= read -r HARN_PATH < ./harn-path || exit 1
@@ -510,9 +515,9 @@ async fn write_when(
     if content.len() > MAX_FILE_BYTES {
         return Err("file too large".to_string());
     }
-    let parent = parent_dir(path)?;
+    let parent = writable_ancestor(path)?;
     let control = Control::create(path, Some(content), None)?;
-    let policy = policy(&control.dir, Some(parent), 4096)?;
+    let policy = policy(&control.dir, Some(&parent), 4096)?;
     let command = if create_only { CREATE_CMD } else { WRITE_CMD };
     let result = run(&policy, command).await?;
     match result.exit_code {
@@ -541,6 +546,21 @@ fn background_error(error: SandboxError) -> String {
         SandboxError::SpawnFailed(_) | SandboxError::Io(_) => "process failed".to_string(),
         SandboxError::TimedOut(_) => "process timed out".to_string(),
         SandboxError::OutputLimitExceeded(_) => "process output too large".to_string(),
+    }
+}
+
+fn writable_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut current = parent_dir(path)?.to_path_buf();
+    loop {
+        if current == Path::new("/") {
+            return Err("invalid path".to_string());
+        }
+        if current.exists() {
+            return current.canonicalize().map_err(|_| "not found".to_string());
+        }
+        if !current.pop() {
+            return Err("invalid path".to_string());
+        }
     }
 }
 
@@ -696,14 +716,46 @@ impl Drop for Control {
 }
 
 fn normalize_path(path: &Path) -> Result<PathBuf, String> {
+    let mut lexical = PathBuf::new();
     if !path.is_absolute() {
         return Err("invalid path".to_string());
     }
-    let parent = parent_dir(path)?
-        .canonicalize()
-        .map_err(|_| "not found".to_string())?;
-    let name = path.file_name().ok_or_else(|| "invalid path".to_string())?;
-    Ok(parent.join(name))
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => return Err("invalid path".to_string()),
+            Component::RootDir => lexical.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !lexical.pop() || lexical.as_os_str().is_empty() {
+                    return Err("invalid path".to_string());
+                }
+            }
+            Component::Normal(part) => lexical.push(part),
+        }
+    }
+    let mut missing = Vec::new();
+    let mut prefix = lexical;
+    loop {
+        if prefix == Path::new("/") {
+            return Err("invalid path".to_string());
+        }
+        if prefix.exists() {
+            break;
+        }
+        let name = prefix
+            .file_name()
+            .ok_or_else(|| "invalid path".to_string())?
+            .to_os_string();
+        if !prefix.pop() {
+            return Err("invalid path".to_string());
+        }
+        missing.push(name);
+    }
+    let mut resolved = prefix.canonicalize().map_err(|_| "not found".to_string())?;
+    for name in missing.into_iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
 }
 
 fn path_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -857,6 +909,19 @@ mod tests {
             Err(error) => panic!("canonical parent: {error}"),
         };
         assert_eq!(normalized, parent.join("note.txt"));
+    }
+
+    #[tokio::test]
+    async fn write_creates_a_missing_parent() {
+        if !crate::WorkspaceBubblewrapSandbox.is_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let file = dir.0.join("notes/release/checklist.md");
+        if let Err(error) = write(&file, "one\n").await {
+            panic!("write: {error}");
+        }
+        assert_eq!(read_text(&file), "one\n");
     }
 
     #[tokio::test]

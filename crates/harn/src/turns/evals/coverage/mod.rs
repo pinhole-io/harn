@@ -3,7 +3,9 @@
 //! These tests do not call a provider. The live rows use the same areas.
 
 mod checks;
+mod follow;
 mod session;
+mod world;
 
 use std::future::Future;
 use std::path::Path;
