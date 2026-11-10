@@ -18,8 +18,8 @@ pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
 /// Default thinking level. Sent as `reasoning_effort`.
 pub(crate) const DEFAULT_THINKING: &str = "none";
 
-/// Default tool rounds. Matches the SuperGlue default.
-pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 10000;
+/// Default model calls in one turn.
+pub(crate) const DEFAULT_MAX_TOOL_ROUNDS: u32 = 50;
 
 /// Default ToolLoop lane budget for the built-in chat workflow.
 pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
@@ -1032,7 +1032,7 @@ mod tests {
             ]
         );
         assert_eq!(config.thinking, "none");
-        assert_eq!(config.max_tool_rounds, 10000);
+        assert_eq!(config.max_tool_rounds, 50);
         assert_eq!(config.tool_loop_rounds, 250);
         assert_eq!(config.url(), "http://127.0.0.1:4097");
     }

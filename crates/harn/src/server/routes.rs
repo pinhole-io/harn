@@ -343,6 +343,11 @@ async fn update_core_config(
     if let Err(error) = save_swarm_limits(store, &request) {
         return core_write_error(error);
     }
+    if let Some(max_tool_rounds) = request.max_tool_rounds {
+        if let Err(error) = store.set_max_tool_rounds(u64::from(max_tool_rounds)) {
+            return core_write_error(error);
+        }
+    }
     protobuf(
         v1::ConfigUpdateResult {
             saved: true,
@@ -365,6 +370,7 @@ fn core_config_message(core: &crate::config::CoreSettings) -> v1::CoreConfig {
         run_max_steps: Some(core.run_max_steps),
         run_max_tokens: Some(core.run_max_tokens),
         run_timeout_secs: u32::try_from(core.run_timeout_secs).ok(),
+        max_tool_rounds: Some(core.max_tool_rounds),
     }
 }
 
@@ -375,7 +381,8 @@ fn core_write_error(error: crate::ConfigError) -> Response {
         }
         crate::ConfigError::InvalidCoordination
         | crate::ConfigError::InvalidParallelAgents
-        | crate::ConfigError::InvalidSwarmLimit => {
+        | crate::ConfigError::InvalidSwarmLimit
+        | crate::ConfigError::InvalidToolRounds => {
             text(StatusCode::BAD_REQUEST, "invalid core setting")
         }
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),

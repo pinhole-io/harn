@@ -122,6 +122,7 @@ test('core settings lists the swarm coordination fields', async () => {
 
   expect(core).toContain('Coordination')
   expect(core).toContain('orchestrate')
+  expect(core).toContain('Max tool rounds')
   expect(core).toContain('Max parallel agents')
   expect(core).toContain('4')
   expect(core).toContain('Task retries')

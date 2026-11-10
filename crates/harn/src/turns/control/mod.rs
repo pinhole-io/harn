@@ -3,7 +3,9 @@
 //! Triage selects a registered workflow. The same nodes run every workflow.
 //! Plugins add workflows through [`crate::turns::TurnPlugin::workflows`].
 
+mod code_graph;
 mod machine;
+mod plan_graph;
 mod saved_plan;
 mod state;
 mod triage;

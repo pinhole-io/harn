@@ -34,7 +34,7 @@ impl Drop for ActiveToolState<'_> {
 }
 
 impl TurnHub {
-    pub(super) async fn run_turn(&self, job: Job) {
+    pub(super) async fn run_turn(self: &Arc<Self>, job: Job) {
         let command_id = job.command_id.clone();
         let conversation_id = self.conversation_id.clone();
         let span = tracing::info_span!(
@@ -56,7 +56,7 @@ impl TurnHub {
         .await;
     }
 
-    async fn run_turn_inner(&self, job: Job) {
+    async fn run_turn_inner(self: &Arc<Self>, job: Job) {
         let plugins = self.inner.lock().await.plugins.clone();
         for plugin in &plugins {
             plugin.prime_prompt(&job.prompt);
@@ -356,7 +356,11 @@ impl TurnHub {
         Ok(())
     }
 
-    async fn publish_delta(&self, command_id: &str, text: &str) -> Result<(), &'static str> {
+    pub(super) async fn publish_delta(
+        &self,
+        command_id: &str,
+        text: &str,
+    ) -> Result<(), &'static str> {
         let mut log = self.log.lock().await;
         log.publish_live(SOURCE_SERVER, delta_event(text, command_id))
             .map_err(|()| ENCODE_FAILED)?;

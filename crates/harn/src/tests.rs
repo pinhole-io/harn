@@ -641,6 +641,7 @@ async fn core_config_route_persists_swarm_settings() {
     assert_eq!(core.coordination.as_deref(), Some("single"));
     assert_eq!(core.max_parallel_agents, Some(3));
     assert_eq!(core.task_retries, Some(2));
+    assert_eq!(core.max_tool_rounds, Some(50));
 
     let update = CoreConfigUpdate {
         coordination: Some("orchestrate".to_string()),
@@ -686,6 +687,26 @@ async fn core_config_route_persists_swarm_settings() {
     };
     assert!(text.contains("max_parallel_agents = 16"));
 
+    let rounds = CoreConfigUpdate {
+        max_tool_rounds: Some(32),
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            rounds.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => panic!("read tool-round config: {error}"),
+    };
+    assert!(text.contains("max_tool_rounds = 32"));
+
     let rejected = CoreConfigUpdate {
         max_parallel_agents: Some(0),
         ..Default::default()
@@ -696,6 +717,21 @@ async fn core_config_route_persists_swarm_settings() {
             "/v1/config/core",
             harn_protocol::PROTOBUF_CONTENT_TYPE,
             rejected.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let rejected_rounds = CoreConfigUpdate {
+        max_tool_rounds: Some(0),
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/core",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            rejected_rounds.encode_to_vec(),
         ),
     )
     .await;

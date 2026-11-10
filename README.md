@@ -273,7 +273,7 @@ listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
 plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]
 thinking = "none"
-max_tool_rounds = 10000
+max_tool_rounds = 50
 tool_loop_rounds = 250
 host_bins = ["docker"]
 shell_host = false
@@ -285,7 +285,7 @@ shell_host = false
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
 | `plugins` | `["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
-| `max_tool_rounds` | `10000` | Model calls in one turn, from 1 through 10000 |
+| `max_tool_rounds` | `50` | Model calls in one turn, from 1 through 10000 |
 | `tool_loop_rounds` | `250` | Tool rounds in the chat ToolLoop lane, from 1 through 10000 |
 | `host_bins` | `["docker"]` | Host programs for one shell command. Only `docker`. `[]` disables the broker |
 | `shell_host` | `false` | Run `shell` as the server user. Destructive commands still ask |

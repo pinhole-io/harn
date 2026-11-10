@@ -5,6 +5,7 @@ export type CoreConfigPatch = {
   skipApprovals?: boolean
   shellHost?: boolean
   coordination?: string
+  maxToolRounds?: number
   maxParallelAgents?: number
   taskRetries?: number
   taskMaxSteps?: number
@@ -29,6 +30,15 @@ export type CoreNumberSpec = {
 }
 
 export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
+  {
+    key: 'max_tool_rounds',
+    label: 'Max tool rounds',
+    description: 'Model calls in one turn. Use 1 through 10000.',
+    min: 1,
+    max: 10000,
+    fallback: 50,
+    field: 'maxToolRounds',
+  },
   {
     key: 'max_parallel_agents',
     label: 'Max parallel agents',
@@ -118,6 +128,8 @@ export function coreNumber(view: ConfigView, spec: CoreNumberSpec): number {
 
 export function coreNumberPatch(spec: CoreNumberSpec, value: number): CoreConfigPatch {
   switch (spec.field) {
+    case 'maxToolRounds':
+      return { maxToolRounds: value }
     case 'maxParallelAgents':
       return { maxParallelAgents: value }
     case 'taskRetries':
@@ -155,6 +167,8 @@ function readCoreNumber(view: ConfigView, field: keyof CoreConfigPatch): number 
   const core = view.core
   if (!core) return undefined
   switch (field) {
+    case 'maxToolRounds':
+      return core.maxToolRounds
     case 'maxParallelAgents':
       return core.maxParallelAgents
     case 'taskRetries':

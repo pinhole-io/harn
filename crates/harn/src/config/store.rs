@@ -7,10 +7,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    ConfigError, CoordinationMode, DEFAULT_MAX_PARALLEL_AGENTS, DEFAULT_RUN_MAX_STEPS,
-    DEFAULT_RUN_MAX_TOKENS, DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_TASK_MAX_STEPS,
-    DEFAULT_TASK_MAX_TOKENS, DEFAULT_TASK_RETRIES, DEFAULT_TASK_TIMEOUT_SECS, FileCapabilities,
-    FileConfig, MAX_CONFIG_BYTES, SwarmLimitField, read_config_text, validate_swarm_limit,
+    ConfigError, CoordinationMode, DEFAULT_MAX_PARALLEL_AGENTS, DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_RUN_MAX_STEPS, DEFAULT_RUN_MAX_TOKENS, DEFAULT_RUN_TIMEOUT_SECS,
+    DEFAULT_TASK_MAX_STEPS, DEFAULT_TASK_MAX_TOKENS, DEFAULT_TASK_RETRIES,
+    DEFAULT_TASK_TIMEOUT_SECS, FileCapabilities, FileConfig, MAX_CONFIG_BYTES, SwarmLimitField,
+    read_config_text, validate_swarm_limit,
 };
 use crate::turns::{PluginRegistry, PluginSettingValue, PluginSettings};
 
@@ -103,7 +104,13 @@ impl ConfigFileStore {
             run_max_steps: file_u32(file.run_max_steps, DEFAULT_RUN_MAX_STEPS),
             run_max_tokens: file_u32(file.run_max_tokens, DEFAULT_RUN_MAX_TOKENS),
             run_timeout_secs: file.run_timeout_secs.unwrap_or(DEFAULT_RUN_TIMEOUT_SECS),
+            max_tool_rounds: file_u32(file.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS),
         })
+    }
+
+    pub(crate) fn set_max_tool_rounds(&self, value: u64) -> Result<(), ConfigError> {
+        let rounds = super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
+        self.update(|next| next.max_tool_rounds = Some(u64::from(rounds)))
     }
 
     pub(crate) fn set_coordination(&self, value: &str) -> Result<(), ConfigError> {
@@ -181,6 +188,7 @@ pub(crate) struct CoreSettings {
     pub(crate) run_max_steps: u32,
     pub(crate) run_max_tokens: u32,
     pub(crate) run_timeout_secs: u64,
+    pub(crate) max_tool_rounds: u32,
 }
 
 impl Default for CoreSettings {
@@ -197,6 +205,7 @@ impl Default for CoreSettings {
             run_max_steps: DEFAULT_RUN_MAX_STEPS,
             run_max_tokens: DEFAULT_RUN_MAX_TOKENS,
             run_timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
         }
     }
 }
