@@ -91,6 +91,8 @@ pub(super) struct EvalSession {
     _manager: Option<Arc<ConversationManager>>,
     pub(super) processes: Option<Arc<Processes>>,
     dispatcher: Option<Arc<DispatcherCoordinator>>,
+    /// Started Charlotte owner. The runtime plugin does not close the browser host.
+    charlotte: Option<Arc<dyn TurnPlugin>>,
 }
 
 impl EvalSession {
@@ -100,6 +102,9 @@ impl EvalSession {
         }
         if let Some(processes) = &self.processes {
             processes.stop_running().await;
+        }
+        if let Some(charlotte) = &self.charlotte {
+            charlotte.shutdown().await;
         }
     }
 }
@@ -216,9 +221,17 @@ pub(super) async fn open(
             specs: options.workflows.clone(),
         }));
     }
-    if include_charlotte {
-        push_charlotte(&mut plugins);
-    }
+    let model_name = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let tool_state = Arc::new(RuntimeToolState::new(
+        Arc::clone(&model_name),
+        Arc::clone(&thinking),
+    ));
+    let charlotte = start_eval_charlotte(&mut plugins, include_charlotte, &tool_state).await;
     let processes = if options.processes {
         let plugin = Arc::new(Processes::with_host_bins(
             root.to_path_buf(),
@@ -266,16 +279,6 @@ pub(super) async fn open(
         true,
     )
     .await;
-    let model_name = Arc::new(std::sync::Mutex::new(
-        crate::config::DEFAULT_MODEL.to_string(),
-    ));
-    let thinking = Arc::new(std::sync::Mutex::new(
-        crate::config::DEFAULT_THINKING.to_string(),
-    ));
-    let tool_state = Arc::new(RuntimeToolState::new(
-        Arc::clone(&model_name),
-        Arc::clone(&thinking),
-    ));
     let workflows = match crate::turns::registry_from_plugins(&plugins, options.tool_loop_rounds) {
         Ok(workflows) => workflows,
         Err(error) => panic!("workflows: {error}"),
@@ -350,6 +353,7 @@ pub(super) async fn open(
         _manager: manager,
         processes,
         dispatcher,
+        charlotte,
     }
 }
 
@@ -375,15 +379,62 @@ fn plugin_list(
     plugins
 }
 
-fn push_charlotte(plugins: &mut Vec<Arc<dyn TurnPlugin>>) {
-    #[cfg(feature = "charlotte")]
-    {
-        plugins.push(Arc::new(crate::plugins::charlotte::Charlotte::metadata()));
+async fn start_eval_charlotte(
+    plugins: &mut Vec<Arc<dyn TurnPlugin>>,
+    include: bool,
+    tool_state: &Arc<RuntimeToolState>,
+) -> Option<Arc<dyn TurnPlugin>> {
+    if !include {
+        return None;
     }
     #[cfg(not(feature = "charlotte"))]
     {
-        let _ = plugins;
+        let _ = (plugins, tool_state);
+        None
     }
+    #[cfg(feature = "charlotte")]
+    {
+        plugins.retain(|plugin| plugin.id() != crate::plugins::fetch::ID);
+        Some(started_charlotte(plugins, Arc::clone(tool_state)).await)
+    }
+}
+
+#[cfg(feature = "charlotte")]
+async fn started_charlotte(
+    plugins: &mut Vec<Arc<dyn TurnPlugin>>,
+    tool_state: Arc<RuntimeToolState>,
+) -> Arc<dyn TurnPlugin> {
+    use crate::turns::{PluginRegistry, PluginSettings, RuntimePluginContext};
+
+    let metadata = Arc::new(crate::plugins::charlotte::Charlotte::metadata());
+    let mut registry = PluginRegistry::new();
+    registry
+        .register(Arc::clone(&metadata) as Arc<dyn TurnPlugin>)
+        .expect("charlotte metadata");
+    let resolved = registry
+        .resolve_settings(&PluginSettings::new())
+        .expect("charlotte settings");
+    let settings = resolved
+        .get(crate::plugins::charlotte::ID)
+        .expect("charlotte settings");
+    let started = crate::plugins::charlotte::Charlotte::start(settings)
+        .await
+        .unwrap_or_else(|reason| panic!("charlotte: {reason}"));
+    let owner = Arc::new(started);
+    let runtime = match owner
+        .start_runtime(&RuntimePluginContext {
+            parent_id: PARENT.to_string(),
+            primary_conversation: true,
+            tool_state,
+        })
+        .await
+    {
+        Ok(Some(runtime)) => runtime,
+        Ok(None) => panic!("charlotte runtime"),
+        Err(error) => panic!("charlotte: {}", error.message),
+    };
+    plugins.push(runtime);
+    owner
 }
 
 async fn registry(

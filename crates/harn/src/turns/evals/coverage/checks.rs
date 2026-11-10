@@ -414,6 +414,7 @@ async fn web_research_offers_search_when_charlotte_is_ready() {
     .await;
     note.bind(&session.hub);
     let text = submit(&mut session, "Search the public web.", Vec::new()).await;
+    session.close().await;
     assert!(text.contains("http"), "{text}");
     assert!(*seen.lock().expect("seen"));
 }
