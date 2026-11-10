@@ -93,8 +93,7 @@ impl TurnHub {
             detail: format!("Merge branch {branch}. Push stays denied."),
         };
         match self
-            .input
-            .request(question)
+            .ask(question)
             .await
             .map_err(|_| "merge approval unavailable")?
         {
@@ -235,7 +234,15 @@ impl TurnHub {
         let tools = intersect_tools(tools, LEAD_TOOLS).await;
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let result = self
-            .drive_limited(job, prep, &prompt, &tools, self.max_tool_rounds, tracker)
+            .drive_limited(
+                job,
+                prep,
+                &prompt,
+                &tools,
+                self.max_tool_rounds,
+                tracker,
+                false,
+            )
             .await;
         agents
             .end_turn(&self.conversation_id, &job.command_id)
@@ -264,7 +271,7 @@ impl TurnHub {
         } else {
             superglue::tools::ToolRegistry::new()
         };
-        self.drive_limited(job, prep, &prompt, &tools, rounds, tracker)
+        self.drive_limited(job, prep, &prompt, &tools, rounds, tracker, false)
             .await
     }
 
@@ -295,7 +302,15 @@ impl TurnHub {
         let rounds = workflow.max_rounds.max(1);
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let result = self
-            .drive_limited(job, prep, &prompt, &scoped, rounds, Arc::clone(&tracker))
+            .drive_limited(
+                job,
+                prep,
+                &prompt,
+                &scoped,
+                rounds,
+                Arc::clone(&tracker),
+                false,
+            )
             .await;
         let tracker = tracker.lock().await;
         if tracker.stuck {
@@ -326,7 +341,15 @@ impl TurnHub {
         let rounds = workflow.max_rounds.max(1);
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let result = self
-            .drive_limited(job, prep, &prompt, &scoped, rounds, Arc::clone(&tracker))
+            .drive_limited(
+                job,
+                prep,
+                &prompt,
+                &scoped,
+                rounds,
+                Arc::clone(&tracker),
+                false,
+            )
             .await;
         let tracker = tracker.lock().await;
         if tracker.stuck {
@@ -414,6 +437,7 @@ impl TurnHub {
                 &tools,
                 workflow.max_rounds.max(1),
                 tracker,
+                false,
             )
             .await?;
         parse_plan(&finished.reply.text).ok_or(TurnStop::Static("invalid plan"))
@@ -457,8 +481,7 @@ impl TurnHub {
                     }
                 }
                 let answer = self
-                    .input
-                    .request(question)
+                    .ask(question)
                     .await
                     .map_err(|_| TurnStop::Static("plan step approval unavailable"))?;
                 if let Some(run) = self.run_state.lock().await.as_mut() {

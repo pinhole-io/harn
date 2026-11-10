@@ -155,6 +155,38 @@ impl TurnHub {
         self.commit(&job.command_id, &finished).await;
     }
 
+    /// Ask the user and publish the question on the live log.
+    ///
+    /// Plan approval runs after the draft model call has cleared its lane.
+    /// This installs a lane only for the question, stores the request, then waits.
+    pub(super) async fn ask(
+        &self,
+        question: crate::plugins::user_input::InputQuestion,
+    ) -> Result<crate::plugins::user_input::InputAnswer, &'static str> {
+        let lane = Arc::new(PieceLane::new());
+        self.input.install_lane(Arc::clone(&lane)).await;
+        let request = self.input.request(question);
+        tokio::pin!(request);
+        let primed = std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await;
+        for piece in lane.take() {
+            if let StreamPiece::Input(piece) = piece {
+                self.store_input(&piece.request)
+                    .await
+                    .map_err(|_| "input unavailable")?;
+            }
+        }
+        let result = match primed {
+            Some(result) => result,
+            None => request.await,
+        };
+        self.input.clear_lane().await;
+        result.map_err(|_| "input unavailable")
+    }
+
     /// One Act call with an explicit tool-round cap and failure tracker.
     pub(super) async fn drive_limited(
         &self,
@@ -164,6 +196,7 @@ impl TurnHub {
         tools: &superglue::tools::ToolRegistry,
         max_tool_rounds: u32,
         failures: Arc<Mutex<FailureTracker>>,
+        answer_after_tool_cap: bool,
     ) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
@@ -177,6 +210,7 @@ impl TurnHub {
                 Arc::clone(&lane),
                 max_tool_rounds,
                 failures,
+                answer_after_tool_cap,
             )
             .await;
         self.bus.clear_lane().await;
@@ -194,6 +228,7 @@ impl TurnHub {
         lane: Arc<PieceLane>,
         max_tool_rounds: u32,
         failures: Arc<Mutex<FailureTracker>>,
+        answer_after_tool_cap: bool,
     ) -> Result<Finished, TurnStop> {
         let model = self.current_model();
         let thinking = self.current_thinking();
@@ -215,6 +250,7 @@ impl TurnHub {
             cancel: call_cancel.clone(),
             lane: Arc::clone(&lane),
             steering: Arc::clone(&self.steering),
+            answer_after_tool_cap,
         });
         tokio::pin!(run);
         // Reply text and reasoning have no byte cap. A long turn must stay intact.

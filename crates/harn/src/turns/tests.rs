@@ -1238,7 +1238,7 @@ async fn code_lane_without_shell_skips_the_test_instruction() {
     );
     let prompt = last_prompt.lock().await;
     assert!(prompt.contains("The shell tool is not on this turn."));
-    assert!(prompt.contains("say that tests were not run"));
+    assert!(prompt.contains("Say that tests were not run"));
     assert!(!prompt.contains("Run this project's tests before you say the work is done."));
 }
 

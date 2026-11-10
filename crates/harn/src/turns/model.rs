@@ -67,6 +67,7 @@ impl Completer for SuperGlueCompleter {
                 cancel,
                 lane,
                 steering,
+                answer_after_tool_cap,
             } = request;
             let messages = messages.iter().map(chat_message).collect();
             let mut options =
@@ -84,6 +85,7 @@ impl Completer for SuperGlueCompleter {
             } else {
                 max_tool_rounds
             };
+            options.answer_after_tool_cap = answer_after_tool_cap;
             options.reasoning_effort = Some(thinking.to_string());
             options.extra_json = Some(serde_json::json!({
                 "reasoning_effort": thinking,

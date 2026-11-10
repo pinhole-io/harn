@@ -342,11 +342,51 @@ pub async fn start_background(
             allowlist: Vec::new(),
         },
         max_output_bytes: MAX_BACKGROUND_OUTPUT,
+
+        env_overrides: Vec::new(),
     };
     WorkspaceBubblewrapSandbox
         .start_shell_process(&policy, command)
         .await
         .map_err(background_error)
+}
+
+/// Host toolchain directory. It is mounted read-only so `cargo` can run.
+/// `~/.cargo` stays outside the sandbox, so credential files stay unmounted.
+fn rustc_sysroot() -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let output = std::process::Command::new("rustc")
+                .arg("--print")
+                .arg("sysroot")
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(output.stdout).ok()?;
+            let path = PathBuf::from(text.trim());
+            if path.is_dir() && path != Path::new("/") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+fn toolchain_mount(sysroot: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+    let Some(sysroot) = sysroot else {
+        return Vec::new();
+    };
+    let covered = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"]
+        .iter()
+        .any(|root| sysroot.starts_with(root));
+    if covered || sysroot.starts_with(cwd) || cwd.starts_with(sysroot) {
+        return Vec::new();
+    }
+    vec![sysroot.to_path_buf()]
 }
 
 async fn shell_when(
@@ -376,19 +416,39 @@ async fn shell_when(
         .await;
     }
     gate(available)?;
-    let policy = ExecPolicy {
+    let mut policy = ExecPolicy {
         cwd: cwd.clone(),
-        writable_roots: vec![cwd],
+        writable_roots: vec![cwd.clone()],
         allow_network: false,
         env: EnvPolicy::Clean {
             allowlist: Vec::new(),
         },
         max_output_bytes: UNBOUNDED_OUTPUT,
+
+        env_overrides: Vec::new(),
     };
-    match WorkspaceBubblewrapSandbox
-        .run_shell(&policy, command, TIMEOUT)
-        .await
-    {
+    let sysroot = rustc_sysroot();
+    if let Some(root) = sysroot.as_deref() {
+        let bin = root.join("bin");
+        let path = std::env::var("PATH").unwrap_or_default();
+        policy
+            .env_overrides
+            .push(("PATH".to_string(), format!("{}:{path}", bin.display())));
+        policy
+            .env_overrides
+            .push(("CARGO_HOME".to_string(), "/tmp/harn-cargo".to_string()));
+    }
+    let mounted = toolchain_mount(sysroot.as_deref(), &cwd);
+    let run = if mounted.is_empty() {
+        WorkspaceBubblewrapSandbox
+            .run_shell(&policy, command, TIMEOUT)
+            .await
+    } else {
+        BubblewrapSandbox
+            .run_shell_with_read_only_roots(&policy, &mounted, command, TIMEOUT)
+            .await
+    };
+    match run {
         Ok(result) => {
             let exit_code = result
                 .exit_code
@@ -511,6 +571,8 @@ fn policy(
             allowlist: Vec::new(),
         },
         max_output_bytes,
+
+        env_overrides: Vec::new(),
     })
 }
 
@@ -526,6 +588,8 @@ fn read_only_policy(cwd: &Path, max_output_bytes: usize) -> Result<ExecPolicy, S
             allowlist: Vec::new(),
         },
         max_output_bytes,
+
+        env_overrides: Vec::new(),
     })
 }
 
@@ -1023,6 +1087,34 @@ mod tests {
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "hello\n");
         assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    async fn cargo_test_runs_inside_the_sandbox() {
+        if !BubblewrapSandbox.is_available() {
+            return;
+        }
+        if rustc_sysroot().is_none() {
+            return;
+        }
+        let dir = temp_dir();
+        std::fs::write(
+            dir.0.join("Cargo.toml"),
+            "[package]\nname = \"add\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        std::fs::create_dir(dir.0.join("src")).expect("src");
+        std::fs::write(
+            dir.0.join("src/lib.rs"),
+            "pub fn add(left: i32, right: i32) -> i32 { left + right }\n\
+#[test]\nfn adds() { assert_eq!(add(1, -2), -1); }\n",
+        )
+        .expect("lib");
+        let output = match shell(&dir.0, "cargo test --offline --quiet", &HostBins::none()).await {
+            Ok(output) => output,
+            Err(err) => panic!("shell: {err}"),
+        };
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
     }
 
     #[tokio::test]

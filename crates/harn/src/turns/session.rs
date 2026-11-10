@@ -106,6 +106,7 @@ impl TurnHub {
                 cancel: cancel.clone(),
                 lane,
                 steering: Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new())),
+                answer_after_tool_cap: false,
             })
             .await;
         match reply {

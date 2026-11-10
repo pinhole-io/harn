@@ -45,6 +45,8 @@ pub(crate) struct CompletionRequest<'a> {
     pub(crate) cancel: CancellationToken,
     pub(crate) lane: Arc<PieceLane>,
     pub(crate) steering: Arc<Mutex<VecDeque<TurnMessage>>>,
+    /// One tool-free model call after the tool-round cap.
+    pub(crate) answer_after_tool_cap: bool,
 }
 
 /// Inputs for one control-path choice.
@@ -101,6 +103,7 @@ pub(crate) trait Completer: Send + Sync {
                     cancel: request.cancel,
                     lane,
                     steering,
+                    answer_after_tool_cap: false,
                 })
                 .await?;
             Ok(parse_chooser_reply(&reply.text))

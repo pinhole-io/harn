@@ -170,7 +170,7 @@ async fn observe_with_shell(
     {
         Ok(value) => {
             let text = value.to_string();
-            let failed = text.contains("\"ok\":false") || text.contains("exit_code");
+            let failed = shell_failed(&value);
             VerifyResult {
                 ok: !failed,
                 evidence: format!("{label}: {}", shorten(&text, 512)),
@@ -200,6 +200,12 @@ fn config_path_hint(state: &RunState) -> &str {
         .find_map(|line| line.strip_prefix("config_path:"))
         .map(str::trim)
         .unwrap_or("config.toml")
+}
+
+fn shell_failed(value: &serde_json::Value) -> bool {
+    let rejected = value.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+    let exit = value.get("exit_code").and_then(serde_json::Value::as_i64);
+    rejected || exit.is_some_and(|code| code != 0)
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -235,6 +241,20 @@ mod tests {
             saved_task_refs: Vec::new(),
             saved_plan_error: String::new(),
         }
+    }
+
+    #[test]
+    fn exit_zero_passes_and_a_nonzero_exit_fails() {
+        assert!(!shell_failed(&serde_json::json!({
+            "ok": true,
+            "exit_code": 0
+        })));
+        assert!(shell_failed(
+            &serde_json::json!({"ok": true, "exit_code": 1})
+        ));
+        assert!(shell_failed(
+            &serde_json::json!({"ok": false, "exit_code": 0})
+        ));
     }
 
     #[tokio::test]

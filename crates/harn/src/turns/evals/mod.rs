@@ -3,32 +3,29 @@
 //! The scripted cases do not call a provider. `live` runs the same prompts
 //! through the configured model and writes a report.
 
+mod coverage;
+mod harness;
 mod live;
 mod spec;
 
+use harness::{EvalSession, Scratch, decode_live, event_kind, open, scratch};
+
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use harn_protocol::v1::{self, AgentEventEnvelope};
-use harn_protocol::{FrameDecoder, cancel_command, decode_message, submit_command};
+use harn_protocol::{cancel_command, submit_command};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, broadcast};
 
 use super::completion::{Completer, CompleterError, CompletionRequest, ModelReply};
 use super::limits::TURN_CANCELLED;
-use super::{Lane, TurnHub, TurnHubConfig, TurnPlugin};
-use crate::config::{CoordinationMode, SwarmLimits};
-use crate::plugins::agents::{AgentCoordinator, Agents};
-use crate::plugins::fetch::Fetch;
-use crate::plugins::plan::Plans;
-use crate::plugins::sessions::Sessions;
-use crate::plugins::skills::Skills;
-use crate::plugins::tools_core::ToolsCore;
-use crate::plugins::user_input::{InputBroker, UserInput};
-use crate::server::log::{CommandOutcome, EventLog, LiveEvent};
+use super::{Lane, TurnHub};
+use crate::config::CoordinationMode;
+use crate::server::log::{CommandOutcome, LiveEvent};
 
 const HUB_CAP: u32 = 50;
 const WORKFLOW_ROUNDS: u32 = 4;
@@ -205,125 +202,19 @@ impl Completer for EvalModel {
     }
 }
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn scratch() -> Scratch {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/harn-sandbox")
-        .join(format!(
-            "harn-turn-eval-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-    std::fs::create_dir_all(&path).expect("eval scratch");
-    Scratch(path)
-}
-
-fn plugins(root: &Path, agents: Option<Arc<AgentCoordinator>>) -> Vec<Arc<dyn TurnPlugin>> {
-    let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
-        Arc::new(ToolsCore::new(root.to_path_buf())),
-        Arc::new(Plans::new(root.join("plans.json"))),
-        Arc::new(Fetch::new()),
-        Arc::new(UserInput::new(Arc::new(InputBroker::new()))),
-        Arc::new(Skills),
-        Arc::new(Sessions::memory("test")),
-    ];
-    if let Some(coordinator) = agents {
-        let agents = Agents::new(coordinator);
-        if let Some(runtime) = TurnPlugin::for_runtime(&agents, PARENT) {
-            plugins.push(runtime);
-        }
-    }
-    plugins
-}
-
 async fn open_eval(
     completer: Arc<dyn super::Completer>,
     coordination: CoordinationMode,
     root: &Path,
     max_tool_rounds: u32,
     tool_loop_rounds: u32,
-) -> (Arc<TurnHub>, broadcast::Receiver<LiveEvent>) {
-    let agents = match coordination {
-        CoordinationMode::Orchestrate => {
-            let coordinator = AgentCoordinator::new(root.join("agents"));
-            coordinator
-                .configure(
-                    CoordinationMode::Orchestrate,
-                    SwarmLimits::default(),
-                    root.to_path_buf(),
-                )
-                .await;
-            Some(coordinator)
-        }
-        CoordinationMode::Single => None,
-    };
-    let plugins = plugins(root, agents.clone());
-    let mut log = EventLog::new();
-    match log.record_ready("srv", "0.1.0") {
-        Ok(_) => {}
-        Err(()) => panic!("ready"),
-    }
-    let log = Arc::new(Mutex::new(log));
-    let live = log.lock().await.subscribe(0).live;
-    let bus = Arc::new(super::ToolBus::new(Arc::clone(&log), PARENT.to_string()));
-    let tools = match super::registry_from_excluding(&plugins, Arc::clone(&bus), &["shell"]).await {
-        Ok(tools) => tools,
-        Err(error) => panic!("registry: {}", error.message),
-    };
-    let unattended_tools =
-        match super::registry_from_excluding(&plugins, Arc::clone(&bus), &["shell", "ask_user"])
-            .await
-        {
-            Ok(tools) => tools,
-            Err(error) => panic!("unattended registry: {}", error.message),
-        };
-    let model_name = Arc::new(std::sync::Mutex::new(
-        crate::config::DEFAULT_MODEL.to_string(),
-    ));
-    let thinking = Arc::new(std::sync::Mutex::new(
-        crate::config::DEFAULT_THINKING.to_string(),
-    ));
-    let tool_state = Arc::new(super::RuntimeToolState::new(
-        Arc::clone(&model_name),
-        Arc::clone(&thinking),
-    ));
-    let workflows = match super::registry_from_plugins(&plugins, tool_loop_rounds) {
-        Ok(workflows) => workflows,
-        Err(error) => panic!("workflows: {error}"),
-    };
-    let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
-        log,
+) -> EvalSession {
+    open(
         completer,
-        plugins,
-        tools,
-        unattended_tools,
-        bus,
-        input: Arc::new(InputBroker::new()),
-        tool_state,
-        pending: Vec::new(),
-        slots: super::ModelSlots {
-            model: model_name,
-            thinking,
-        },
-        session: None,
-        conversation_id: PARENT.to_string(),
-        max_tool_rounds,
-        workflows,
-        skip_approvals: true,
-        allow_plan_execute: true,
-        context_windows: super::ContextWindows::new(),
-        coordination,
-        agents,
-    }));
-    (hub, live)
+        root,
+        harness::EvalOptions::plain(coordination, max_tool_rounds, tool_loop_rounds),
+    )
+    .await
 }
 
 async fn wait_kind(rx: &mut broadcast::Receiver<LiveEvent>, kind: &str) -> AgentEventEnvelope {
@@ -338,34 +229,6 @@ async fn wait_kind(rx: &mut broadcast::Receiver<LiveEvent>, kind: &str) -> Agent
         if event_kind(&envelope) == kind {
             return envelope;
         }
-    }
-}
-
-fn decode_live(event: &LiveEvent) -> AgentEventEnvelope {
-    let mut decoder = FrameDecoder::new();
-    let payloads = match decoder.push(&event.frame) {
-        Ok(payloads) => payloads,
-        Err(error) => panic!("frame: {error}"),
-    };
-    let payload = match payloads.first() {
-        Some(payload) => payload.as_slice(),
-        None => panic!("empty frame"),
-    };
-    match decode_message::<AgentEventEnvelope>(payload) {
-        Ok(envelope) => envelope,
-        Err(error) => panic!("decode: {error}"),
-    }
-}
-
-fn event_kind(envelope: &AgentEventEnvelope) -> &'static str {
-    match envelope
-        .event
-        .as_ref()
-        .and_then(|event| event.event.as_ref())
-    {
-        Some(v1::agent_event::Event::Assistant(_)) => "assistant",
-        Some(v1::agent_event::Event::Error(_)) => "error",
-        _ => "other",
     }
 }
 
@@ -393,12 +256,13 @@ async fn finish_prompt(
     root: &Path,
     prompt: &str,
 ) -> String {
-    let (hub, mut live) =
-        open_eval(model.clone(), coordination, root, HUB_CAP, WORKFLOW_ROUNDS).await;
-    model.bind(&hub);
+    let mut session = open_eval(model.clone(), coordination, root, HUB_CAP, WORKFLOW_ROUNDS).await;
+    model.bind(&session.hub);
+    let hub = &session.hub;
+    let live = &mut session.live;
     let ack = ack_of(hub.handle(submit_command("c1", prompt, "cli")).await);
     assert!(ack.accepted, "{}", ack.error);
-    assistant_text(&wait_kind(&mut live, "assistant").await)
+    assistant_text(&wait_kind(live, "assistant").await)
 }
 
 async fn run_prompt(model: Arc<EvalModel>, coordination: CoordinationMode, prompt: &str) -> String {
@@ -558,7 +422,7 @@ async fn cancel_stops_the_waiting_turn() {
         },
     );
     let scratch = scratch();
-    let (hub, mut live) = open_eval(
+    let mut session = open_eval(
         model.clone(),
         CoordinationMode::Single,
         &scratch.0,
@@ -566,7 +430,9 @@ async fn cancel_stops_the_waiting_turn() {
         WORKFLOW_ROUNDS,
     )
     .await;
-    model.bind(&hub);
+    model.bind(&session.hub);
+    let hub = &session.hub;
+    let live = &mut session.live;
     let ack = ack_of(
         hub.handle(submit_command("c1", "hold this turn", "cli"))
             .await,
@@ -575,7 +441,7 @@ async fn cancel_stops_the_waiting_turn() {
     entered.notified().await;
     let stop = ack_of(hub.handle(cancel_command("c2", "cli")).await);
     assert!(stop.accepted, "{}", stop.error);
-    let error = wait_kind(&mut live, "error").await;
+    let error = wait_kind(live, "error").await;
     match error.event.and_then(|event| event.event) {
         Some(v1::agent_event::Event::Error(event)) => {
             assert_eq!(event.message, TURN_CANCELLED);

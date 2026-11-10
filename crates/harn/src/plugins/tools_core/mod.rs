@@ -22,5 +22,11 @@ pub(crate) use list::mention_paths;
 pub(crate) use patch::header_paths;
 pub(crate) use plugin::{ID, ToolsCore};
 
+/// `true` when this host can start a Bubblewrap sandbox.
+#[cfg(test)]
+pub(crate) fn bubblewrap_available() -> bool {
+    harn_sandbox::SandboxType::Bubblewrap.is_available()
+}
+
 #[cfg(test)]
 mod tests;

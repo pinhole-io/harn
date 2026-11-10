@@ -361,6 +361,7 @@ impl PlanCtx {
                 &step_tools,
                 self.workflow.max_rounds.max(1),
                 Arc::clone(&tracker),
+                false,
             )
             .await;
         let stuck = tracker.lock().await.stuck;

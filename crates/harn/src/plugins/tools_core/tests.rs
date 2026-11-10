@@ -68,10 +68,6 @@ fn read_fixture(path: &std::path::Path) -> String {
     }
 }
 
-fn bubblewrap_available() -> bool {
-    harn_sandbox::SandboxType::Bubblewrap.is_available()
-}
-
 #[tokio::test]
 async fn each_file_operation() {
     if !bubblewrap_available() {

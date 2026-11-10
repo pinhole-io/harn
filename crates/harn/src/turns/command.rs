@@ -125,7 +125,7 @@ impl TurnHub {
                 .await
                 .push_back(super::plugin::TurnMessage {
                     role: super::plugin::TurnRole::User,
-                    text,
+                    text: format!("Follow this new instruction in the reply: {text}"),
                     images,
                 });
             return CommandOutcome::Ack(ack);
