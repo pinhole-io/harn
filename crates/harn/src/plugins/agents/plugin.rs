@@ -411,15 +411,7 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
             "dependency",
             "depends_on"
         ]);
-        schema["properties"]["tasks"]["items"]["required"] = required.clone();
-        schema["allOf"] = json!([{
-            "if": {
-                "properties": {"action": {"const": "spawn"}},
-                "required": ["action"],
-                "not": {"required": ["tasks"]}
-            },
-            "then": {"required": required}
-        }]);
+        schema["properties"]["tasks"]["items"]["required"] = required;
     }
     schema
 }
@@ -544,14 +536,14 @@ mod tests {
             "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
         ));
         assert!(role_description.contains("Explorer is read-only: read, ls, and grep."));
-        let singular = schema["allOf"][0]["then"]["required"]
-            .as_array()
-            .expect("singular required");
-        assert!(singular.iter().any(|item| item == "objective"));
-        assert!(singular.iter().any(|item| item == "depends_on"));
-        assert_eq!(schema["properties"]["tasks"]["maxItems"].as_u64(), Some(16));
+        assert!(schema.get("allOf").is_none());
+        assert!(schema.get("oneOf").is_none());
+        assert_eq!(schema["type"], "object");
         let description = spec.description.expect("description");
+        assert!(description.contains("objective"));
+        assert!(description.contains("depends_on"));
         assert!(description.contains("one to 16"));
+        assert_eq!(schema["properties"]["tasks"]["maxItems"].as_u64(), Some(16));
     }
 
     #[test]

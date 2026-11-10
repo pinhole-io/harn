@@ -87,15 +87,15 @@ Lane guide:\n\
 - code: implement or fix code. Tests must pass before the work is done.\n\
 - research: investigation that must not change the workspace. Read files or the public web. Cite sources. The plan tool may record the findings.\n\
 - plan_execute: multi-step work that must run in this turn. Drafted steps are saved with the plan tool.\n\
-Prefer read for questions about this project, repo, codebase, or workspace.\n\
-Prefer answer for a concept that needs no files and no saved plan.\n\
-Prefer answer when the user asks to create, update, delete, list, or inspect a Harn skill.\n\
-Prefer code when the user asks to change, fix, or implement code.\n\
-Prefer tool_loop when the user asks to create, revise, show, or execute a saved plan.\n\
-Prefer plan_execute when the user wants those steps carried out now.\n\
-Prefer research when the request asks to investigate, compare, or cite sources.\n\
-Prefer research for a public-web question that needs search or browser tools.\n\
-Prefer tool_loop for a small task or a change in this workspace.\n\nWorkflows:\n",
+Use answer for a concept that needs no files and no saved plan.\n\
+Use answer when the user asks to create, update, delete, list, or inspect a Harn skill.\n\
+Use read for a question about this project, a file, or where a type is defined. Do not edit.\n\
+Use code when the user asks to change, fix, or implement code, or to make a test pass.\n\
+Use research when the user asks to investigate, compare, or cite a source. Do not edit.\n\
+Use research for a public-web question that needs search or browser tools.\n\
+Use plan_execute when the user asks for a plan, or for several steps carried out in this turn.\n\
+Use tool_loop to show, save, or revise one saved plan.\n\
+Do not use tool_loop for a concept, a lookup, a citation, a code change, or a multi-step plan.\n\nWorkflows:\n",
     );
     for workflow in registry.list() {
         lines.push_str("- ");
@@ -228,7 +228,9 @@ mod tests {
         let prompt = chooser_prompt(&registry, "fix the bug");
         assert!(prompt.contains("answer|read|tool_loop|code|research|plan_execute"));
         assert!(prompt.contains("skill tool can manage Harn skills"));
-        assert!(prompt.contains("Prefer answer when the user asks to create, update, delete, list, or inspect a Harn skill."));
+        assert!(prompt.contains("Use answer when the user asks to create, update, delete, list, or inspect a Harn skill."));
+        assert!(prompt.contains("Do not use tool_loop for a concept, a lookup, a citation, a code change, or a multi-step plan."));
+        assert!(!prompt.contains("small task or a change in this workspace"));
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
             Some(Lane::Read)

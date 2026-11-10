@@ -57,4 +57,6 @@ pub(crate) use settings::{
 pub(crate) use stream::{InputPiece, PieceLane, StreamPiece, ToolPiece};
 
 #[cfg(test)]
+mod evals;
+#[cfg(test)]
 mod tests;
