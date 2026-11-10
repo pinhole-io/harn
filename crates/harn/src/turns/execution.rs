@@ -202,6 +202,9 @@ impl TurnHub {
         } else {
             max_tool_rounds.min(self.max_tool_rounds)
         };
+        // A repeated tool failure stops this call. The job token stays active
+        // so a plan or code graph can still finish.
+        let call_cancel = job.cancel.child_token();
         let run = self.completer.complete(CompletionRequest {
             prompt,
             messages: &prep.messages,
@@ -209,7 +212,7 @@ impl TurnHub {
             model: &model,
             thinking: &thinking,
             max_tool_rounds: rounds,
-            cancel: job.cancel.clone(),
+            cancel: call_cancel.clone(),
             lane: Arc::clone(&lane),
             steering: Arc::clone(&self.steering),
         });
@@ -249,7 +252,7 @@ impl TurnHub {
                     &mut reasoning,
                     &job.command_id,
                     piece,
-                    &job.cancel,
+                    &call_cancel,
                     &failures,
                 )
                 .await?;
@@ -262,7 +265,7 @@ impl TurnHub {
                 &mut reasoning,
                 &job.command_id,
                 piece,
-                &job.cancel,
+                &call_cancel,
                 &failures,
             )
             .await?;
@@ -276,7 +279,12 @@ impl TurnHub {
         };
         match value {
             Ok(reply) => Ok(Finished { reply, reasoning }),
-            Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
+            Err(CompleterError::Cancelled) if job.cancel.is_cancelled() => {
+                Err(TurnStop::Static(TURN_CANCELLED))
+            }
+            Err(CompleterError::Cancelled) => {
+                Err(TurnStop::Static("stopped: the same tool failure repeated"))
+            }
             Err(
                 CompleterError::Credentials(message)
                 | CompleterError::Failed(message)

@@ -156,3 +156,8 @@ impl RunState {
 
 /// Caps for plan-execute retries.
 pub(crate) const MAX_STEP_RETRIES: u32 = 2;
+
+/// Safety limit for one drafted plan.
+///
+/// The draft prompt does not ask for this count. A plan may be shorter.
+pub(crate) const PLAN_STEP_CAP: usize = 32;

@@ -18,6 +18,38 @@ use super::*;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::log::{CommandOutcome, EventLog, LiveEvent};
 
+struct FailChooser {
+    hub: std::sync::Mutex<std::sync::Weak<TurnHub>>,
+    lane: Mutex<Option<Lane>>,
+}
+
+impl Completer for FailChooser {
+    fn complete<'a>(
+        &'a self,
+        _request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            let hub = self.hub.lock().ok().and_then(|slot| slot.upgrade());
+            if let Some(hub) = hub
+                && let Some(state) = hub.run_state.lock().await.as_ref()
+            {
+                *self.lane.lock().await = Some(state.lane);
+            }
+            Ok(ModelReply {
+                text: "still running".to_string(),
+                usage: None,
+            })
+        })
+    }
+
+    fn choose<'a>(
+        &'a self,
+        _request: ChooseRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
+        Box::pin(async { Err(CompleterError::Failed("chooser down".to_string())) })
+    }
+}
+
 struct Script {
     chunks: Vec<String>,
     calls: Arc<AtomicUsize>,
@@ -482,6 +514,31 @@ fn ack_of(outcome: CommandOutcome) -> harn_protocol::v1::CommandAck {
         CommandOutcome::Ack(ack) => ack,
         CommandOutcome::BadRequest(reason) => panic!("bad request: {reason}"),
     }
+}
+
+#[tokio::test]
+async fn chooser_failure_finishes_on_tool_loop() {
+    let completer = Arc::new(FailChooser {
+        hub: std::sync::Mutex::new(std::sync::Weak::new()),
+        lane: Mutex::new(None),
+    });
+    let (hub, mut live) = hub(completer.clone(), Vec::new()).await;
+    if let Ok(mut slot) = completer.hub.lock() {
+        *slot = Arc::downgrade(&hub);
+    }
+    let ack = ack_of(
+        hub.handle(submit_command("c1", "explain a lifetime", "cli"))
+            .await,
+    );
+    assert!(ack.accepted, "{}", ack.error);
+    let assistant = wait_kind(&mut live, "assistant").await;
+    match assistant.event.and_then(|event| event.event) {
+        Some(v1::agent_event::Event::Assistant(event)) => {
+            assert_eq!(event.text, "still running");
+        }
+        _ => panic!("expected assistant"),
+    }
+    assert_eq!(*completer.lane.lock().await, Some(Lane::ToolLoop));
 }
 
 #[tokio::test]
@@ -1151,7 +1208,7 @@ async fn read_lane_keeps_read_only_tools() {
 }
 
 #[tokio::test]
-async fn code_lane_keeps_tools_and_requires_tests() {
+async fn code_lane_without_shell_skips_the_test_instruction() {
     let calls = Arc::new(AtomicUsize::new(0));
     let last_names = Arc::new(Mutex::new(Vec::new()));
     let last_prompt = Arc::new(Mutex::new(String::new()));
@@ -1180,8 +1237,9 @@ async fn code_lane_keeps_tools_and_requires_tests() {
         ]
     );
     let prompt = last_prompt.lock().await;
-    assert!(prompt.contains("Run this project's tests before you say the work is done."));
-    assert!(prompt.contains("Do not say the work is done without a passing test result"));
+    assert!(prompt.contains("The shell tool is not on this turn."));
+    assert!(prompt.contains("say that tests were not run"));
+    assert!(!prompt.contains("Run this project's tests before you say the work is done."));
 }
 
 #[tokio::test]

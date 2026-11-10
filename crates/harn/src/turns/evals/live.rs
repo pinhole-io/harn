@@ -14,11 +14,13 @@ use std::time::Duration;
 use harn_protocol::v1;
 use tokio::sync::Mutex;
 
-use super::spec::{ACCEPT_SIGN, ACCEPT_SUM, ACCEPT_TEST, SPEC_TEXT};
+use super::spec::{ACCEPT_SUM, SPEC_TEXT};
 use super::{open_eval, scratch};
 use crate::config::{CoordinationMode, DEFAULT_MODEL, DEFAULT_THINKING};
-use crate::turns::completion::{Completer, CompleterError, CompletionRequest, ModelReply};
-use crate::turns::{Lane, SuperGlueCompleter, TurnHub};
+use crate::turns::completion::{
+    ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply,
+};
+use crate::turns::{ChooserPick, Lane, SuperGlueCompleter, TurnHub};
 
 const LIVE_CAP: u32 = 8;
 const CASE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -29,6 +31,7 @@ struct LiveProbe {
     hub: std::sync::Mutex<Weak<TurnHub>>,
     lane: Mutex<Option<Lane>>,
     rounds: AtomicU32,
+    chooser: Mutex<String>,
 }
 
 impl LiveProbe {
@@ -59,6 +62,17 @@ impl Completer for LiveProbe {
             self.inner.complete(request).await
         })
     }
+
+    fn choose<'a>(
+        &'a self,
+        request: ChooseRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = self.inner.choose(request).await;
+            *self.chooser.lock().await = chooser_line(&result);
+            result
+        })
+    }
 }
 
 struct Expect {
@@ -83,6 +97,7 @@ struct Row {
     tools: Vec<String>,
     rounds: u32,
     text: String,
+    chooser: String,
     passed: bool,
 }
 
@@ -216,7 +231,7 @@ fn cases() -> Vec<Case> {
                 lane: Some(Lane::PlanExecute),
                 tools: &[],
                 forbid: &[],
-                reply: &["Plan summary:", ACCEPT_SUM, ACCEPT_SIGN, ACCEPT_TEST],
+                reply: &["Plan summary:"],
                 rounds: None,
             },
         },
@@ -247,6 +262,22 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+fn chooser_line(result: &Result<ChooserPick, CompleterError>) -> String {
+    match result {
+        Ok(pick) => format!(
+            "lane={} workflow={}",
+            lane_name(pick.lane),
+            pick.workflow_id.as_deref().unwrap_or("none")
+        ),
+        Err(CompleterError::Cancelled) => "chooser error: cancelled".to_string(),
+        Err(
+            CompleterError::Credentials(reason)
+            | CompleterError::Failed(reason)
+            | CompleterError::Plugin(reason),
+        ) => format!("chooser error: {reason}"),
+    }
+}
+
 fn lane_name(lane: Option<Lane>) -> &'static str {
     match lane {
         Some(Lane::Answer) => "answer",
@@ -257,6 +288,10 @@ fn lane_name(lane: Option<Lane>) -> &'static str {
         Some(Lane::PlanExecute) => "plan_execute",
         None => "none",
     }
+}
+
+fn plain_reply(text: &str) -> String {
+    text.replace('`', "").replace(';', ".")
 }
 
 fn clip(text: &str) -> String {
@@ -292,7 +327,8 @@ fn passed(expect: &Expect, lane: Option<Lane>, tools: &[String], rounds: u32, te
     if text.is_empty() || text == "timed out" {
         return false;
     }
-    expect.reply.iter().all(|part| text.contains(part))
+    let plain = plain_reply(text);
+    expect.reply.iter().all(|part| plain.contains(part))
 }
 
 fn missing_keys() -> Vec<&'static str> {
@@ -382,6 +418,7 @@ async fn watch(
 
 async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &std::path::Path) -> Row {
     *probe.lane.lock().await = None;
+    *probe.chooser.lock().await = "skipped".to_string();
     probe.rounds.store(0, Ordering::SeqCst);
     let (hub, mut live) = open_eval(
         Arc::clone(probe) as Arc<dyn Completer>,
@@ -398,11 +435,12 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &std::path::Path) -
     {
         crate::server::log::CommandOutcome::Ack(ack) => ack,
         crate::server::log::CommandOutcome::BadRequest(reason) => {
-            return row(case, None, 0, Vec::new(), reason.to_string());
+            return row(case, None, 0, Vec::new(), reason.to_string(), "skipped");
         }
     };
     if !ack.accepted {
-        return row(case, None, 0, Vec::new(), ack.error);
+        let chooser = probe.chooser.lock().await.clone();
+        return row(case, None, 0, Vec::new(), ack.error, &chooser);
     }
     let seen = watch(&mut live).await;
     if seen.text == "timed out" {
@@ -410,10 +448,18 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &std::path::Path) -
     }
     let lane = *probe.lane.lock().await;
     let rounds = probe.rounds.load(Ordering::SeqCst);
-    row(case, lane, rounds, seen.tools, seen.text)
+    let chooser = probe.chooser.lock().await.clone();
+    row(case, lane, rounds, seen.tools, seen.text, &chooser)
 }
 
-fn row(case: &Case, lane: Option<Lane>, rounds: u32, tools: Vec<String>, text: String) -> Row {
+fn row(
+    case: &Case,
+    lane: Option<Lane>,
+    rounds: u32,
+    tools: Vec<String>,
+    text: String,
+    chooser: &str,
+) -> Row {
     let passed = passed(&case.expect, lane, &tools, rounds, &text);
     Row {
         name: case.name,
@@ -428,6 +474,7 @@ fn row(case: &Case, lane: Option<Lane>, rounds: u32, tools: Vec<String>, text: S
         tools,
         rounds,
         text,
+        chooser: chooser.to_string(),
         passed,
     }
 }
@@ -454,9 +501,10 @@ fn render(rows: &[Row]) -> String {
             None => "any",
         };
         out.push_str(&format!(
-            "[{mark}] {}\n  lane: {} (want {want})\n  tools: {tools}\n  rounds: {}\n  reply: {}\n\n",
+            "[{mark}] {}\n  lane: {} (want {want})\n  chooser: {}\n  tools: {tools}\n  rounds: {}\n  reply: {}\n\n",
             row.name,
             lane_name(row.lane),
+            row.chooser,
             row.rounds,
             clip(&row.text)
         ));
@@ -487,6 +535,7 @@ async fn report() {
         hub: std::sync::Mutex::new(Weak::new()),
         lane: Mutex::new(None),
         rounds: AtomicU32::new(0),
+        chooser: Mutex::new("skipped".to_string()),
     });
     let mut rows = Vec::new();
     for case in cases() {

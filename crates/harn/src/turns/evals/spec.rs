@@ -6,10 +6,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{EvalModel, Script, fail_prompt, finish_prompt, has, offered, scratch};
+use super::{EvalModel, Script, finish_prompt, has, offered, scratch};
 use crate::config::CoordinationMode;
 use crate::turns::Lane;
-use crate::turns::limits::PLAN_GRAPH_FAILED;
 
 const SPEC_FILE: &str = "SPEC.md";
 pub(super) const ACCEPT_SUM: &str = "add returns the sum of two integers.";
@@ -86,7 +85,7 @@ async fn spec_plan_keeps_each_acceptance_check() {
 }
 
 #[tokio::test]
-async fn spec_plan_with_too_few_checks_fails() {
+async fn spec_plan_with_two_steps_still_runs() {
     let scratch = with_spec();
     let model = EvalModel::new(
         "plan_execute",
@@ -95,14 +94,17 @@ async fn spec_plan_with_too_few_checks_fails() {
             step: "checked the spec",
         },
     );
-    let text = fail_prompt(
-        model,
+    let text = finish_prompt(
+        Arc::clone(&model),
         CoordinationMode::Single,
         &scratch.0,
         "Plan a short change from SPEC.md.",
     )
     .await;
-    assert_eq!(text, PLAN_GRAPH_FAILED);
+    assert_eq!(*model.lane.lock().await, Some(Lane::PlanExecute));
+    assert!(text.contains("Plan summary:"));
+    assert!(text.contains(ACCEPT_SUM));
+    assert!(text.contains(ACCEPT_SIGN));
 }
 
 #[tokio::test]

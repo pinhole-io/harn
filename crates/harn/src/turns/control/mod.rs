@@ -20,9 +20,11 @@ pub(crate) use state::RunState;
 #[allow(unused_imports)]
 pub(crate) use state::TaskType;
 #[cfg(test)]
-pub(crate) use triage::TRIAGE_MODEL;
-#[cfg(test)]
-pub(crate) use triage::{ChooserPick, is_chooser_prompt, triage};
+pub(crate) use triage::is_chooser_prompt;
+pub(crate) use triage::{
+    CHOOSER_MIN_CONFIDENCE, ChooserPick, TRIAGE_MODEL, chooser_prompt, chooser_questions,
+    chooser_state, parse_chooser_reply, pick_from_answers, triage,
+};
 pub(crate) use verify::VerifierRegistry;
 #[cfg(test)]
 pub(crate) use workflow::CHAT_ID;

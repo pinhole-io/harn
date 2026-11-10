@@ -401,31 +401,6 @@ async fn finish_prompt(
     assistant_text(&wait_kind(&mut live, "assistant").await)
 }
 
-async fn fail_prompt(
-    model: Arc<EvalModel>,
-    coordination: CoordinationMode,
-    root: &Path,
-    prompt: &str,
-) -> String {
-    let (hub, mut live) =
-        open_eval(model.clone(), coordination, root, HUB_CAP, WORKFLOW_ROUNDS).await;
-    model.bind(&hub);
-    let ack = ack_of(hub.handle(submit_command("c1", prompt, "cli")).await);
-    assert!(ack.accepted, "{}", ack.error);
-    error_text(&wait_kind(&mut live, "error").await)
-}
-
-fn error_text(envelope: &AgentEventEnvelope) -> String {
-    match envelope
-        .event
-        .as_ref()
-        .and_then(|event| event.event.as_ref())
-    {
-        Some(v1::agent_event::Event::Error(event)) => event.message.clone(),
-        _ => panic!("expected error"),
-    }
-}
-
 async fn run_prompt(model: Arc<EvalModel>, coordination: CoordinationMode, prompt: &str) -> String {
     let scratch = scratch();
     finish_prompt(model, coordination, &scratch.0, prompt).await

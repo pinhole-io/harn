@@ -5,16 +5,17 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use super::saved_plan;
-use super::state::{Lane, MAX_STEP_RETRIES, Pause, Risk, RunState, Step, StepStatus};
-use super::triage::{ChooserPick, TRIAGE_MODEL, chooser_prompt, parse_chooser_reply, triage};
+use super::state::{
+    Lane, MAX_STEP_RETRIES, PLAN_STEP_CAP, Pause, Risk, RunState, Step, StepStatus,
+};
+use super::triage::{ChooserPick, triage};
 use super::verify::VerifyResult;
 use super::workflow::WorkflowSpec;
 use crate::plugins::user_input::{ApprovalDecision, InputAnswer, InputQuestion};
-use crate::turns::completion::{CompleterError, CompletionRequest, PromptBlocks};
+use crate::turns::completion::{ChooseRequest, CompleterError, PromptBlocks};
 use crate::turns::hub::{Finished, Job, TurnHub, TurnStop};
 use crate::turns::limits::TURN_CANCELLED;
 use crate::turns::plugin::{TurnMessage, TurnPrep, TurnRole};
-use crate::turns::stream::PieceLane;
 
 /// Tracks repeated tool failures inside one Act call.
 #[derive(Default)]
@@ -71,6 +72,11 @@ or fetch network resources. Cite the paths you used. Do not claim you changed a 
 pub(super) const CODE_LANE_PROMPT: &str = "Change the code the request needs. Run this project's tests before you say the work \
 is done. If a test fails, fix the cause and run the tests again. Do not say the work is done \
 without a passing test result from this turn.";
+
+pub(super) const CODE_LANE_NO_SHELL: &str = "Change the code the request needs. The shell tool is not on this turn. \
+Do not call it. Make the edit, then stop calling tools. Say that tests were not run.";
+
+const DRAFT_READ_TOOLS: &[&str] = &["read", "ls"];
 
 impl TurnHub {
     /// Ask the user before the lead merges a child branch.
@@ -172,39 +178,24 @@ impl TurnHub {
 
     /// Ask Jev which workflow and lane to use for this turn.
     async fn choose_path(&self, job: &Job, triage_text: &str) -> Result<ChooserPick, TurnStop> {
-        let chooser = chooser_prompt(&self.workflows, triage_text);
-        let messages = [TurnMessage {
-            role: TurnRole::User,
-            text: chooser,
-            images: Vec::new(),
-        }];
-        let empty = superglue::tools::ToolRegistry::new();
-        let lane = Arc::new(PieceLane::new());
-        let triage_prompt = PromptBlocks::cached_only(
-            "You route Harn turns. Reply with the JSON object only. No prose.",
-        );
-        let thinking = "none";
         let reply = self
             .completer
-            .complete(CompletionRequest {
-                prompt: &triage_prompt,
-                messages: &messages,
-                tools: &empty,
-                model: TRIAGE_MODEL,
-                thinking,
-                max_tool_rounds: 0,
+            .choose(ChooseRequest {
+                request: triage_text,
+                workflows: &self.workflows,
                 cancel: job.cancel.clone(),
-                lane,
-                steering: Arc::clone(&self.steering),
             })
             .await;
         match reply {
-            Ok(reply) => Ok(parse_chooser_reply(&reply.text)),
+            Ok(pick) => Ok(pick),
             Err(CompleterError::Cancelled) => Err(TurnStop::Static(TURN_CANCELLED)),
-            Err(_) => Ok(ChooserPick {
-                workflow_id: None,
-                lane: None,
-            }),
+            Err(error) => {
+                tracing::warn!(error = %chooser_reason(&error), "chooser failed");
+                Ok(ChooserPick {
+                    workflow_id: None,
+                    lane: None,
+                })
+            }
         }
     }
 
@@ -396,12 +387,7 @@ impl TurnHub {
         if !workflow.outline.is_empty() {
             return Ok(outline_steps(workflow));
         }
-        let plan_prompt = format!(
-            "{}\n\nDraft a plan of 3 to 8 steps for this request. \
-Reply with JSON only: {{\"steps\":[{{\"id\":\"1\",\"intent\":\"...\",\
-\"tools\":[\"read\"],\"expected\":\"...\",\"risk\":\"read|write|destructive\"}}]}}.\n\nRequest:\n{}",
-            workflow.prompt, job.prompt
-        );
+        let plan_prompt = draft_prompt(&workflow.prompt, &job.prompt);
         let messages = {
             let mut messages = prep.messages.clone();
             messages.push(TurnMessage {
@@ -411,10 +397,24 @@ Reply with JSON only: {{\"steps\":[{{\"id\":\"1\",\"intent\":\"...\",\
             });
             messages
         };
-        let empty = superglue::tools::ToolRegistry::new();
+        let source = if job.unattended {
+            &self.unattended_tools
+        } else {
+            &self.tools
+        };
+        let tools = intersect_tools(source, DRAFT_READ_TOOLS).await;
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
+        // The draft uses the turn round budget. A private cap can end the read
+        // before the model can reply with the plan.
         let finished = self
-            .drive_limited(job, &TurnPrep { messages }, prompt, &empty, 0, tracker)
+            .drive_limited(
+                job,
+                &TurnPrep { messages },
+                prompt,
+                &tools,
+                workflow.max_rounds.max(1),
+                tracker,
+            )
             .await?;
         parse_plan(&finished.reply.text).ok_or(TurnStop::Static("invalid plan"))
     }
@@ -561,6 +561,15 @@ pub(super) fn synthesize_plan(state: &RunState) -> String {
     out
 }
 
+fn chooser_reason(error: &CompleterError) -> String {
+    match error {
+        CompleterError::Cancelled => "cancelled".to_string(),
+        CompleterError::Credentials(reason)
+        | CompleterError::Failed(reason)
+        | CompleterError::Plugin(reason) => reason.clone(),
+    }
+}
+
 pub(super) fn with_workflow_prompt(prompt: &PromptBlocks, workflow: &WorkflowSpec) -> PromptBlocks {
     let mut volatile = prompt.volatile.clone();
     if !workflow.prompt.is_empty() {
@@ -629,7 +638,7 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
         serde_json::from_str(&trimmed[start..=end]).ok()?
     };
     let steps = value.get("steps")?.as_array()?;
-    if steps.len() < 3 || steps.len() > 8 {
+    if steps.is_empty() || steps.len() > PLAN_STEP_CAP {
         return None;
     }
     let mut out = Vec::with_capacity(steps.len());
@@ -727,6 +736,19 @@ Do not invent a saved plan id."
     }
 }
 
+fn draft_prompt(workflow_prompt: &str, request: &str) -> String {
+    format!(
+        "{workflow_prompt}\n\nRead each named file once with the read tool. \
+Then stop calling tools and reply with JSON only. \
+Write the steps this request needs. Use as many as the work needs, and no more. \
+A step is one action. Do not pad the list to a count, and do not collapse the work to fit a count. \
+When a file lists acceptance checks, the plan must meet each check. \
+The checks are not a script for the steps. \
+JSON shape: {{\"steps\":[{{\"id\":\"1\",\"intent\":\"...\",\
+\"tools\":[\"read\"],\"expected\":\"...\",\"risk\":\"read|write|destructive\"}}]}}.\n\nRequest:\n{request}"
+    )
+}
+
 pub(crate) async fn intersect_tools<N>(
     source: &superglue::tools::ToolRegistry,
     names: &[N],
@@ -753,6 +775,32 @@ mod tests {
     use crate::turns::control::state::TaskType;
 
     #[test]
+    fn draft_prompt_names_the_read_tool_and_acceptance_checks() {
+        let text = draft_prompt("", "Plan the work in SPEC.md.");
+        assert!(text.contains("read tool"));
+        assert!(text.contains("stop calling tools"));
+        assert!(text.contains("as many as the work needs"));
+        assert!(text.contains("not a script for the steps"));
+        assert!(!text.contains("3 to 8"));
+        assert!(text.contains("Plan the work in SPEC.md."));
+    }
+
+    #[test]
+    fn parse_plan_accepts_any_useful_length() {
+        let one = r#"{"steps":[{"id":"1","intent":"read the spec","tools":["read"],"expected":"seen","risk":"read"}]}"#;
+        assert_eq!(parse_plan(one).expect("one step").len(), 1);
+        let mut steps = Vec::new();
+        for id in 1..=9 {
+            steps.push(format!(
+                r#"{{"id":"{id}","intent":"step {id}","tools":["read"],"expected":"done","risk":"read"}}"#
+            ));
+        }
+        let nine = format!(r#"{{"steps":[{}]}}"#, steps.join(","));
+        assert_eq!(parse_plan(&nine).expect("nine steps").len(), 9);
+        assert!(parse_plan(r#"{"steps":[]}"#).is_none());
+    }
+
+    #[test]
     fn orchestrate_lead_only_delegates() {
         assert_eq!(LEAD_TOOLS, ["agents", "plan", "ask_user", "skill"]);
         assert!(
@@ -776,19 +824,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_plan_requires_three_to_eight_steps() {
-        assert!(parse_plan(r#"{"steps":[{"intent":"a","risk":"read"}]}"#).is_none());
+    fn parse_plan_keeps_a_short_plan_and_its_risk() {
+        let one = parse_plan(r#"{"steps":[{"intent":"a","risk":"read"}]}"#).expect("one step");
+        assert_eq!(one.len(), 1);
         let plan = parse_plan(
             r#"{"steps":[
             {"id":"1","intent":"a","tools":["read"],"expected":"x","risk":"read"},
             {"id":"2","intent":"b","tools":["read"],"expected":"y","risk":"read"},
             {"id":"3","intent":"c","tools":["write"],"expected":"z","risk":"write"}
             ]}"#,
-        );
-        let plan = match plan {
-            Some(plan) => plan,
-            None => panic!("plan"),
-        };
+        )
+        .expect("plan");
         assert_eq!(plan.len(), 3);
         assert_eq!(plan[2].risk, Risk::Write);
     }

@@ -19,7 +19,8 @@ mod stream;
 
 pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use completion::{
-    Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks, TokenCounts,
+    ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks,
+    TokenCounts,
 };
 #[cfg(test)]
 pub(crate) use control::{ChooserPick, Lane, WorkflowRegistry, is_chooser_prompt, triage};

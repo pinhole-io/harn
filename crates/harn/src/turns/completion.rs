@@ -6,7 +6,8 @@ use tokio::sync::Mutex;
 
 use tokio_util::sync::CancellationToken;
 
-use super::plugin::TurnMessage;
+use super::control::{ChooserPick, WorkflowRegistry, chooser_prompt, parse_chooser_reply};
+use super::plugin::{TurnMessage, TurnRole};
 use super::stream::PieceLane;
 
 pub(crate) use crate::prompting::PromptBlocks;
@@ -46,6 +47,16 @@ pub(crate) struct CompletionRequest<'a> {
     pub(crate) steering: Arc<Mutex<VecDeque<TurnMessage>>>,
 }
 
+/// Inputs for one control-path choice.
+pub(crate) struct ChooseRequest<'a> {
+    /// User text for this turn.
+    pub(crate) request: &'a str,
+    /// Workflows the chooser may name.
+    pub(crate) workflows: &'a WorkflowRegistry,
+    /// Stops the call when the turn is cancelled.
+    pub(crate) cancel: CancellationToken,
+}
+
 /// Streams one reply. Tests supply a fake. Production uses SuperGlue.
 pub(crate) trait Completer: Send + Sync {
     /// Push pieces on `lane`, then return the full reply.
@@ -56,4 +67,43 @@ pub(crate) trait Completer: Send + Sync {
         &'a self,
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>>;
+
+    /// Pick a workflow and a lane.
+    ///
+    /// The default sends the JSON chooser prompt through [`Self::complete`].
+    /// Production overrides this and calls System One.
+    fn choose<'a>(
+        &'a self,
+        request: ChooseRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            let prompt_text = chooser_prompt(request.workflows, request.request);
+            let messages = [TurnMessage {
+                role: TurnRole::User,
+                text: prompt_text,
+                images: Vec::new(),
+            }];
+            let empty = superglue::tools::ToolRegistry::new();
+            let lane = Arc::new(PieceLane::new());
+            let prompt = PromptBlocks::cached_only(
+                "You route Harn turns. Reply with the JSON object only. No prose.",
+            );
+            let thinking = "none";
+            let steering = Arc::new(Mutex::new(VecDeque::new()));
+            let reply = self
+                .complete(CompletionRequest {
+                    prompt: &prompt,
+                    messages: &messages,
+                    tools: &empty,
+                    model: super::control::TRIAGE_MODEL,
+                    thinking,
+                    max_tool_rounds: 0,
+                    cancel: request.cancel,
+                    lane,
+                    steering,
+                })
+                .await?;
+            Ok(parse_chooser_reply(&reply.text))
+        })
+    }
 }

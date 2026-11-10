@@ -2,12 +2,45 @@
 
 use super::state::{Lane, RunState, TaskType};
 use super::verify::UNCHECKED_ID;
-#[cfg(test)]
-use super::workflow::CHAT_ID;
-use super::workflow::{WorkflowRegistry, WorkflowSpec};
+use super::workflow::{CHAT_ID, WorkflowRegistry, WorkflowSpec};
+
+use superglue::systemone::{Choice, Questions, SystemOneResponse, choice_if_confident};
 
 /// Cheap model used only for the control-path chooser.
 pub(crate) const TRIAGE_MODEL: &str = "typesafe:jev-latest";
+
+/// Minimum System One confidence that keeps a lane or a workflow id.
+pub(crate) const CHOOSER_MIN_CONFIDENCE: f64 = 0.5;
+
+/// Maximum characters of user text sent to System One.
+const CHOOSER_STATE_CHARS: usize = 2_000;
+
+const LANE_OPTIONS: &[(&str, &str)] = &[
+    (
+        "answer",
+        "Chat and explanations. No workspace file tools. Use this for a concept that needs no files and no saved plan. Use this when the user asks to create, update, delete, list, or inspect a Harn skill.",
+    ),
+    (
+        "read",
+        "Where a type or a file is defined, or the user asks to read a file and report what it says. The user does not ask to cite, compare, or investigate. Do not edit.",
+    ),
+    (
+        "tool_loop",
+        "Show, save, or revise one saved plan. Do not use this for a concept, a lookup, a citation, a code change, or a multi-step plan.",
+    ),
+    (
+        "code",
+        "The user asks to change, fix, or implement code, or to make a test pass. Tests must pass before the work is done.",
+    ),
+    (
+        "research",
+        "The user asks to cite, investigate, or compare, including a file in this project. Also a public-web question. Do not use this to read a file and report what it says. Do not edit.",
+    ),
+    (
+        "plan_execute",
+        "The user asks for a plan, or for several steps carried out in this turn. Drafted steps are saved with the plan tool.",
+    ),
+];
 
 /// Result of triage before Act.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,28 +108,23 @@ fn select_workflow<'a>(
 }
 
 /// Prompt for the Jev control-path chooser.
+///
+/// The lane lines are the same text as the System One Choice options.
 pub(crate) fn chooser_prompt(registry: &WorkflowRegistry, request: &str) -> String {
     let mut lines = String::from(
         "Select the control path for this user request.\n\
 Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|research|plan_execute\"}.\n\
 Use workflow_id \"chat\" when unsure.\n\
-Lane guide:\n\
-- answer: chat and explanations. The plan tool can save a plan. The skill tool can manage Harn skills. No workspace file tools.\n\
-- read: questions about this project, repo, codebase, or workspace. Read-only tools.\n\
-- tool_loop: small tasks that may change files or run a short command, and saved plans.\n\
-- code: implement or fix code. Tests must pass before the work is done.\n\
-- research: investigation that must not change the workspace. Read files or the public web. Cite sources. The plan tool may record the findings.\n\
-- plan_execute: multi-step work that must run in this turn. Drafted steps are saved with the plan tool.\n\
-Use answer for a concept that needs no files and no saved plan.\n\
-Use answer when the user asks to create, update, delete, list, or inspect a Harn skill.\n\
-Use read for a question about this project, a file, or where a type is defined. Do not edit.\n\
-Use code when the user asks to change, fix, or implement code, or to make a test pass.\n\
-Use research when the user asks to investigate, compare, or cite a source. Do not edit.\n\
-Use research for a public-web question that needs search or browser tools.\n\
-Use plan_execute when the user asks for a plan, or for several steps carried out in this turn.\n\
-Use tool_loop to show, save, or revise one saved plan.\n\
-Do not use tool_loop for a concept, a lookup, a citation, a code change, or a multi-step plan.\n\nWorkflows:\n",
+Lane guide:\n",
     );
+    for (key, description) in LANE_OPTIONS {
+        lines.push_str("- ");
+        lines.push_str(key);
+        lines.push_str(": ");
+        lines.push_str(description);
+        lines.push('\n');
+    }
+    lines.push_str("\nWorkflows:\n");
     for workflow in registry.list() {
         lines.push_str("- ");
         lines.push_str(&workflow.id);
@@ -107,6 +135,56 @@ Do not use tool_loop for a concept, a lookup, a citation, a code change, or a mu
     lines.push_str("\nUser request:\n");
     lines.push_str(request);
     lines
+}
+
+/// Choice questions for the System One chooser.
+///
+/// `workflow` is omitted when the registry holds only `chat`.
+pub(crate) fn chooser_questions(registry: &WorkflowRegistry) -> Questions {
+    let mut questions = Questions::new();
+    let mut lane = Choice::new("Select the control lane for this user request.");
+    for (key, description) in LANE_OPTIONS {
+        lane = lane.option(*key, *description);
+    }
+    let _ = questions.insert("lane", lane);
+    if registry.list().iter().any(|spec| spec.id != CHAT_ID) {
+        let mut workflow = Choice::new("Select the workflow id. Use chat when unsure.");
+        for spec in registry.list() {
+            let description = if spec.description.is_empty() {
+                spec.id.as_str()
+            } else {
+                spec.description.as_str()
+            };
+            workflow = workflow.option(spec.id.clone(), description);
+        }
+        let _ = questions.insert("workflow", workflow);
+    }
+    questions
+}
+
+/// User text clipped for the System One state field.
+pub(crate) fn chooser_state(request: &str) -> String {
+    superglue::systemone::clip_state(request, CHOOSER_STATE_CHARS)
+}
+
+/// Map a System One reply onto a [`ChooserPick`].
+///
+/// A missing answer, a low confidence, an unknown lane, or an unknown workflow id becomes `None`.
+pub(crate) fn pick_from_answers(
+    response: &SystemOneResponse,
+    registry: &WorkflowRegistry,
+    min_confidence: f64,
+) -> ChooserPick {
+    let lane = response
+        .answer("lane")
+        .and_then(|answer| choice_if_confident(answer, min_confidence))
+        .and_then(parse_lane);
+    let workflow_id = response
+        .answer("workflow")
+        .and_then(|answer| choice_if_confident(answer, min_confidence))
+        .filter(|id| registry.get(id).is_some())
+        .map(str::to_string);
+    ChooserPick { workflow_id, lane }
 }
 
 /// True when a completion request is the control-path chooser.
@@ -227,9 +305,12 @@ mod tests {
 
         let prompt = chooser_prompt(&registry, "fix the bug");
         assert!(prompt.contains("answer|read|tool_loop|code|research|plan_execute"));
-        assert!(prompt.contains("skill tool can manage Harn skills"));
-        assert!(prompt.contains("Use answer when the user asks to create, update, delete, list, or inspect a Harn skill."));
-        assert!(prompt.contains("Do not use tool_loop for a concept, a lookup, a citation, a code change, or a multi-step plan."));
+        assert!(prompt.contains(
+            "Use this when the user asks to create, update, delete, list, or inspect a Harn skill."
+        ));
+        assert!(prompt.contains(
+            "Do not use this for a concept, a lookup, a citation, a code change, or a multi-step plan."
+        ));
         assert!(!prompt.contains("small task or a change in this workspace"));
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
@@ -291,5 +372,170 @@ mod tests {
         assert_eq!(decision.state.workflow_id, "demo/lookup");
         assert_eq!(decision.state.lane, Lane::ToolLoop);
         assert_eq!(decision.state.task_type, TaskType::Lookup);
+    }
+
+    fn choice_response(
+        lane: &str,
+        lane_confidence: f64,
+        workflow: Option<(&str, f64)>,
+    ) -> superglue::systemone::SystemOneResponse {
+        use std::collections::BTreeMap;
+
+        use superglue::systemone::{Answer, SystemOneResponse, SystemOneUsage};
+
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "lane".to_string(),
+            Answer::Choice {
+                choice: lane.to_string(),
+                probabilities: BTreeMap::new(),
+                confidence: lane_confidence,
+            },
+        );
+        if let Some((id, confidence)) = workflow {
+            answers.insert(
+                "workflow".to_string(),
+                Answer::Choice {
+                    choice: id.to_string(),
+                    probabilities: BTreeMap::new(),
+                    confidence,
+                },
+            );
+        }
+        SystemOneResponse {
+            model: "jev-latest".to_string(),
+            answers,
+            usage: SystemOneUsage::default(),
+        }
+    }
+
+    fn demo_registry() -> WorkflowRegistry {
+        let mut registry = WorkflowRegistry::with_chat(4);
+        registry
+            .register(WorkflowSpec {
+                id: "demo/lookup".to_string(),
+                description: "Look up files".to_string(),
+                lane: LanePolicy::Fixed(Lane::ToolLoop),
+                tools: vec!["read".to_string()],
+                task_type: TaskType::Lookup,
+                verifier_id: UNCHECKED_ID.to_string(),
+                criteria: "found the file".to_string(),
+                prompt: "Use read only.".to_string(),
+                max_rounds: 2,
+                outline: Vec::new(),
+            })
+            .expect("demo workflow");
+        registry
+    }
+
+    #[test]
+    fn chooser_questions_list_six_lanes_and_skip_chat_only_workflow() {
+        use superglue::systemone::Question;
+
+        let questions = chooser_questions(&WorkflowRegistry::with_chat(4));
+        let Some(Question::Choice { criteria, .. }) = questions.0.get("lane") else {
+            panic!("lane question");
+        };
+        let keys: Vec<_> = criteria.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec![
+                "answer",
+                "code",
+                "plan_execute",
+                "read",
+                "research",
+                "tool_loop"
+            ]
+        );
+        assert_eq!(
+            criteria["answer"].as_str(),
+            Some(
+                "Chat and explanations. No workspace file tools. Use this for a concept that needs no files and no saved plan. Use this when the user asks to create, update, delete, list, or inspect a Harn skill."
+            )
+        );
+        assert!(questions.0.get("workflow").is_none());
+    }
+
+    #[test]
+    fn read_is_not_the_citation_lane() {
+        use superglue::systemone::Question;
+
+        let registry = WorkflowRegistry::with_chat(4);
+        let questions = chooser_questions(&registry);
+        let Some(Question::Choice { criteria, .. }) = questions.0.get("lane") else {
+            panic!("lane question");
+        };
+        let read = criteria["read"].as_str().expect("read text");
+        let research = criteria["research"].as_str().expect("research text");
+        assert!(read.contains("does not ask to cite"));
+        assert!(read.contains("read a file and report what it says"));
+        assert!(!read.contains("cite a source"));
+        assert!(research.contains("cite"));
+        assert!(research.contains("file in this project"));
+        let prompt = chooser_prompt(&registry, "cite the file");
+        assert!(prompt.contains(read));
+        assert!(prompt.contains(research));
+    }
+
+    #[test]
+    fn chooser_questions_add_workflow_when_the_registry_has_more_than_chat() {
+        use superglue::systemone::Question;
+
+        let questions = chooser_questions(&demo_registry());
+        let Some(Question::Choice { criteria, .. }) = questions.0.get("workflow") else {
+            panic!("workflow question");
+        };
+        assert!(criteria.contains_key("chat"));
+        assert!(criteria.contains_key("demo/lookup"));
+    }
+
+    #[test]
+    fn pick_from_answers_keeps_a_confident_lane_and_known_workflow() {
+        let registry = demo_registry();
+        let pick = pick_from_answers(
+            &choice_response("read", 0.9, Some(("demo/lookup", 0.8))),
+            &registry,
+            CHOOSER_MIN_CONFIDENCE,
+        );
+        assert_eq!(pick.lane, Some(Lane::Read));
+        assert_eq!(pick.workflow_id.as_deref(), Some("demo/lookup"));
+    }
+
+    #[test]
+    fn pick_from_answers_drops_low_confidence_unknown_lane_and_unknown_workflow() {
+        let registry = demo_registry();
+        let low = pick_from_answers(
+            &choice_response("read", 0.49, None),
+            &registry,
+            CHOOSER_MIN_CONFIDENCE,
+        );
+        assert_eq!(low.lane, None);
+        assert_eq!(low.workflow_id, None);
+
+        let unknown_lane = pick_from_answers(
+            &choice_response("orbit", 1.0, Some(("chat", 1.0))),
+            &registry,
+            CHOOSER_MIN_CONFIDENCE,
+        );
+        assert_eq!(unknown_lane.lane, None);
+        assert_eq!(unknown_lane.workflow_id.as_deref(), Some("chat"));
+
+        let unknown_workflow = pick_from_answers(
+            &choice_response("code", 1.0, Some(("missing/thing", 1.0))),
+            &registry,
+            CHOOSER_MIN_CONFIDENCE,
+        );
+        assert_eq!(unknown_workflow.lane, Some(Lane::Code));
+        assert_eq!(unknown_workflow.workflow_id, None);
+    }
+
+    #[test]
+    fn chooser_state_stops_at_two_thousand_characters() {
+        let long = "a".repeat(3_000);
+        let clipped = chooser_state(&long);
+        assert_eq!(clipped.chars().count(), 2_001);
+        assert!(clipped.starts_with(&"a".repeat(2_000)));
+        assert!(clipped.ends_with('…'));
     }
 }

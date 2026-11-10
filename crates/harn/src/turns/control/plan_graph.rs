@@ -17,7 +17,7 @@ use super::machine::{
     synthesize_plan, with_step_user,
 };
 use super::saved_plan;
-use super::state::{Budget, Lane, MAX_STEP_RETRIES, RunState, StepStatus};
+use super::state::{Budget, Lane, MAX_STEP_RETRIES, PLAN_STEP_CAP, RunState, StepStatus};
 use super::triage::{ChooserPick, triage};
 use super::workflow::WorkflowSpec;
 use crate::turns::completion::{ModelReply, PromptBlocks, TokenCounts};
@@ -87,13 +87,14 @@ impl PlanRoute {
     }
 }
 
-/// Draft visits equal the plan step budget. Step visits cover each step plus retries.
+/// How many times the draft may run again. This is not a step count.
 pub(super) fn plan_draft_visits() -> u32 {
     Budget::for_lane(Lane::PlanExecute).steps_left
 }
 
+/// Room for every accepted step, including retries.
 pub(super) fn plan_step_visits() -> u32 {
-    plan_draft_visits() * (MAX_STEP_RETRIES + 1)
+    (PLAN_STEP_CAP as u32) * (MAX_STEP_RETRIES + 1)
 }
 
 pub(super) fn plan_route_graph(
@@ -112,6 +113,7 @@ pub(super) fn plan_route_graph(
         .visits("draft", plan_draft_visits())
         .visits("step", plan_step_visits())
         .otherwise("begin", "draft")
+        .when("draft", "ok", json!(false), "finish")
         .otherwise("draft", "step")
         .when("step", "next", json!("draft"), "draft")
         .when("step", "next", json!("finish"), "finish")
@@ -243,11 +245,20 @@ impl GraphCall for DraftNode {
                 .draft_plan(&job, &self.ctx.prep, &self.ctx.blocks, &self.ctx.workflow)
                 .await
             {
-                Ok(plan) => run.plan = plan,
+                Ok(plan) => {
+                    run.budget.steps_left = plan.len() as u32;
+                    run.plan = plan;
+                }
                 Err(stop) if stop.as_str() == TURN_CANCELLED => {
                     return Err(GraphError::Cancelled);
                 }
-                Err(_) => return Err(GraphError::Stalled),
+                Err(stop) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "text": stop.as_str(),
+                        "attempt": attempt,
+                    }));
+                }
             }
             self.ctx
                 .hub
@@ -295,10 +306,11 @@ impl GraphCall for FinishNode {
         {
             tracing::warn!(error = %error, "saved plan was not marked completed");
         }
-        Ok(Value::String(join_answer(
-            &step_field(state, "text"),
-            &synthesize_plan(&run),
-        )))
+        let text = answer_text(state);
+        if run.plan.is_empty() {
+            return Ok(Value::String(text));
+        }
+        Ok(Value::String(join_answer(&text, &synthesize_plan(&run))))
     }
 }
 
@@ -458,6 +470,19 @@ fn node_attempt(state: &Value, node: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn answer_text(state: &Value) -> String {
+    let step = step_field(state, "text");
+    if !step.is_empty() {
+        return step;
+    }
+    state
+        .get("draft")
+        .and_then(|draft| draft.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
 fn step_field(state: &Value, key: &str) -> String {
     state
         .get("step")
@@ -568,6 +593,57 @@ mod tests {
             .expect("finish");
         assert_eq!(run.value(), &json!("shipped\n\nPlan summary:\n"));
         assert_eq!(draft.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_draft_finishes_with_the_stop_reason() {
+        let step = Arc::new(ScriptStep {
+            calls: AtomicUsize::new(0),
+            routes: &["finish"],
+            text: "should not run",
+        });
+        let graph = plan_route_graph(
+            Arc::new(FailDraft),
+            Arc::clone(&step) as Arc<dyn GraphCall>,
+            Arc::new(ReasonFinish),
+        )
+        .expect("plan graph");
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .expect("finish");
+        assert_eq!(run.value(), &json!("exceeded max tool rounds"));
+        assert_eq!(step.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct ReasonFinish;
+
+    #[async_trait]
+    impl GraphCall for ReasonFinish {
+        async fn call(
+            &self,
+            _client: &superglue::Client,
+            state: &Value,
+        ) -> Result<Value, GraphError> {
+            Ok(Value::String(super::answer_text(state)))
+        }
+    }
+
+    struct FailDraft;
+
+    #[async_trait]
+    impl GraphCall for FailDraft {
+        async fn call(
+            &self,
+            _client: &superglue::Client,
+            _state: &Value,
+        ) -> Result<Value, GraphError> {
+            Ok(json!({
+                "ok": false,
+                "text": "exceeded max tool rounds",
+                "attempt": 1,
+            }))
+        }
     }
 
     #[tokio::test]

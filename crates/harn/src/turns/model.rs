@@ -6,9 +6,13 @@ use std::sync::Arc;
 
 use base64::Engine;
 
+use super::control::{
+    CHOOSER_MIN_CONFIDENCE, ChooserPick, TRIAGE_MODEL, chooser_questions, chooser_state,
+    pick_from_answers,
+};
 use super::{
-    Completer, CompleterError, CompletionRequest, ModelReply, PieceLane, PromptBlocks, StreamPiece,
-    TokenCounts,
+    ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply, PieceLane,
+    PromptBlocks, StreamPiece, TokenCounts,
 };
 use crate::server::ServeError;
 
@@ -148,6 +152,36 @@ impl Completer for SuperGlueCompleter {
             }
         })
     }
+
+    fn choose<'a>(
+        &'a self,
+        request: ChooseRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            let state = chooser_state(request.request);
+            let questions = chooser_questions(request.workflows);
+            let body = superglue::systemone::SystemOneRequest::new(state, questions)
+                .with_model(TRIAGE_MODEL);
+            let credentials = superglue::providers::ProviderCredentials::from_env();
+            let call = superglue::systemone::system_one(&self.http, &credentials, body);
+            tokio::pin!(call);
+            let response = tokio::select! {
+                biased;
+                () = request.cancel.cancelled() => {
+                    return Err(CompleterError::Cancelled);
+                }
+                result = &mut call => result,
+            };
+            match response {
+                Ok(response) => Ok(pick_from_answers(
+                    &response,
+                    request.workflows,
+                    CHOOSER_MIN_CONFIDENCE,
+                )),
+                Err(err) => Err(map_system_one(&err)),
+            }
+        })
+    }
 }
 
 fn chat_message(message: &super::plugin::TurnMessage) -> superglue::openai::ChatMessage {
@@ -253,6 +287,15 @@ fn counts_from(usage: &superglue::proto::Usage) -> Option<TokenCounts> {
         prompt_tokens: usage.prompt_tokens,
         cached_tokens,
     })
+}
+
+fn map_system_one(err: &superglue::systemone::SystemOneError) -> CompleterError {
+    match err {
+        superglue::systemone::SystemOneError::Credentials(source) => {
+            CompleterError::Credentials(crate::fault::safe_error(source))
+        }
+        other => CompleterError::Failed(crate::fault::safe_error(other)),
+    }
 }
 
 fn map_chat_error(err: &superglue::chat::ChatError) -> CompleterError {

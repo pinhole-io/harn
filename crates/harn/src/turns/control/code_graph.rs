@@ -11,7 +11,9 @@ use superglue::graph::{Graph, GraphCall, GraphError};
 use superglue::http::{ClientConfig, HttpClient};
 use tokio::sync::Mutex;
 
-use super::machine::{CODE_LANE_PROMPT, FailureTracker, intersect_tools, with_workflow_prompt};
+use super::machine::{
+    CODE_LANE_NO_SHELL, CODE_LANE_PROMPT, FailureTracker, intersect_tools, with_workflow_prompt,
+};
 use super::state::{Budget, Lane, RunState, TaskType};
 use super::verify::CODE_ID;
 use super::workflow::WorkflowSpec;
@@ -140,7 +142,6 @@ impl GraphCall for EditNode {
                 .map_err(|_| GraphError::Stalled)?;
         }
         let mut prompt = with_workflow_prompt(&self.prompt, &self.workflow);
-        prompt.volatile.push(CODE_LANE_PROMPT.to_string());
         if let Some(evidence) = state
             .get("test")
             .and_then(|test| test.get("evidence"))
@@ -155,6 +156,17 @@ impl GraphCall for EditNode {
             &self.hub.tools
         };
         let tools = intersect_tools(source, &self.workflow.tools).await;
+        let has_shell = tools
+            .list_specs()
+            .await
+            .iter()
+            .any(|spec| spec.name == "shell");
+        let instruction = if has_shell {
+            CODE_LANE_PROMPT
+        } else {
+            CODE_LANE_NO_SHELL
+        };
+        prompt.volatile.push(instruction.to_string());
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let job = Job {
             command_id: self.command_id.clone(),
@@ -180,12 +192,11 @@ impl GraphCall for EditNode {
             Err(stop) if stop.as_str() == TURN_CANCELLED || self.cancel.is_cancelled() => {
                 Err(GraphError::Cancelled)
             }
-            Err(_) if stuck => Ok(json!({
-                "text": "Stopped: the same tool failure repeated.",
-                "attempt": attempt,
-                "stuck": true,
-            })),
-            Err(_) => Err(GraphError::Stalled),
+            Err(_) if stuck => Ok(edit_error_report(
+                "Stopped: the same tool failure repeated.",
+                attempt,
+            )),
+            Err(stop) => Ok(edit_error_report(stop.as_str(), attempt)),
             Ok(finished) => {
                 let mut text = finished.reply.text;
                 if stuck {
@@ -249,6 +260,14 @@ impl GraphCall for TestNode {
             "evidence": result.evidence,
         }))
     }
+}
+
+fn edit_error_report(reason: &str, attempt: u64) -> Value {
+    json!({
+        "text": reason,
+        "attempt": attempt,
+        "stuck": true,
+    })
 }
 
 fn previous_attempt(state: &Value) -> u64 {
@@ -330,7 +349,7 @@ mod tests {
     use serde_json::{Value, json};
     use superglue::graph::{GraphCall, GraphError};
 
-    use super::{EDIT_VISITS, code_edit_graph};
+    use super::{EDIT_VISITS, code_edit_graph, edit_error_report};
 
     fn client() -> superglue::Client {
         superglue::Client::builder()
@@ -477,6 +496,32 @@ mod tests {
         let graph = code_edit_graph(edit, Arc::clone(&test) as Arc<dyn GraphCall>).unwrap();
         let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
         assert_eq!(run.value(), &json!("draft"));
+        assert_eq!(test.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct StopEdit;
+
+    #[async_trait]
+    impl GraphCall for StopEdit {
+        async fn call(
+            &self,
+            _client: &superglue::Client,
+            _state: &Value,
+        ) -> Result<Value, GraphError> {
+            Ok(edit_error_report("exceeded max tool rounds (8)", 1))
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_error_is_the_report() {
+        let test = Arc::new(ScriptTest {
+            calls: AtomicUsize::new(0),
+            fail_first: None,
+        });
+        let graph =
+            code_edit_graph(Arc::new(StopEdit), Arc::clone(&test) as Arc<dyn GraphCall>).unwrap();
+        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        assert_eq!(run.value(), &json!("exceeded max tool rounds (8)"));
         assert_eq!(test.calls.load(Ordering::SeqCst), 0);
     }
 }
