@@ -751,13 +751,24 @@ async fn capture(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err("docker unavailable".to_string());
+    let mut child = None;
+    for attempt in 0..5 {
+        match cmd.spawn() {
+            Ok(spawned) => {
+                child = Some(spawned);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("docker unavailable".to_string());
+            }
+            // A just-written stand-in for `docker` can still be busy to execute.
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(_) => return Err("docker failed".to_string()),
         }
-        Err(_) => return Err("docker failed".to_string()),
-    };
+    }
+    let mut child = child.ok_or_else(|| "docker failed".to_string())?;
     let mut stdout = child
         .stdout
         .take()
@@ -1002,6 +1013,9 @@ mod tests {
         use std::io::Write;
         if let Err(error) = file.write_all(body.as_bytes()) {
             panic!("write script: {error}");
+        }
+        if let Err(error) = file.sync_all() {
+            panic!("sync script: {error}");
         }
     }
 
