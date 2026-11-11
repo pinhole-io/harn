@@ -2,6 +2,7 @@
 //!
 //! These tests do not call a provider. The live rows use the same areas.
 
+mod branch;
 mod checks;
 mod follow;
 mod session;

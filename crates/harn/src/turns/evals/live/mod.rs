@@ -258,7 +258,50 @@ fn passed(
     {
         return false;
     }
+    if expect
+        .tree_has
+        .iter()
+        .any(|(dir, needle)| !dir_contains(root, dir, needle))
+    {
+        return false;
+    }
     !expect.never_in_log.iter().any(|part| log.contains(part))
+}
+
+fn dir_contains(root: &Path, dir: &str, needle: &str) -> bool {
+    let mut pending = vec![root.join(dir)];
+    let mut seen = 0usize;
+    while let Some(path) = pending.pop() {
+        seen += 1;
+        if seen > 200 {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        if meta.len() > 65_536 {
+            continue;
+        }
+        if std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|text| text.contains(needle))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {

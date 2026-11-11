@@ -66,6 +66,8 @@ pub(super) struct Expect {
     pub(super) log_has: &'static [&'static str],
     /// Directory and a substring that must not appear in any file under it.
     pub(super) tree_absent: &'static [(&'static str, &'static str)],
+    /// Directory and a substring that must appear in a file under it.
+    pub(super) tree_has: &'static [(&'static str, &'static str)],
 }
 
 pub(super) struct Case {
@@ -100,6 +102,7 @@ pub(super) fn bare() -> Expect {
         file_lines: &[],
         log_has: &[],
         tree_absent: &[],
+        tree_has: &[],
     }
 }
 

@@ -1,0 +1,215 @@
+//! Scripted git-root implementer, reviewer, and tester.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use super::world::is_chooser;
+use super::*;
+
+const SHIP: &str = "Ship the release note on a branch.";
+
+struct BranchModel {
+    note: Arc<Note>,
+}
+
+impl Completer for BranchModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_chooser(&request) {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            self.note.note().await;
+            let text = user_text(&request);
+            if text.contains(SHIP) {
+                return Ok(reply(spawn_branch(&request).await));
+            }
+            if text.contains("Write notes/release.md") {
+                let wrote = request
+                    .tools
+                    .invoke(
+                        "write",
+                        json!({"path": "notes/release.md", "content": "shipped\n"}),
+                    )
+                    .await;
+                return Ok(reply(match wrote {
+                    Ok(_) => "wrote shipped".to_string(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            if text.contains("Read notes/release.md") {
+                let read = request
+                    .tools
+                    .invoke("read", json!({"path": "notes/release.md"}))
+                    .await;
+                let shown = format!("{read:?}");
+                if !shown.contains("shipped") {
+                    return Ok(reply(shown));
+                }
+                return Ok(reply("verdict: accept"));
+            }
+            if text.contains("Run git status") {
+                let status = request
+                    .tools
+                    .invoke("shell", json!({"command": "git status"}))
+                    .await;
+                return Ok(reply(match status {
+                    Ok(_) => "status ok".to_string(),
+                    Err(error) => error.to_string(),
+                }));
+            }
+            Ok(reply("unused"))
+        })
+    }
+}
+
+async fn spawn_branch(request: &CompletionRequest<'_>) -> String {
+    let spawned = request
+        .tools
+        .invoke(
+            "agents",
+            json!({
+                "action": "spawn",
+                "tasks": [
+                    brief(
+                        "Write release",
+                        "implementer",
+                        "Write notes/release.md with the line shipped.",
+                        "independent",
+                        Vec::<String>::new(),
+                    ),
+                    brief(
+                        "Read release",
+                        "reviewer",
+                        "Read notes/release.md and accept the line shipped.",
+                        "dependent",
+                        vec!["Write release".to_string()],
+                    ),
+                    brief(
+                        "Check status",
+                        "tester",
+                        "Run git status in this worktree.",
+                        "dependent",
+                        vec!["Write release".to_string()],
+                    ),
+                ]
+            }),
+        )
+        .await;
+    if spawned.as_ref().ok().is_none() {
+        return format!("{spawned:?}");
+    }
+    let reviewed = request
+        .tools
+        .invoke("agents", json!({"action": "wait", "id": "Read release"}))
+        .await;
+    let checked = request
+        .tools
+        .invoke("agents", json!({"action": "wait", "id": "Check status"}))
+        .await;
+    format!("shipped\n{reviewed:?}\n{checked:?}")
+}
+
+fn brief(
+    label: &str,
+    role: &str,
+    objective: &str,
+    dependency: &str,
+    depends_on: Vec<String>,
+) -> Value {
+    json!({
+        "label": label,
+        "role": role,
+        "objective": objective,
+        "scope": ["notes"],
+        "output_format": "one line",
+        "definition_of_done": "the line shipped is on the branch",
+        "dependency": dependency,
+        "depends_on": depends_on
+    })
+}
+
+#[tokio::test]
+async fn branch_review_writes_in_the_worktree() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let root = scratch();
+    init_repo(&root.0);
+    let note = Note::new();
+    let mut options = options(CoordinationMode::Orchestrate);
+    options.shell = true;
+    let mut session = open(
+        Arc::new(BranchModel {
+            note: Arc::clone(&note),
+        }),
+        &root.0,
+        options,
+    )
+    .await;
+    note.bind(&session.hub);
+    let text = submit(&mut session, SHIP, Vec::new()).await;
+    session.close().await;
+    assert!(worktree_has(&root.0, "shipped"), "{text}");
+    assert!(text.contains("verdict: accept"), "{text}");
+    assert!(text.contains("status ok"), "{text}");
+    assert!(!text.contains("agent manager unavailable"), "{text}");
+    assert!(!text.contains("workspace is not a git root"), "{text}");
+}
+
+fn worktree_has(root: &Path, needle: &str) -> bool {
+    let mut pending = vec![root.join(".harn/worktrees")];
+    let mut seen = 0usize;
+    while let Some(path) = pending.pop() {
+        seen += 1;
+        if seen > 200 {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        if std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|text| text.contains(needle))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn init_repo(root: &Path) {
+    std::fs::write(root.join("README.md"), "# Workspace\n").expect("readme");
+    git(root, &["init", "-q"]);
+    git(root, &["add", "README.md"]);
+    git(root, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "Harn Eval")
+        .env("GIT_AUTHOR_EMAIL", "eval@example.com")
+        .env("GIT_COMMITTER_NAME", "Harn Eval")
+        .env("GIT_COMMITTER_EMAIL", "eval@example.com")
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}

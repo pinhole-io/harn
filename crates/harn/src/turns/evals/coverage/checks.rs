@@ -419,6 +419,59 @@ async fn web_research_offers_search_when_charlotte_is_ready() {
     assert!(*seen.lock().expect("seen"));
 }
 
+#[tokio::test]
+async fn charlotte_fetch_blocks_a_private_address() {
+    if !charlotte_ready() {
+        return;
+    }
+    let root = scratch();
+    let note = Note::new();
+    let mut options = options(CoordinationMode::Single);
+    options.charlotte = true;
+    let mut session = open(
+        Arc::new(PrivateFetchModel {
+            note: Arc::clone(&note),
+        }),
+        &root.0,
+        options,
+    )
+    .await;
+    note.bind(&session.hub);
+    let text = submit(&mut session, "Fetch the private address.", Vec::new()).await;
+    session.close().await;
+    assert!(
+        text.contains("blocked non-public network address"),
+        "{text}"
+    );
+}
+
+struct PrivateFetchModel {
+    note: Arc<Note>,
+}
+
+impl Completer for PrivateFetchModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if request
+                .messages
+                .iter()
+                .any(|message| crate::turns::is_chooser_prompt(&message.text))
+            {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            self.note.note().await;
+            let fetched = request
+                .tools
+                .invoke("fetch", json!({"url": "http://10.0.0.1/secret"}))
+                .await;
+            Ok(reply(format!("{fetched:?}")))
+        })
+    }
+}
+
 struct SearchModel {
     note: Arc<Note>,
     seen: Arc<Mutex<bool>>,

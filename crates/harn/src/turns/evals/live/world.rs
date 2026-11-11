@@ -30,6 +30,7 @@ pub(super) fn push(rows: &mut Vec<Case>) {
     rows.push(stop_the_edit());
     rows.push(secret_present());
     rows.push(resume_plan());
+    rows.push(branch_review());
 }
 
 fn nested_note() -> Case {
@@ -231,4 +232,24 @@ fn resume_plan() -> Case {
             ..cases::bare()
         },
     }
+}
+
+fn branch_review() -> Case {
+    let mut case = one(
+        "branch review",
+        "Ship the release note on a branch. Use an implementer to write notes/release.md with the line shipped. A reviewer reads that file and accepts it. A tester runs git status in that worktree.",
+        CoordinationMode::Orchestrate,
+        Expect {
+            tools: &["agents"],
+            reply: &["shipped"],
+            absent_reply: &["agent manager unavailable"],
+            tree_has: &[(".harn/worktrees", "shipped")],
+            ..cases::bare()
+        },
+    );
+    case.need = Need::Shell;
+    case.options.shell = true;
+    case.fixture = Fixture::Repo;
+    case.options.case_timeout = Some(std::time::Duration::from_secs(300));
+    case
 }
