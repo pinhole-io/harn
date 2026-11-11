@@ -304,7 +304,7 @@ async fn write_file(
     arguments: &serde_json::Value,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
-    let path = resolve_arg(root, arguments)?;
+    let path = resolve_mutable_arg(root, arguments)?;
     let content = required_str(arguments, "content")?;
     if content.len() > MAX_FILE_BYTES as usize {
         return Err("file too large".to_string());
@@ -336,7 +336,7 @@ async fn delete_file(
     arguments: &serde_json::Value,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<serde_json::Value, String> {
-    let path = resolve_arg(root, arguments)?;
+    let path = resolve_mutable_arg(root, arguments)?;
     match sandbox {
         harn_sandbox::SandboxType::Off => {
             let meta = std::fs::metadata(&path).map_err(|err| io_message(&err))?;
@@ -354,6 +354,11 @@ async fn delete_file(
 fn resolve_arg(root: &Path, arguments: &serde_json::Value) -> Result<PathBuf, String> {
     let raw = required_str(arguments, "path")?;
     path::resolve(root, raw).map_err(ToString::to_string)
+}
+
+fn resolve_mutable_arg(root: &Path, arguments: &serde_json::Value) -> Result<PathBuf, String> {
+    let raw = required_str(arguments, "path")?;
+    path::resolve_mutable(root, raw).map_err(ToString::to_string)
 }
 
 fn display_path(root: &Path, path: &Path) -> String {

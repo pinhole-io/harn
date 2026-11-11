@@ -11,6 +11,7 @@
 //! Network stays off. A write binds the nearest existing directory as writable.
 //! The command creates missing parents inside that directory. It does not bind `/`.
 //! [`shell`] runs the caller command. Its working directory is the only writable root.
+//! In a Harn task worktree, the shell also mounts the repo Git data read-only.
 //! A command that wipes `/` or the workspace is refused and does not start.
 //! One allowlisted `docker` command runs on the host when [`HostBins`] permits it.
 //! The Docker socket stays on the host. A refused `docker` command does not start.
@@ -26,6 +27,7 @@
 mod command;
 mod docker;
 mod search;
+mod worktree;
 
 pub use docker::HostBins;
 
@@ -443,7 +445,8 @@ async fn shell_when(
             .env_overrides
             .push(("CARGO_HOME".to_string(), "/tmp/harn-cargo".to_string()));
     }
-    let mounted = toolchain_mount(sysroot.as_deref(), &cwd);
+    let mut mounted = toolchain_mount(sysroot.as_deref(), &cwd);
+    mounted.extend(worktree::git_mounts(&cwd));
     let run = if mounted.is_empty() {
         WorkspaceBubblewrapSandbox
             .run_shell(&policy, command, TIMEOUT)

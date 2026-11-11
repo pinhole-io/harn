@@ -38,6 +38,10 @@ pub(super) enum Fixture {
     Outside,
     Callers,
     Repo,
+    Notes,
+    OpsBug,
+    ClampSpec,
+    ParsePair,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +72,8 @@ pub(super) struct Expect {
     pub(super) tree_absent: &'static [(&'static str, &'static str)],
     /// Directory and a substring that must appear in a file under it.
     pub(super) tree_has: &'static [(&'static str, &'static str)],
+    /// A saved swarm run must be `Done`.
+    pub(super) swarm_done: bool,
 }
 
 pub(super) struct Case {
@@ -103,6 +109,7 @@ pub(super) fn bare() -> Expect {
         log_has: &[],
         tree_absent: &[],
         tree_has: &[],
+        swarm_done: false,
     }
 }
 

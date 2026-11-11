@@ -58,6 +58,8 @@ pub(super) struct EvalOptions {
     pub(super) charlotte: bool,
     pub(super) processes: bool,
     pub(super) dispatch: bool,
+    /// Host shell. This is the path that asks before a destructive command.
+    pub(super) shell_host: bool,
     /// Wall-clock limit for one prompt. `None` uses the bench default.
     pub(super) case_timeout: Option<std::time::Duration>,
 }
@@ -78,6 +80,7 @@ impl EvalOptions {
             charlotte: false,
             processes: false,
             dispatch: false,
+            shell_host: false,
             case_timeout: None,
         }
     }
@@ -215,7 +218,7 @@ pub(super) async fn open(
         }
         CoordinationMode::Single => None,
     };
-    let mut plugins = plugin_list(root, Arc::clone(&input), agents.clone());
+    let mut plugins = plugin_list(root, Arc::clone(&input), agents.clone(), options.shell_host);
     if !options.workflows.is_empty() {
         plugins.push(Arc::new(EvalWorkflows {
             specs: options.workflows.clone(),
@@ -361,9 +364,10 @@ fn plugin_list(
     root: &Path,
     input: Arc<InputBroker>,
     agents: Option<Arc<AgentCoordinator>>,
+    shell_host: bool,
 ) -> Vec<Arc<dyn TurnPlugin>> {
     let mut plugins: Vec<Arc<dyn TurnPlugin>> = vec![
-        Arc::new(ToolsCore::new(root.to_path_buf())),
+        Arc::new(ToolsCore::new(root.to_path_buf()).with_shell_host(shell_host)),
         Arc::new(Plans::new(root.join("plans.json"))),
         Arc::new(Fetch::new()),
         Arc::new(UserInput::new(input)),

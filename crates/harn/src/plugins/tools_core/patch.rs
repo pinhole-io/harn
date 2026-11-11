@@ -359,7 +359,7 @@ async fn plan(
 ) -> Result<Vec<Planned>, String> {
     let mut planned = Vec::with_capacity(ops.len());
     for op in ops {
-        let resolved = path::resolve(root, op.path()).map_err(ToString::to_string)?;
+        let resolved = path::resolve_mutable(root, op.path()).map_err(ToString::to_string)?;
         match op {
             Op::Update { hunks, .. } => {
                 let before = read_existing(&resolved, sandbox).await?;

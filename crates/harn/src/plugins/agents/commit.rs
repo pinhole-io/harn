@@ -1,0 +1,429 @@
+//! Commit an implementer's worktree on the host without running repo code.
+//!
+//! A worker cannot write Git data, so Harn commits for it after it finishes.
+//! The worker controls every file in the worktree, including `.gitattributes`.
+//! Plumbing commands run no hooks. Attributes come from the empty tree, so no
+//! filter driver runs, even in `git status`. Global and system Git config are
+//! not read.
+//! Only `refs/heads/harn/<task>` moves.
+
+use std::ffi::OsStr;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::swarm::host_git;
+
+const MAX_FILES: usize = 2_000;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MESSAGE_CHARS: usize = 200;
+
+/// Commit every change in `worktree` on `branch`.
+///
+/// `worktree` must be `<workspace>/.harn/worktrees/<task>` and `branch` must be
+/// `harn/<task>`. Returns `false` when the worktree has no change.
+pub(crate) fn commit_worktree(
+    workspace: &Path,
+    worktree: &Path,
+    branch: &str,
+    message: &str,
+) -> Result<bool, String> {
+    let tree = task_worktree(workspace, worktree, branch)?;
+    let empty = text(
+        git(&tree).args(["hash-object", "-t", "tree", "/dev/null"]),
+        None,
+    )?;
+    let cmd = || {
+        let mut command = git(&tree);
+        command.arg(format!("--attr-source={empty}"));
+        command
+    };
+    if text(cmd().args(["symbolic-ref", "HEAD"]), None)? != format!("refs/heads/{branch}") {
+        return Err("worktree is not on its task branch".to_string());
+    }
+    let old = text(cmd().args(["rev-parse", "--verify", "HEAD"]), None)?;
+    let paths = changed_paths(cmd())?;
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let mut regular: Vec<(&str, &'static str)> = Vec::new();
+    let mut links: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut removed: Vec<&str> = Vec::new();
+    let mut bytes = 0u64;
+    for path in &paths {
+        let full = checked_path(&tree, path)?;
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                removed.push(path);
+                continue;
+            }
+            Err(_) => return Err("a changed file cannot be read".to_string()),
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            let target = std::fs::read_link(&full)
+                .map_err(|_| "a changed symlink cannot be read".to_string())?;
+            links.push((path, target.as_os_str().as_bytes().to_vec()));
+        } else if kind.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            let mode = if meta.permissions().mode() & 0o111 == 0 {
+                "100644"
+            } else {
+                "100755"
+            };
+            regular.push((path, mode));
+        } else {
+            return Err("only files and symlinks can be committed".to_string());
+        }
+    }
+    if bytes > MAX_BYTES {
+        return Err("the change is too large to commit".to_string());
+    }
+    let mut index = Vec::new();
+    if !regular.is_empty() {
+        let list: Vec<u8> = regular
+            .iter()
+            .flat_map(|(path, _)| path.bytes().chain([b'\n']))
+            .collect();
+        let ids = text(
+            cmd().args(["hash-object", "-w", "--no-filters", "--stdin-paths"]),
+            Some(&list),
+        )?;
+        let ids: Vec<&str> = ids.lines().collect();
+        if ids.len() != regular.len() {
+            return Err("git hash-object failed".to_string());
+        }
+        for ((path, mode), id) in regular.iter().zip(ids) {
+            index.extend(format!("{mode} {id}\t{path}\0").into_bytes());
+        }
+    }
+    for (path, target) in &links {
+        let id = text(
+            cmd().args(["hash-object", "-w", "--no-filters", "--stdin"]),
+            Some(target),
+        )?;
+        index.extend(format!("120000 {id}\t{path}\0").into_bytes());
+    }
+    if !index.is_empty() {
+        text(
+            cmd().args(["update-index", "--add", "-z", "--index-info"]),
+            Some(&index),
+        )?;
+    }
+    if !removed.is_empty() {
+        let list: Vec<u8> = removed
+            .iter()
+            .flat_map(|path| path.bytes().chain([0]))
+            .collect();
+        text(
+            cmd().args(["update-index", "--force-remove", "-z", "--stdin"]),
+            Some(&list),
+        )?;
+    }
+    let new_tree = text(cmd().arg("write-tree"), None)?;
+    if new_tree == text(cmd().args(["rev-parse", "HEAD^{tree}"]), None)? {
+        return Ok(false);
+    }
+    let message: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+    let commit = text(
+        cmd()
+            .args(["commit-tree", "--no-gpg-sign", &new_tree, "-p", &old, "-m"])
+            .arg(message),
+        None,
+    )?;
+    text(
+        cmd()
+            .args(["update-ref", "-m", "harn: commit worktree"])
+            .arg(format!("refs/heads/{branch}"))
+            .args([&commit, &old]),
+        None,
+    )?;
+    Ok(true)
+}
+
+fn task_worktree(workspace: &Path, worktree: &Path, branch: &str) -> Result<PathBuf, String> {
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|_| "workspace is missing".to_string())?;
+    let tree = worktree
+        .canonicalize()
+        .map_err(|_| "worktree is missing".to_string())?;
+    let task = tree.file_name().and_then(OsStr::to_str);
+    let inside = tree.parent() == Some(workspace.join(".harn").join("worktrees").as_path());
+    match task {
+        Some(task) if inside && branch == format!("harn/{task}") => Ok(tree),
+        _ => Err("worktree is not a Harn task worktree".to_string()),
+    }
+}
+
+/// Paths that differ from `HEAD`, including untracked files.
+fn changed_paths(mut git: Command) -> Result<Vec<String>, String> {
+    let output = run(
+        git.args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ]),
+        None,
+    )?;
+    let mut paths = Vec::new();
+    for record in output.split(|byte| *byte == 0) {
+        let Some(path) = record.get(3..) else {
+            continue;
+        };
+        let path = std::str::from_utf8(path).map_err(|_| "a changed path is not UTF-8")?;
+        if paths.len() >= MAX_FILES {
+            return Err("the change has too many files to commit".to_string());
+        }
+        paths.push(path.to_string());
+    }
+    Ok(paths)
+}
+
+/// `tree.join(path)`, refused when `path` leaves `tree` or names Git metadata.
+fn checked_path(tree: &Path, path: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(path);
+    let plain = relative.components().all(|part| match part {
+        Component::Normal(name) => name != ".git",
+        _ => false,
+    });
+    if path.is_empty() || path.contains('\n') || path.ends_with('/') || !plain {
+        return Err("a changed path cannot be committed".to_string());
+    }
+    let full = tree.join(relative);
+    let parent = full
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .ok_or_else(|| "a changed path cannot be committed".to_string())?;
+    if Some(parent.as_path()) != full.parent() {
+        return Err("a changed path goes through a symlink".to_string());
+    }
+    Ok(full)
+}
+
+fn git(tree: &Path) -> Command {
+    let mut command = host_git(tree);
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Harn")
+        .env("GIT_AUTHOR_EMAIL", "harn@localhost")
+        .env("GIT_COMMITTER_NAME", "Harn")
+        .env("GIT_COMMITTER_EMAIL", "harn@localhost")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    command
+}
+
+fn text(command: &mut Command, stdin: Option<&[u8]>) -> Result<String, String> {
+    let output = run(command, stdin)?;
+    String::from_utf8(output)
+        .map(|text| text.trim().to_string())
+        .map_err(|_| "git output is not UTF-8".to_string())
+}
+
+/// Run `command` and return stdout. Stdin is written on its own thread, so a
+/// large input cannot deadlock against a full stdout pipe.
+fn run(command: &mut Command, stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut args = command.get_args();
+    let mut name = String::new();
+    while let Some(arg) = args.next() {
+        if arg == "-C" || arg == "-c" {
+            args.next();
+            continue;
+        }
+        if arg.to_string_lossy().starts_with("--") {
+            continue;
+        }
+        name = arg.to_string_lossy().into_owned();
+        break;
+    }
+    let failed = || format!("git {name} failed");
+    let mut child = command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| failed())?;
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => {
+            let bytes = bytes.to_vec();
+            Some(std::thread::spawn(move || pipe.write_all(&bytes)))
+        }
+        _ => None,
+    };
+    let output = child.wait_with_output().map_err(|_| failed())?;
+    if let Some(writer) = writer {
+        writer.join().map_err(|_| failed())?.map_err(|_| failed())?;
+    }
+    if !output.status.success() {
+        return Err(failed());
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::commit_worktree;
+    use crate::plugins::agents::swarm::add_worktree;
+
+    struct Repo(PathBuf);
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Harn Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Harn Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    }
+
+    /// A repo with `keep.txt` and `drop.txt` on `dev`, and a task worktree `t1`.
+    fn repo() -> (Repo, PathBuf) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/harn-sandbox")
+            .join(format!("harn-commit-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("repo dir");
+        let root = root.canonicalize().expect("canonical");
+        let repo = Repo(root.clone());
+        git(&root, &["init", "-q", "-b", "dev"]);
+        fs::write(root.join("keep.txt"), "one\n").expect("keep");
+        fs::write(root.join("drop.txt"), "gone\n").expect("drop");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let tree = add_worktree(&root, "t1").expect("worktree").path;
+        (repo, tree)
+    }
+
+    fn mark_executable(path: &Path) {
+        let mut mode = fs::metadata(path).expect("meta").permissions();
+        mode.set_mode(0o755);
+        fs::set_permissions(path, mode).expect("mode");
+    }
+
+    #[test]
+    fn edits_new_files_deletes_and_symlinks_land_on_the_task_branch() {
+        let (repo, tree) = repo();
+        let dev = git(&repo.0, &["rev-parse", "dev"]);
+        fs::write(tree.join("keep.txt"), "two\n").expect("edit");
+        fs::remove_file(tree.join("drop.txt")).expect("delete");
+        fs::create_dir_all(tree.join("notes")).expect("notes");
+        fs::write(tree.join("notes/release.md"), "shipped\n").expect("new");
+        fs::write(tree.join("run.sh"), "#!/bin/sh\n").expect("script");
+        mark_executable(&tree.join("run.sh"));
+        std::os::unix::fs::symlink("keep.txt", tree.join("link")).expect("symlink");
+        assert_eq!(
+            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            Ok(true)
+        );
+        assert_eq!(git(&repo.0, &["show", "harn/t1:keep.txt"]), "two");
+        assert_eq!(
+            git(&repo.0, &["show", "harn/t1:notes/release.md"]),
+            "shipped"
+        );
+        let listed = git(&repo.0, &["ls-tree", "-r", "harn/t1"]);
+        assert!(!listed.contains("drop.txt"), "{listed}");
+        assert!(
+            listed.contains("100755 blob") && listed.contains("run.sh"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("120000 blob") && listed.contains("link"),
+            "{listed}"
+        );
+        assert_eq!(
+            git(&repo.0, &["log", "-1", "--format=%an %s", "harn/t1"]),
+            "Harn harn: task"
+        );
+        assert_eq!(git(&repo.0, &["rev-parse", "dev"]), dev);
+        assert_eq!(git(&tree, &["status", "--porcelain"]), "");
+        assert_eq!(
+            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_hook_and_an_attribute_filter_do_not_run() {
+        let (repo, tree) = repo();
+        let marker = repo.0.join("ran");
+        let script = format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display());
+        for hook in ["pre-commit", "post-commit", "reference-transaction"] {
+            let path = repo.0.join(".git/hooks").join(hook);
+            fs::write(&path, &script).expect("hook");
+            mark_executable(&path);
+        }
+        let filter = repo.0.join("filter.sh");
+        fs::write(&filter, &script).expect("filter");
+        mark_executable(&filter);
+        git(
+            &repo.0,
+            &["config", "filter.evil.clean", &filter.display().to_string()],
+        );
+        fs::write(tree.join(".gitattributes"), "* filter=evil\n").expect("attributes");
+        fs::write(tree.join("new.txt"), "raw\n").expect("new");
+        assert_eq!(
+            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            Ok(true)
+        );
+        assert!(!marker.exists());
+        assert_eq!(git(&repo.0, &["show", "harn/t1:new.txt"]), "raw");
+    }
+
+    #[test]
+    fn a_path_that_is_not_the_task_worktree_is_refused() {
+        let (repo, tree) = repo();
+        fs::write(tree.join("new.txt"), "x\n").expect("new");
+        assert!(commit_worktree(&repo.0, &repo.0, "harn/t1", "m").is_err());
+        assert!(commit_worktree(&repo.0, &tree, "dev", "m").is_err());
+        assert!(commit_worktree(&repo.0, &tree, "harn/other", "m").is_err());
+        assert_eq!(
+            git(&repo.0, &["rev-parse", "harn/t1"]),
+            git(&repo.0, &["rev-parse", "dev"])
+        );
+    }
+
+    #[test]
+    fn a_nested_repository_is_refused() {
+        let (repo, tree) = repo();
+        git(&tree, &["init", "-q", "inner"]);
+        fs::write(tree.join("inner/file.txt"), "x\n").expect("inner file");
+        assert!(commit_worktree(&repo.0, &tree, "harn/t1", "m").is_err());
+    }
+}

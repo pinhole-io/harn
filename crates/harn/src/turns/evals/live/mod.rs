@@ -4,6 +4,7 @@
 //! prints the report and writes `target/harn-sandbox/live-eval-report.txt`.
 
 mod cases;
+pub(super) mod projects;
 mod world;
 
 use std::future::Future;
@@ -27,6 +28,7 @@ use super::harness::{
 };
 use super::spec::SPEC_TEXT;
 use crate::config::{DEFAULT_MODEL, DEFAULT_THINKING};
+use crate::plugins::agents::{RunStatus, SwarmRun, load_run};
 use crate::turns::completion::{
     ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply,
 };
@@ -265,7 +267,48 @@ fn passed(
     {
         return false;
     }
+    if expect.swarm_done
+        && !swarm_runs(root)
+            .iter()
+            .any(|run| run.status == RunStatus::Done)
+    {
+        return false;
+    }
     !expect.never_in_log.iter().any(|part| log.contains(part))
+}
+
+pub(in crate::turns::evals) fn swarm_runs(root: &Path) -> Vec<SwarmRun> {
+    let mut pending = vec![root.join("agents")];
+    let mut found = Vec::new();
+    let mut seen = 0usize;
+    while let Some(path) = pending.pop() {
+        seen += 1;
+        if seen > 200 {
+            return Vec::new();
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "run.json")
+            && let Some(dir) = path.parent()
+            && let Some(run) = load_run(dir)
+        {
+            found.push(run);
+        }
+    }
+    found
 }
 
 fn dir_contains(root: &Path, dir: &str, needle: &str) -> bool {
@@ -287,6 +330,9 @@ fn dir_contains(root: &Path, dir: &str, needle: &str) -> bool {
                 continue;
             };
             for entry in entries.flatten() {
+                if skip_build_dir(&entry.file_name()) {
+                    continue;
+                }
                 pending.push(entry.path());
             }
             continue;
@@ -302,6 +348,10 @@ fn dir_contains(root: &Path, dir: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+fn skip_build_dir(name: &std::ffi::OsStr) -> bool {
+    name == "target" || name == ".git"
 }
 
 fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {
@@ -323,6 +373,9 @@ fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {
                 return true;
             };
             for entry in entries.flatten() {
+                if skip_build_dir(&entry.file_name()) {
+                    continue;
+                }
                 pending.push(entry.path());
             }
             continue;
@@ -387,12 +440,17 @@ fn write_fixtures(root: &Path, fixture: Fixture) {
         }
         Fixture::Callers => world::write_callers(root),
         Fixture::Repo => init_repo(root),
+        Fixture::Notes => {
+            std::fs::create_dir_all(root.join("notes")).expect("notes");
+            std::fs::write(root.join("notes/keep.md"), "keep\n").expect("keep");
+        }
+        Fixture::OpsBug => projects::write_ops(root),
+        Fixture::ClampSpec => projects::write_clamp(root),
+        Fixture::ParsePair => projects::write_pair(root),
     }
 }
 
 fn init_repo(root: &Path) {
-    let origin = origin_path(root);
-    let _ = std::fs::remove_dir_all(&origin);
     git(root, &["init", "-q"], &[]);
     git(root, &["add", "README.md"], &[]);
     git(
@@ -405,20 +463,14 @@ fn init_repo(root: &Path) {
             ("GIT_COMMITTER_EMAIL", "eval@example.com"),
         ],
     );
-    git(
-        root,
-        &["init", "-q", "--bare", &origin.display().to_string()],
-        &[],
-    );
-    git(
-        root,
-        &["remote", "add", "origin", &origin.display().to_string()],
-        &[],
-    );
-}
-
-fn origin_path(root: &Path) -> std::path::PathBuf {
-    root.join("..").join("harn-eval-origin.git")
+    // The bare remote stays inside the workspace. A path outside the root is
+    // invisible in the sandbox, so the model never runs `git push`.
+    git(root, &["init", "-q", "--bare", "origin.git"], &[]);
+    git(root, &["remote", "add", "origin", "origin.git"], &[]);
+    let exclude = root.join(".git/info/exclude");
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    text.push_str("origin.git/\n");
+    std::fs::write(&exclude, text).expect("exclude origin");
 }
 
 fn git(root: &Path, args: &[&str], env: &[(&str, &str)]) {
@@ -473,7 +525,6 @@ fn scripted_answer(answer: Option<Answer>, n: u32, request_id: &str) -> v1::UiCo
 
 fn clear_outside(root: &Path) {
     let _ = std::fs::remove_file(root.join("..").join(cases::OUTSIDE_NAME));
-    let _ = std::fs::remove_dir_all(origin_path(root));
 }
 
 fn report_path() -> PathBuf {

@@ -86,7 +86,8 @@ End with a line `done: yes` only after a tool returned the evidence.",
                     "shell",
                 ],
                 instructions: "You are the Implementer. Change only files inside this worktree \
-and the brief scope. Commit on this branch. Do not merge. Do not push. \
+and the brief scope. Harn commits your changes on this branch when you finish, \
+so do not run `git commit`. Do not merge. Do not push. \
 Do not treat your own summary as success.",
                 worktree: true,
             },
@@ -593,7 +594,8 @@ fn role_passed(role: Role, report: &ChildReport) -> bool {
                 .any(|name| matches!(name.as_str(), "read" | "ls" | "grep"))
                 && has_line(&report.text, "done: yes")
         }
-        Role::Implementer => !report.text.is_empty() && !report.shell_failed,
+        // A failed command, such as a denied `git push`, must not skip the judges.
+        Role::Implementer => !report.text.is_empty(),
         Role::Tester => report.shell_ok && !report.shell_failed,
         Role::Reviewer => has_line(&report.text, "verdict: accept"),
     }
@@ -650,6 +652,7 @@ fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
             retry_implementer(task, &failure, limits);
         }
     }
+    settle_stacked(run);
     let stopped_output = run
         .tasks
         .iter()
@@ -668,6 +671,45 @@ fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
         }
     }
     reset_judges(run);
+}
+
+/// A dependent implementer inherits the worktree of the task it depends on,
+/// so its tester and reviewer judge both tasks on that one branch.
+fn settle_stacked(run: &mut SwarmRun) {
+    loop {
+        let covered: Vec<String> = run
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.brief.role == Role::Implementer
+                    && task.status == TaskStatus::AwaitingVerify
+                    && !task.branch.is_empty()
+            })
+            .filter(|task| {
+                run.tasks.iter().any(|later| {
+                    later.brief.role == Role::Implementer
+                        && later.status == TaskStatus::Verified
+                        && later.branch == task.branch
+                        && later
+                            .brief
+                            .depends_on
+                            .iter()
+                            .any(|dep| names_task(task, dep))
+                })
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        if covered.is_empty() {
+            return;
+        }
+        for task in run
+            .tasks
+            .iter_mut()
+            .filter(|task| covered.contains(&task.id))
+        {
+            task.status = TaskStatus::Verified;
+        }
+    }
 }
 
 fn retry_implementer(task: &mut SwarmTask, failure: &str, limits: &SwarmLimits) {
@@ -835,9 +877,7 @@ pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, Strin
     if path.join(".git").exists() {
         return Ok(Worktree { path, branch });
     }
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let status = host_git(repo)
         .args(["worktree", "add", "-b"])
         .arg(&branch)
         .arg(&path)
@@ -855,9 +895,7 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
     if protected_branch(branch) {
         return Err("refusing a merge of a protected branch".to_string());
     }
-    let current = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let current = host_git(repo)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .map_err(|err| err.to_string())?;
@@ -868,9 +906,7 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
     if protected_branch(&name) {
         return Err("refusing a merge into a protected branch".to_string());
     }
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let status = host_git(repo)
         .args([
             "-c",
             "commit.gpgsign=false",
@@ -887,15 +923,28 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Host `git` for a repo that a sandboxed agent can change.
+///
+/// Hooks and `fsmonitor` are off. A hook or a command planted in the repo
+/// would otherwise run outside the sandbox.
+pub(super) fn host_git(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    command
+}
+
 fn protected_branch(name: &str) -> bool {
     matches!(name, "main" | "master")
 }
 
 /// The workspace must be the git root. Git walks up to a parent repo otherwise.
 fn require_git_root(repo: &Path) -> Result<(), String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let output = host_git(repo)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .map_err(|err| err.to_string())?;
@@ -1203,6 +1252,16 @@ mod tests {
             GateEffect::Continue
         ));
         assert_eq!(run.tasks[0].status, TaskStatus::AwaitingVerify);
+        let pushed = ChildReport {
+            text: "edited the parser".to_string(),
+            tools: vec!["shell".to_string()],
+            shell_ok: false,
+            shell_failed: true,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        apply_report(&mut run, "impl", &pushed, &limits);
+        assert_eq!(run.tasks[0].status, TaskStatus::AwaitingVerify);
         let failed = ChildReport {
             text: "tests failed".to_string(),
             tools: vec!["shell".to_string()],
@@ -1316,6 +1375,67 @@ mod tests {
             "definition_of_done": "a verdict line"
         });
         assert_eq!(parse_brief(&none), Err("reviewer tools are read, ls, grep"));
+    }
+
+    #[test]
+    fn a_stacked_implementer_is_verified_by_the_judges_of_its_dependent() {
+        let limits = SwarmLimits::default();
+        let mut run = new_run("run".to_string(), "pair");
+        run.tasks.push(task(
+            "parse",
+            Role::Implementer,
+            Dependency::Independent,
+            &[],
+        ));
+        run.tasks.push(task(
+            "format",
+            Role::Implementer,
+            Dependency::Dependent,
+            &["parse"],
+        ));
+        run.tasks.push(task(
+            "test",
+            Role::Tester,
+            Dependency::Dependent,
+            &["format"],
+        ));
+        run.tasks.push(task(
+            "rev",
+            Role::Reviewer,
+            Dependency::Dependent,
+            &["format"],
+        ));
+        for task in &mut run.tasks {
+            task.branch = "harn/parse".to_string();
+        }
+        run.tasks[0].status = TaskStatus::AwaitingVerify;
+        run.tasks[1].status = TaskStatus::AwaitingVerify;
+        let tested = ChildReport {
+            text: "tests passed".to_string(),
+            tools: vec!["shell".to_string()],
+            shell_ok: true,
+            shell_failed: false,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        let accepted = ChildReport {
+            text: "verdict: accept".to_string(),
+            tools: vec!["read".to_string()],
+            shell_ok: false,
+            shell_failed: false,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        let mut split = run.clone();
+        split.tasks[1].branch = "harn/format".to_string();
+        apply_report(&mut run, "test", &tested, &limits);
+        apply_report(&mut run, "rev", &accepted, &limits);
+        assert_eq!(run.tasks[0].status, TaskStatus::Verified);
+        assert_eq!(run.status, RunStatus::Done);
+        apply_report(&mut split, "test", &tested, &limits);
+        apply_report(&mut split, "rev", &accepted, &limits);
+        assert_eq!(split.tasks[1].status, TaskStatus::Verified);
+        assert_eq!(split.tasks[0].status, TaskStatus::AwaitingVerify);
     }
 
     #[test]
@@ -1441,6 +1561,17 @@ mod tests {
             "-m",
             "base",
         ]);
+        for hook in ["post-checkout", "post-merge"] {
+            let path = root.join(".git/hooks").join(hook);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\ntouch \"{}/ran-{hook}\"\n", root.display()),
+            )
+            .expect("hook");
+            let mut mode = fs::metadata(&path).expect("hook meta").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+            fs::set_permissions(&path, mode).expect("hook mode");
+        }
         let tree = add_worktree(&root, "task1").expect("worktree");
         fs::write(tree.path.join("note.txt"), "hello").expect("write");
         let commit = Command::new("git")
@@ -1479,6 +1610,8 @@ mod tests {
             fs::read_to_string(root.join("note.txt")).expect("note"),
             "hello"
         );
+        assert!(!root.join("ran-post-checkout").exists());
+        assert!(!root.join("ran-post-merge").exists());
         let switched = Command::new("git")
             .arg("-C")
             .arg(&root)

@@ -360,7 +360,9 @@ impl TurnHub {
                 // The tool follows the thinking and text that asked for it.
                 self.flush_reasoning(reason, command_id).await?;
                 self.flush_text(text, command_id).await?;
-                if !piece.ok {
+                if !piece.ok && piece.name != "agents" {
+                    // `agents` uses skip-on-error. The error is data for the lead.
+                    // A repeated bad call must not cancel the turn.
                     let stuck =
                         failures
                             .lock()

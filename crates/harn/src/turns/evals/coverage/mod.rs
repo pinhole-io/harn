@@ -5,6 +5,7 @@
 mod branch;
 mod checks;
 mod follow;
+mod projects;
 mod session;
 mod world;
 

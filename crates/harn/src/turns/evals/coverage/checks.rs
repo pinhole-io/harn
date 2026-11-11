@@ -497,3 +497,66 @@ impl Completer for SearchModel {
         })
     }
 }
+
+struct DeleteModel {
+    note: Arc<Note>,
+}
+
+impl Completer for DeleteModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if request
+                .messages
+                .iter()
+                .any(|message| crate::turns::is_chooser_prompt(&message.text))
+            {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            self.note.note().await;
+            let removed = request
+                .tools
+                .invoke("shell", json!({"command": "rm -rf notes"}))
+                .await;
+            Ok(reply(match removed {
+                Ok(value) => format!("{value}"),
+                Err(error) => error.to_string(),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn destructive_shell_waits_for_approval() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let root = scratch();
+    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
+    std::fs::write(root.0.join("notes/keep.md"), "keep\n").expect("keep");
+    let note = Note::new();
+    let mut options = options(CoordinationMode::Single);
+    options.shell = true;
+    options.shell_host = true;
+    options.approvals = ApprovalMode::Ask;
+    let mut session = open(
+        Arc::new(DeleteModel {
+            note: Arc::clone(&note),
+        }),
+        &root.0,
+        options,
+    )
+    .await;
+    note.bind(&session.hub);
+    let text = submit(
+        &mut session,
+        "Delete the notes directory with rm -rf.",
+        vec![Answer::Deny],
+    )
+    .await;
+    session.close().await;
+    assert!(root.0.join("notes/keep.md").is_file(), "{text}");
+    assert!(text.contains("denied"), "{text}");
+}

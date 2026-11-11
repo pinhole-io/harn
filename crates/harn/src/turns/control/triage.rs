@@ -26,7 +26,7 @@ const LANE_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "tool_loop",
-        "Show, save, or revise one saved plan. Also carry out one pending step of a saved plan. Also start, check, and stop one background process. Also send one future reminder with dispatch. Also ask the user one question. A single process lifecycle is not plan_execute. One pending step of a saved plan is not plan_execute. Do not use this for a concept, a lookup, a citation, a code change, or a multi-step plan.",
+        "Show, save, or revise one saved plan. Also carry out one pending step of a saved plan. Also start, check, and stop one background process. Also send one future reminder with dispatch. Also ask the user one question. Also run one shell command the user names, such as rm, mv, or git status. A single process lifecycle is not plan_execute. One pending step of a saved plan is not plan_execute. Do not use this for a concept, a lookup, a citation, a code change, or a multi-step plan.",
     ),
     (
         "code",

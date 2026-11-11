@@ -14,6 +14,7 @@ use crate::config::{CoordinationMode, SwarmLimits};
 use crate::server::log::CommandOutcome;
 use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
 
+use super::commit;
 use super::swarm::{
     self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, add_worktree, append_log,
     apply_report, budget_block, child_prompt, finished, load_run, new_run, new_task, open_run_id,
@@ -942,8 +943,11 @@ Review them before using them:\n",
         let Some(mut run) = load_run(&dir) else {
             return;
         };
-        let limits = self.settings.lock().await.limits;
-        let report = report.unwrap_or(ChildReport {
+        let (limits, workspace) = {
+            let settings = self.settings.lock().await;
+            (settings.limits, settings.workspace.clone())
+        };
+        let mut report = report.unwrap_or(ChildReport {
             text: error.to_string(),
             tools: Vec::new(),
             shell_ok: false,
@@ -951,6 +955,29 @@ Review them before using them:\n",
             prompt_tokens: 0,
             steps: 0,
         });
+        if let Some(task) = run.tasks.iter().find(|task| task.id == task_id)
+            && task.brief.role == Role::Implementer
+            && !task.branch.is_empty()
+            && !report.shell_failed
+        {
+            let message = format!("harn: {}", task.brief.label);
+            if let Err(error) = commit::commit_worktree(
+                &workspace,
+                Path::new(&task.worktree),
+                &task.branch,
+                &message,
+            ) {
+                let _ = append_log(
+                    &dir,
+                    &format!(r#"{{"event":"commit_failed","task":"{task_id}","error":"{error}"}}"#),
+                );
+                report.shell_failed = true;
+                report.text = format!(
+                    "{}\nHarn could not commit the worktree: {error}",
+                    report.text
+                );
+            }
+        }
         let effect = apply_report(&mut run, task_id, &report, &limits);
         let _ = append_log(
             &dir,
@@ -965,7 +992,7 @@ Review them before using them:\n",
                 &format!(r#"{{"event":"stopped","reason":"{reason}"}}"#),
             );
         }
-        let branches: Vec<String> = run
+        let mut branches: Vec<String> = run
             .tasks
             .iter()
             .filter(|task| {
@@ -976,6 +1003,8 @@ Review them before using them:\n",
             })
             .map(|task| task.branch.clone())
             .collect();
+        branches.sort();
+        branches.dedup();
         let _ = save_run(&dir, &run);
         drop(_guard);
         for branch in branches {

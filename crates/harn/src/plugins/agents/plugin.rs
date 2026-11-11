@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
+use superglue::tools::{OnToolError, Tool, ToolInvokeError, ToolRetryPolicy, ToolSpec};
 
 use super::coordinator::{
     AgentCoordinator, AgentProfile, AgentTask, public_record, validate_label, validate_prompt,
 };
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
-use crate::turns::{Hook, TurnError, TurnPlugin};
+use crate::turns::{Hook, PluginTool, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION_REST: &str = "\
 Do not send both forms. \
@@ -69,6 +69,20 @@ impl TurnPlugin for Agents {
             coordinator: Arc::clone(&self.coordinator),
             parent_id,
         })]
+    }
+
+    fn tool_registrations(&self) -> Vec<PluginTool> {
+        self.tools()
+            .into_iter()
+            .map(|tool| {
+                let mut registration = PluginTool::new(tool);
+                // A bad brief is data for the lead, not a reason to end the turn.
+                registration.retry_policy = ToolRetryPolicy {
+                    on_error: OnToolError::Skip,
+                };
+                registration
+            })
+            .collect()
     }
 
     fn for_runtime(&self, parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {
@@ -319,7 +333,14 @@ fn required_string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolI
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid("required agent field is missing"))
+        .ok_or_else(|| invalid(missing_argument(key)))
+}
+
+fn missing_argument(key: &str) -> &'static str {
+    match key {
+        "prompt" => "resume needs `prompt`",
+        _ => "required agent field is missing",
+    }
 }
 
 /// Resolve `id` or `ids` for wait. Accepts a JSON array string when models stringify it.
@@ -332,7 +353,7 @@ fn call_id(arguments: &Value) -> Result<&str, ToolInvokeError> {
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
         })
-        .ok_or_else(|| invalid("required agent field is missing"))
+        .ok_or_else(|| invalid("status, wait, cancel, and resume need `id` or `ids`"))
 }
 
 fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
@@ -672,6 +693,35 @@ mod tests {
         });
 
         assert!(spawn_tasks(&arguments, 16).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_without_an_id_names_the_missing_field() {
+        let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        let tool = AgentsTool {
+            coordinator,
+            parent_id: "aa".to_string(),
+        };
+        let error = tool
+            .call(json!({"action": "wait"}))
+            .await
+            .expect_err("wait");
+        assert!(
+            error
+                .to_string()
+                .contains("status, wait, cancel, and resume need `id` or `ids`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn agents_registration_returns_handler_errors_to_the_model() {
+        let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        let plugin = Agents::new(coordinator);
+        let runtime = TurnPlugin::for_runtime(&plugin, "aa").expect("runtime");
+        let registrations = runtime.tool_registrations();
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registrations[0].retry_policy.on_error, OnToolError::Skip);
     }
 
     #[test]

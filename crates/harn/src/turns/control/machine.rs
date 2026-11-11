@@ -771,7 +771,10 @@ You are the lead. You plan and delegate. You do not read, edit, search, or run c
 Prefer one worker when the request does not decompose.\n\
 Set `dependency` to `independent` or `dependent`.\n\
 Run independent tasks together, up to the parallel cap.\n\
-Run a dependent task only after the tasks named in `depends_on` are verified.\n\
+Spawn a dependent task right away. The queue starts it when each task in `depends_on` finishes its own work.\n\
+A tester or reviewer depends on the implementer. Spawn them without waiting for the implementer.\n\
+A test is role tester. A review is role reviewer. Do not give either job to role generic.\n\
+Wait once with `ids` for the tester and the reviewer.\n\
 Every brief includes an objective, a scope, allowed tools, an output format, and a definition of done.\n\
 Omit role for generic. Generic uses workspace tools except agents, ask_user, dispatch, and schedules.\n\
 Use role generic, explorer, implementer, tester, or reviewer.\n\
@@ -894,6 +897,7 @@ mod tests {
         assert!(ORCHESTRATE_NOTE.contains("`depends_on`"));
         assert!(ORCHESTRATE_NOTE.contains("definition of done"));
         assert!(ORCHESTRATE_NOTE.contains("tester and a fresh reviewer"));
+        assert!(ORCHESTRATE_NOTE.contains("Do not give either job to role generic."));
         assert!(ORCHESTRATE_NOTE.contains(
             "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
         ));

@@ -44,6 +44,23 @@ pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
     Err("path rejected")
 }
 
+/// Resolve `raw` for a write, a patch, or a delete.
+///
+/// A path inside any `.git` directory is refused. Host `git` runs hooks and
+/// commands named in Git config, so a change there runs code outside the sandbox.
+pub(super) fn resolve_mutable(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+    let resolved = resolve(root, raw)?;
+    let root = root.canonicalize().map_err(|_| "invalid path")?;
+    let inside = resolved.strip_prefix(&root).map_err(|_| "path rejected")?;
+    if inside
+        .components()
+        .any(|part| part == Component::Normal(".git".as_ref()))
+    {
+        return Err("git metadata is read-only");
+    }
+    Ok(resolved)
+}
+
 fn lexical_join(root: &Path, raw: &Path) -> Result<PathBuf, &'static str> {
     if raw.is_absolute() {
         return Err("path rejected");
@@ -115,7 +132,7 @@ fn ensure_inside(root: &Path, path: &Path) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{resolve, resolve_mutable};
 
     #[test]
     fn missing_parents_stay_inside_the_root() {
@@ -129,6 +146,30 @@ mod tests {
             "{resolved:?}"
         );
         assert!(resolve(&root, "../outside.txt").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_change_inside_git_metadata_is_refused() {
+        let root = std::env::temp_dir().join(format!("harn-path-git-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git/hooks")).expect("git dir");
+        std::fs::create_dir_all(root.join("vendor/lib/.git")).expect("nested git dir");
+        std::os::unix::fs::symlink(".git/hooks", root.join("hooks-link")).expect("symlink");
+        for raw in [
+            ".git/config",
+            ".git/hooks/post-merge",
+            "./.git/info/attributes",
+            "hooks-link/pre-commit",
+            "vendor/lib/.git/config",
+        ] {
+            assert_eq!(
+                resolve_mutable(&root, raw),
+                Err("git metadata is read-only"),
+                "{raw}"
+            );
+        }
+        assert!(resolve_mutable(&root, "notes/.gitignore").is_ok());
+        assert!(resolve_mutable(&root, ".gitattributes").is_ok());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -396,7 +396,10 @@ async fn agents_brief_rejects_a_dependent_task_without_waits() {
         "Write the note with a dependent worker.",
     )
     .await;
-    assert!(text.contains("a dependent task names the tasks it waits on"));
+    assert!(
+        text.contains("a dependent task names the tasks it waits on"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
