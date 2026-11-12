@@ -150,51 +150,243 @@ pub(crate) fn tool_update(event: &v1::ToolEvent) -> ToolUpdate {
     } else {
         event.call_id.clone()
     };
-    let status = match v1::ToolPhase::try_from(event.phase) {
-        Ok(v1::ToolPhase::Call) => ToolCallStatus::Pending,
-        Ok(v1::ToolPhase::Result) if event.ok => ToolCallStatus::Completed,
-        Ok(v1::ToolPhase::Result) | Ok(v1::ToolPhase::Blocked) => ToolCallStatus::Failed,
-        _ => ToolCallStatus::Failed,
-    };
+    let title = owned_title(&event.owner, &tool_title(&event.name, &event.arguments));
+    let status = tool_status(event);
     let locations = tool_locations(&event.arguments);
     let content = tool_content(event);
-    let raw_output = if matches!(
-        v1::ToolPhase::try_from(event.phase),
-        Ok(v1::ToolPhase::Result | v1::ToolPhase::Blocked)
-    ) {
-        Some(if event.error.is_empty() {
-            serde_json::Value::String(event.arguments.clone())
-        } else {
-            serde_json::Value::String(event.error.clone())
-        })
-    } else {
-        None
-    };
-    if matches!(
+    let is_call = matches!(
         v1::ToolPhase::try_from(event.phase),
         Ok(v1::ToolPhase::Call)
-    ) {
+    );
+    if is_call {
         ToolUpdate::Call(
-            ToolCall::new(id, event.name.clone())
+            ToolCall::new(id, title)
                 .name(event.name.clone())
                 .kind(tool_kind(&event.name))
                 .status(status)
                 .locations(locations)
                 .content(content)
-                .raw_input(
-                    serde_json::from_str(&event.arguments).unwrap_or(serde_json::Value::Null),
-                ),
+                .raw_input(json_value(&event.arguments)),
         )
     } else {
-        ToolUpdate::Update(ToolCallUpdate::new(
-            id,
-            ToolCallUpdateFields::new()
-                .status(status)
-                .content(content)
-                .locations(locations)
-                .raw_output(raw_output),
-        ))
+        let mut fields = ToolCallUpdateFields::new()
+            .title(title)
+            .name(event.name.clone())
+            .status(status)
+            .locations(locations)
+            .raw_output(tool_output(event));
+        if !content.is_empty() {
+            fields = fields.content(content);
+        }
+        ToolUpdate::Update(ToolCallUpdate::new(id, fields))
     }
+}
+
+/// Title, status, and body for one sub-agent row.
+pub(crate) struct AgentCard {
+    pub(crate) title: String,
+    pub(crate) status: ToolCallStatus,
+    pub(crate) content: Vec<ToolCallContent>,
+}
+
+/// One sub-agent summary as a stable tool card.
+pub(crate) fn subagent_card(summary: &v1::SubAgentSummary) -> AgentCard {
+    let title = if summary.label.trim().is_empty() {
+        "Agent".to_string()
+    } else {
+        summary.label.trim().to_string()
+    };
+    let mut lines = Vec::new();
+    if step_is_visible(&summary.current_step) {
+        lines.push(summary.current_step.trim().to_string());
+    }
+    if !summary.result.trim().is_empty() {
+        lines.push(summary.result.trim().to_string());
+    } else if !summary.error.trim().is_empty() {
+        lines.push(summary.error.trim().to_string());
+    }
+    let content = if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![ToolCallContent::from(text_block(lines.join("\n")))]
+    };
+    AgentCard {
+        title,
+        status: subagent_status(summary.state),
+        content,
+    }
+}
+
+fn tool_status(event: &v1::ToolEvent) -> ToolCallStatus {
+    match v1::ToolPhase::try_from(event.phase) {
+        Ok(v1::ToolPhase::Call) => ToolCallStatus::InProgress,
+        Ok(v1::ToolPhase::Result) if event.ok => ToolCallStatus::Completed,
+        _ => ToolCallStatus::Failed,
+    }
+}
+
+fn owned_title(owner: &str, title: &str) -> String {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        title.to_string()
+    } else {
+        truncate_chars(&format!("{owner}: {title}"), 120)
+    }
+}
+
+fn tool_title(name: &str, arguments: &str) -> String {
+    let value =
+        serde_json::from_str::<serde_json::Value>(arguments).unwrap_or(serde_json::Value::Null);
+    let title = match name {
+        "read" => labeled("Read", path_label(json_str(&value, "path"))),
+        "write" => labeled("Write", path_label(json_str(&value, "path"))),
+        "delete" => labeled("Delete", path_label(json_str(&value, "path"))),
+        "ls" => labeled("List", path_label(json_str(&value, "path"))),
+        "grep" => labeled(
+            "Search",
+            json_str(&value, "pattern").or_else(|| path_label(json_str(&value, "path"))),
+        ),
+        "shell" | "process_start" => labeled("Run", json_str(&value, "command")),
+        "fetch" => labeled("Fetch", json_str(&value, "url")),
+        "apply_patch" => labeled("Edit", path_label(json_str(&value, "path"))),
+        "plan" => "Update plan".to_string(),
+        "agents" => agents_title(&value),
+        _ => name.to_string(),
+    };
+    truncate_chars(&title, 120)
+}
+
+fn agents_title(value: &serde_json::Value) -> String {
+    match agent_action(value) {
+        "spawn" => {
+            let labels = agent_labels(value);
+            if labels.is_empty() {
+                "Spawn agents".to_string()
+            } else {
+                format!("Spawn: {labels}")
+            }
+        }
+        "wait" => "Wait for agents".to_string(),
+        "list" => "List agents".to_string(),
+        "status" => "Agent status".to_string(),
+        "cancel" => "Cancel agent".to_string(),
+        "log" => "Agent log".to_string(),
+        _ => "Agents".to_string(),
+    }
+}
+
+fn agent_action(value: &serde_json::Value) -> &'static str {
+    match json_str(value, "action") {
+        Some("spawn") => "spawn",
+        Some("wait") => "wait",
+        Some("list") => "list",
+        Some("status") => "status",
+        Some("cancel") => "cancel",
+        Some("log") => "log",
+        _ if value.get("tasks").is_some()
+            || json_str(value, "label").is_some()
+            || json_str(value, "prompt").is_some() =>
+        {
+            "spawn"
+        }
+        _ if json_str(value, "id").is_some()
+            || json_str(value, "task_id").is_some()
+            || json_str(value, "agent_id").is_some()
+            || value.get("ids").is_some() =>
+        {
+            "wait"
+        }
+        _ => "other",
+    }
+}
+
+fn agent_labels(value: &serde_json::Value) -> String {
+    let mut labels = Vec::new();
+    if let Some(label) = json_str(value, "label") {
+        labels.push(label.to_string());
+    }
+    if let Some(tasks) = value.get("tasks").and_then(serde_json::Value::as_array) {
+        for task in tasks {
+            if let Some(label) = json_str(task, "label") {
+                labels.push(label.to_string());
+            }
+        }
+    }
+    labels.join(", ")
+}
+
+fn labeled(verb: &str, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("{verb} {detail}"),
+        None => verb.to_string(),
+    }
+}
+
+fn path_label(path: Option<&str>) -> Option<&str> {
+    let path = path?;
+    Some(
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(path),
+    )
+}
+
+fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn json_value(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+fn tool_output(event: &v1::ToolEvent) -> Option<serde_json::Value> {
+    if !event.result.is_empty() {
+        return Some(json_value_or_string(&event.result));
+    }
+    if !event.error.is_empty() {
+        return Some(serde_json::Value::String(event.error.clone()));
+    }
+    None
+}
+
+fn json_value_or_string(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
+}
+
+fn subagent_status(state: i32) -> ToolCallStatus {
+    match v1::SubAgentState::try_from(state) {
+        Ok(v1::SubAgentState::Queued) => ToolCallStatus::Pending,
+        Ok(
+            v1::SubAgentState::Running
+            | v1::SubAgentState::WaitingForApproval
+            | v1::SubAgentState::Cancelling,
+        ) => ToolCallStatus::InProgress,
+        Ok(v1::SubAgentState::Completed) => ToolCallStatus::Completed,
+        Ok(
+            v1::SubAgentState::Failed
+            | v1::SubAgentState::Cancelled
+            | v1::SubAgentState::Interrupted,
+        ) => ToolCallStatus::Failed,
+        _ => ToolCallStatus::Pending,
+    }
+}
+
+fn step_is_visible(step: &str) -> bool {
+    let step = step.trim();
+    !step.is_empty() && !matches!(step, "finished" | "queued" | "running")
 }
 
 pub(crate) enum ToolUpdate {
@@ -217,32 +409,45 @@ fn tool_locations(arguments: &str) -> Vec<ToolCallLocation> {
 }
 
 fn tool_content(event: &v1::ToolEvent) -> Vec<ToolCallContent> {
+    let mut content = Vec::new();
+    if let Some(diff) = tool_diff(event) {
+        content.push(ToolCallContent::Diff(diff));
+    }
+    let text = if !event.result.is_empty() {
+        event.result.clone()
+    } else if !event.ok && !event.error.is_empty() {
+        event.error.clone()
+    } else {
+        String::new()
+    };
+    if !text.is_empty() {
+        content.push(ToolCallContent::from(text_block(text)));
+    }
+    content
+}
+
+fn tool_diff(event: &v1::ToolEvent) -> Option<Diff> {
     if !matches!(event.name.as_str(), "write" | "apply_patch") {
-        return Vec::new();
+        return None;
     }
     if !matches!(
         v1::ToolPhase::try_from(event.phase),
         Ok(v1::ToolPhase::Result)
     ) || !event.ok
     {
-        return Vec::new();
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.arguments) else {
-        return Vec::new();
-    };
-    let path = value
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let value = serde_json::from_str::<serde_json::Value>(&event.arguments).ok()?;
+    let path = value.get("path").and_then(serde_json::Value::as_str)?;
+    if path.is_empty() {
+        return None;
+    }
     let new_text = value
         .get("content")
         .or_else(|| value.get("patch"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if path.is_empty() {
-        return Vec::new();
-    }
-    vec![ToolCallContent::Diff(Diff::new(path, new_text))]
+    Some(Diff::new(path, new_text))
 }
 
 /// Plan entries from a successful `plan` tool result.
@@ -311,7 +516,9 @@ mod tests {
         approval_from_option, approval_options, prompt_parts, slash_command, stop_reason,
         tool_kind, tool_update,
     };
-    use agent_client_protocol::v1::schema::{ContentBlock, StopReason, TextContent, ToolKind};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    };
     use harn_protocol::v1;
 
     #[test]
@@ -393,6 +600,8 @@ mod tests {
             error: String::new(),
             arguments: r#"{"path":"/tmp/a"}"#.to_string(),
             call_id: "call-7".to_string(),
+            result: String::new(),
+            owner: String::new(),
         };
         let result = v1::ToolEvent {
             phase: v1::ToolPhase::Result as i32,
@@ -407,6 +616,89 @@ mod tests {
         assert_eq!(started.tool_call_id.0.as_ref(), "call-7");
         assert_eq!(finished.tool_call_id.0.as_ref(), "call-7");
         assert_eq!(started.locations.len(), 1);
+        assert_eq!(started.title, "Read a");
+        assert_eq!(started.status, ToolCallStatus::InProgress);
+        assert!(started.raw_input.is_some());
+        assert!(finished.fields.raw_input.is_none());
+    }
+
+    #[test]
+    fn an_agents_call_uses_the_action_and_shares_the_result() {
+        let call = v1::ToolEvent {
+            command_id: "c".to_string(),
+            name: "agents".to_string(),
+            phase: v1::ToolPhase::Call as i32,
+            ok: true,
+            error: String::new(),
+            arguments: r#"{"action":"spawn","label":"settings"}"#.to_string(),
+            call_id: "call-9".to_string(),
+            result: String::new(),
+            owner: String::new(),
+        };
+        let result = v1::ToolEvent {
+            phase: v1::ToolPhase::Result as i32,
+            result: r#"{"ok":true}"#.to_string(),
+            ..call.clone()
+        };
+        let ToolUpdate::Call(started) = tool_update(&call) else {
+            panic!("call");
+        };
+        let ToolUpdate::Update(finished) = tool_update(&result) else {
+            panic!("result");
+        };
+        assert_eq!(started.title, "Spawn: settings");
+        let owned = v1::ToolEvent {
+            owner: "Explorer".to_string(),
+            ..call.clone()
+        };
+        let ToolUpdate::Call(named) = tool_update(&owned) else {
+            panic!("owned call");
+        };
+        assert_eq!(named.title, "Explorer: Spawn: settings");
+        assert_eq!(started.name.as_deref(), Some("agents"));
+        assert_eq!(finished.tool_call_id, started.tool_call_id);
+        assert_eq!(
+            finished.fields.raw_output,
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert!(text_of(finished.fields.content.as_deref().unwrap_or(&[])).contains("ok"));
+    }
+
+    #[test]
+    fn a_completed_sub_agent_keeps_its_label_and_last_step() {
+        let card = super::subagent_card(&v1::SubAgentSummary {
+            id: "a1".to_string(),
+            label: "Read settings".to_string(),
+            profile: v1::SubAgentProfile::Explorer as i32,
+            state: v1::SubAgentState::Completed as i32,
+            run_number: 1,
+            current_step: "tool: read".to_string(),
+            result: "done".to_string(),
+            error: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            resumable: false,
+        });
+        assert_eq!(card.title, "Read settings");
+        assert_eq!(card.status, ToolCallStatus::Completed);
+        let text = text_of(&card.content);
+        assert!(text.contains("tool: read"));
+        assert!(text.contains("done"));
+        assert!(!text.contains("finished"));
+    }
+
+    fn text_of(content: &[ToolCallContent]) -> String {
+        content
+            .iter()
+            .filter_map(|item| match item {
+                ToolCallContent::Content(block) => match &block.content {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     use super::ToolUpdate;

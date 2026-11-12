@@ -489,6 +489,11 @@ message ToolEvent {
   // One id for the call, the result, and a block of the same invocation.
   // Empty on events written before this field existed.
   string call_id = 7;
+  // Tool return value. Empty on a call, a block, and rows written before this field existed.
+  // The stored text is at most 32 KiB.
+  string result = 8;
+  // Sub-agent label when this call is mirrored onto the parent stream. Empty for a parent tool.
+  string owner = 9;
 }
 
 message AgentEvent {
@@ -654,6 +659,9 @@ message SessionTool {
   // One id for the call, the result, and a block of the same invocation.
   // Empty on rows written before this field existed.
   string call_id = 6;
+  // Tool return value. Empty on a call, a block, and rows written before this field existed.
+  // The stored text is at most 32 KiB.
+  string result = 7;
 }
 
 message SessionModelChange {

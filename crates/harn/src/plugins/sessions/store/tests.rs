@@ -379,6 +379,7 @@ fn tool_entries_stay_out_of_the_model_projection() {
             arguments: "{}".to_string(),
             command_id: String::new(),
             call_id: String::new(),
+            result: String::new(),
         }),
         "tool",
     );

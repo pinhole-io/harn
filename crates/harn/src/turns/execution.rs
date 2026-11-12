@@ -503,6 +503,7 @@ impl TurnHub {
                 arguments: piece.arguments.clone(),
                 command_id,
                 call_id: piece.call_id.clone(),
+                result: piece.result.clone(),
             })
             .map_err(|err| err.client_reason())?;
         commit_session(&session)

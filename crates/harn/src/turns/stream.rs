@@ -29,6 +29,8 @@ pub(crate) struct ToolPiece {
     pub(crate) arguments: String,
     /// One id for the call, the result, and a block of the same invocation.
     pub(crate) call_id: String,
+    /// Tool return value. Empty on a call or a block.
+    pub(crate) result: String,
 }
 
 /// One editor filesystem or terminal request waiting on the turn lane.

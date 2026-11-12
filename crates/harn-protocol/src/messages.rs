@@ -435,27 +435,35 @@ pub fn reasoning_event(text: &str, command_id: &str) -> AgentEvent {
     }
 }
 
-/// Build a stored tool event.
+/// Fields for one stored tool event.
 ///
 /// `error` is a short reason. `arguments` is the JSON object the model passed.
-pub fn tool_event(
-    command_id: &str,
-    name: &str,
-    phase: v1::ToolPhase,
-    ok: bool,
-    error: &str,
-    arguments: &str,
-    call_id: &str,
-) -> AgentEvent {
+/// `result` is the return value. It is empty on a call or a block.
+pub struct ToolEventParts<'a> {
+    pub command_id: &'a str,
+    pub name: &'a str,
+    pub phase: v1::ToolPhase,
+    pub ok: bool,
+    pub error: &'a str,
+    pub arguments: &'a str,
+    pub call_id: &'a str,
+    pub result: &'a str,
+    pub owner: &'a str,
+}
+
+/// Build a stored tool event.
+pub fn tool_event(parts: ToolEventParts<'_>) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::Tool(v1::ToolEvent {
-            command_id: command_id.to_string(),
-            name: name.to_string(),
-            phase: phase as i32,
-            ok,
-            error: error.to_string(),
-            arguments: arguments.to_string(),
-            call_id: call_id.to_string(),
+            command_id: parts.command_id.to_string(),
+            name: parts.name.to_string(),
+            phase: parts.phase as i32,
+            ok: parts.ok,
+            error: parts.error.to_string(),
+            arguments: parts.arguments.to_string(),
+            call_id: parts.call_id.to_string(),
+            result: parts.result.to_string(),
+            owner: parts.owner.to_string(),
         })),
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The selected values live for this process. A new process starts from the server default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use agent_client_protocol::v1::schema::{
@@ -12,6 +12,7 @@ use agent_client_protocol::v1::schema::{
 pub(super) struct Choices {
     base_url: String,
     sessions: Mutex<HashMap<String, Choice>>,
+    titled: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -25,6 +26,47 @@ impl Choices {
         Self {
             base_url,
             sessions: Mutex::new(HashMap::new()),
+            titled: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub(super) fn has_title(&self, session: &str) -> bool {
+        self.titled
+            .lock()
+            .ok()
+            .is_some_and(|titles| titles.contains(session))
+    }
+
+    pub(super) fn mark_titled(&self, session: &str) {
+        if let Ok(mut titles) = self.titled.lock() {
+            titles.insert(session.to_string());
+        }
+    }
+
+    pub(super) fn forget(&self, session: &str) {
+        if let Ok(mut choices) = self.sessions.lock() {
+            choices.remove(session);
+        }
+        if let Ok(mut titles) = self.titled.lock() {
+            titles.remove(session);
+        }
+    }
+
+    pub(super) async fn context_window(&self, session: &str) -> Option<u64> {
+        let model = self.remembered(session)?.model;
+        if model.is_empty() {
+            return None;
+        }
+        let list = crate::client::fetch_model_list(&self.base_url).await.ok()?;
+        let tokens = list
+            .details
+            .iter()
+            .find(|info| info.id == model)?
+            .context_tokens;
+        if tokens == 0 {
+            None
+        } else {
+            Some(u64::from(tokens))
         }
     }
 

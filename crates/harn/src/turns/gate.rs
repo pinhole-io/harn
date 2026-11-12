@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use harn_protocol::tool_event;
 use harn_protocol::v1;
+use harn_protocol::{ToolEventParts, tool_event};
 use superglue::tools::{Tool, ToolInvokeError, ToolRegistry, ToolSpec};
 use tokio::sync::Mutex;
 
@@ -96,15 +96,17 @@ impl ToolBus {
             ToolPoint::Result => v1::ToolPhase::Result,
             ToolPoint::Blocked => v1::ToolPhase::Blocked,
         };
-        let event = tool_event(
+        let event = tool_event(ToolEventParts {
             command_id,
-            &piece.name,
+            name: &piece.name,
             phase,
-            piece.ok,
-            &piece.error,
-            &piece.arguments,
-            &piece.call_id,
-        );
+            ok: piece.ok,
+            error: &piece.error,
+            arguments: &piece.arguments,
+            call_id: &piece.call_id,
+            result: &piece.result,
+            owner: "",
+        });
         let mut log = self.log.lock().await;
         if log.append_stored(SOURCE_SERVER, event).is_err() {
             tracing::warn!("failed to encode event");
@@ -355,6 +357,7 @@ impl GatedTool {
                 error: error.to_string(),
                 arguments: argument_json(name, arguments, self.audit_arguments.as_deref()),
                 call_id: call_id.to_string(),
+                result: String::new(),
             })
             .await;
         let notice = ToolNotice {
@@ -393,6 +396,7 @@ impl GatedTool {
                 error: error.to_string(),
                 arguments: bound_json(&logged),
                 call_id: call_id.to_string(),
+                result: bound_result(result),
             })
             .await;
         let notice = ToolNotice {
@@ -408,6 +412,7 @@ impl GatedTool {
 }
 
 const MAX_ARG_BYTES: usize = 512 * 1024;
+const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 
 fn bound_json(value: &serde_json::Value) -> String {
     let text = value.to_string();
@@ -415,6 +420,22 @@ fn bound_json(value: &serde_json::Value) -> String {
         text
     } else {
         r#"{"error":"arguments too large"}"#.to_string()
+    }
+}
+
+fn bound_result(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let mut bytes = text.into_bytes();
+    bytes.truncate(MAX_TOOL_RESULT_BYTES);
+    while std::str::from_utf8(&bytes).is_err() {
+        bytes.pop();
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     }
 }
 

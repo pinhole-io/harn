@@ -5,14 +5,15 @@ use std::collections::HashSet;
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AvailableCommand, AvailableCommandsUpdate, ContentChunk, SessionNotification, SessionUpdate,
-    StopReason, ToolCall, ToolCallStatus, ToolKind,
+    AvailableCommand, AvailableCommandsUpdate, ContentChunk, MessageId, SessionInfoUpdate,
+    SessionNotification, SessionUpdate, StopReason, ToolCall, ToolKind, UsageUpdate,
 };
 use harn_protocol::v1::{self, agent_event::Event};
 
 use super::command::{self, sid};
 use super::editor;
 use super::mapping::{self, ToolUpdate};
+use super::options::Choices;
 
 type Conn = ConnectionTo<Client>;
 
@@ -20,11 +21,13 @@ type Conn = ConnectionTo<Client>;
 pub(crate) async fn run_prompt(
     cx: &Conn,
     base_url: &str,
+    choices: &Choices,
     session_id: &str,
     blocks: &[agent_client_protocol::v1::schema::ContentBlock],
     elicitation: bool,
 ) -> Result<StopReason, String> {
     let (text, images) = mapping::prompt_parts(blocks);
+    publish_title(cx, choices, session_id, &text).await;
     let command_id = command::next_id();
     let command = if images.is_empty()
         && let Some((name, args)) = mapping::slash_command(text.trim())
@@ -46,6 +49,7 @@ pub(crate) async fn run_prompt(
     follow(
         cx,
         base_url,
+        choices,
         session_id,
         &command_id,
         ack.event_seq,
@@ -99,6 +103,7 @@ async fn slash_command(
 async fn follow(
     cx: &Conn,
     base_url: &str,
+    choices: &Choices,
     session_id: &str,
     command_id: &str,
     after: u64,
@@ -123,7 +128,7 @@ async fn follow(
             if let Some(reason) = mapping::stop_reason(&event)
                 && event_command(&event).is_none_or(|id| id == command_id)
             {
-                emit(cx, session_id, &event, &mut seen_agents).await?;
+                emit(cx, choices, session_id, &event, &mut seen_agents).await?;
                 return Ok(reason);
             }
             if matches!(event.event, Some(Event::SessionChanged(_))) {
@@ -139,7 +144,7 @@ async fn follow(
                 Some(Event::ClientRequest(request)) => {
                     editor::answer_client(cx, base_url, session_id, request).await?;
                 }
-                _ => emit(cx, session_id, &event, &mut seen_agents).await?,
+                _ => emit(cx, choices, session_id, &event, &mut seen_agents).await?,
             }
         }
     }
@@ -161,15 +166,27 @@ fn event_command(event: &v1::AgentEvent) -> Option<&str> {
 
 async fn emit(
     cx: &Conn,
+    choices: &Choices,
     session_id: &str,
     event: &v1::AgentEvent,
     seen_agents: &mut HashSet<String>,
 ) -> Result<(), String> {
     let updates = match event.event.as_ref() {
-        Some(Event::Delta(delta)) => vec![chunk(SessionUpdate::AgentMessageChunk, &delta.text)],
-        Some(Event::Reasoning(reasoning)) => {
-            vec![chunk(SessionUpdate::AgentThoughtChunk, &reasoning.text)]
+        Some(Event::Delta(delta)) => {
+            vec![chunk(
+                SessionUpdate::AgentMessageChunk,
+                &delta.text,
+                &delta.command_id,
+            )]
         }
+        Some(Event::Reasoning(reasoning)) => {
+            vec![chunk(
+                SessionUpdate::AgentThoughtChunk,
+                &reasoning.text,
+                &reasoning.command_id,
+            )]
+        }
+        Some(Event::Assistant(assistant)) => usage_updates(choices, session_id, assistant).await,
         Some(Event::Tool(tool)) => tool_updates(tool),
         Some(Event::SubAgentUpdate(update)) => subagent_update(update, seen_agents),
         _ => Vec::new(),
@@ -181,8 +198,51 @@ async fn emit(
     Ok(())
 }
 
-fn chunk(kind: fn(ContentChunk) -> SessionUpdate, text: &str) -> SessionUpdate {
-    kind(ContentChunk::new(mapping::text_block(text)))
+fn chunk(kind: fn(ContentChunk) -> SessionUpdate, text: &str, message_id: &str) -> SessionUpdate {
+    let mut chunk = ContentChunk::new(mapping::text_block(text));
+    if !message_id.is_empty() {
+        chunk = chunk.message_id(MessageId::new(message_id.to_string()));
+    }
+    kind(chunk)
+}
+
+async fn usage_updates(
+    choices: &Choices,
+    session_id: &str,
+    assistant: &v1::Assistant,
+) -> Vec<SessionUpdate> {
+    let Some(used) = assistant.prompt_tokens else {
+        return Vec::new();
+    };
+    let Some(size) = choices.context_window(session_id).await else {
+        return Vec::new();
+    };
+    vec![SessionUpdate::UsageUpdate(UsageUpdate::new(
+        u64::from(used),
+        size,
+    ))]
+}
+
+async fn publish_title(cx: &Conn, choices: &Choices, session_id: &str, text: &str) {
+    if choices.has_title(session_id) {
+        return;
+    }
+    let Some(title) = first_line(text) else {
+        return;
+    };
+    let sent = cx.send_notification(SessionNotification::new(
+        sid(session_id),
+        SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title)),
+    ));
+    if sent.is_ok() {
+        choices.mark_titled(session_id);
+    }
+}
+
+fn first_line(text: &str) -> Option<String> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    let title: String = line.trim().chars().take(80).collect();
+    if title.is_empty() { None } else { Some(title) }
 }
 
 fn tool_updates(tool: &v1::ToolEvent) -> Vec<SessionUpdate> {
@@ -202,37 +262,24 @@ fn subagent_update(update: &v1::SubAgentUpdate, seen: &mut HashSet<String>) -> V
         return Vec::new();
     };
     let id = format!("agent-{}", summary.id);
-    let status = match v1::SubAgentState::try_from(summary.state) {
-        Ok(v1::SubAgentState::Running | v1::SubAgentState::WaitingForApproval) => {
-            ToolCallStatus::InProgress
-        }
-        Ok(v1::SubAgentState::Completed) => ToolCallStatus::Completed,
-        Ok(
-            v1::SubAgentState::Failed
-            | v1::SubAgentState::Cancelled
-            | v1::SubAgentState::Interrupted,
-        ) => ToolCallStatus::Failed,
-        _ => ToolCallStatus::Pending,
-    };
-    let title = if summary.current_step.is_empty() {
-        summary.label.clone()
-    } else {
-        summary.current_step.clone()
-    };
+    let card = mapping::subagent_card(summary);
     if seen.insert(id.clone()) {
-        vec![SessionUpdate::ToolCall(
-            ToolCall::new(id, title)
-                .kind(ToolKind::Think)
-                .status(status),
-        )]
+        let mut call = ToolCall::new(id, card.title)
+            .kind(ToolKind::Other)
+            .status(card.status);
+        if !card.content.is_empty() {
+            call = call.content(card.content);
+        }
+        vec![SessionUpdate::ToolCall(call)]
     } else {
+        let mut fields = agent_client_protocol::v1::schema::ToolCallUpdateFields::new()
+            .status(card.status)
+            .title(card.title);
+        if !card.content.is_empty() {
+            fields = fields.content(card.content);
+        }
         vec![SessionUpdate::ToolCallUpdate(
-            agent_client_protocol::v1::schema::ToolCallUpdate::new(
-                id,
-                agent_client_protocol::v1::schema::ToolCallUpdateFields::new()
-                    .status(status)
-                    .title(title),
-            ),
+            agent_client_protocol::v1::schema::ToolCallUpdate::new(id, fields),
         )]
     }
 }

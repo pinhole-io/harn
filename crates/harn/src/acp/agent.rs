@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification,
-    ClientCapabilities, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, LogoutRequest, LogoutResponse,
-    McpCapabilities, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-    PromptResponse, SessionCapabilities, SessionConfigOption, SessionId, SessionInfo,
-    SessionListCapabilities, SessionMode, SessionModeState, SessionNotification, SessionUpdate,
+    ClientCapabilities, CloseSessionRequest, CloseSessionResponse, Implementation,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, LogoutRequest, LogoutResponse, McpCapabilities,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities,
+    SessionConfigOption, SessionId, SessionInfo, SessionListCapabilities, SessionMode,
+    SessionModeState, SessionNotification, SessionResumeCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
@@ -156,6 +158,7 @@ pub async fn serve(
                         match turn::run_prompt(
                             &task_cx,
                             &bridge.base_url,
+                            &bridge.choices,
                             request.session_id.0.as_ref(),
                             &request.prompt,
                             elicitation,
@@ -239,6 +242,55 @@ pub async fn serve(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request(
+            {
+                let bridge = Arc::clone(&bridge);
+                async move |request: ResumeSessionRequest, responder, cx| {
+                    let bridge = Arc::clone(&bridge);
+                    let task_cx = cx.clone();
+                    cx.spawn(async move {
+                        match resume_session(&bridge, &task_cx, request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = Arc::clone(&bridge);
+                async move |request: CloseSessionRequest, responder, cx| {
+                    let bridge = Arc::clone(&bridge);
+                    cx.spawn(async move {
+                        match close_session(&bridge, request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .on_receive_notification(
             {
                 let bridge = Arc::clone(&bridge);
@@ -278,7 +330,10 @@ fn initialize_response(request: InitializeRequest) -> InitializeResponse {
                 .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
                 .mcp_capabilities(McpCapabilities::new().http(true))
                 .session_capabilities(
-                    SessionCapabilities::new().list(SessionListCapabilities::new()),
+                    SessionCapabilities::new()
+                        .list(SessionListCapabilities::new())
+                        .resume(SessionResumeCapabilities::new())
+                        .close(SessionCloseCapabilities::new()),
                 ),
         )
 }
@@ -317,7 +372,14 @@ async fn load_session(
         .as_ref()
         .map(|transcript| transcript.entries.as_slice())
         .unwrap_or(&[]);
-    for update in replay::replay(entries) {
+    if snapshot
+        .summary
+        .as_ref()
+        .is_some_and(|summary| !summary.preview.is_empty())
+    {
+        bridge.choices.mark_titled(&id);
+    }
+    for update in replay::replay(entries, client_compacts(bridge)) {
         cx.send_notification(SessionNotification::new(
             SessionId::new(id.as_str()),
             update,
@@ -328,6 +390,54 @@ async fn load_session(
     Ok(LoadSessionResponse::new()
         .modes(modes("ask"))
         .config_options(bridge.choices.session_options(&id).await))
+}
+
+async fn resume_session(
+    bridge: &Bridge,
+    cx: &ConnectionTo<Client>,
+    request: ResumeSessionRequest,
+) -> Result<ResumeSessionResponse, AcpError> {
+    let id = request.session_id.0.to_string();
+    let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
+    crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
+        .await
+        .map_err(|_| acp_error("conversation was not attached"))?;
+    if let Ok(snapshot) = crate::client::fetch_conversation(&bridge.base_url, &id).await
+        && snapshot
+            .summary
+            .as_ref()
+            .is_some_and(|summary| !summary.preview.is_empty())
+    {
+        bridge.choices.mark_titled(&id);
+    }
+    turn::publish_commands(cx, &bridge.base_url, &id).await;
+    Ok(ResumeSessionResponse::new()
+        .modes(modes("ask"))
+        .config_options(bridge.choices.session_options(&id).await))
+}
+
+async fn close_session(
+    bridge: &Bridge,
+    request: CloseSessionRequest,
+) -> Result<CloseSessionResponse, AcpError> {
+    let id = request.session_id.0.to_string();
+    let ack =
+        crate::client::post_conversation_command(&bridge.base_url, &id, &command::cancel_command())
+            .await
+            .map_err(|_| acp_error("session close was rejected"))?;
+    if !ack.accepted && ack.error != "no turn" {
+        return Err(acp_error("session close was rejected"));
+    }
+    bridge.choices.forget(&id);
+    Ok(CloseSessionResponse::new())
+}
+
+fn client_compacts(bridge: &Bridge) -> bool {
+    bridge.client.lock().ok().is_some_and(|caps| {
+        caps.session
+            .as_ref()
+            .is_some_and(|session| session.compaction.is_some())
+    })
 }
 
 async fn list_sessions(bridge: &Bridge, request: ListSessionsRequest) -> ListSessionsResponse {

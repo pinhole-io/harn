@@ -700,18 +700,31 @@ Review them before using them:\n",
         .await;
     }
 
+    async fn mirror_tool(
+        &self,
+        parent_id: &str,
+        agent_id: &str,
+        label: &str,
+        tool: &v1::ToolEvent,
+    ) {
+        if let Ok(manager) = self.manager().await
+            && let Ok(runtime) = manager.runtime(parent_id).await
+        {
+            let (_, command_id, _) = runtime.runtime_metadata().await;
+            if let Some(event) = parent_tool(&command_id, agent_id, label, tool) {
+                runtime.publish_tool(event).await;
+            }
+        }
+        self.tool_step(parent_id, agent_id, &short_tool_step(tool))
+            .await;
+    }
+
     async fn tool_step(&self, parent_id: &str, agent_id: &str, tool: &str) {
         let Ok(record) = self.status(parent_id, agent_id).await else {
             return;
         };
-        self.update(
-            &record,
-            AgentState::Running,
-            &format!("tool: {}", bounded(tool, 120)),
-            "",
-            "",
-        )
-        .await;
+        self.update(&record, AgentState::Running, tool, "", "")
+            .await;
     }
 
     async fn start_ready(
@@ -1074,7 +1087,7 @@ Review them before using them:\n",
     }
 
     async fn finish(&self, record: &AgentRecord, state: AgentState, result: &str, error: &str) {
-        self.mutate(record, state, "finished", result, error).await;
+        self.mutate(record, state, "", result, error).await;
         self.active.lock().await.remove(&record.id);
         self.changed.notify_waiters();
     }
@@ -1090,7 +1103,9 @@ Review them before using them:\n",
         let mut records = load_records(&self.root, &record.parent_id);
         let summary = if let Some(current) = records.iter_mut().find(|item| item.id == record.id) {
             current.state = state;
-            current.current_step = bounded(step, 160);
+            if !step.is_empty() {
+                current.current_step = bounded(step, 160);
+            }
             current.result = result.to_string();
             current.error = bounded(error, 512);
             current.updated_at = timestamp();
@@ -1138,6 +1153,54 @@ fn recover_records(root: &Path) {
     }
 }
 
+fn parent_tool(
+    command_id: &str,
+    agent_id: &str,
+    label: &str,
+    tool: &v1::ToolEvent,
+) -> Option<v1::ToolEvent> {
+    if command_id.is_empty() || tool.call_id.is_empty() {
+        return None;
+    }
+    Some(v1::ToolEvent {
+        command_id: command_id.to_string(),
+        name: tool.name.clone(),
+        phase: tool.phase,
+        ok: tool.ok,
+        error: tool.error.clone(),
+        arguments: tool.arguments.clone(),
+        call_id: format!("agent-{agent_id}-{}", tool.call_id),
+        result: tool.result.clone(),
+        owner: label.to_string(),
+    })
+}
+
+fn short_tool_step(tool: &v1::ToolEvent) -> String {
+    let value = serde_json::from_str::<serde_json::Value>(&tool.arguments)
+        .unwrap_or(serde_json::Value::Null);
+    let detail = ["path", "command", "url", "pattern"]
+        .into_iter()
+        .find_map(|key| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    std::path::Path::new(text)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(text)
+                        .to_string()
+                })
+        });
+    match detail {
+        Some(detail) => format!("{} {detail}", tool.name),
+        None => tool.name.clone(),
+    }
+}
+
 fn valid_parent_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
@@ -1170,6 +1233,11 @@ async fn run_child(
     if !accepted {
         return Err("child turn was rejected".to_string());
     }
+    let label = coordinator
+        .status(&parent_id, &agent_id)
+        .await
+        .map(|record| record.label)
+        .unwrap_or_default();
     let mut tools = Vec::new();
     let mut shell_ok = false;
     let mut shell_failed = false;
@@ -1244,7 +1312,7 @@ async fn run_child(
                     }
                 }
                 coordinator
-                    .tool_step(&parent_id, &agent_id, &tool.name)
+                    .mirror_tool(&parent_id, &agent_id, &label, &tool)
                     .await;
             }
             _ => {}
@@ -1586,5 +1654,67 @@ mod tests {
         let old = load_run(&run_dir(&root, parent, "old-run")).expect("old");
         assert_eq!(old.tasks[0].status, swarm::TaskStatus::Failed);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn finish_keeps_the_last_step() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-agent-step-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let parent = "parent";
+        let record = AgentRecord {
+            id: "agent".to_string(),
+            parent_id: parent.to_string(),
+            child_id: "child".to_string(),
+            label: "Read settings".to_string(),
+            profile: AgentProfile::Explorer,
+            state: AgentState::Running,
+            run_number: 1,
+            current_step: "running".to_string(),
+            result: String::new(),
+            error: String::new(),
+            created_at: "0".to_string(),
+            updated_at: "0".to_string(),
+            delivered: false,
+        };
+        let mut stored = record.clone();
+        stored.current_step = "tool: read".to_string();
+        save_records(&root, parent, &[stored]).expect("save");
+        let coordinator = AgentCoordinator::new(root.clone());
+        coordinator
+            .finish(&record, AgentState::Completed, "done", "")
+            .await;
+        let saved = load_records(&root, parent);
+        assert_eq!(saved[0].current_step, "tool: read");
+        assert_eq!(saved[0].state, AgentState::Completed);
+        assert_eq!(saved[0].result, "done");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_child_tool_is_mirrored_with_the_agent_label() {
+        let tool = v1::ToolEvent {
+            command_id: "child".to_string(),
+            name: "read".to_string(),
+            phase: v1::ToolPhase::Call as i32,
+            ok: true,
+            error: String::new(),
+            arguments: r#"{"path":"/work/settings.json"}"#.to_string(),
+            call_id: "call-3".to_string(),
+            result: String::new(),
+            owner: String::new(),
+        };
+        let mirrored = parent_tool("parent-cmd", "agent", "Explorer", &tool).expect("mirror");
+        assert_eq!(mirrored.command_id, "parent-cmd");
+        assert_eq!(mirrored.call_id, "agent-agent-call-3");
+        assert_eq!(mirrored.owner, "Explorer");
+        assert_eq!(mirrored.name, "read");
+        assert_eq!(short_tool_step(&tool), "read settings.json");
+        assert!(parent_tool("", "agent", "Explorer", &tool).is_none());
     }
 }

@@ -6,7 +6,7 @@ mod seq;
 
 pub use frame::{FrameDecoder, MAX_FRAME_LEN, ProtocolError, decode_message, encode_frame};
 pub use messages::{
-    EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, answer_boolean_command,
+    EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, ToolEventParts, answer_boolean_command,
     answer_cancelled_command, answer_select_command, answer_text_command, assistant_event,
     assistant_with_usage, branch_command, cancel_command, client_request_event, compact_command,
     conversation_envelope, delta_event, envelope, error_event, error_event_for_command,

@@ -275,6 +275,16 @@ impl TurnHub {
         self.log.lock().await.subscribe(after)
     }
 
+    pub(crate) async fn publish_tool(&self, event: v1::ToolEvent) {
+        let mut log = self.log.lock().await;
+        let _ = log.append_stored(
+            crate::server::log::SOURCE_SERVER,
+            v1::AgentEvent {
+                event: Some(v1::agent_event::Event::Tool(event)),
+            },
+        );
+    }
+
     pub(crate) async fn publish_sub_agent_update(&self, summary: v1::SubAgentSummary) {
         let mut log = self.log.lock().await;
         let _ = log.append_stored(
