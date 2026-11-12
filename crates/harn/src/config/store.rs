@@ -10,8 +10,8 @@ use super::{
     ConfigError, CoordinationMode, DEFAULT_MAX_PARALLEL_AGENTS, DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_RUN_MAX_STEPS, DEFAULT_RUN_MAX_TOKENS, DEFAULT_RUN_TIMEOUT_SECS,
     DEFAULT_TASK_MAX_STEPS, DEFAULT_TASK_MAX_TOKENS, DEFAULT_TASK_RETRIES,
-    DEFAULT_TASK_TIMEOUT_SECS, FileCapabilities, FileConfig, MAX_CONFIG_BYTES, SwarmLimitField,
-    read_config_text, validate_swarm_limit,
+    DEFAULT_TASK_TIMEOUT_SECS, DEFAULT_TOOL_LOOP_ROUNDS, FileAcp, FileCapabilities, FileConfig,
+    MAX_CONFIG_BYTES, SwarmLimitField, read_config_text, validate_swarm_limit,
 };
 use crate::turns::{PluginRegistry, PluginSettingValue, PluginSettings};
 
@@ -107,12 +107,32 @@ impl ConfigFileStore {
             run_max_tokens: file_u32(file.run_max_tokens, DEFAULT_RUN_MAX_TOKENS),
             run_timeout_secs: file.run_timeout_secs.unwrap_or(DEFAULT_RUN_TIMEOUT_SECS),
             max_tool_rounds: file_u32(file.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS),
+            tool_loop_rounds: file_u32(file.tool_loop_rounds, DEFAULT_TOOL_LOOP_ROUNDS),
+            delegate_client_capabilities: file
+                .acp
+                .as_ref()
+                .and_then(|acp| acp.delegate_client_capabilities)
+                .unwrap_or(true),
         })
     }
 
     pub(crate) fn set_max_tool_rounds(&self, value: u64) -> Result<(), ConfigError> {
         let rounds = super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
         self.update(|next| next.max_tool_rounds = Some(u64::from(rounds)))
+    }
+
+    pub(crate) fn set_tool_loop_rounds(&self, value: u64) -> Result<(), ConfigError> {
+        let rounds = super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolLoopRounds)?;
+        self.update(|next| next.tool_loop_rounds = Some(u64::from(rounds)))
+    }
+
+    /// `true` drops the `[acp]` table. The missing key means delegation stays on.
+    pub(crate) fn set_delegate_client_capabilities(&self, value: bool) -> Result<(), ConfigError> {
+        self.update(|next| {
+            next.acp = (!value).then_some(FileAcp {
+                delegate_client_capabilities: Some(false),
+            });
+        })
     }
 
     pub(crate) fn set_coordination(&self, value: &str) -> Result<(), ConfigError> {
@@ -191,6 +211,8 @@ pub(crate) struct CoreSettings {
     pub(crate) run_max_tokens: u32,
     pub(crate) run_timeout_secs: u64,
     pub(crate) max_tool_rounds: u32,
+    pub(crate) tool_loop_rounds: u32,
+    pub(crate) delegate_client_capabilities: bool,
 }
 
 impl Default for CoreSettings {
@@ -208,6 +230,8 @@ impl Default for CoreSettings {
             run_max_tokens: DEFAULT_RUN_MAX_TOKENS,
             run_timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            tool_loop_rounds: DEFAULT_TOOL_LOOP_ROUNDS,
+            delegate_client_capabilities: true,
         }
     }
 }

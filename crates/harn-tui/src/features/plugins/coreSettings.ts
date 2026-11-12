@@ -4,8 +4,10 @@ import type { ConfigView } from '../../gen/harn_pb'
 export type CoreConfigPatch = {
   skipApprovals?: boolean
   shellHost?: boolean
+  delegateClientCapabilities?: boolean
   coordination?: string
   maxToolRounds?: number
+  toolLoopRounds?: number
   maxParallelAgents?: number
   taskRetries?: number
   taskMaxSteps?: number
@@ -38,6 +40,15 @@ export const CORE_NUMBERS: readonly CoreNumberSpec[] = [
     max: 10000,
     fallback: 50,
     field: 'maxToolRounds',
+  },
+  {
+    key: 'tool_loop_rounds',
+    label: 'Tool loop rounds',
+    description: 'Tool rounds in the chat ToolLoop lane. Use 1 through 10000.',
+    min: 1,
+    max: 10000,
+    fallback: 250,
+    field: 'toolLoopRounds',
   },
   {
     key: 'max_parallel_agents',
@@ -116,6 +127,10 @@ export function coreNumberSpec(key: string): CoreNumberSpec | undefined {
   return CORE_NUMBERS.find((item) => item.key === key)
 }
 
+export function coreDelegatesClient(view: ConfigView): boolean {
+  return view.core?.delegateClientCapabilities ?? true
+}
+
 export function coreCoordination(view: ConfigView): string {
   const value = view.core?.coordination?.trim()
   return value ? value : 'single'
@@ -130,6 +145,8 @@ export function coreNumberPatch(spec: CoreNumberSpec, value: number): CoreConfig
   switch (spec.field) {
     case 'maxToolRounds':
       return { maxToolRounds: value }
+    case 'toolLoopRounds':
+      return { toolLoopRounds: value }
     case 'maxParallelAgents':
       return { maxParallelAgents: value }
     case 'taskRetries':
@@ -169,6 +186,8 @@ function readCoreNumber(view: ConfigView, field: keyof CoreConfigPatch): number 
   switch (field) {
     case 'maxToolRounds':
       return core.maxToolRounds
+    case 'toolLoopRounds':
+      return core.toolLoopRounds
     case 'maxParallelAgents':
       return core.maxParallelAgents
     case 'taskRetries':

@@ -6,6 +6,7 @@ import {
   type CoreConfigPatch,
   type CoreNumberSpec,
   coreCoordination,
+  coreDelegatesClient,
   coreNumber,
   coreNumberPatch,
   coreNumberSpec,
@@ -49,6 +50,7 @@ type Page =
   | { kind: 'core' }
   | { kind: 'confirm-skip-approvals' }
   | { kind: 'confirm-shell-host' }
+  | { kind: 'confirm-delegate-off' }
   | { kind: 'confirm-orchestrate' }
   | { kind: 'core-choices' }
   | { kind: 'core-edit'; key: string }
@@ -64,10 +66,12 @@ type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSched
 const CORE = 'core'
 const SKIP_APPROVALS = 'skip_approvals'
 const SHELL_HOST = 'shell_host'
+const DELEGATE_CLIENT = 'delegate_client_capabilities'
 const COORDINATION = 'coordination'
 const CORE_ITEMS = [
   SKIP_APPROVALS,
   SHELL_HOST,
+  DELEGATE_CLIENT,
   COORDINATION,
   ...CORE_NUMBERS.map((item) => item.key),
 ]
@@ -75,6 +79,8 @@ const SKIP_APPROVALS_WARNING =
   'Every tool call runs without a prompt and ignores deny rules. The sandbox and path limits still apply.'
 const SHELL_HOST_WARNING =
   'Shell commands run as your user with your environment. A destructive command asks unless skip tool approvals is on.'
+const DELEGATE_OFF_WARNING =
+  'Editor file, terminal, and MCP calls run outside bubblewrap. Turning this off keeps those tools in bubblewrap. Restart Harn after you save.'
 
 export function PluginSettings({
   view,
@@ -103,6 +109,7 @@ export function PluginSettings({
   const topItems: readonly ListItem[] = useMemo(() => [CORE, ...plugins], [plugins])
   const skipApprovals = view.core?.skipApprovals ?? false
   const shellHost = view.core?.shellHost ?? false
+  const delegatesClient = coreDelegatesClient(view)
   const coordination = coreCoordination(view)
   const [page, setPage] = useState<Page>({ kind: initialPage })
   const [selected, setSelected] = useState(0)
@@ -126,6 +133,7 @@ export function PluginSettings({
     if (
       page.kind === 'confirm-skip-approvals' ||
       page.kind === 'confirm-shell-host' ||
+      page.kind === 'confirm-delegate-off' ||
       page.kind === 'confirm-orchestrate'
     ) {
       return ['confirm']
@@ -151,9 +159,10 @@ export function PluginSettings({
       else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
         setPage({ kind: 'plugins' })
       } else if (
-        page.kind === 'confirm-skip-approvals' ||
-        page.kind === 'confirm-shell-host' ||
-        page.kind === 'confirm-orchestrate' ||
+      page.kind === 'confirm-skip-approvals' ||
+      page.kind === 'confirm-shell-host' ||
+      page.kind === 'confirm-delegate-off' ||
+      page.kind === 'confirm-orchestrate' ||
         page.kind === 'core-choices' ||
         page.kind === 'core-edit'
       ) {
@@ -218,6 +227,15 @@ export function PluginSettings({
         }
         return
       }
+      if (selectedItem === DELEGATE_CLIENT) {
+        if (delegatesClient) {
+          setMessage(DELEGATE_OFF_WARNING)
+          setPage({ kind: 'confirm-delegate-off' })
+        } else {
+          void saveCore({ delegateClientCapabilities: true })
+        }
+        return
+      }
       if (selectedItem === COORDINATION) {
         const choiceIndex = COORDINATION_CHOICES.indexOf(
           coordination === 'orchestrate' ? 'orchestrate' : 'single',
@@ -239,6 +257,10 @@ export function PluginSettings({
     }
     if (page.kind === 'confirm-shell-host') {
       void saveCore({ shellHost: true })
+      return
+    }
+    if (page.kind === 'confirm-delegate-off') {
+      void saveCore({ delegateClientCapabilities: false })
       return
     }
     if (page.kind === 'confirm-orchestrate') {
@@ -486,7 +508,15 @@ export function PluginSettings({
             ) : (
               shown.map((item, index) => {
                 const marked = start + index === active
-                const row = rowText(page, item, view, skipApprovals, shellHost, coordination)
+                const row = rowText(
+                  page,
+                  item,
+                  view,
+                  skipApprovals,
+                  shellHost,
+                  delegatesClient,
+                  coordination,
+                )
                 const background = marked ? theme.paletteSelection : theme.surface
                 return (
                   <box
@@ -542,6 +572,7 @@ function pageTitle(
   if (page.kind === 'core') return 'Core settings'
   if (page.kind === 'confirm-skip-approvals') return 'Skip tool approvals?'
   if (page.kind === 'confirm-shell-host') return 'Enable host shell?'
+  if (page.kind === 'confirm-delegate-off') return 'Turn off editor delegation?'
   if (page.kind === 'confirm-orchestrate') return 'Use orchestrate mode?'
   if (page.kind === 'core-choices') return 'Coordination'
   if (page.kind === 'core-edit') return coreNumberSpec(page.key)?.label ?? 'Edit setting'
@@ -559,6 +590,7 @@ function rowText(
   view: ConfigView,
   skipApprovals: boolean,
   shellHost: boolean,
+  delegatesClient: boolean,
   coordination: string,
 ): { key: string; label: string; detail: string } {
   if (page.kind === 'plugins' && item === CORE) {
@@ -570,6 +602,13 @@ function rowText(
         key: SHELL_HOST,
         label: 'Host shell',
         detail: shellHost ? 'on · file' : 'off',
+      }
+    }
+    if (item === DELEGATE_CLIENT) {
+      return {
+        key: DELEGATE_CLIENT,
+        label: 'Editor delegation',
+        detail: delegatesClient ? 'on · file' : 'off',
       }
     }
     if (item === COORDINATION) {
@@ -592,6 +631,9 @@ function rowText(
   }
   if (page.kind === 'confirm-shell-host') {
     return { key: 'confirm', label: 'Turn on: host shell', detail: '' }
+  }
+  if (page.kind === 'confirm-delegate-off') {
+    return { key: 'confirm', label: 'Turn off: editor delegation', detail: '' }
   }
   if (page.kind === 'confirm-orchestrate') {
     return { key: 'confirm', label: 'Turn on: orchestrate', detail: '' }

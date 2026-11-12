@@ -117,12 +117,14 @@ test('core settings lists the swarm coordination fields', async () => {
       onScheduleAction={async () => undefined}
     />,
     80,
-    28,
+    34,
   )
 
   expect(core).toContain('Coordination')
   expect(core).toContain('orchestrate')
+  expect(core).toContain('Editor delegation')
   expect(core).toContain('Max tool rounds')
+  expect(core).toContain('Tool loop rounds')
   expect(core).toContain('Max parallel agents')
   expect(core).toContain('4')
   expect(core).toContain('Task retries')

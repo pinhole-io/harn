@@ -308,6 +308,11 @@ message CoreConfig {
   optional uint32 run_timeout_secs = 11;
   // Model calls in one turn. Absent means 50. The range is 1 through 10000.
   optional uint32 max_tool_rounds = 12;
+  // Editor file, terminal, and MCP calls when an editor offers them.
+  // They run outside bubblewrap. Absent means on.
+  optional bool delegate_client_capabilities = 13;
+  // Tool rounds in the chat ToolLoop lane. Absent means 250. The range is 1 through 10000.
+  optional uint32 tool_loop_rounds = 14;
 }
 
 message ConfigView {
@@ -329,6 +334,8 @@ message CoreConfigUpdate {
   optional uint32 run_max_tokens = 10;
   optional uint32 run_timeout_secs = 11;
   optional uint32 max_tool_rounds = 12;
+  optional bool delegate_client_capabilities = 13;
+  optional uint32 tool_loop_rounds = 14;
 }
 
 message PluginSettingUpdate {

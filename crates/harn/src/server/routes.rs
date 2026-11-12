@@ -352,6 +352,20 @@ async fn update_core_config(
     {
         return core_write_error(error);
     }
+    if let Some(tool_loop_rounds) = request.tool_loop_rounds
+        && let Err(error) = store.set_tool_loop_rounds(u64::from(tool_loop_rounds))
+    {
+        return core_write_error(error);
+    }
+    if let Some(delegate_client_capabilities) = request.delegate_client_capabilities {
+        if let Err(error) = store.set_delegate_client_capabilities(delegate_client_capabilities) {
+            return core_write_error(error);
+        }
+        tracing::info!(
+            delegate_client_capabilities,
+            "editor delegation setting saved"
+        );
+    }
     protobuf(
         v1::ConfigUpdateResult {
             saved: true,
@@ -375,6 +389,8 @@ fn core_config_message(core: &crate::config::CoreSettings) -> v1::CoreConfig {
         run_max_tokens: Some(core.run_max_tokens),
         run_timeout_secs: u32::try_from(core.run_timeout_secs).ok(),
         max_tool_rounds: Some(core.max_tool_rounds),
+        tool_loop_rounds: Some(core.tool_loop_rounds),
+        delegate_client_capabilities: Some(core.delegate_client_capabilities),
     }
 }
 
@@ -386,7 +402,8 @@ fn core_write_error(error: crate::ConfigError) -> Response {
         crate::ConfigError::InvalidCoordination
         | crate::ConfigError::InvalidParallelAgents
         | crate::ConfigError::InvalidSwarmLimit
-        | crate::ConfigError::InvalidToolRounds => {
+        | crate::ConfigError::InvalidToolRounds
+        | crate::ConfigError::InvalidToolLoopRounds => {
             text(StatusCode::BAD_REQUEST, "invalid core setting")
         }
         _ => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
