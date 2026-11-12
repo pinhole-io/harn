@@ -3,9 +3,12 @@
 //! Stdout carries JSON-RPC only. Logs go to stderr and `$HARN_HOME/logs/acp.log`.
 
 mod agent;
+mod command;
 #[cfg(test)]
 mod drive;
+mod editor;
 mod mapping;
+mod options;
 mod replay;
 mod server;
 mod turn;

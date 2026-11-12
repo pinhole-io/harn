@@ -1,6 +1,5 @@
 //! ACP method handlers. Long work runs off the dispatch loop.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,26 +9,34 @@ use agent_client_protocol::v1::schema::{
     ClientCapabilities, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, LogoutRequest, LogoutResponse,
     McpCapabilities, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-    PromptResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionId, SessionInfo, SessionListCapabilities, SessionMode,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    PromptResponse, SessionCapabilities, SessionConfigOption, SessionId, SessionInfo,
+    SessionListCapabilities, SessionMode, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 
+use super::command;
+use super::options::Choices;
 use super::replay;
 use super::turn;
 
 struct Bridge {
     base_url: String,
     client: Mutex<ClientCapabilities>,
-    choices: Mutex<HashMap<String, Choice>>,
+    choices: Choices,
 }
 
-#[derive(Clone)]
-struct Choice {
-    model: String,
-    thinking: String,
+struct AcpError {
+    reason: &'static str,
+}
+
+fn acp_error(reason: &'static str) -> AcpError {
+    AcpError { reason }
+}
+
+fn log_acp(error: &AcpError) {
+    tracing::warn!(reason = error.reason, "acp request failed");
 }
 
 /// Serve one ACP connection against `base_url`.
@@ -38,9 +45,9 @@ pub async fn serve(
     transport: impl ConnectTo<Agent>,
 ) -> Result<(), agent_client_protocol::Error> {
     let bridge = Arc::new(Bridge {
-        base_url,
+        base_url: base_url.clone(),
         client: Mutex::new(ClientCapabilities::default()),
-        choices: Mutex::new(HashMap::new()),
+        choices: Choices::new(base_url),
     });
     Agent
         .v1()
@@ -80,7 +87,8 @@ pub async fn serve(
                             Ok(response) => {
                                 let _ = responder.respond(response);
                             }
-                            Err(()) => {
+                            Err(error) => {
+                                log_acp(&error);
                                 let _ = responder.respond_with_error(
                                     agent_client_protocol::Error::invalid_params(),
                                 );
@@ -104,7 +112,8 @@ pub async fn serve(
                             Ok(response) => {
                                 let _ = responder.respond(response);
                             }
-                            Err(()) => {
+                            Err(error) => {
+                                log_acp(&error);
                                 let _ = responder.respond_with_error(
                                     agent_client_protocol::Error::invalid_params(),
                                 );
@@ -177,7 +186,7 @@ pub async fn serve(
                     let task_cx = cx.clone();
                     cx.spawn(async move {
                         let mode = request.mode_id.0.to_string();
-                        let command = turn::mode_command(&mode);
+                        let command = command::mode_command(&mode);
                         let accepted = crate::client::post_conversation_command(
                             &bridge.base_url,
                             request.session_id.0.as_ref(),
@@ -194,6 +203,7 @@ pub async fn serve(
                             ));
                             let _ = responder.respond(SetSessionModeResponse::new());
                         } else {
+                            log_acp(&acp_error("session mode was rejected"));
                             let _ = responder
                                 .respond_with_error(agent_client_protocol::Error::invalid_params());
                         }
@@ -215,7 +225,8 @@ pub async fn serve(
                                 let _ =
                                     responder.respond(SetSessionConfigOptionResponse::new(options));
                             }
-                            Err(()) => {
+                            Err(error) => {
+                                log_acp(&error);
                                 let _ = responder.respond_with_error(
                                     agent_client_protocol::Error::invalid_params(),
                                 );
@@ -234,7 +245,7 @@ pub async fn serve(
                 async move |note: CancelNotification, cx| {
                     let bridge = Arc::clone(&bridge);
                     cx.spawn(async move {
-                        let command = turn::cancel_command();
+                        let command = command::cancel_command();
                         let _ = crate::client::post_conversation_command(
                             &bridge.base_url,
                             note.session_id.0.as_ref(),
@@ -276,13 +287,13 @@ async fn create_session(
     bridge: &Bridge,
     cx: &ConnectionTo<Client>,
     request: NewSessionRequest,
-) -> Result<NewSessionResponse, ()> {
+) -> Result<NewSessionResponse, AcpError> {
     let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
     let id = crate::client::create_conversation_body(&bridge.base_url, &body)
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| acp_error("conversation was not created"))?;
     turn::publish_commands(cx, &bridge.base_url, &id).await;
-    let options = session_options(bridge, &id).await;
+    let options = bridge.choices.session_options(&id).await;
     Ok(NewSessionResponse::new(SessionId::new(id))
         .modes(modes("ask"))
         .config_options(options))
@@ -292,15 +303,15 @@ async fn load_session(
     bridge: &Bridge,
     cx: &ConnectionTo<Client>,
     request: LoadSessionRequest,
-) -> Result<LoadSessionResponse, ()> {
+) -> Result<LoadSessionResponse, AcpError> {
     let id = request.session_id.0.to_string();
     let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| acp_error("conversation was not attached"))?;
     let snapshot = crate::client::fetch_conversation(&bridge.base_url, &id)
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| acp_error("conversation was not loaded"))?;
     let entries = snapshot
         .transcript
         .as_ref()
@@ -311,12 +322,12 @@ async fn load_session(
             SessionId::new(id.as_str()),
             update,
         ))
-        .map_err(|_| ())?;
+        .map_err(|_| acp_error("session replay failed"))?;
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     Ok(LoadSessionResponse::new()
         .modes(modes("ask"))
-        .config_options(session_options(bridge, &id).await))
+        .config_options(bridge.choices.session_options(&id).await))
 }
 
 async fn list_sessions(bridge: &Bridge, request: ListSessionsRequest) -> ListSessionsResponse {
@@ -348,18 +359,19 @@ async fn list_sessions(bridge: &Bridge, request: ListSessionsRequest) -> ListSes
 async fn set_option(
     bridge: &Bridge,
     request: &SetSessionConfigOptionRequest,
-) -> Result<Vec<SessionConfigOption>, ()> {
+) -> Result<Vec<SessionConfigOption>, AcpError> {
     let value = request
         .value
         .as_value_id()
         .map(|id| id.0.to_string())
-        .ok_or(())?;
-    let command = if request.config_id.0.as_ref() == "model" {
-        turn::model_command(&value)
-    } else if request.config_id.0.as_ref() == "thinking" {
-        turn::thinking_command(&value)
+        .ok_or_else(|| acp_error("config value is invalid"))?;
+    let config_id = request.config_id.0.as_ref();
+    let command = if config_id == "model" {
+        command::model_command(&value)
+    } else if config_id == "thinking" {
+        command::thinking_command(&value)
     } else {
-        return Err(());
+        return Err(acp_error("config option is unknown"));
     };
     let ack = crate::client::post_conversation_command(
         &bridge.base_url,
@@ -367,30 +379,24 @@ async fn set_option(
         &command,
     )
     .await
-    .map_err(|_| ())?;
+    .map_err(|_| acp_error("config update was rejected"))?;
     if !ack.accepted {
-        return Err(());
+        return Err(acp_error("config update was rejected"));
     }
     let session = request.session_id.0.as_ref();
-    let mut choice = match remembered(bridge, session) {
-        Some(choice) => choice,
-        None => server_choice(&bridge.base_url).await,
-    };
-    if request.config_id.0.as_ref() == "model" {
-        choice.model = value;
-    } else {
-        choice.thinking = value;
-    }
-    remember(bridge, session, choice);
-    Ok(session_options(bridge, session).await)
+    bridge.choices.store(session, config_id, value).await;
+    Ok(bridge.choices.session_options(session).await)
 }
 
 fn create_body(
     bridge: &Bridge,
     cwd: &std::path::Path,
     servers: &[agent_client_protocol::v1::schema::McpServer],
-) -> Result<harn_protocol::v1::CreateConversation, ()> {
-    let caps = bridge.client.lock().map_err(|_| ())?;
+) -> Result<harn_protocol::v1::CreateConversation, AcpError> {
+    let caps = bridge
+        .client
+        .lock()
+        .map_err(|_| acp_error("client capabilities are unavailable"))?;
     Ok(harn_protocol::v1::CreateConversation {
         visibility: harn_protocol::v1::ConversationVisibility::User as i32,
         workspace: cwd.to_string_lossy().into_owned(),
@@ -451,162 +457,4 @@ fn modes(current: &str) -> SessionModeState {
             SessionMode::new("trusted", "Trusted"),
         ],
     )
-}
-
-async fn session_options(bridge: &Bridge, session: &str) -> Vec<SessionConfigOption> {
-    let preferred = match remembered(bridge, session) {
-        Some(choice) => choice,
-        None => server_choice(&bridge.base_url).await,
-    };
-    let Ok(list) = crate::client::fetch_model_list(&bridge.base_url).await else {
-        return Vec::new();
-    };
-    let advertised = advertise(&list, &preferred);
-    remember(bridge, session, advertised.choice);
-    advertised.options
-}
-
-async fn server_choice(base_url: &str) -> Choice {
-    match crate::client::fetch_server_info(base_url).await {
-        Ok(info) => Choice {
-            model: info.model,
-            thinking: info.thinking,
-        },
-        Err(_) => Choice {
-            model: String::new(),
-            thinking: String::new(),
-        },
-    }
-}
-
-fn remembered(bridge: &Bridge, session: &str) -> Option<Choice> {
-    bridge
-        .choices
-        .lock()
-        .ok()
-        .and_then(|choices| choices.get(session).cloned())
-}
-
-fn remember(bridge: &Bridge, session: &str, choice: Choice) {
-    if let Ok(mut choices) = bridge.choices.lock() {
-        choices.insert(session.to_string(), choice);
-    }
-}
-
-struct Advertised {
-    options: Vec<SessionConfigOption>,
-    choice: Choice,
-}
-
-fn advertise(list: &harn_protocol::v1::ModelList, preferred: &Choice) -> Advertised {
-    let models: Vec<&harn_protocol::v1::ModelInfo> = list
-        .details
-        .iter()
-        .filter(|model| chat_model(model))
-        .collect();
-    let Some(current) = models
-        .iter()
-        .copied()
-        .find(|model| model.id == preferred.model)
-        .or_else(|| models.first().copied())
-    else {
-        return Advertised {
-            options: Vec::new(),
-            choice: preferred.clone(),
-        };
-    };
-    let ids = models
-        .iter()
-        .map(|model| model.id.clone())
-        .collect::<Vec<_>>();
-    let mut options = vec![
-        SessionConfigOption::select("model", "Model", current.id.clone(), select_values(&ids))
-            .category(SessionConfigOptionCategory::Model),
-    ];
-    let thinking = if current
-        .reasoning_levels
-        .iter()
-        .any(|level| level == &preferred.thinking)
-    {
-        preferred.thinking.clone()
-    } else {
-        current
-            .reasoning_levels
-            .first()
-            .cloned()
-            .unwrap_or_default()
-    };
-    if !current.reasoning_levels.is_empty() {
-        options.push(
-            SessionConfigOption::select(
-                "thinking",
-                "Thinking",
-                thinking.clone(),
-                select_values(&current.reasoning_levels),
-            )
-            .category(SessionConfigOptionCategory::ThoughtLevel),
-        );
-    }
-    Advertised {
-        options,
-        choice: Choice {
-            model: current.id.clone(),
-            thinking,
-        },
-    }
-}
-
-fn chat_model(model: &harn_protocol::v1::ModelInfo) -> bool {
-    !model.embedding && !crate::turns::is_embedding_model(&model.id)
-}
-
-fn select_values(values: &[String]) -> Vec<SessionConfigSelectOption> {
-    values
-        .iter()
-        .map(|value| SessionConfigSelectOption::new(value.clone(), value.clone()))
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Choice, advertise};
-
-    fn info(id: &str, embedding: bool) -> harn_protocol::v1::ModelInfo {
-        harn_protocol::v1::ModelInfo {
-            id: id.to_string(),
-            context_tokens: 0,
-            reasoning_levels: vec!["none".to_string(), "low".to_string()],
-            embedding,
-        }
-    }
-
-    #[test]
-    fn model_option_keeps_the_selected_chat_model() {
-        let list = harn_protocol::v1::ModelList {
-            models: Vec::new(),
-            details: vec![
-                info("groq:embedding:*", false),
-                info("groq:llama", false),
-                info("deepseek:chat", false),
-            ],
-        };
-        let selected = advertise(
-            &list,
-            &Choice {
-                model: "deepseek:chat".to_string(),
-                thinking: "low".to_string(),
-            },
-        );
-        assert_eq!(selected.choice.model, "deepseek:chat");
-        assert_eq!(selected.choice.thinking, "low");
-        let fallback = advertise(
-            &list,
-            &Choice {
-                model: String::new(),
-                thinking: String::new(),
-            },
-        );
-        assert_eq!(fallback.choice.model, "groq:llama");
-        assert_eq!(fallback.choice.thinking, "none");
-    }
 }
