@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -78,11 +79,22 @@ impl ApprovalPolicy {
     }
 
     pub(crate) fn gate(&self, input: Arc<InputBroker>, interactive: bool) -> ApprovalGate {
+        self.gate_with_mode(input, interactive, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// `trusted` is shared by the interactive gate and the unattended gate.
+    pub(crate) fn gate_with_mode(
+        &self,
+        input: Arc<InputBroker>,
+        interactive: bool,
+        trusted: Arc<AtomicBool>,
+    ) -> ApprovalGate {
         ApprovalGate {
             policy: self.clone(),
             input,
             interactive,
             session: Arc::new(Mutex::new(HashMap::new())),
+            trusted,
         }
     }
 }
@@ -92,6 +104,8 @@ pub(crate) struct ApprovalGate {
     input: Arc<InputBroker>,
     interactive: bool,
     session: Arc<Mutex<HashMap<Capability, PolicyDecision>>>,
+    /// `trusted` session mode. `client://`, `mcp://`, credentials, and destructive commands stay asked.
+    trusted: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -218,7 +232,9 @@ impl ApprovalGate {
             |rule| rule.decision,
         );
         let exact_resource = capability.resource.starts_with("credential://")
-            || capability.resource.starts_with("destructive://");
+            || capability.resource.starts_with("destructive://")
+            || capability.resource.starts_with("client://")
+            || capability.resource.starts_with("mcp://");
         let configured = if ((!self.interactive && exact_unattended_rule) || exact_resource)
             && configured == PolicyDecision::Allow
             && configured_rule.is_none_or(|rule| {
@@ -228,6 +244,12 @@ impl ApprovalGate {
         } else {
             configured
         };
+        if self.trusted.load(Ordering::Relaxed)
+            && configured == PolicyDecision::Ask
+            && !exact_resource
+        {
+            return PolicyDecision::Allow;
+        }
         if configured == PolicyDecision::Ask {
             if !self.interactive && exact_unattended_rule {
                 PolicyDecision::Ask

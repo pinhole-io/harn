@@ -3,6 +3,7 @@
 //! The server keeps isolated conversation runtimes and optional plugin-owned state.
 //! Clients attach to the server.
 
+pub mod acp;
 mod client;
 mod config;
 /// Example clients that use Harn.

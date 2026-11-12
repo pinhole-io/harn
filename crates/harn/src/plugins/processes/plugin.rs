@@ -22,6 +22,7 @@ impl Processes {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn running_count(&self) -> usize {
         self.registry
             .list()
@@ -31,6 +32,7 @@ impl Processes {
             .count()
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop_running(&self) {
         let ids: Vec<String> = self
             .registry

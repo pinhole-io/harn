@@ -21,6 +21,22 @@ struct Finished {
     truncated: bool,
 }
 
+pub(crate) fn accept_command(root: &Path, command: &str) -> Result<(), String> {
+    if command.is_empty() || command.contains('\0') {
+        return Err("invalid command".to_string());
+    }
+    if command_pushes(command) {
+        return Err("git push is denied".to_string());
+    }
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "invalid path".to_string())?;
+    if !cwd.is_dir() {
+        return Err("invalid path".to_string());
+    }
+    harn_sandbox::check_command(&cwd, command)
+}
+
 pub(super) async fn run(
     root: &Path,
     arguments: &serde_json::Value,
@@ -162,7 +178,7 @@ pub(super) fn command_pushes(command: &str) -> bool {
         let git = tokens
             .iter()
             .any(|token| *token == "git" || token.ends_with("/git"));
-        git && tokens.iter().any(|token| *token == "push")
+        git && tokens.contains(&"push")
     })
 }
 

@@ -8,6 +8,7 @@
 //! Each tool carries a [`harn_sandbox::SandboxType`]. `Off` uses the host.
 //! An error is a short JSON value and does not include file contents.
 
+mod delegate;
 mod file;
 mod list;
 mod patch;

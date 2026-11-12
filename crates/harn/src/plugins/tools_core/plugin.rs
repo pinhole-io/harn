@@ -13,6 +13,7 @@ pub(crate) struct ToolsCore {
     root: Arc<PathBuf>,
     host_bins: harn_sandbox::HostBins,
     shell_host: bool,
+    client: Option<Arc<crate::turns::ClientSession>>,
 }
 
 impl ToolsCore {
@@ -25,6 +26,7 @@ impl ToolsCore {
             root: Arc::new(root),
             host_bins,
             shell_host: false,
+            client: None,
         }
     }
 
@@ -52,6 +54,16 @@ impl ToolsCore {
             root: Arc::new(root),
             host_bins: self.host_bins.clone(),
             shell_host: self.shell_host,
+            client: self.client.clone(),
+        }
+    }
+
+    fn with_client(&self, client: Arc<crate::turns::ClientSession>) -> Self {
+        Self {
+            root: Arc::clone(&self.root),
+            host_bins: self.host_bins.clone(),
+            shell_host: self.shell_host,
+            client: Some(client),
         }
     }
 }
@@ -63,6 +75,13 @@ impl TurnPlugin for ToolsCore {
 
     fn for_workspace(&self, workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
         Some(Arc::new(self.with_root(workspace.to_path_buf())))
+    }
+
+    fn bind_client(
+        &self,
+        session: &Arc<crate::turns::ClientSession>,
+    ) -> Option<Arc<dyn TurnPlugin>> {
+        Some(Arc::new(self.with_client(Arc::clone(session))))
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -77,7 +96,13 @@ impl TurnPlugin for ToolsCore {
             .into_iter()
             .map(|(tool, kind)| {
                 let mut registration = PluginTool::new(tool);
-                if kind == Kind::Shell && self.shell_host {
+                if let Some(resource) = client_resource(kind, self.client.as_ref()) {
+                    registration.approval_resource = Some(resource);
+                    registration.skip_approvals_allowed = false;
+                    registration.exact_unattended_rule = true;
+                    registration.approval_detail =
+                        Some("This tool runs in the editor, outside the sandbox.");
+                } else if kind == Kind::Shell && self.shell_host {
                     registration.approval_resource =
                         Some(shell_approval_resource(Arc::clone(&self.root)));
                 }
@@ -115,11 +140,59 @@ impl ToolsCore {
                     kind,
                     sandbox,
                     host_bins: self.host_bins.clone(),
+                    client: self.client.clone(),
                 }) as Arc<dyn Tool>,
                 kind,
             )
         })
         .collect()
+    }
+}
+
+fn client_resource(
+    kind: Kind,
+    client: Option<&Arc<crate::turns::ClientSession>>,
+) -> Option<ApprovalResourceProjector> {
+    let client = client.filter(|client| client.delegate)?;
+    let enabled = match kind {
+        Kind::Read => client.fs_read,
+        Kind::Write => client.fs_write,
+        Kind::ApplyPatch => client.fs_read && client.fs_write,
+        Kind::Shell => client.terminal,
+        Kind::List | Kind::Grep | Kind::Delete => false,
+    };
+    if !enabled {
+        return None;
+    }
+    Some(Arc::new(move |arguments: &serde_json::Value| match kind {
+        Kind::Read => client_path("client://read/", arguments),
+        Kind::Write => client_path("client://write/", arguments),
+        Kind::ApplyPatch => "client://patch".to_string(),
+        Kind::Shell => {
+            let command = arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let redacted = crate::utilities::redact::redact_command(command);
+            bounded_resource(&format!("client://terminal/{redacted}"))
+        }
+        Kind::List | Kind::Grep | Kind::Delete => String::new(),
+    }))
+}
+
+fn client_path(prefix: &str, arguments: &serde_json::Value) -> String {
+    let path = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    bounded_resource(&format!("{prefix}{path}"))
+}
+
+fn bounded_resource(value: &str) -> String {
+    if value.len() <= 512 {
+        value.to_string()
+    } else {
+        format!("{}…", &value[..511])
     }
 }
 

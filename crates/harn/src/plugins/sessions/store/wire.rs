@@ -64,6 +64,7 @@ fn body_proto(body: &Body) -> v1::session_entry::Body {
             ok,
             error,
             arguments,
+            call_id,
             ..
         } => v1::session_entry::Body::Tool(v1::SessionTool {
             name: name.clone(),
@@ -71,6 +72,7 @@ fn body_proto(body: &Body) -> v1::session_entry::Body {
             ok: *ok,
             error: error.clone(),
             arguments: arguments.clone(),
+            call_id: call_id.clone(),
         }),
         Body::Model { model } => v1::session_entry::Body::ModelChange(v1::SessionModelChange {
             model: model.clone(),

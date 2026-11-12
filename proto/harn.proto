@@ -376,7 +376,35 @@ message UiCommand {
     SubAgentCancel sub_agent_cancel = 19;
     SubAgentResume sub_agent_resume = 20;
     InvokeSkill invoke_skill = 21;
+    SetSessionMode set_session_mode = 22;
+    ClientResponse client_response = 23;
   }
+}
+
+// `ask` uses the normal approval gate. `trusted` allows gated tools for this
+// conversation. `client://`, `mcp://`, and Charlotte stay on the gate.
+message SetSessionMode {
+  string mode = 1;
+}
+
+// Editor filesystem and terminal capabilities offered on one ACP session.
+message AcpClientCapabilities {
+  bool fs_read = 1;
+  bool fs_write = 2;
+  bool terminal = 3;
+  bool elicitation = 4;
+}
+
+// One MCP server the editor asked this conversation to start.
+// `transport` is `stdio` or `http`.
+message AcpMcpServer {
+  string name = 1;
+  string transport = 2;
+  string command = 3;
+  repeated string args = 4;
+  map<string, string> env = 5;
+  string url = 6;
+  map<string, string> headers = 7;
 }
 
 message ServerReady {
@@ -451,6 +479,9 @@ message ToolEvent {
   string error = 5;
   // JSON object the model passed. The same value is on call, result, and blocked.
   string arguments = 6;
+  // One id for the call, the result, and a block of the same invocation.
+  // Empty on events written before this field existed.
+  string call_id = 7;
 }
 
 message AgentEvent {
@@ -471,7 +502,55 @@ message AgentEvent {
     PromptStarted prompt_started = 14;
     PromptCancelled prompt_cancelled = 15;
     SubAgentUpdate sub_agent_update = 16;
+    ClientRequest client_request = 17;
   }
+}
+
+message ClientFsRead {
+  string path = 1;
+  uint32 line = 2;
+  uint32 limit = 3;
+}
+
+message ClientFsWrite {
+  string path = 1;
+  string content = 2;
+}
+
+message ClientTerminalCreate {
+  string command = 1;
+  repeated string args = 2;
+  string cwd = 3;
+}
+
+message ClientTerminalRef {
+  string terminal_id = 1;
+}
+
+// One request the server sends to the attached editor.
+message ClientRequest {
+  string command_id = 1;
+  string request_id = 2;
+  oneof request {
+    ClientFsRead fs_read = 3;
+    ClientFsWrite fs_write = 4;
+    ClientTerminalCreate terminal_create = 5;
+    ClientTerminalRef terminal_output = 6;
+    ClientTerminalRef terminal_wait = 7;
+    ClientTerminalRef terminal_kill = 8;
+    ClientTerminalRef terminal_release = 9;
+  }
+}
+
+// The editor's answer to one `ClientRequest`.
+message ClientResponse {
+  string request_id = 1;
+  bool ok = 2;
+  string error = 3;
+  string text = 4;
+  string terminal_id = 5;
+  int32 exit_code = 6;
+  bool exited = 7;
 }
 
 enum SubAgentProfile {
@@ -565,6 +644,9 @@ message SessionTool {
   bool ok = 3;
   string error = 4;
   string arguments = 5;
+  // One id for the call, the result, and a block of the same invocation.
+  // Empty on rows written before this field existed.
+  string call_id = 6;
 }
 
 message SessionModelChange {
@@ -640,6 +722,10 @@ enum ConversationOrigin {
 
 message CreateConversation {
   ConversationVisibility visibility = 1;
+  // Absolute directory for this conversation. Empty keeps the server workspace.
+  string workspace = 2;
+  AcpClientCapabilities client_capabilities = 3;
+  repeated AcpMcpServer mcp_servers = 4;
 }
 
 message ConversationRef {

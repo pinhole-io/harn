@@ -256,9 +256,11 @@ impl TurnHub {
                 prep,
                 &prompt,
                 &tools,
-                self.max_tool_rounds,
-                tracker,
-                false,
+                super::ToolRoundLimit {
+                    max_tool_rounds: self.max_tool_rounds,
+                    failures: tracker,
+                    answer_after_tool_cap: false,
+                },
             )
             .await;
         agents
@@ -288,8 +290,18 @@ impl TurnHub {
         } else {
             superglue::tools::ToolRegistry::new()
         };
-        self.drive_limited(job, prep, &prompt, &tools, rounds, tracker, false)
-            .await
+        self.drive_limited(
+            job,
+            prep,
+            &prompt,
+            &tools,
+            super::ToolRoundLimit {
+                max_tool_rounds: rounds,
+                failures: tracker,
+                answer_after_tool_cap: false,
+            },
+        )
+        .await
     }
 
     async fn act_tool_loop(
@@ -324,9 +336,11 @@ impl TurnHub {
                 prep,
                 &prompt,
                 &scoped,
-                rounds,
-                Arc::clone(&tracker),
-                false,
+                super::ToolRoundLimit {
+                    max_tool_rounds: rounds,
+                    failures: Arc::clone(&tracker),
+                    answer_after_tool_cap: false,
+                },
             )
             .await;
         let tracker = tracker.lock().await;
@@ -363,9 +377,11 @@ impl TurnHub {
                 prep,
                 &prompt,
                 &scoped,
-                rounds,
-                Arc::clone(&tracker),
-                false,
+                super::ToolRoundLimit {
+                    max_tool_rounds: rounds,
+                    failures: Arc::clone(&tracker),
+                    answer_after_tool_cap: false,
+                },
             )
             .await;
         let tracker = tracker.lock().await;
@@ -454,9 +470,11 @@ impl TurnHub {
                 },
                 prompt,
                 &tools,
-                workflow.max_rounds.max(1),
-                Arc::clone(&tracker),
-                true,
+                super::ToolRoundLimit {
+                    max_tool_rounds: workflow.max_rounds.max(1),
+                    failures: Arc::clone(&tracker),
+                    answer_after_tool_cap: true,
+                },
             )
             .await?;
         if let Some(plan) = parse_plan(&finished.reply.text) {
@@ -478,9 +496,11 @@ impl TurnHub {
                 &TurnPrep { messages },
                 prompt,
                 &tools,
-                workflow.max_rounds.max(1),
-                tracker,
-                true,
+                super::ToolRoundLimit {
+                    max_tool_rounds: workflow.max_rounds.max(1),
+                    failures: tracker,
+                    answer_after_tool_cap: true,
+                },
             )
             .await?;
         parse_plan(&finished.reply.text).ok_or(TurnStop::Static("invalid plan"))

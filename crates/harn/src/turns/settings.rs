@@ -317,6 +317,9 @@ pub(crate) fn is_embedding_model(value: &str) -> bool {
 }
 
 fn model_capability(value: &str) -> Option<PluginModelCapability> {
+    if has_legacy_capability_tag(value) {
+        return Some(PluginModelCapability::Embedding);
+    }
     let model = value
         .split_once(':')
         .map_or(value, |(_, provider_model)| provider_model)

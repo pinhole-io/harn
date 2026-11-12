@@ -14,7 +14,7 @@ const MAX_SYMLINKS: usize = 8;
 /// A relative path starts at `root`.
 /// An existing path is canonicalized, so a symlink is followed.
 /// A missing path canonicalizes the nearest existing directory, then joins the rest.
-pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+pub(crate) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
     if raw.is_empty() || raw.contains('\0') {
         return Err("invalid path");
     }
@@ -48,7 +48,7 @@ pub(super) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
 ///
 /// A path inside any `.git` directory is refused. Host `git` runs hooks and
 /// commands named in Git config, so a change there runs code outside the sandbox.
-pub(super) fn resolve_mutable(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+pub(crate) fn resolve_mutable(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
     let resolved = resolve(root, raw)?;
     let root = root.canonicalize().map_err(|_| "invalid path")?;
     let inside = resolved.strip_prefix(&root).map_err(|_| "path rejected")?;

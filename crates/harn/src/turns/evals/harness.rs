@@ -333,6 +333,8 @@ pub(super) async fn open(
         unattended_tools,
         bus,
         input,
+        client: Arc::new(crate::turns::ClientBroker::new()),
+        trusted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tool_state,
         pending: Vec::new(),
         slots: ModelSlots {
@@ -430,6 +432,9 @@ async fn started_charlotte(
             parent_id: PARENT.to_string(),
             primary_conversation: true,
             tool_state,
+            client: Arc::new(crate::turns::ClientSession::inactive(Arc::new(
+                crate::turns::ClientBroker::new(),
+            ))),
         })
         .await
     {
@@ -493,6 +498,7 @@ async fn wire_manager(
         context_windows: ContextWindows::new(),
         coordination,
         swarm: SwarmLimits::default(),
+        delegate_client: false,
     })
     .await
     .expect("eval manager");

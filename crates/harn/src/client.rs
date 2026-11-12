@@ -104,7 +104,13 @@ pub async fn create_conversation(base_url: &str, internal: bool) -> Result<Strin
     let response = short_client()?
         .post(url)
         .header("content-type", PROTOBUF_CONTENT_TYPE)
-        .body(v1::CreateConversation { visibility }.encode_to_vec())
+        .body(
+            v1::CreateConversation {
+                visibility,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
         .send()
         .await
         .map_err(request_error)?;
@@ -113,6 +119,79 @@ pub async fn create_conversation(base_url: &str, internal: bool) -> Result<Strin
         return Err(status_error(status.as_u16(), &bytes));
     }
     Ok(decode_message::<v1::ConversationRef>(&bytes)?.id)
+}
+
+/// Create a conversation from a full create request.
+pub(crate) async fn create_conversation_body(
+    base_url: &str,
+    request: &v1::CreateConversation,
+) -> Result<String, ClientError> {
+    let url = endpoint(base_url, "/v1/conversations")?;
+    let response = short_client()?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message::<v1::ConversationRef>(&bytes)?.id)
+}
+
+/// Attach editor capabilities to an existing conversation.
+pub(crate) async fn attach_conversation_client(
+    base_url: &str,
+    conversation_id: &str,
+    request: &v1::CreateConversation,
+) -> Result<(), ClientError> {
+    let url = conversation_endpoint(base_url, conversation_id, "/client")?;
+    let response = short_client()?
+        .post(url)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(())
+}
+
+/// Fetch the model catalog.
+pub(crate) async fn fetch_model_list(base_url: &str) -> Result<v1::ModelList, ClientError> {
+    let url = endpoint(base_url, "/v1/models")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message(&bytes)?)
+}
+
+/// Fetch the skill catalog.
+pub(crate) async fn fetch_skill_list(base_url: &str) -> Result<v1::SkillList, ClientError> {
+    let url = endpoint(base_url, "/v1/skills")?;
+    let response = short_client()?
+        .get(url)
+        .header("accept", PROTOBUF_CONTENT_TYPE)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(decode_message(&bytes)?)
 }
 
 /// List conversations visible to the caller.
@@ -762,7 +841,7 @@ async fn post_ack(
     Ok(decode_message::<CommandAck>(&bytes)?)
 }
 
-async fn post_conversation_command(
+pub(crate) async fn post_conversation_command(
     base_url: &str,
     conversation_id: &str,
     command: &harn_protocol::v1::UiCommand,
@@ -1002,6 +1081,11 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
                     .unwrap_or_default()
             )
         }
+        Some(v1::agent_event::Event::ClientRequest(event)) => format!(
+            "client request_id={} command_id={}",
+            one_line(&event.request_id),
+            one_line(&event.command_id)
+        ),
         Some(v1::agent_event::Event::User(event)) => {
             let mut line = format!(
                 "event name={} command_id={}",

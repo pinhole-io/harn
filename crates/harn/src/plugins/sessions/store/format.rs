@@ -111,6 +111,8 @@ pub(crate) enum Body {
         arguments: String,
         /// Client command that wrote this entry. Empty on older files.
         command_id: String,
+        /// One id for the call, the result, and a block. Empty on older files.
+        call_id: String,
     },
     /// The model selected for later turns.
     Model { model: String },
@@ -284,6 +286,8 @@ pub(super) enum JsonMessage {
             skip_serializing_if = "String::is_empty"
         )]
         command_id: String,
+        #[serde(default, rename = "callId", skip_serializing_if = "String::is_empty")]
+        call_id: String,
     },
 }
 
@@ -397,6 +401,7 @@ impl Entry {
                 error,
                 arguments,
                 command_id,
+                call_id,
             } => JsonLine::Message {
                 id,
                 parent_id,
@@ -408,6 +413,7 @@ impl Entry {
                     error: error.clone(),
                     arguments: arguments.clone(),
                     command_id: command_id.clone(),
+                    call_id: call_id.clone(),
                 },
             },
             Body::Model { model } => JsonLine::ModelChange {
@@ -597,6 +603,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             error,
             arguments,
             command_id,
+            call_id,
         } => Ok(Body::Tool {
             name,
             phase,
@@ -604,6 +611,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             error,
             arguments,
             command_id,
+            call_id,
         }),
     }
 }
@@ -807,6 +815,7 @@ mod tests {
                 error: String::new(),
                 arguments: "{}".to_string(),
                 command_id: "cmd-tool".to_string(),
+                call_id: "call-1".to_string(),
             },
         ] {
             let entry = Entry {

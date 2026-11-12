@@ -53,6 +53,7 @@ pub(crate) struct ToolDraft {
     pub(crate) error: String,
     pub(crate) arguments: String,
     pub(crate) command_id: String,
+    pub(crate) call_id: String,
 }
 
 impl Session {
@@ -257,6 +258,7 @@ impl Session {
             error: draft.error,
             arguments: draft.arguments,
             command_id: draft.command_id,
+            call_id: draft.call_id,
         })
     }
 

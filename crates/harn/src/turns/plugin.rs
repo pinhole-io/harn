@@ -154,6 +154,7 @@ pub(crate) struct RuntimePluginContext {
         expect(dead_code, reason = "Charlotte uses the active tool state")
     )]
     pub(crate) tool_state: Arc<RuntimeToolState>,
+    pub(crate) client: Arc<super::ClientSession>,
 }
 
 /// Server-owned inputs used while constructing built-in plugins.
@@ -186,9 +187,12 @@ pub(crate) async fn plugins_for_runtime(
     for plugin in plugins {
         let runtime =
             match plugin.id() {
-                "tools-core" => plugin
-                    .for_workspace(&workspace)
-                    .or_else(|| Some(Arc::clone(plugin))),
+                "tools-core" => {
+                    let rooted = plugin
+                        .for_workspace(&workspace)
+                        .unwrap_or_else(|| Arc::clone(plugin));
+                    rooted.bind_client(&context.client).or_else(|| Some(rooted))
+                }
                 "sessions" => None,
                 "user-input" => Some(Arc::new(crate::plugins::user_input::UserInput::new(
                     Arc::clone(&input),
@@ -399,6 +403,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
 
     /// A copy of this plugin rooted at `workspace`.
     fn for_workspace(&self, _workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
+        None
+    }
+
+    /// A copy that sends filesystem and terminal calls to the editor.
+    fn bind_client(&self, _session: &Arc<super::ClientSession>) -> Option<Arc<dyn TurnPlugin>> {
         None
     }
 
@@ -711,6 +720,7 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
         Arc::new(crate::plugins::dispatcher::Dispatcher::new(Arc::clone(
             &context.dispatcher,
         ))) as Arc<dyn TurnPlugin>,
+        Arc::new(crate::plugins::mcp::McpPlugin) as Arc<dyn TurnPlugin>,
     ]);
     plugins
 }
@@ -972,7 +982,7 @@ mod tests {
         expected.push("porque");
         #[cfg(feature = "charlotte")]
         expected.push("charlotte");
-        expected.extend(["user-input", "processes", "agents", "dispatcher"]);
+        expected.extend(["user-input", "processes", "agents", "dispatcher", "mcp"]);
 
         assert_eq!(
             report

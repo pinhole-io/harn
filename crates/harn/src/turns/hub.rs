@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use harn_protocol::v1::{self, UiCommand};
 use tokio::sync::Mutex;
@@ -99,6 +100,9 @@ pub(crate) struct TurnHub {
     pub(super) unattended_tools: superglue::tools::ToolRegistry,
     pub(super) bus: Arc<ToolBus>,
     pub(super) input: Arc<InputBroker>,
+    pub(super) client: Arc<super::ClientBroker>,
+    /// `trusted` session mode. Shared with both approval gates.
+    pub(super) trusted: Arc<AtomicBool>,
     pub(super) tool_state: Arc<RuntimeToolState>,
     pub(super) steering: Arc<Mutex<VecDeque<super::plugin::TurnMessage>>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
@@ -145,6 +149,8 @@ pub(crate) struct TurnHubConfig {
     pub(crate) unattended_tools: superglue::tools::ToolRegistry,
     pub(crate) bus: Arc<ToolBus>,
     pub(crate) input: Arc<InputBroker>,
+    pub(crate) client: Arc<super::ClientBroker>,
+    pub(crate) trusted: Arc<AtomicBool>,
     pub(crate) tool_state: Arc<RuntimeToolState>,
     pub(crate) pending: Vec<PendingJob>,
     pub(crate) slots: ModelSlots,
@@ -171,6 +177,8 @@ impl TurnHub {
             unattended_tools,
             bus,
             input,
+            client,
+            trusted,
             tool_state,
             pending,
             slots,
@@ -213,6 +221,8 @@ impl TurnHub {
             unattended_tools,
             bus,
             input,
+            client,
+            trusted,
             tool_state,
             steering: Arc::new(Mutex::new(VecDeque::new())),
             model,
@@ -230,6 +240,11 @@ impl TurnHub {
             coordination,
             agents,
         }
+    }
+
+    /// True when no turn is active.
+    pub(crate) async fn is_idle(&self) -> bool {
+        self.inner.lock().await.active.is_none()
     }
 
     /// Cancel the active turn and close every runtime plugin.
@@ -429,6 +444,10 @@ impl TurnHub {
             }
             Some(v1::ui_command::Command::Cancel(_)) => self.handle_cancel(command).await,
             Some(v1::ui_command::Command::AnswerInput(_)) => self.handle_answer(command).await,
+            Some(v1::ui_command::Command::SetSessionMode(_)) => self.handle_set_mode(command).await,
+            Some(v1::ui_command::Command::ClientResponse(_)) => {
+                self.handle_client_response(command).await
+            }
             Some(v1::ui_command::Command::SetModel(_)) => self.handle_set_model(command).await,
             Some(v1::ui_command::Command::SetThinking(_)) => {
                 self.handle_set_thinking(command).await

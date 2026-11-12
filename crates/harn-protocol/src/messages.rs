@@ -445,6 +445,7 @@ pub fn tool_event(
     ok: bool,
     error: &str,
     arguments: &str,
+    call_id: &str,
 ) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::Tool(v1::ToolEvent {
@@ -454,7 +455,15 @@ pub fn tool_event(
             ok,
             error: error.to_string(),
             arguments: arguments.to_string(),
+            call_id: call_id.to_string(),
         })),
+    }
+}
+
+/// Build a pending editor filesystem or terminal request.
+pub fn client_request_event(request: v1::ClientRequest) -> AgentEvent {
+    AgentEvent {
+        event: Some(v1::agent_event::Event::ClientRequest(request)),
     }
 }
 

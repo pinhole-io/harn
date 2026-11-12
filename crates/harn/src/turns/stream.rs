@@ -10,6 +10,8 @@ pub(crate) enum StreamPiece {
     Tool(ToolPiece),
     /// A question waiting for an attached client.
     Input(InputPiece),
+    /// A filesystem or terminal request waiting for the attached editor.
+    Client(ClientPiece),
 }
 
 /// One tool notice waiting on the turn lane.
@@ -25,6 +27,14 @@ pub(crate) struct ToolPiece {
     pub(crate) error: String,
     /// JSON arguments the model passed.
     pub(crate) arguments: String,
+    /// One id for the call, the result, and a block of the same invocation.
+    pub(crate) call_id: String,
+}
+
+/// One editor filesystem or terminal request waiting on the turn lane.
+pub(crate) struct ClientPiece {
+    /// Typed request sent to the attached editor.
+    pub(crate) request: harn_protocol::v1::ClientRequest,
 }
 
 /// One user-input request waiting on the turn lane.

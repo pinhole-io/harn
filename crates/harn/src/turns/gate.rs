@@ -7,6 +7,7 @@
 //! id, the command id, the tool name, and the reason.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use harn_protocol::tool_event;
 use harn_protocol::v1;
@@ -22,6 +23,11 @@ use super::plugin::{
 };
 use super::{PieceLane, StreamPiece, ToolPiece};
 use crate::server::log::{EventLog, SOURCE_SERVER};
+
+fn next_call_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("call-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Shared turn id and event log for tool events.
 pub(crate) struct ToolBus {
@@ -81,32 +87,24 @@ impl ToolBus {
         let Some(command_id) = self.command().await else {
             return;
         };
-        self.store(
-            &command_id,
-            &piece.name,
-            piece.point,
-            piece.ok,
-            &piece.error,
-            &piece.arguments,
-        )
-        .await;
+        self.store(&command_id, &piece).await;
     }
 
-    async fn store(
-        &self,
-        command_id: &str,
-        name: &str,
-        point: ToolPoint,
-        ok: bool,
-        error: &str,
-        arguments: &str,
-    ) {
-        let phase = match point {
+    async fn store(&self, command_id: &str, piece: &ToolPiece) {
+        let phase = match piece.point {
             ToolPoint::Call => v1::ToolPhase::Call,
             ToolPoint::Result => v1::ToolPhase::Result,
             ToolPoint::Blocked => v1::ToolPhase::Blocked,
         };
-        let event = tool_event(command_id, name, phase, ok, error, arguments);
+        let event = tool_event(
+            command_id,
+            &piece.name,
+            phase,
+            piece.ok,
+            &piece.error,
+            &piece.arguments,
+            &piece.call_id,
+        );
         let mut log = self.log.lock().await;
         if log.append_stored(SOURCE_SERVER, event).is_err() {
             tracing::warn!("failed to encode event");
@@ -221,6 +219,7 @@ impl Tool for GatedTool {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolInvokeError> {
         let name = self.inner.spec().name;
+        let call_id = next_call_id();
         let conversation_id = self.bus.conversation_id();
         let command_id = self.bus.command().await.unwrap_or_default();
         tracing::debug!(
@@ -233,7 +232,7 @@ impl Tool for GatedTool {
             name: &name,
             arguments: &arguments,
         };
-        self.announce(&name, &arguments, ToolPoint::Call, false, "")
+        self.announce(&call_id, &name, &arguments, ToolPoint::Call, false, "")
             .await;
         let approval_resource = self
             .approval_resource
@@ -258,8 +257,15 @@ impl Tool for GatedTool {
                 reason,
                 "tool blocked"
             );
-            self.announce(&name, &arguments, ToolPoint::Blocked, false, reason)
-                .await;
+            self.announce(
+                &call_id,
+                &name,
+                &arguments,
+                ToolPoint::Blocked,
+                false,
+                reason,
+            )
+            .await;
             return Err(ToolInvokeError::handler(
                 reason,
                 Some("approval".to_string()),
@@ -274,8 +280,15 @@ impl Tool for GatedTool {
                 reason,
                 "tool blocked"
             );
-            self.announce(&name, &arguments, ToolPoint::Blocked, false, &reason)
-                .await;
+            self.announce(
+                &call_id,
+                &name,
+                &arguments,
+                ToolPoint::Blocked,
+                false,
+                &reason,
+            )
+            .await;
             return Err(ToolInvokeError::handler(
                 err.message,
                 Some("plugin".to_string()),
@@ -291,10 +304,10 @@ impl Tool for GatedTool {
                         reason,
                         "tool failed"
                     );
-                    self.announce_result(&name, &arguments, &value, false, &reason)
+                    self.announce_result(&call_id, &name, &arguments, &value, false, &reason)
                         .await;
                 } else {
-                    self.announce_result(&name, &arguments, &value, true, "")
+                    self.announce_result(&call_id, &name, &arguments, &value, true, "")
                         .await;
                 }
                 Ok(value)
@@ -308,8 +321,15 @@ impl Tool for GatedTool {
                     reason,
                     "tool failed"
                 );
-                self.announce(&name, &arguments, ToolPoint::Result, false, &reason)
-                    .await;
+                self.announce(
+                    &call_id,
+                    &name,
+                    &arguments,
+                    ToolPoint::Result,
+                    false,
+                    &reason,
+                )
+                .await;
                 Err(err)
             }
         }
@@ -319,6 +339,7 @@ impl Tool for GatedTool {
 impl GatedTool {
     async fn announce(
         &self,
+        call_id: &str,
         name: &str,
         arguments: &serde_json::Value,
         point: ToolPoint,
@@ -333,6 +354,7 @@ impl GatedTool {
                 ok,
                 error: error.to_string(),
                 arguments: argument_json(name, arguments, self.audit_arguments.as_deref()),
+                call_id: call_id.to_string(),
             })
             .await;
         let notice = ToolNotice {
@@ -348,6 +370,7 @@ impl GatedTool {
 
     async fn announce_result(
         &self,
+        call_id: &str,
         name: &str,
         request: &serde_json::Value,
         result: &serde_json::Value,
@@ -369,6 +392,7 @@ impl GatedTool {
                 ok,
                 error: error.to_string(),
                 arguments: bound_json(&logged),
+                call_id: call_id.to_string(),
             })
             .await;
         let notice = ToolNotice {

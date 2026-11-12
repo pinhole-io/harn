@@ -83,6 +83,7 @@ pub async fn serve(
         config_store: None,
         host_bins: harn_sandbox::HostBins::docker(),
         shell_host: false,
+        delegate_client: false,
     })
     .await
 }
@@ -112,6 +113,7 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         config_store: store,
         host_bins,
         shell_host: config.shell_host,
+        delegate_client: config.acp.delegate_client_capabilities,
     })
     .await
 }
@@ -130,6 +132,7 @@ struct ServeConfig<'a> {
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
     host_bins: harn_sandbox::HostBins,
     shell_host: bool,
+    delegate_client: bool,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -147,6 +150,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         config_store,
         host_bins,
         shell_host,
+        delegate_client,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
@@ -165,6 +169,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         config_store,
         host_bins,
         shell_host,
+        delegate_client,
     })
     .await?;
     let cleanup = state.clone();

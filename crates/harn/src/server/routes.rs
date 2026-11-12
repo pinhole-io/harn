@@ -71,6 +71,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/conversations/{conversation_id}/command",
             post(conversation_command),
         )
+        .route(
+            "/v1/conversations/{conversation_id}/client",
+            post(attach_client),
+        )
         .merge(plugin_routes)
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
         .with_state(state)
@@ -343,10 +347,10 @@ async fn update_core_config(
     if let Err(error) = save_swarm_limits(store, &request) {
         return core_write_error(error);
     }
-    if let Some(max_tool_rounds) = request.max_tool_rounds {
-        if let Err(error) = store.set_max_tool_rounds(u64::from(max_tool_rounds)) {
-            return core_write_error(error);
-        }
+    if let Some(max_tool_rounds) = request.max_tool_rounds
+        && let Err(error) = store.set_max_tool_rounds(u64::from(max_tool_rounds))
+    {
+        return core_write_error(error);
     }
     protobuf(
         v1::ConfigUpdateResult {
@@ -708,6 +712,7 @@ async fn create_conversation(
     let request = if body.is_empty() {
         v1::CreateConversation {
             visibility: v1::ConversationVisibility::User as i32,
+            ..Default::default()
         }
     } else {
         match decode_message::<v1::CreateConversation>(&body) {
@@ -724,7 +729,36 @@ async fn create_conversation(
         }
         _ => return text(StatusCode::BAD_REQUEST, "invalid visibility"),
     };
-    let runtime = match state.conversations.create(visibility).await {
+    let workspace = if request.workspace.is_empty() {
+        None
+    } else {
+        match crate::turns::validate_workspace(&request.workspace) {
+            Ok(path) => Some(path),
+            Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+        }
+    };
+    let mcp = match crate::plugins::mcp::parse_servers(&request.mcp_servers) {
+        Ok(servers) => servers,
+        Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+    };
+    let caps = request.client_capabilities.unwrap_or_default();
+    let offer = crate::turns::ClientOffer {
+        fs_read: caps.fs_read,
+        fs_write: caps.fs_write,
+        terminal: caps.terminal,
+        elicitation: caps.elicitation,
+        mcp,
+    };
+    let runtime = match state
+        .conversations
+        .create_with_client(
+            visibility,
+            crate::plugins::sessions::ConversationOrigin::User,
+            workspace,
+            offer,
+        )
+        .await
+    {
         Ok(runtime) => runtime,
         Err(err) => return conversation_error(err),
     };
@@ -745,6 +779,41 @@ async fn create_conversation(
         }
         .encode_to_vec(),
     )
+}
+
+async fn attach_client(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let request = match decode_message::<v1::CreateConversation>(&body) {
+        Ok(request) => request,
+        Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+    };
+    let mcp = match crate::plugins::mcp::parse_servers(&request.mcp_servers) {
+        Ok(servers) => servers,
+        Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+    };
+    let caps = request.client_capabilities.unwrap_or_default();
+    let offer = crate::turns::ClientOffer {
+        fs_read: caps.fs_read,
+        fs_write: caps.fs_write,
+        terminal: caps.terminal,
+        elicitation: caps.elicitation,
+        mcp,
+    };
+    match state
+        .conversations
+        .open_with_client(&conversation_id, offer)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => conversation_error(err),
+    }
 }
 
 async fn clear_conversations(State(state): State<AppState>) -> Response {
@@ -861,6 +930,7 @@ fn conversation_error(error: crate::turns::ConversationManagerError) -> Response
         crate::turns::ConversationManagerError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
         crate::turns::ConversationManagerError::Busy => StatusCode::CONFLICT,
         crate::turns::ConversationManagerError::Build => StatusCode::SERVICE_UNAVAILABLE,
+        crate::turns::ConversationManagerError::Invalid => StatusCode::BAD_REQUEST,
     };
     text(status, error.message())
 }
@@ -885,6 +955,8 @@ fn command_kind(command: &UiCommand) -> &'static str {
         Some(v1::ui_command::Command::CancelPending(_)) => "cancel_pending",
         Some(v1::ui_command::Command::SubAgentCancel(_)) => "sub_agent_cancel",
         Some(v1::ui_command::Command::SubAgentResume(_)) => "sub_agent_resume",
+        Some(v1::ui_command::Command::SetSessionMode(_)) => "set_session_mode",
+        Some(v1::ui_command::Command::ClientResponse(_)) => "client_response",
         None => "unknown",
     }
 }

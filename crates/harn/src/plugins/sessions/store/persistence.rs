@@ -132,7 +132,27 @@ impl Session {
         if id.is_empty() {
             return None;
         }
-        let dir = root.join(encode_cwd(cwd));
+        Self::load_in_dir(&root.join(encode_cwd(cwd)), root, id)
+    }
+
+    /// Load one conversation when its workspace differs from the server workspace.
+    pub(crate) fn load_any(root: &Path, id: &str) -> Option<Self> {
+        if id.is_empty() {
+            return None;
+        }
+        let entries = fs::read_dir(root).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(session) = Self::load_in_dir(&path, root, id)
+            {
+                return Some(session);
+            }
+        }
+        None
+    }
+
+    fn load_in_dir(dir: &Path, root: &Path, id: &str) -> Option<Self> {
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();

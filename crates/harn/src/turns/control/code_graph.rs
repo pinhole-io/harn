@@ -182,9 +182,11 @@ impl GraphCall for EditNode {
                 &self.prep,
                 &prompt,
                 &tools,
-                self.workflow.max_rounds.max(1),
-                Arc::clone(&tracker),
-                !has_shell,
+                super::ToolRoundLimit {
+                    max_tool_rounds: self.workflow.max_rounds.max(1),
+                    failures: Arc::clone(&tracker),
+                    answer_after_tool_cap: !has_shell,
+                },
             )
             .await;
         let stuck = tracker.lock().await.stuck;

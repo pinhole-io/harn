@@ -54,6 +54,11 @@ enum Command {
     },
     /// List built-in plugins and whether config enables them.
     Plugins,
+    /// Speak Agent Client Protocol on stdio.
+    Acp {
+        #[command(flatten)]
+        url: UrlArgs,
+    },
     /// Listen on a loopback address.
     Server {
         /// Loopback IP address to bind. Default comes from config.
@@ -249,12 +254,17 @@ enum CliError {
     SkillBody(#[source] std::io::Error),
     #[error("skill id is required")]
     SkillIdRequired,
+    #[error("{0}")]
+    Acp(String),
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    init_tracing(cli.debug);
+    let acp = matches!(cli.command, Some(Command::Acp { .. }));
+    if !acp {
+        init_tracing(cli.debug);
+    }
     let command = cli.command.unwrap_or(Command::Tui {
         url: UrlArgs { url: None },
         conversation: None,
@@ -314,6 +324,9 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
         Command::Tui { url, conversation } => {
             launch_tui(&resolve_url(url.url)?, conversation.as_deref(), debug)
         }
+        Command::Acp { url } => harn::acp::run(resolve_url(url.url)?, debug)
+            .await
+            .map_err(CliError::Acp),
         Command::Server { host, port, model } => {
             let config = Config::load(CliOverrides {
                 host: host.as_deref(),

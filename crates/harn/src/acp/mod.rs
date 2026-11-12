@@ -1,0 +1,46 @@
+//! `harn acp` speaks Agent Client Protocol on stdio.
+//!
+//! Stdout carries JSON-RPC only. Logs go to stderr and `$HARN_HOME/logs/acp.log`.
+
+mod agent;
+#[cfg(test)]
+mod drive;
+mod mapping;
+mod replay;
+mod server;
+mod turn;
+
+use std::fs::OpenOptions;
+use std::io::IsTerminal;
+
+use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+/// Serve ACP on stdio. Start the loopback server when `/health` fails.
+pub async fn run(base_url: String, debug: bool) -> Result<(), String> {
+    init_acp_tracing(debug)?;
+    let started = server::ensure_server(&base_url).await?;
+    let result = agent::serve(base_url, agent_client_protocol::Stdio::new()).await;
+    drop(started);
+    result.map_err(|err| err.to_string())
+}
+
+fn init_acp_tracing(debug: bool) -> Result<(), String> {
+    let dir = crate::prompting::harn_home().join("logs");
+    std::fs::create_dir_all(&dir).map_err(|_| "log directory is unavailable".to_string())?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("acp.log"))
+        .map_err(|_| "acp log is unavailable".to_string())?;
+    let from_env = std::env::var("RUST_LOG").ok();
+    let selected = crate::utilities::observe::log_filter(debug, from_env.as_deref());
+    let filter = tracing_subscriber::EnvFilter::try_new(selected)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("harn=info"));
+    let writer = std::io::stderr.and(file);
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(writer)
+        .try_init()
+        .map_err(|_| "logging is already active".to_string())
+}

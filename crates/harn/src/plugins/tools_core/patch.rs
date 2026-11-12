@@ -36,6 +36,97 @@ pub(super) async fn apply(
     Ok(serde_json::json!({"ok": true}))
 }
 
+/// Apply a patch through the editor filesystem.
+///
+/// A delete operation fails the patch before any write. The editor has no delete call.
+pub(crate) async fn apply_delegated(
+    root: &Path,
+    arguments: &serde_json::Value,
+    client: &crate::turns::ClientSession,
+) -> Result<serde_json::Value, String> {
+    let document = required_str(arguments, "patch")?;
+    if document.len() > MAX_PATCH_BYTES {
+        return Err("patch too large".to_string());
+    }
+    let ops = parse(document)?;
+    if ops.iter().any(|op| matches!(op, Op::Delete { .. })) {
+        return Err("client filesystem cannot delete".to_string());
+    }
+    let mut planned = Vec::with_capacity(ops.len());
+    for op in &ops {
+        let resolved = path::resolve_mutable(root, op.path()).map_err(ToString::to_string)?;
+        match op {
+            Op::Update { hunks, .. } => {
+                let before = read_editor(client, &resolved).await?;
+                let after = apply_hunks(&before, hunks, &display_name(op.path()))?;
+                if after.len() > MAX_FILE_BYTES as usize {
+                    return Err("file too large".to_string());
+                }
+                planned.push((resolved, after));
+            }
+            Op::Add { lines, .. } => {
+                if editor_exists(client, &resolved).await? {
+                    return Err("already exists".to_string());
+                }
+                let mut content = lines.join("\n");
+                if !lines.is_empty() {
+                    content.push('\n');
+                }
+                if content.len() > MAX_FILE_BYTES as usize {
+                    return Err("file too large".to_string());
+                }
+                planned.push((resolved, content));
+            }
+            Op::Delete { .. } => return Err("client filesystem cannot delete".to_string()),
+        }
+    }
+    for (path, content) in planned {
+        write_editor(client, &path, &content).await?;
+    }
+    Ok(serde_json::json!({"ok": true}))
+}
+
+async fn read_editor(client: &crate::turns::ClientSession, path: &Path) -> Result<String, String> {
+    let answer = client
+        .broker
+        .request(harn_protocol::v1::client_request::Request::FsRead(
+            harn_protocol::v1::ClientFsRead {
+                path: path.to_string_lossy().into_owned(),
+                line: 1,
+                limit: u32::MAX,
+            },
+        ))
+        .await
+        .map_err(|_| "editor read failed".to_string())?;
+    answer.text()
+}
+
+async fn editor_exists(client: &crate::turns::ClientSession, path: &Path) -> Result<bool, String> {
+    match read_editor(client, path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error == "not found" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn write_editor(
+    client: &crate::turns::ClientSession,
+    path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let answer = client
+        .broker
+        .request(harn_protocol::v1::client_request::Request::FsWrite(
+            harn_protocol::v1::ClientFsWrite {
+                path: path.to_string_lossy().into_owned(),
+                content: content.to_string(),
+            },
+        ))
+        .await
+        .map_err(|_| "editor write failed".to_string())?;
+    answer.text().map(|_| ())
+}
+
 /// Relative paths named in patch file headers, in order.
 pub(crate) fn header_paths(document: &str) -> Result<Vec<String>, String> {
     if document.len() > MAX_PATCH_BYTES {

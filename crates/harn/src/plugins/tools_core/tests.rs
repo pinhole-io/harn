@@ -403,6 +403,7 @@ async fn shell_off_echoes_in_the_workspace() {
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Off,
         host_bins: harn_sandbox::HostBins::docker(),
+        client: None,
     };
     let value = call(&tool, serde_json::json!({"command": "echo hello"})).await;
     assert_eq!(
@@ -446,6 +447,7 @@ async fn shell_off_keeps_output_past_the_old_byte_cap() {
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Off,
         host_bins: harn_sandbox::HostBins::docker(),
+        client: None,
     };
     let bytes = (256 * 1024) + 8;
     let value = call(
@@ -475,6 +477,7 @@ async fn read_off_stops_at_the_byte_cap() {
         kind: Kind::Read,
         sandbox: harn_sandbox::SandboxType::Off,
         host_bins: harn_sandbox::HostBins::docker(),
+        client: None,
     };
     let value = call(
         &tool,
@@ -509,6 +512,7 @@ async fn shell_off_refuses_a_workspace_wipe() {
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Off,
         host_bins: harn_sandbox::HostBins::docker(),
+        client: None,
     };
     let wiped = call(&tool, serde_json::json!({"command": "rm -rf ."})).await;
     assert_error(&wiped, "destructive command");
@@ -534,6 +538,7 @@ async fn shell_host_inherits_home() {
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Host,
         host_bins: harn_sandbox::HostBins::none(),
+        client: None,
     };
     let value = call(
         &tool,
@@ -562,6 +567,7 @@ async fn shell_host_runs_rm_inside_the_workspace() {
         kind: Kind::Shell,
         sandbox: harn_sandbox::SandboxType::Host,
         host_bins: harn_sandbox::HostBins::none(),
+        client: None,
     };
     let value = call(&tool, serde_json::json!({"command": "rm note.txt"})).await;
     assert_eq!(

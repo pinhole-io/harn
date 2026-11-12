@@ -88,8 +88,30 @@ pub struct Config {
     pub capabilities: CapabilityConfig,
     /// Non-sensitive plugin values loaded from `config.toml`.
     pub(crate) plugin_settings: crate::turns::PluginSettings,
+    /// ACP editor delegation. On unless the file sets it off.
+    pub acp: AcpConfig,
     /// File that owns the persistent layer.
     pub(crate) file_path: Option<PathBuf>,
+}
+
+/// ACP settings. Editor tools are available. A conversation uses them only when an editor offers them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpConfig {
+    /// Let a conversation use the editor filesystem, terminal, and MCP servers.
+    ///
+    /// Those calls run outside bubblewrap. The approval gate still runs.
+    /// `client://` and `mcp://` need an exact rule. `skip_approvals` does not cover them.
+    /// A standalone conversation has no editor offer, so its tools stay in bubblewrap.
+    /// Set this to `false` to keep editor sessions in bubblewrap too.
+    pub delegate_client_capabilities: bool,
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            delegate_client_capabilities: true,
+        }
+    }
 }
 
 /// Capability rules applied before a model-triggered tool runs.
@@ -317,6 +339,15 @@ struct FileConfig {
     capabilities: Option<FileCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_settings: Option<crate::turns::PluginSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acp: Option<FileAcp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileAcp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegate_client_capabilities: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -385,6 +416,7 @@ impl Default for Config {
             swarm: SwarmLimits::default(),
             capabilities: CapabilityConfig::default(),
             plugin_settings: crate::turns::PluginSettings::new(),
+            acp: AcpConfig::default(),
             file_path: None,
         }
     }
@@ -540,6 +572,9 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
     }
     if let Some(plugin_settings) = file.plugin_settings {
         config.plugin_settings = plugin_settings;
+    }
+    if let Some(value) = file.acp.and_then(|acp| acp.delegate_client_capabilities) {
+        config.acp.delegate_client_capabilities = value;
     }
     Ok(())
 }
@@ -1035,6 +1070,24 @@ mod tests {
         assert_eq!(config.max_tool_rounds, 50);
         assert_eq!(config.tool_loop_rounds, 250);
         assert_eq!(config.url(), "http://127.0.0.1:4097");
+        assert!(config.acp.delegate_client_capabilities);
+    }
+
+    #[test]
+    fn acp_delegation_stays_on_until_the_file_sets_it_off() {
+        let explicit =
+            match from_layers(layers(Some("[acp]\ndelegate_client_capabilities = true\n"))) {
+                Ok(config) => config,
+                Err(err) => panic!("acp file: {err}"),
+            };
+        assert!(explicit.acp.delegate_client_capabilities);
+        let disabled = match from_layers(layers(Some(
+            "[acp]\ndelegate_client_capabilities = false\n",
+        ))) {
+            Ok(config) => config,
+            Err(err) => panic!("acp file: {err}"),
+        };
+        assert!(!disabled.acp.delegate_client_capabilities);
     }
 
     #[test]

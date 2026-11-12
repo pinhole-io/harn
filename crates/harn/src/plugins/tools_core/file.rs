@@ -24,6 +24,7 @@ pub(crate) struct FileTool {
     pub(crate) kind: Kind,
     pub(crate) sandbox: harn_sandbox::SandboxType,
     pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) client: Option<Arc<crate::turns::ClientSession>>,
 }
 
 #[async_trait::async_trait]
@@ -89,6 +90,9 @@ Each body line starts with a space, '-', or '+'. @@ is optional seek context, no
         &self,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolInvokeError> {
+        if let Some(value) = super::delegate::try_delegate(self, &arguments).await {
+            return Ok(value);
+        }
         let result = match self.kind {
             Kind::Read => read_file(&self.root, &arguments, self.sandbox).await,
             Kind::List => list::list_dir(&self.root, &arguments, self.sandbox).await,

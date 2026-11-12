@@ -289,7 +289,9 @@ fn event_for(command: &UiCommand) -> Result<AgentEvent, &'static str> {
             | v1::ui_command::Command::SteerPrompt(_)
             | v1::ui_command::Command::CancelPending(_)
             | v1::ui_command::Command::SubAgentCancel(_)
-            | v1::ui_command::Command::SubAgentResume(_),
+            | v1::ui_command::Command::SubAgentResume(_)
+            | v1::ui_command::Command::SetSessionMode(_)
+            | v1::ui_command::Command::ClientResponse(_),
         ) => Err(UNKNOWN_COMMAND),
     }
 }

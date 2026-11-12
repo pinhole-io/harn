@@ -274,6 +274,7 @@ mod tests {
     fn embedding_flag_follows_server_classifier() {
         let info = model_info("openai:text-embedding-3-small", None);
         assert!(info.embedding);
+        assert!(model_info("groq:embedding:*", None).embedding);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod triage;
 mod verify;
 mod workflow;
 
+pub(super) use super::execution::ToolRoundLimit;
 pub(crate) use machine::FailureTracker;
 #[cfg(test)]
 pub(crate) use state::Lane;
@@ -21,9 +22,11 @@ pub(crate) use state::RunState;
 pub(crate) use state::TaskType;
 #[cfg(test)]
 pub(crate) use triage::is_chooser_prompt;
+#[cfg(test)]
+pub(crate) use triage::triage;
 pub(crate) use triage::{
     CHOOSER_MIN_CONFIDENCE, ChooserPick, TRIAGE_MODEL, chooser_prompt, chooser_questions,
-    chooser_state, parse_chooser_reply, pick_from_answers, triage,
+    chooser_state, parse_chooser_reply, pick_from_answers,
 };
 pub(crate) use verify::VerifierRegistry;
 #[cfg(test)]

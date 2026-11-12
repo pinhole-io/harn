@@ -28,20 +28,11 @@ use crate::turns::plugin::TurnPrep;
 /// Reply text when another draft or step would pass its visit cap.
 const PLAN_VISIT_CAP: &str = "Stopped: plan visit cap.";
 
+#[derive(Default)]
 struct PlanRecord {
     text: String,
     usage: Option<TokenCounts>,
     reasoning: String,
-}
-
-impl Default for PlanRecord {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            usage: None,
-            reasoning: String::new(),
-        }
-    }
 }
 
 struct PlanCtx {
@@ -359,9 +350,11 @@ impl PlanCtx {
                 &step_messages,
                 &step_blocks,
                 &step_tools,
-                self.workflow.max_rounds.max(1),
-                Arc::clone(&tracker),
-                false,
+                super::ToolRoundLimit {
+                    max_tool_rounds: self.workflow.max_rounds.max(1),
+                    failures: Arc::clone(&tracker),
+                    answer_after_tool_cap: false,
+                },
             )
             .await;
         let stuck = tracker.lock().await.stuck;

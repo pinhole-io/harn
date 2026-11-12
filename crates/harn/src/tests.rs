@@ -867,6 +867,7 @@ async fn conversation_focus_notifies_the_previous_runtime() {
                 harn_protocol::PROTOBUF_CONTENT_TYPE,
                 harn_protocol::v1::CreateConversation {
                     visibility: harn_protocol::v1::ConversationVisibility::User as i32,
+                    ..Default::default()
                 }
                 .encode_to_vec(),
             ),
@@ -928,6 +929,7 @@ async fn conversation_routes_isolate_internal_work_and_events() {
             harn_protocol::PROTOBUF_CONTENT_TYPE,
             harn_protocol::v1::CreateConversation {
                 visibility: harn_protocol::v1::ConversationVisibility::User as i32,
+                ..Default::default()
             }
             .encode_to_vec(),
         ),
@@ -946,6 +948,7 @@ async fn conversation_routes_isolate_internal_work_and_events() {
             harn_protocol::PROTOBUF_CONTENT_TYPE,
             harn_protocol::v1::CreateConversation {
                 visibility: harn_protocol::v1::ConversationVisibility::Internal as i32,
+                ..Default::default()
             }
             .encode_to_vec(),
         ),

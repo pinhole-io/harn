@@ -399,6 +399,8 @@ async fn hub_with_options(
         unattended_tools,
         bus,
         input,
+        client: Arc::new(super::ClientBroker::new()),
+        trusted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tool_state,
         pending: Vec::new(),
         slots: ModelSlots { model, thinking },

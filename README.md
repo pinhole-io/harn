@@ -93,6 +93,46 @@ bun run dev -- --url http://127.0.0.1:4097
 
 `bun run start` runs the client once. `bun run dev` watches files and regenerates protobuf first.
 
+## Use an editor with ACP
+
+`harn acp` speaks the Agent Client Protocol on stdio. Zed and Neovim can use it as a custom agent. The bridge talks to the loopback server. Turn logic stays on the server.
+
+**Warning:** Delegated file, terminal, and MCP calls run in the editor process. They run outside bubblewrap. The approval gate still runs. `client://` and `mcp://` need an exact rule. `skip_approvals` does not cover them.
+
+Standalone `harn` and `harn tui` do not offer those capabilities. Their file and shell tools stay in bubblewrap. An editor session uses the editor filesystem, terminal, or MCP servers only when that editor offers them.
+
+Stdout carries JSON-RPC only. Logs go to stderr and `$HARN_HOME/logs/acp.log`. A server that this command starts writes to `$HARN_HOME/logs/server.log`. A server that is already running stays up when the bridge exits.
+
+1. Install the `harn` binary on `PATH`.
+2. Run `harn acp`. Pass `--url` when the server is not on the config listen address.
+
+Set the flag `false` to keep editor file, shell, and MCP tools in bubblewrap:
+
+```toml
+[acp]
+delegate_client_capabilities = false
+```
+
+Session modes are `ask` and `trusted`. `ask` uses the normal approval gate. `trusted` allows gated tools for that conversation. `client://`, `mcp://`, and Charlotte stay on the gate.
+
+### Zed
+
+Add a custom agent in Zed settings. `command` is the `harn` binary.
+
+```json
+{
+  "agent_servers": {
+    "harn": {
+      "type": "custom",
+      "command": "harn",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+Open the agent and start one session. The working directory is the conversation workspace.
+
 ## Run inside Herdr
 
 The TUI reports `idle`, `working`, and `blocked` states when it runs in a Herdr pane.
@@ -289,6 +329,7 @@ shell_host = false
 | `tool_loop_rounds` | `250` | Tool rounds in the chat ToolLoop lane, from 1 through 10000 |
 | `host_bins` | `["docker"]` | Host programs for one shell command. Only `docker`. `[]` disables the broker |
 | `shell_host` | `false` | Run `shell` as the server user. Destructive commands still ask |
+| `[acp].delegate_client_capabilities` | `true` | Editor file, terminal, and MCP calls when the editor offers them. They run outside bubblewrap. Standalone sessions stay in bubblewrap |
 
 Thinking levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 

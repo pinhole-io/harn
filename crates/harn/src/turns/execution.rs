@@ -19,6 +19,13 @@ use crate::server::log::SOURCE_SERVER;
 
 struct CancelPrime(Vec<Arc<dyn super::plugin::TurnPlugin>>);
 
+/// Tool-round cap for one [`TurnHub::drive_limited`] call.
+pub(super) struct ToolRoundLimit {
+    pub(super) max_tool_rounds: u32,
+    pub(super) failures: Arc<Mutex<FailureTracker>>,
+    pub(super) answer_after_tool_cap: bool,
+}
+
 impl Drop for CancelPrime {
     fn drop(&mut self) {
         cancel_prompt(&self.0);
@@ -47,6 +54,9 @@ impl TurnHub {
             let _tool_state = ActiveToolState(self.tool_state.as_ref());
             self.bus.set_command(&job.command_id).await;
             self.input
+                .begin_turn(&job.command_id, job.cancel.clone())
+                .await;
+            self.client
                 .begin_turn(&job.command_id, job.cancel.clone())
                 .await;
             self.run_turn_inner(job).await;
@@ -194,13 +204,12 @@ impl TurnHub {
         prep: &TurnPrep,
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
-        max_tool_rounds: u32,
-        failures: Arc<Mutex<FailureTracker>>,
-        answer_after_tool_cap: bool,
+        limit: ToolRoundLimit,
     ) -> Result<Finished, TurnStop> {
         let lane = Arc::new(PieceLane::new());
         self.bus.install_lane(Arc::clone(&lane)).await;
         self.input.install_lane(Arc::clone(&lane)).await;
+        self.client.install_lane(Arc::clone(&lane)).await;
         let outcome = self
             .read_lane(
                 job,
@@ -208,13 +217,14 @@ impl TurnHub {
                 prompt,
                 tools,
                 Arc::clone(&lane),
-                max_tool_rounds,
-                failures,
-                answer_after_tool_cap,
+                limit.max_tool_rounds,
+                limit.failures,
+                limit.answer_after_tool_cap,
             )
             .await;
         self.bus.clear_lane().await;
         self.input.clear_lane().await;
+        self.client.clear_lane().await;
         outcome
     }
 
@@ -380,6 +390,11 @@ impl TurnHub {
                 self.flush_text(text, command_id).await?;
                 self.store_input(&piece.request).await?;
             }
+            StreamPiece::Client(piece) => {
+                self.flush_reasoning(reason, command_id).await?;
+                self.flush_text(text, command_id).await?;
+                self.store_client(&piece.request).await?;
+            }
         }
         Ok(())
     }
@@ -487,11 +502,25 @@ impl TurnHub {
                 error: piece.error.clone(),
                 arguments: piece.arguments.clone(),
                 command_id,
+                call_id: piece.call_id.clone(),
             })
             .map_err(|err| err.client_reason())?;
         commit_session(&session)
             .await
             .map_err(|err| err.client_reason())?;
+        Ok(())
+    }
+
+    async fn store_client(
+        &self,
+        request: &harn_protocol::v1::ClientRequest,
+    ) -> Result<(), &'static str> {
+        let mut log = self.log.lock().await;
+        log.append_stored(
+            SOURCE_SERVER,
+            harn_protocol::client_request_event(request.clone()),
+        )
+        .map_err(|_| ENCODE_FAILED)?;
         Ok(())
     }
 

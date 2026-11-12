@@ -288,6 +288,75 @@ impl TurnHub {
         CommandOutcome::Ack(ack)
     }
 
+    pub(super) async fn handle_set_mode(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        let mode = match &command.command {
+            Some(v1::ui_command::Command::SetSessionMode(set)) => set.mode.as_str(),
+            _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
+        };
+        let trusted = match mode {
+            "ask" => false,
+            "trusted" => true,
+            _ => {
+                return self
+                    .reject_stored(&command.command_id, "invalid mode")
+                    .await;
+            }
+        };
+        self.trusted
+            .store(trusted, std::sync::atomic::Ordering::Relaxed);
+        let mut log = self.log.lock().await;
+        let ack = harn_protocol::v1::CommandAck {
+            command_id: command.command_id.clone(),
+            accepted: true,
+            event_seq: log.last_seq(),
+            error: String::new(),
+            conversation_id: String::new(),
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
+    pub(super) async fn handle_client_response(
+        self: &Arc<Self>,
+        command: UiCommand,
+    ) -> CommandOutcome {
+        if !valid_command_id(&command.command_id) {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        let Some(v1::ui_command::Command::ClientResponse(response)) = &command.command else {
+            return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        };
+        let result = self
+            .client
+            .answer(
+                self.active_command_id().await.as_deref().unwrap_or(""),
+                response,
+            )
+            .await;
+        let mut log = self.log.lock().await;
+        let ack = match result {
+            Ok(()) => harn_protocol::v1::CommandAck {
+                command_id: command.command_id.clone(),
+                accepted: true,
+                event_seq: log.last_seq(),
+                error: String::new(),
+                conversation_id: String::new(),
+            },
+            Err(err) => harn_protocol::v1::CommandAck {
+                command_id: command.command_id.clone(),
+                accepted: false,
+                event_seq: log.last_seq(),
+                error: err.message().to_string(),
+                conversation_id: String::new(),
+            },
+        };
+        log.remember_ack(ack.clone());
+        CommandOutcome::Ack(ack)
+    }
+
     async fn active_command_id(&self) -> Option<String> {
         self.inner
             .lock()
@@ -830,6 +899,7 @@ impl TurnHub {
     pub(super) async fn clear_active(&self, command_id: &str) -> Option<Job> {
         self.bus.clear_command().await;
         self.input.end_turn().await;
+        self.client.end_turn().await;
         self.steering.lock().await.clear();
         let mut inner = self.inner.lock().await;
         if inner

@@ -793,10 +793,11 @@ struct LeaseFile {
 pub(crate) fn take_lease(dir: &Path, owner: &str) -> Result<(), &'static str> {
     fs::create_dir_all(dir).map_err(|_| "swarm store unavailable")?;
     let path = dir.join("lease");
-    if let Some(current) = read_lease(&path) {
-        if current.expires_unix > unix_now() && current.owner != owner {
-            return Err("swarm run is active");
-        }
+    if let Some(current) = read_lease(&path)
+        && current.expires_unix > unix_now()
+        && current.owner != owner
+    {
+        return Err("swarm run is active");
     }
     let lease = LeaseFile {
         owner: owner.to_string(),

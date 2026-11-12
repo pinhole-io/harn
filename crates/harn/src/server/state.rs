@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -7,10 +8,10 @@ use super::log::EventLog;
 use super::serve::ServeError;
 use crate::plugins::user_input::InputBroker;
 use crate::turns::{
-    ApprovalPolicy, Completer, ContextWindows, ConversationManager, ConversationManagerConfig,
-    PluginRegistry, PluginSettings, RuntimePluginContext, RuntimeToolState, SuperGlueCompleter,
-    ToolSelection, TurnHub, TurnHubConfig, TurnPlugin, registry_from_selected,
-    start_plugins_for_runtime,
+    ApprovalPolicy, ClientBroker, ClientSession, Completer, ContextWindows, ConversationManager,
+    ConversationManagerConfig, PluginRegistry, PluginSettings, RuntimePluginContext,
+    RuntimeToolState, SuperGlueCompleter, ToolSelection, TurnHub, TurnHubConfig, TurnPlugin,
+    registry_from_selected, start_plugins_for_runtime,
 };
 
 /// Shared server state. One event log and the enabled plugins.
@@ -81,6 +82,7 @@ pub(crate) struct ModelBoot<'a> {
     pub(crate) config_store: Option<Arc<crate::config::ConfigFileStore>>,
     pub(crate) host_bins: harn_sandbox::HostBins,
     pub(crate) shell_host: bool,
+    pub(crate) delegate_client: bool,
 }
 
 /// Boot the production completer with `model` and the enabled plugin ids.
@@ -98,6 +100,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         config_store,
         host_bins,
         shell_host,
+        delegate_client,
     } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -199,6 +202,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             plugin_registry,
             config_store,
             host_bins: context.host_bins.clone(),
+            delegate_client,
         },
     )
     .await
@@ -230,6 +234,7 @@ pub(crate) async fn boot_with(
             plugin_registry,
             config_store: None,
             host_bins: harn_sandbox::HostBins::docker(),
+            delegate_client: false,
         },
     )
     .await
@@ -254,6 +259,7 @@ async fn boot_with_shared(
         plugin_registry,
         config_store,
         host_bins,
+        delegate_client,
     } = extras;
     if let Some(agents) = &agent_coordinator {
         agents
@@ -285,12 +291,16 @@ async fn boot_with_shared(
         Arc::clone(&model),
         Arc::clone(&thinking),
     ));
+    let client_broker = Arc::new(ClientBroker::new());
+    let client_session = Arc::new(ClientSession::inactive(Arc::clone(&client_broker)));
+    let trusted = Arc::new(AtomicBool::new(false));
     let plugins = match start_plugins_for_runtime(
         &plugins,
         &RuntimePluginContext {
             parent_id: server_id.clone(),
             primary_conversation: false,
             tool_state: Arc::clone(&tool_state),
+            client: Arc::clone(&client_session),
         },
     )
     .await
@@ -350,6 +360,7 @@ async fn boot_with_shared(
         context_windows: context_windows.clone(),
         coordination,
         swarm,
+        delegate_client,
     })
     .await
     {
@@ -396,6 +407,8 @@ async fn boot_with_shared(
         unattended_tools,
         bus,
         input,
+        client: client_broker,
+        trusted,
         tool_state,
         pending: Vec::new(),
         slots: crate::turns::ModelSlots { model, thinking },
@@ -442,6 +455,7 @@ struct BootExtras<'a> {
     plugin_registry: Arc<PluginRegistry>,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
     host_bins: harn_sandbox::HostBins,
+    delegate_client: bool,
 }
 
 #[cfg(test)]

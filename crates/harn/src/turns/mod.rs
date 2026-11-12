@@ -3,6 +3,7 @@
 //! Lock `inner` before `log`. Do not hold either lock across the model call.
 
 mod approval;
+mod client_broker;
 mod command;
 mod completion;
 mod control;
@@ -16,8 +17,10 @@ mod plugin;
 mod session;
 mod settings;
 mod stream;
+mod workspace;
 
 pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
+pub(crate) use client_broker::{ClientBroker, ClientSession};
 pub(crate) use completion::{
     ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks,
     TokenCounts,
@@ -34,11 +37,11 @@ pub(super) use hub::write_slot;
 pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
 pub(crate) use limits::{ContextWindows, ModelBudget, model_budget};
 pub(crate) use manager::{
-    ConversationManager, ConversationManagerConfig, ConversationManagerError, RuntimeProfile,
-    valid_conversation_id,
+    ClientOffer, ConversationManager, ConversationManagerConfig, ConversationManagerError,
+    RuntimeProfile, valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
-#[cfg(test)]
+#[cfg(all(test, feature = "porque"))]
 pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
     ApprovalResourceProjector, Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter,
@@ -56,6 +59,7 @@ pub(crate) use settings::{
     PluginSettingValue, PluginSettings, ResolvedPluginSetting,
 };
 pub(crate) use stream::{InputPiece, PieceLane, StreamPiece, ToolPiece};
+pub(crate) use workspace::validate_workspace;
 
 #[cfg(test)]
 mod evals;

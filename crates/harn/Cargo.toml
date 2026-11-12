@@ -16,6 +16,7 @@ charlotte = ["dep:charlotte", "dep:lockbox", "dep:secrecy"]
 workspace = true
 
 [dependencies]
+agent-client-protocol = { version = "5.2.0", features = ["stdio"] }
 async-trait = "0.1"
 axum = { workspace = true }
 base64 = "0.22"
@@ -27,7 +28,7 @@ imagesize = "0.14"
 jiff = { workspace = true }
 prost = { workspace = true }
 porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"], optional = true }
-superglue = { path = "../../../superglue", default-features = false }
+superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 notepad = { path = "../../../notepad", default-features = false, features = ["superglue"] }
 charlotte = { path = "../../../charlotte", default-features = false, features = ["harn"], optional = true }
 lockbox = { path = "../../../lockbox", optional = true }
