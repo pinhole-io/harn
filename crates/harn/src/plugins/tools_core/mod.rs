@@ -16,6 +16,8 @@ mod path;
 mod plugin;
 mod shell;
 
+pub(crate) use path::contain;
+
 pub(crate) use file::required_str;
 #[cfg(test)]
 pub(super) use file::{FileTool, Kind, MAX_FILE_BYTES};

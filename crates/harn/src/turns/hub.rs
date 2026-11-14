@@ -198,8 +198,9 @@ impl TurnHub {
         let boot_thinking = read_slot(&thinking);
         let session =
             explicit_session.or_else(|| plugins.iter().find_map(|plugin| plugin.session()));
-        if let Some(session) = session.as_ref() {
-            let session = lock_session(session);
+        if let Some(session) = session.as_ref()
+            && let Ok(session) = lock_session(session)
+        {
             apply_slots(
                 &model,
                 &thinking,
@@ -330,7 +331,7 @@ impl TurnHub {
         inner
             .session
             .as_ref()
-            .map(|session| lock_session(session).snapshot())
+            .and_then(|session| lock_session(session).ok().map(|guard| guard.snapshot()))
     }
 
     pub(crate) async fn runtime_metadata(&self) -> (v1::ConversationTurnState, String, u64) {
@@ -384,7 +385,7 @@ impl TurnHub {
             return Err("sessions plugin is disabled");
         };
         let copy = lock_session(session)
-            .fork_copy(entry_id)
+            .and_then(|guard| guard.fork_copy(entry_id))
             .map_err(|err| err.client_reason())?;
         drop(inner);
         let handle = Arc::new(std::sync::Mutex::new(copy));
@@ -419,7 +420,11 @@ impl TurnHub {
         inner
             .session
             .as_ref()
-            .map(|session| lock_session(session).projection().messages.len())
+            .and_then(|session| {
+                lock_session(session)
+                    .ok()
+                    .map(|guard| guard.projection().messages.len())
+            })
             .unwrap_or(0)
     }
 
@@ -429,7 +434,9 @@ impl TurnHub {
         let Some(session) = inner.session.as_ref() else {
             return (String::new(), String::new());
         };
-        let session = lock_session(session);
+        let Ok(session) = lock_session(session) else {
+            return (String::new(), String::new());
+        };
         (
             session.id().to_string(),
             session.leaf_id().unwrap_or("").to_string(),

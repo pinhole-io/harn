@@ -2,6 +2,7 @@
 
 mod commit;
 mod coordinator;
+mod launch;
 mod plugin;
 mod swarm;
 

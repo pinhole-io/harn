@@ -26,18 +26,20 @@
 
 mod command;
 mod docker;
+mod error;
 mod search;
 mod worktree;
 
 pub use docker::HostBins;
+pub use error::SandboxError;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sandy::{
-    BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult, SandboxError,
-    WorkspaceBubblewrapSandbox,
+    BubblewrapSandbox, CommandSandbox, EnvPolicy, ExecPolicy, ExecResult,
+    SandboxError as SandyError, WorkspaceBubblewrapSandbox,
 };
 
 pub use sandy::{ProcessSnapshot, ProcessStatus, SupervisedProcess};
@@ -181,36 +183,36 @@ pub struct GrepResult {
 ///
 /// `start` is the first line. Line 1 is the start of the file.
 /// `count` is how many lines to return. The returned text stops at 256 KiB.
-pub async fn read(path: &Path, start: u64, count: u64) -> Result<ReadWindow, String> {
+pub async fn read(path: &Path, start: u64, count: u64) -> Result<ReadWindow, SandboxError> {
     ensure_available()?;
     if start == 0 {
-        return Err("invalid start".to_string());
+        return Err(SandboxError::InvalidStart);
     }
     if count == 0 {
-        return Err("invalid count".to_string());
+        return Err(SandboxError::InvalidCount);
     }
     let control = Control::create_read(path, start, count)?;
     let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
     let result = run_read_only(&policy, &control.target, READ_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(parse_read_window(&result.stdout, &result.stderr, start)),
-        Some(2) => Err("not found".to_string()),
-        Some(3) => Err("not a file".to_string()),
-        _ => Err("sandbox failed".to_string()),
+        Some(2) => Err(SandboxError::NotFound),
+        Some(3) => Err(SandboxError::NotAFile),
+        _ => Err(SandboxError::Failed),
     }
 }
 
 /// Read a line window from the host filesystem.
-pub fn read_host(path: &Path, start: u64, count: u64) -> Result<ReadWindow, String> {
+pub fn read_host(path: &Path, start: u64, count: u64) -> Result<ReadWindow, SandboxError> {
     if start == 0 {
-        return Err("invalid start".to_string());
+        return Err(SandboxError::InvalidStart);
     }
     if count == 0 {
-        return Err("invalid count".to_string());
+        return Err(SandboxError::InvalidCount);
     }
     let meta = std::fs::metadata(path).map_err(|err| io_message(&err))?;
     if !meta.is_file() {
-        return Err("not a file".to_string());
+        return Err(SandboxError::NotAFile);
     }
     let file = std::fs::File::open(path).map_err(|err| io_message(&err))?;
     let reader = std::io::BufReader::new(file);
@@ -218,26 +220,26 @@ pub fn read_host(path: &Path, start: u64, count: u64) -> Result<ReadWindow, Stri
 }
 
 /// Read a whole text file inside bubblewrap. Used by apply_patch.
-pub async fn read_all(path: &Path) -> Result<String, String> {
+pub async fn read_all(path: &Path) -> Result<String, SandboxError> {
     ensure_available()?;
     let control = Control::create_existing(path, None)?;
     let policy = read_only_policy(&control.dir, MAX_FILE_BYTES + 4096)?;
     let result = run_read_only(&policy, &control.target, READ_ALL_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(result.stdout),
-        Some(2) => Err("not found".to_string()),
-        Some(3) => Err("not a file".to_string()),
-        _ => Err("sandbox failed".to_string()),
+        Some(2) => Err(SandboxError::NotFound),
+        Some(3) => Err(SandboxError::NotAFile),
+        _ => Err(SandboxError::Failed),
     }
 }
 
 /// Create or replace a text file inside bubblewrap.
-pub async fn write(path: &Path, content: &str) -> Result<(), String> {
+pub async fn write(path: &Path, content: &str) -> Result<(), SandboxError> {
     store(path, content, false).await
 }
 
 /// Create a text file that does not already exist. Used by apply_patch Add File.
-pub async fn create(path: &Path, content: &str) -> Result<(), String> {
+pub async fn create(path: &Path, content: &str) -> Result<(), SandboxError> {
     store(path, content, true).await
 }
 
@@ -245,26 +247,34 @@ pub async fn create(path: &Path, content: &str) -> Result<(), String> {
 ///
 /// The search does not spawn `rg` and does not enter bubblewrap.
 /// It reads only the requested path. A symlink that leaves that path is skipped.
-pub async fn grep(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
+pub async fn grep(
+    path: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+) -> Result<GrepResult, SandboxError> {
     validate_grep_inputs(pattern, glob)?;
     let path = path.to_path_buf();
     let pattern = pattern.to_string();
     let glob = glob.map(str::to_string);
     tokio::task::spawn_blocking(move || search::find(&path, &pattern, glob.as_deref()))
         .await
-        .map_err(|_| "sandbox failed".to_string())?
+        .map_err(|_| SandboxError::Failed)?
 }
 
 /// Search workspace text with the ripgrep library.
 ///
 /// Same search as [`grep`]. The name stays for callers that select host mode.
-pub fn grep_host(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
+pub fn grep_host(
+    path: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+) -> Result<GrepResult, SandboxError> {
     validate_grep_inputs(pattern, glob)?;
     search::find(path, pattern, glob)
 }
 
 /// Delete one file inside bubblewrap.
-pub async fn delete(path: &Path) -> Result<(), String> {
+pub async fn delete(path: &Path) -> Result<(), SandboxError> {
     ensure_available()?;
     let parent = parent_dir(path)?;
     let control = Control::create(path, None, None)?;
@@ -272,9 +282,9 @@ pub async fn delete(path: &Path) -> Result<(), String> {
     let result = run(&policy, DELETE_CMD).await?;
     match result.exit_code {
         Some(0) => Ok(()),
-        Some(2) => Err("not found".to_string()),
-        Some(3) => Err("not a file".to_string()),
-        _ => Err("sandbox failed".to_string()),
+        Some(2) => Err(SandboxError::NotFound),
+        Some(3) => Err(SandboxError::NotAFile),
+        _ => Err(SandboxError::Failed),
     }
 }
 
@@ -308,7 +318,11 @@ pub use command::needs_destructive_ask;
 /// subcommand runs on the host. The sandbox does not receive the socket.
 /// `build` uses `cwd` as its context. `run` mounts only `cwd` and sets the
 /// container network to `none`. Any other `docker` form returns an error.
-pub async fn shell(cwd: &Path, command: &str, bins: &HostBins) -> Result<ShellOutput, String> {
+pub async fn shell(
+    cwd: &Path,
+    command: &str,
+    bins: &HostBins,
+) -> Result<ShellOutput, SandboxError> {
     shell_when(
         WorkspaceBubblewrapSandbox.is_available(),
         cwd,
@@ -327,17 +341,17 @@ pub async fn start_background(
     cwd: &Path,
     command: &str,
     bins: &HostBins,
-) -> Result<BackgroundProcess, String> {
+) -> Result<BackgroundProcess, SandboxError> {
     if command.is_empty() || command.contains('\0') {
-        return Err("invalid command".to_string());
+        return Err(SandboxError::InvalidCommand);
     }
-    let cwd = cwd.canonicalize().map_err(|_| "invalid path".to_string())?;
+    let cwd = cwd.canonicalize().map_err(|_| SandboxError::InvalidPath)?;
     if !cwd.is_dir() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     check_command(&cwd, command)?;
     match docker::prepare(&cwd, command, bins) {
-        Ok(Some(_)) => return Err("docker background is refused".to_string()),
+        Ok(Some(_)) => return Err(SandboxError::DockerBackgroundRefused),
         Ok(None) => {}
         Err(error) => return Err(error),
     }
@@ -401,13 +415,13 @@ async fn shell_when(
     cwd: &Path,
     command: &str,
     bins: &HostBins,
-) -> Result<ShellOutput, String> {
+) -> Result<ShellOutput, SandboxError> {
     if command.is_empty() || command.contains('\0') {
-        return Err("invalid command".to_string());
+        return Err(SandboxError::InvalidCommand);
     }
-    let cwd = cwd.canonicalize().map_err(|_| "invalid path".to_string())?;
+    let cwd = cwd.canonicalize().map_err(|_| SandboxError::InvalidPath)?;
     if !cwd.is_dir() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     check_command(&cwd, command)?;
     if let Some(plan) = docker::prepare(&cwd, command, bins)? {
@@ -458,9 +472,7 @@ async fn shell_when(
     };
     match run {
         Ok(result) => {
-            let exit_code = result
-                .exit_code
-                .ok_or_else(|| "sandbox failed".to_string())?;
+            let exit_code = result.exit_code.ok_or(SandboxError::Failed)?;
             Ok(ShellOutput {
                 exit_code,
                 stdout: result.stdout,
@@ -468,9 +480,9 @@ async fn shell_when(
                 truncated: false,
             })
         }
-        Err(SandboxError::OutputLimitExceeded(_)) => Err("output too large".to_string()),
-        Err(SandboxError::TimedOut(_)) => Err("timed out".to_string()),
-        Err(_) => Err("sandbox failed".to_string()),
+        Err(SandyError::OutputLimitExceeded(_)) => Err(SandboxError::OutputTooLarge),
+        Err(SandyError::TimedOut(_)) => Err(SandboxError::TimedOut),
+        Err(_) => Err(SandboxError::Failed),
     }
 }
 
@@ -479,7 +491,7 @@ async fn shell_when(
 /// `max_depth` uses the same meaning as the host walk: `0` lists only the
 /// directory's children. The result skips junk directories and stops at 500
 /// entries.
-pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, String> {
+pub async fn list(dir: &Path, max_depth: usize) -> Result<Listing, SandboxError> {
     list_capped(dir, max_depth, MAX_LIST_ENTRIES).await
 }
 
@@ -488,7 +500,7 @@ pub async fn list_capped(
     dir: &Path,
     max_depth: usize,
     max_entries: usize,
-) -> Result<Listing, String> {
+) -> Result<Listing, SandboxError> {
     ensure_available()?;
     let depth = max_depth.min(MAX_DEPTH).saturating_add(1);
     let control = Control::create_existing(dir, Some(depth))?;
@@ -498,13 +510,13 @@ pub async fn list_capped(
         // `find` returns 1 when it cannot read one entry. The listing is still
         // usable, so accept 1 and parse what the walk produced.
         Some(0 | 1) => Ok(parse_listing(&result.stdout, max_entries.max(1))),
-        Some(2) => Err("not found".to_string()),
-        Some(3) => Err("not a directory".to_string()),
-        _ => Err("sandbox failed".to_string()),
+        Some(2) => Err(SandboxError::NotFound),
+        Some(3) => Err(SandboxError::NotADirectory),
+        _ => Err(SandboxError::Failed),
     }
 }
 
-async fn store(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
+async fn store(path: &Path, content: &str, create_only: bool) -> Result<(), SandboxError> {
     write_when(BubblewrapSandbox.is_available(), path, content, create_only).await
 }
 
@@ -513,10 +525,10 @@ async fn write_when(
     path: &Path,
     content: &str,
     create_only: bool,
-) -> Result<(), String> {
+) -> Result<(), SandboxError> {
     gate(available)?;
     if content.len() > MAX_FILE_BYTES {
-        return Err("file too large".to_string());
+        return Err(SandboxError::FileTooLarge);
     }
     let parent = writable_ancestor(path)?;
     let control = Control::create(path, Some(content), None)?;
@@ -525,65 +537,63 @@ async fn write_when(
     let result = run(&policy, command).await?;
     match result.exit_code {
         Some(0) => Ok(()),
-        Some(17) => Err("already exists".to_string()),
-        _ => Err("sandbox failed".to_string()),
+        Some(17) => Err(SandboxError::AlreadyExists),
+        _ => Err(SandboxError::Failed),
     }
 }
 
-fn ensure_available() -> Result<(), String> {
+fn ensure_available() -> Result<(), SandboxError> {
     gate(WorkspaceBubblewrapSandbox.is_available())
 }
 
-fn gate(available: bool) -> Result<(), String> {
+fn gate(available: bool) -> Result<(), SandboxError> {
     if available {
         Ok(())
     } else {
-        Err("sandbox unavailable".to_string())
+        Err(SandboxError::Unavailable)
     }
 }
 
-fn background_error(error: SandboxError) -> String {
+fn background_error(error: SandyError) -> SandboxError {
     match error {
-        SandboxError::InvalidPolicy(_) => "invalid process".to_string(),
-        SandboxError::Unavailable(_) => "sandbox unavailable".to_string(),
-        SandboxError::SpawnFailed(_) | SandboxError::Io(_) => "process failed".to_string(),
-        SandboxError::TimedOut(_) => "process timed out".to_string(),
-        SandboxError::OutputLimitExceeded(_) => "process output too large".to_string(),
+        SandyError::InvalidPolicy(_) => SandboxError::InvalidProcess,
+        SandyError::Unavailable(_) => SandboxError::Unavailable,
+        SandyError::SpawnFailed(_) | SandyError::Io(_) => SandboxError::ProcessFailed,
+        SandyError::TimedOut(_) => SandboxError::ProcessTimedOut,
+        SandyError::OutputLimitExceeded(_) => SandboxError::ProcessOutputTooLarge,
     }
 }
 
-fn writable_ancestor(path: &Path) -> Result<PathBuf, String> {
+fn writable_ancestor(path: &Path) -> Result<PathBuf, SandboxError> {
     let mut current = parent_dir(path)?.to_path_buf();
     loop {
         if current == Path::new("/") {
-            return Err("invalid path".to_string());
+            return Err(SandboxError::InvalidPath);
         }
         if current.exists() {
-            return current.canonicalize().map_err(|_| "not found".to_string());
+            return current.canonicalize().map_err(|_| SandboxError::NotFound);
         }
         if !current.pop() {
-            return Err("invalid path".to_string());
+            return Err(SandboxError::InvalidPath);
         }
     }
 }
 
-fn parent_dir(path: &Path) -> Result<&Path, String> {
+fn parent_dir(path: &Path) -> Result<&Path, SandboxError> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| "invalid path".to_string())
+        .ok_or(SandboxError::InvalidPath)
 }
 
 fn policy(
     cwd: &Path,
     writable: Option<&Path>,
     max_output_bytes: usize,
-) -> Result<ExecPolicy, String> {
-    let cwd = cwd
-        .canonicalize()
-        .map_err(|_| "sandbox failed".to_string())?;
+) -> Result<ExecPolicy, SandboxError> {
+    let cwd = cwd.canonicalize().map_err(|_| SandboxError::Failed)?;
     let mut writable_roots = vec![cwd.clone()];
     if let Some(root) = writable {
-        let root = root.canonicalize().map_err(|_| "not found".to_string())?;
+        let root = root.canonicalize().map_err(|_| SandboxError::NotFound)?;
         writable_roots.push(root);
     }
     Ok(ExecPolicy {
@@ -599,10 +609,8 @@ fn policy(
     })
 }
 
-fn read_only_policy(cwd: &Path, max_output_bytes: usize) -> Result<ExecPolicy, String> {
-    let cwd = cwd
-        .canonicalize()
-        .map_err(|_| "sandbox failed".to_string())?;
+fn read_only_policy(cwd: &Path, max_output_bytes: usize) -> Result<ExecPolicy, SandboxError> {
+    let cwd = cwd.canonicalize().map_err(|_| SandboxError::Failed)?;
     Ok(ExecPolicy {
         cwd,
         writable_roots: Vec::new(),
@@ -616,11 +624,11 @@ fn read_only_policy(cwd: &Path, max_output_bytes: usize) -> Result<ExecPolicy, S
     })
 }
 
-async fn run(policy: &ExecPolicy, command: &str) -> Result<ExecResult, String> {
+async fn run(policy: &ExecPolicy, command: &str) -> Result<ExecResult, SandboxError> {
     match BubblewrapSandbox.run_shell(policy, command, TIMEOUT).await {
         Ok(result) => Ok(result),
-        Err(SandboxError::OutputLimitExceeded(_)) => Err("file too large".to_string()),
-        Err(_) => Err("sandbox failed".to_string()),
+        Err(SandyError::OutputLimitExceeded(_)) => Err(SandboxError::FileTooLarge),
+        Err(_) => Err(SandboxError::Failed),
     }
 }
 
@@ -628,7 +636,7 @@ async fn run_read_only(
     policy: &ExecPolicy,
     root: &Path,
     command: &str,
-) -> Result<ExecResult, String> {
+) -> Result<ExecResult, SandboxError> {
     let mut read_only_roots = vec![root.to_path_buf()];
     if root != policy.cwd {
         read_only_roots.push(policy.cwd.clone());
@@ -638,8 +646,8 @@ async fn run_read_only(
         .await
     {
         Ok(result) => Ok(result),
-        Err(SandboxError::OutputLimitExceeded(_)) => Err("file too large".to_string()),
-        Err(_) => Err("sandbox failed".to_string()),
+        Err(SandyError::OutputLimitExceeded(_)) => Err(SandboxError::FileTooLarge),
+        Err(_) => Err(SandboxError::Failed),
     }
 }
 
@@ -672,18 +680,18 @@ struct Control {
 }
 
 impl Control {
-    fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, String> {
+    fn create(path: &Path, body: Option<&str>, depth: Option<usize>) -> Result<Self, SandboxError> {
         let target = normalize_path(path)?;
         Self::create_for_target(target, body, depth, None)
     }
 
-    fn create_existing(path: &Path, depth: Option<usize>) -> Result<Self, String> {
-        let target = path.canonicalize().map_err(|_| "not found".to_string())?;
+    fn create_existing(path: &Path, depth: Option<usize>) -> Result<Self, SandboxError> {
+        let target = path.canonicalize().map_err(|_| SandboxError::NotFound)?;
         Self::create_for_target(target, None, depth, None)
     }
 
-    fn create_read(path: &Path, start: u64, count: u64) -> Result<Self, String> {
-        let target = path.canonicalize().map_err(|_| "not found".to_string())?;
+    fn create_read(path: &Path, start: u64, count: u64) -> Result<Self, SandboxError> {
+        let target = path.canonicalize().map_err(|_| SandboxError::NotFound)?;
         Self::create_for_target(target, None, None, Some((start, count)))
     }
 
@@ -692,7 +700,7 @@ impl Control {
         body: Option<&str>,
         depth: Option<usize>,
         read_window: Option<(u64, u64)>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SandboxError> {
         let bytes = path_bytes(&target)?;
         let dir = fresh_dir()?;
         let mut path_line = bytes;
@@ -718,19 +726,19 @@ impl Drop for Control {
     }
 }
 
-fn normalize_path(path: &Path) -> Result<PathBuf, String> {
+fn normalize_path(path: &Path) -> Result<PathBuf, SandboxError> {
     let mut lexical = PathBuf::new();
     if !path.is_absolute() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     for component in path.components() {
         match component {
-            Component::Prefix(_) => return Err("invalid path".to_string()),
+            Component::Prefix(_) => return Err(SandboxError::InvalidPath),
             Component::RootDir => lexical.push(component),
             Component::CurDir => {}
             Component::ParentDir => {
                 if !lexical.pop() || lexical.as_os_str().is_empty() {
-                    return Err("invalid path".to_string());
+                    return Err(SandboxError::InvalidPath);
                 }
             }
             Component::Normal(part) => lexical.push(part),
@@ -740,43 +748,43 @@ fn normalize_path(path: &Path) -> Result<PathBuf, String> {
     let mut prefix = lexical;
     loop {
         if prefix == Path::new("/") {
-            return Err("invalid path".to_string());
+            return Err(SandboxError::InvalidPath);
         }
         if prefix.exists() {
             break;
         }
         let name = prefix
             .file_name()
-            .ok_or_else(|| "invalid path".to_string())?
+            .ok_or(SandboxError::InvalidPath)?
             .to_os_string();
         if !prefix.pop() {
-            return Err("invalid path".to_string());
+            return Err(SandboxError::InvalidPath);
         }
         missing.push(name);
     }
-    let mut resolved = prefix.canonicalize().map_err(|_| "not found".to_string())?;
+    let mut resolved = prefix.canonicalize().map_err(|_| SandboxError::NotFound)?;
     for name in missing.into_iter().rev() {
         resolved.push(name);
     }
     Ok(resolved)
 }
 
-fn path_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn path_bytes(path: &Path) -> Result<Vec<u8>, SandboxError> {
     if !path.is_absolute() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
     if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     Ok(bytes.to_vec())
 }
 
-fn fresh_dir() -> Result<PathBuf, String> {
+fn fresh_dir() -> Result<PathBuf, SandboxError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = control_root().join(format!("harn-sandbox-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&path).map_err(|_| "sandbox failed".to_string())?;
+    std::fs::create_dir_all(&path).map_err(|_| SandboxError::Failed)?;
     Ok(path)
 }
 
@@ -784,18 +792,18 @@ fn control_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/harn-sandbox")
 }
 
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|_| "sandbox failed".to_string())
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), SandboxError> {
+    std::fs::write(path, bytes).map_err(|_| SandboxError::Failed)
 }
 
-fn validate_grep_inputs(pattern: &str, glob: Option<&str>) -> Result<(), String> {
+fn validate_grep_inputs(pattern: &str, glob: Option<&str>) -> Result<(), SandboxError> {
     if pattern.is_empty() || pattern.contains('\0') || pattern.contains('\n') {
-        return Err("invalid pattern".to_string());
+        return Err(SandboxError::InvalidPattern);
     }
     if let Some(glob) = glob
         && (glob.is_empty() || glob.contains('\0') || glob.contains('\n'))
     {
-        return Err("invalid glob".to_string());
+        return Err(SandboxError::InvalidGlob);
     }
     Ok(())
 }
@@ -822,14 +830,14 @@ fn select_line_window<R: std::io::BufRead>(
     reader: R,
     start: u64,
     count: u64,
-) -> Result<ReadWindow, String> {
+) -> Result<ReadWindow, SandboxError> {
     let mut text = String::new();
     let mut lines = 0_u64;
     let mut next = None;
     let mut bytes = 0_usize;
     for (index, line) in reader.lines().enumerate() {
         let line_number = u64::try_from(index)
-            .map_err(|_| "invalid start".to_string())?
+            .map_err(|_| SandboxError::InvalidStart)?
             .saturating_add(1);
         if line_number < start {
             continue;
@@ -838,7 +846,7 @@ fn select_line_window<R: std::io::BufRead>(
             next = Some(line_number);
             break;
         }
-        let line = line.map_err(|_| "not utf-8".to_string())?;
+        let line = line.map_err(|_| SandboxError::NotUtf8)?;
         let mut chunk = line;
         chunk.push('\n');
         if bytes.saturating_add(chunk.len()) > MAX_FILE_BYTES {
@@ -857,10 +865,10 @@ fn select_line_window<R: std::io::BufRead>(
     })
 }
 
-fn io_message(err: &std::io::Error) -> String {
+fn io_message(err: &std::io::Error) -> SandboxError {
     match err.kind() {
-        std::io::ErrorKind::NotFound => "not found".to_string(),
-        _ => "sandbox failed".to_string(),
+        std::io::ErrorKind::NotFound => SandboxError::NotFound,
+        _ => SandboxError::Failed,
     }
 }
 
@@ -939,7 +947,7 @@ mod tests {
             Ok(()) => panic!("write ran with the gate closed"),
             Err(err) => err,
         };
-        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(err.to_string(), "sandbox unavailable");
         assert_eq!(read_text(&file), "before");
     }
 
@@ -958,7 +966,7 @@ mod tests {
             Ok(()) => panic!("write ran without bwrap"),
             Err(err) => err,
         };
-        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(err.to_string(), "sandbox unavailable");
         assert_eq!(read_text(&file), "before");
     }
 
@@ -1069,7 +1077,7 @@ mod tests {
             Ok(_) => panic!("searched /"),
             Err(err) => err,
         };
-        assert_eq!(err, "invalid path");
+        assert_eq!(err.to_string(), "invalid path");
     }
 
     #[tokio::test]
@@ -1123,7 +1131,7 @@ mod tests {
             Ok(_) => panic!("shell ran with the gate closed"),
             Err(err) => err,
         };
-        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(err.to_string(), "sandbox unavailable");
         assert!(!marker.exists());
     }
 
@@ -1138,7 +1146,7 @@ mod tests {
             Ok(_) => panic!("shell ran without bwrap"),
             Err(err) => err,
         };
-        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(err.to_string(), "sandbox unavailable");
         assert!(!marker.exists());
     }
 
@@ -1221,7 +1229,7 @@ mod tests {
             Ok(_) => panic!("destructive command ran"),
             Err(err) => err,
         };
-        assert_eq!(err, "destructive command");
+        assert_eq!(err.to_string(), "destructive command");
         assert_eq!(read_text(&marker), "kept");
     }
 
@@ -1239,7 +1247,7 @@ mod tests {
             Ok(_) => panic!("privileged docker ran"),
             Err(err) => err,
         };
-        assert_eq!(err, "docker command refused");
+        assert_eq!(err.to_string(), "docker command refused");
     }
 
     #[tokio::test]
@@ -1249,7 +1257,7 @@ mod tests {
             Ok(_) => panic!("docker ran with the gate closed"),
             Err(err) => err,
         };
-        assert_eq!(err, "sandbox unavailable");
+        assert_eq!(err.to_string(), "sandbox unavailable");
     }
 
     #[tokio::test]
@@ -1259,6 +1267,6 @@ mod tests {
             Ok(_) => panic!("docker background started"),
             Err(err) => err,
         };
-        assert_eq!(err, "docker background is refused");
+        assert_eq!(err.to_string(), "docker background is refused");
     }
 }

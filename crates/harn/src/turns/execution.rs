@@ -81,7 +81,7 @@ impl TurnHub {
             let projection = inner
                 .session
                 .as_ref()
-                .map(|session| lock_session(session).projection())
+                .and_then(|session| lock_session(session).ok().map(|guard| guard.projection()))
                 .unwrap_or_else(empty_projection);
             let tools = if job.unattended {
                 &self.unattended_tools
@@ -449,7 +449,9 @@ impl TurnHub {
                 command_id: command_id.to_string(),
             };
             if let Some(session) = inner.session.clone() {
-                if let Err(err) = lock_session(&session).append_assistant(draft) {
+                if let Err(err) =
+                    lock_session(&session).and_then(|mut guard| guard.append_assistant(draft))
+                {
                     tracing::warn!(reason = err.client_reason(), "session append failed");
                 } else if let Err(err) = commit_session(&session).await {
                     tracing::warn!(reason = err.client_reason(), "session append failed");
@@ -495,15 +497,17 @@ impl TurnHub {
         };
         let command_id = self.bus.command().await.unwrap_or_default();
         lock_session(&session)
-            .append_tool(ToolDraft {
-                name: piece.name.clone(),
-                phase: phase_name(piece.point).to_string(),
-                ok: piece.ok,
-                error: piece.error.clone(),
-                arguments: piece.arguments.clone(),
-                command_id,
-                call_id: piece.call_id.clone(),
-                result: piece.result.clone(),
+            .and_then(|mut guard| {
+                guard.append_tool(ToolDraft {
+                    name: piece.name.clone(),
+                    phase: phase_name(piece.point).to_string(),
+                    ok: piece.ok,
+                    error: piece.error.clone(),
+                    arguments: piece.arguments.clone(),
+                    command_id,
+                    call_id: piece.call_id.clone(),
+                    result: piece.result.clone(),
+                })
             })
             .map_err(|err| err.client_reason())?;
         commit_session(&session)

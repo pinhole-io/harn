@@ -1,7 +1,8 @@
 //! Resolve a user path.
 //!
 //! A relative path starts at `root`.
-//! Absolute paths, parent escapes, and external symlinks are rejected.
+//! Parent escapes and external symlinks are rejected.
+//! `resolve` rejects an absolute path. `contain` accepts one that stays inside `root`.
 //! An existing path is canonicalized, so a symlink is followed.
 //! A missing directory is joined onto the nearest existing directory inside `root`.
 
@@ -9,9 +10,48 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_SYMLINKS: usize = 8;
 
+/// Resolve `raw` and require the result to stay inside `root`.
+///
+/// A relative path starts at `root`. An absolute path is accepted when it
+/// canonicalizes inside `root`. A symlink that leaves `root` is rejected.
+pub(crate) fn contain(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("invalid path");
+    }
+    let root = root.canonicalize().map_err(|_| "invalid path")?;
+    let raw_path = Path::new(raw);
+    let mut current = if raw_path.is_absolute() {
+        normalize(raw_path)?
+    } else {
+        lexical_join(&root, raw_path)?
+    };
+    for _ in 0..MAX_SYMLINKS {
+        ensure_inside(&root, &current)?;
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).map_err(|_| "path rejected")?;
+                let parent = current.parent().ok_or("path rejected")?;
+                let joined = if target.is_absolute() {
+                    target
+                } else {
+                    parent.join(target)
+                };
+                current = normalize(&joined)?;
+            }
+            Ok(_) => {
+                let resolved = current.canonicalize().map_err(|_| "path rejected")?;
+                ensure_inside(&root, &resolved)?;
+                return Ok(resolved);
+            }
+            Err(_) => return join_missing(&root, &current),
+        }
+    }
+    Err("path rejected")
+}
+
 /// Resolve `raw`.
 ///
-/// A relative path starts at `root`.
+/// A relative path starts at `root`. An absolute path is rejected.
 /// An existing path is canonicalized, so a symlink is followed.
 /// A missing path canonicalizes the nearest existing directory, then joins the rest.
 pub(crate) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, &'static str> {
@@ -132,7 +172,7 @@ fn ensure_inside(root: &Path, path: &Path) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve, resolve_mutable};
+    use super::{contain, resolve, resolve_mutable};
 
     #[test]
     fn missing_parents_stay_inside_the_root() {
@@ -171,5 +211,22 @@ mod tests {
         assert!(resolve_mutable(&root, "notes/.gitignore").is_ok());
         assert!(resolve_mutable(&root, ".gitattributes").is_ok());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn contain_follows_a_symlink_and_keeps_an_absolute_path_inside() {
+        let root = std::env::temp_dir().join(format!("harn-contain-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("harn-contain-out-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("inside")).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
+        let root_canon = root.canonicalize().expect("canonical root");
+        let inside = root_canon.join("inside");
+        assert!(contain(&root, inside.to_str().expect("utf8")).is_ok());
+        assert!(contain(&root, "inside/note.txt").is_ok());
+        assert!(contain(&root, "escape").is_err());
+        assert!(contain(&root, "escape/secret").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

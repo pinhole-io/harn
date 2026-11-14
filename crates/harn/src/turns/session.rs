@@ -28,7 +28,9 @@ impl TurnHub {
                 let Some(session) = inner.session.as_ref() else {
                     return Ok(());
                 };
-                let session = lock_session(session);
+                let Ok(session) = lock_session(session) else {
+                    return Err(TurnStop::Static(SessionError::Store.client_reason()));
+                };
                 if !session.over_budget(budget) {
                     return Ok(());
                 }
@@ -49,11 +51,9 @@ impl TurnHub {
                 return Ok(());
             };
             let session = session.clone();
-            if let Err(err) = lock_session(&session).append_compaction(
-                &summary,
-                cut.first_kept_id.as_deref(),
-                cut.tokens_before,
-            ) {
+            if let Err(err) = lock_session(&session).and_then(|mut guard| {
+                guard.append_compaction(&summary, cut.first_kept_id.as_deref(), cut.tokens_before)
+            }) {
                 return Err(TurnStop::Static(err.client_reason()));
             }
             if let Err(err) = commit_session(&session).await {
@@ -61,11 +61,11 @@ impl TurnHub {
             }
         }
         let inner = self.inner.lock().await;
-        if inner
-            .session
-            .as_ref()
-            .is_some_and(|session| lock_session(session).over_budget(budget))
-        {
+        if inner.session.as_ref().is_some_and(|session| {
+            lock_session(session)
+                .map(|guard| guard.over_budget(budget))
+                .unwrap_or(true)
+        }) {
             return Err(TurnStop::Static(CONTEXT_TOO_LARGE));
         }
         Ok(())
@@ -136,7 +136,12 @@ impl TurnHub {
         {
             let inner = self.inner.lock().await;
             if let Some(session) = inner.session.as_ref() {
-                let mut session = lock_session(session);
+                let Ok(mut session) = lock_session(session) else {
+                    drop(inner);
+                    return self
+                        .fail_claim(&command.command_id, SessionError::Store.client_reason())
+                        .await;
+                };
                 session.start_new();
                 apply_slots(
                     &self.model,
@@ -178,7 +183,9 @@ impl TurnHub {
             };
             let summary = if summarize {
                 let abandoned = {
-                    let result = { lock_session(&session).abandoned_text(&entry_id) };
+                    let result = {
+                        lock_session(&session).and_then(|guard| guard.abandoned_text(&entry_id))
+                    };
                     match result {
                         Ok(text) => text,
                         Err(err) => {
@@ -202,10 +209,8 @@ impl TurnHub {
             } else {
                 None
             };
-            let result = {
-                let mut session = lock_session(&session);
-                session.branch_to(&entry_id, summary.as_deref())
-            };
+            let result = lock_session(&session)
+                .and_then(|mut session| session.branch_to(&entry_id, summary.as_deref()));
             if let Err(err) = result {
                 let reason = err.client_reason();
                 return self.fail_claim(&command.command_id, reason).await;
@@ -215,7 +220,11 @@ impl TurnHub {
                     .fail_claim(&command.command_id, err.client_reason())
                     .await;
             }
-            let session = lock_session(&session);
+            let Ok(session) = lock_session(&session) else {
+                return self
+                    .fail_claim(&command.command_id, SessionError::Store.client_reason())
+                    .await;
+            };
             apply_slots(
                 &self.model,
                 &self.thinking,
@@ -255,10 +264,7 @@ impl TurnHub {
                     .fail_claim(&command.command_id, SESSIONS_DISABLED)
                     .await;
             };
-            let result = {
-                let mut session = lock_session(&session);
-                session.fork(target)
-            };
+            let result = lock_session(&session).and_then(|mut session| session.fork(target));
             if let Err(err) = result {
                 let reason = err.client_reason();
                 return self.fail_claim(&command.command_id, reason).await;
@@ -268,7 +274,11 @@ impl TurnHub {
                     .fail_claim(&command.command_id, err.client_reason())
                     .await;
             }
-            let session = lock_session(&session);
+            let Ok(session) = lock_session(&session) else {
+                return self
+                    .fail_claim(&command.command_id, SessionError::Store.client_reason())
+                    .await;
+            };
             apply_slots(
                 &self.model,
                 &self.thinking,
@@ -304,7 +314,7 @@ impl TurnHub {
                     .fail_claim(&command.command_id, SESSIONS_DISABLED)
                     .await;
             };
-            let result = { lock_session(&session).plan_cut() };
+            let result = { lock_session(&session).and_then(|guard| guard.plan_cut()) };
             match result {
                 Ok(cut) => cut,
                 Err(SessionError::NothingToCompact) => {
@@ -337,11 +347,13 @@ impl TurnHub {
                     .await;
             };
             let result = {
-                lock_session(&session).append_compaction(
-                    &summary,
-                    cut.first_kept_id.as_deref(),
-                    cut.tokens_before,
-                )
+                lock_session(&session).and_then(|mut guard| {
+                    guard.append_compaction(
+                        &summary,
+                        cut.first_kept_id.as_deref(),
+                        cut.tokens_before,
+                    )
+                })
             };
             if let Err(err) = result {
                 let reason = err.client_reason();
@@ -395,7 +407,7 @@ pub(super) async fn commit_session(
     session: &SessionHandle,
 ) -> Result<(), crate::plugins::sessions::SessionError> {
     let pending = {
-        let mut guard = lock_session(session);
+        let mut guard = lock_session(session)?;
         guard.take_pending_disk()
     };
     let Some(pending) = pending else {
@@ -406,7 +418,7 @@ pub(super) async fn commit_session(
         tokio::task::spawn_blocking(move || crate::plugins::sessions::apply_pending_disk(pending))
             .await
             .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
-    let mut guard = lock_session(session);
+    let mut guard = lock_session(session)?;
     if result.is_err() {
         guard.rollback_disk(&rollback);
     }
@@ -414,11 +426,12 @@ pub(super) async fn commit_session(
     result
 }
 
-pub(super) fn lock_session(session: &SessionHandle) -> std::sync::MutexGuard<'_, Session> {
-    match session.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+pub(super) fn lock_session(
+    session: &SessionHandle,
+) -> Result<std::sync::MutexGuard<'_, Session>, crate::plugins::sessions::SessionError> {
+    session
+        .lock()
+        .map_err(|_| crate::plugins::sessions::SessionError::Store)
 }
 
 pub(super) fn to_turn(message: ProjectedMessage) -> TurnMessage {

@@ -14,12 +14,12 @@ use crate::config::{CoordinationMode, SwarmLimits};
 use crate::server::log::CommandOutcome;
 use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
 
-use super::commit;
+use super::launch::{self, LaunchJob};
 use super::swarm::{
-    self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, add_worktree, append_log,
-    apply_report, budget_block, child_prompt, finished, load_run, new_run, new_task, open_run_id,
-    read_log, ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error,
-    summary, take_lease,
+    self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, append_log, apply_report,
+    budget_block, child_prompt, finished, load_run, new_run, new_task, open_run_id, read_log,
+    ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error, summary,
+    take_lease,
 };
 
 const SINGLE_MODE: u8 = 0;
@@ -286,7 +286,6 @@ impl AgentCoordinator {
         parent_id: &str,
         mut briefs: Vec<Brief>,
     ) -> Result<Vec<serde_json::Value>, &'static str> {
-        let _guard = self.runs.lock().await;
         let settings = self.settings.lock().await.clone();
         if briefs.is_empty() || briefs.len() > settings.limits.max_parallel_agents as usize {
             return Err("spawn exceeds the parallel cap");
@@ -298,42 +297,52 @@ impl AgentCoordinator {
                 }
             }
         }
-        let git_root = swarm::is_git_root(&settings.workspace);
-        for brief in &mut briefs {
-            brief.role = swarm::role_for_workspace(brief.role, git_root);
-        }
-        let (run_id, mut run) = self.open_or_create(parent_id, "")?;
-        // A verified wave stays open so the lead can spawn the next wave.
-        // A stopped run stays stopped.
-        if run.status == swarm::RunStatus::Done {
-            run.status = swarm::RunStatus::Active;
-            run.report.clear();
-        } else if run.status != swarm::RunStatus::Active {
-            return Err(stop_error(&run.report));
-        }
-        for brief in briefs {
-            // A live label stays. A finished label can be replaced.
-            // One live label does not reject the rest of the batch.
-            if run
-                .tasks
-                .iter()
-                .any(|task| task.brief.label == brief.label && !task.status.terminal())
-            {
-                continue;
+        let workspace = settings.workspace.clone();
+        let git_root = tokio::task::spawn_blocking(move || swarm::is_git_root(&workspace))
+            .await
+            .unwrap_or(false);
+        let run_id = {
+            let _guard = self.runs.lock().await;
+            for brief in &mut briefs {
+                brief.role = swarm::role_for_workspace(brief.role, git_root);
             }
-            let id = unique_id();
-            let _ = append_log(
-                &run_dir(&self.root, parent_id, &run_id),
-                &format!(
-                    r#"{{"event":"enqueue","task":"{id}","role":"{}"}}"#,
-                    brief.role.as_str()
-                ),
-            );
-            run.tasks.push(new_task(id, brief));
-        }
-        save_run(&run_dir(&self.root, parent_id, &run_id), &run)?;
-        drop(settings);
-        self.start_ready(parent_id, &run_id, &mut run).await?;
+            let (run_id, mut run) = self.open_or_create(parent_id, "")?;
+            // A verified wave stays open so the lead can spawn the next wave.
+            // A stopped run stays stopped.
+            if run.status == swarm::RunStatus::Done {
+                run.status = swarm::RunStatus::Active;
+                run.report.clear();
+            } else if run.status != swarm::RunStatus::Active {
+                return Err(stop_error(&run.report));
+            }
+            for brief in briefs {
+                // A live label stays. A finished label can be replaced.
+                // One live label does not reject the rest of the batch.
+                if run
+                    .tasks
+                    .iter()
+                    .any(|task| task.brief.label == brief.label && !task.status.terminal())
+                {
+                    continue;
+                }
+                let id = unique_id();
+                let _ = append_log(
+                    &run_dir(&self.root, parent_id, &run_id),
+                    &format!(
+                        r#"{{"event":"enqueue","task":"{id}","role":"{}"}}"#,
+                        brief.role.as_str()
+                    ),
+                );
+                run.tasks.push(new_task(id, brief));
+            }
+            save_run(&run_dir(&self.root, parent_id, &run_id), &run)?;
+            run_id
+        };
+        self.start_ready(parent_id, &run_id).await?;
+        let _guard = self.runs.lock().await;
+        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+            return Err("swarm store unavailable");
+        };
         Ok(run
             .tasks
             .iter()
@@ -731,96 +740,114 @@ Review them before using them:\n",
         self: &Arc<Self>,
         parent_id: &str,
         run_id: &str,
-        run: &mut SwarmRun,
     ) -> Result<(), &'static str> {
         let settings = self.settings.lock().await.clone();
-        let ids = ready_ids(run, settings.limits.max_parallel_agents);
-        if ids.is_empty() {
-            save_run(&run_dir(&self.root, parent_id, run_id), run)?;
-            return Ok(());
-        }
-        let manager = self.manager().await?;
-        let mut prepared = Vec::new();
-        for id in &ids {
-            let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
-                continue;
+        let (dir, jobs, ids) = {
+            let _guard = self.runs.lock().await;
+            let dir = run_dir(&self.root, parent_id, run_id);
+            let Some(mut run) = load_run(&dir) else {
+                return Ok(());
             };
-            let launch = task.brief.role.launch();
-            let (workspace, branch) = if !task.worktree.is_empty() {
-                (PathBuf::from(&task.worktree), task.branch.clone())
-            } else if let Some(found) = inherited_worktree(run, &task.brief.depends_on) {
-                found
-            } else if launch.worktree {
-                match add_worktree(&settings.workspace, &task.id) {
-                    Ok(tree) => (tree.path, tree.branch),
-                    Err(error) => {
-                        return self.fail_unstarted(parent_id, run_id, run, &ids, &error);
-                    }
-                }
-            } else {
-                (settings.workspace.clone(), String::new())
-            };
-            let prompt = child_prompt(task);
-            let profile = if task.brief.role == Role::Generic {
-                RuntimeProfile::Generic
-            } else {
-                RuntimeProfile::Bounded {
-                    tools: launch.tools,
-                    instructions: launch.instructions,
-                }
-            };
-            let (child_id, runtime) =
-                match manager.create_agent(profile, Some(workspace.clone())).await {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        return self.fail_unstarted(
-                            parent_id,
-                            run_id,
-                            run,
-                            &ids,
-                            "agent runtime unavailable",
-                        );
+            let ids = ready_ids(&run, settings.limits.max_parallel_agents);
+            if ids.is_empty() {
+                save_run(&dir, &run)?;
+                return Ok(());
+            }
+            let mut jobs = Vec::new();
+            for id in &ids {
+                let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
+                    continue;
+                };
+                let spec = task.brief.role.launch();
+                let profile = if task.brief.role == Role::Generic {
+                    RuntimeProfile::Generic
+                } else {
+                    RuntimeProfile::Bounded {
+                        tools: spec.tools,
+                        instructions: spec.instructions,
                     }
                 };
+                jobs.push(LaunchJob {
+                    task_id: task.id.clone(),
+                    role: task.brief.role,
+                    label: task.brief.label.clone(),
+                    retries: task.retries,
+                    prompt: child_prompt(task),
+                    profile,
+                    repo: settings.workspace.clone(),
+                    worktree: task.worktree.clone(),
+                    branch: task.branch.clone(),
+                    inherited: inherited_worktree(&run, &task.brief.depends_on),
+                    needs_worktree: spec.worktree,
+                });
+            }
+            for id in &ids {
+                if let Some(task) = run.tasks.iter_mut().find(|task| task.id == *id) {
+                    task.status = TaskStatus::Running;
+                }
+            }
+            save_run(&dir, &run)?;
+            (dir, jobs, ids)
+        };
+        let manager = match self.manager().await {
+            Ok(manager) => manager,
+            Err(error) => {
+                let _guard = self.runs.lock().await;
+                let Some(mut run) = load_run(&dir) else {
+                    return Err("swarm store unavailable");
+                };
+                return self.fail_unstarted(parent_id, run_id, &mut run, &ids, error);
+            }
+        };
+        let prepared = match launch::prepare(&manager, jobs).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _guard = self.runs.lock().await;
+                let Some(mut run) = load_run(&dir) else {
+                    return Err("swarm store unavailable");
+                };
+                return self.fail_unstarted(parent_id, run_id, &mut run, &ids, &error);
+            }
+        };
+        let _guard = self.runs.lock().await;
+        let Some(mut run) = load_run(&dir) else {
+            return Err("swarm store unavailable");
+        };
+        let now = timestamp();
+        let mut staged = Vec::with_capacity(prepared.len());
+        for item in prepared {
             let record = AgentRecord {
                 id: unique_id(),
                 parent_id: parent_id.to_string(),
-                child_id,
-                label: task.brief.label.clone(),
-                profile: match task.brief.role {
+                child_id: item.child_id,
+                label: item.label,
+                profile: match item.role {
                     Role::Explorer | Role::Reviewer => AgentProfile::Explorer,
                     Role::Generic | Role::Implementer | Role::Tester => AgentProfile::Generic,
                 },
                 state: AgentState::Queued,
-                run_number: task.retries.saturating_add(1),
+                run_number: item.retries.saturating_add(1),
                 current_step: "queued".to_string(),
                 result: String::new(),
                 error: String::new(),
-                created_at: timestamp(),
-                updated_at: timestamp(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
                 delivered: false,
             };
-            prepared.push((task.id.clone(), record, runtime, prompt, workspace, branch));
-        }
-        for (task_id, record, _runtime, _prompt, workspace, branch) in &prepared {
-            if let Some(task) = run.tasks.iter_mut().find(|task| task.id == *task_id) {
+            if let Some(task) = run.tasks.iter_mut().find(|task| task.id == item.task_id) {
                 task.status = TaskStatus::Running;
                 task.agent_id = record.id.clone();
-                task.worktree = workspace.display().to_string();
-                task.branch = branch.clone();
+                task.worktree = item.workspace.display().to_string();
+                task.branch = item.branch;
             }
+            staged.push((item.task_id, record, item.runtime, item.prompt));
         }
-        let dir = run_dir(&self.root, parent_id, run_id);
-        save_run(&dir, run)?;
+        save_run(&dir, &run)?;
         let mut records = load_records(&self.root, parent_id);
-        records.extend(
-            prepared
-                .iter()
-                .map(|(_, record, _, _, _, _)| record.clone()),
-        );
+        records.extend(staged.iter().map(|(_, record, _, _)| record.clone()));
         prune_records(&mut records);
         save_records(&self.root, parent_id, &records)?;
-        for (task_id, record, runtime, prompt, _, _) in prepared {
+        for (task_id, record, runtime, prompt) in staged {
             let _ = append_log(
                 &dir,
                 &format!(
@@ -845,6 +872,8 @@ Review them before using them:\n",
             "workspace is not a git root"
         } else if error == "agent runtime unavailable" {
             "agent runtime unavailable"
+        } else if error == "agent manager unavailable" {
+            "agent manager unavailable"
         } else {
             "git worktree add failed"
         };
@@ -948,18 +977,70 @@ Review them before using them:\n",
         report: Option<ChildReport>,
         error: &str,
     ) {
+        let commit_error = {
+            let pending = {
+                let _guard = self.runs.lock().await;
+                let Some(run_id) = open_run_id(&self.root, parent_id) else {
+                    return;
+                };
+                let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+                    return;
+                };
+                let wants_commit = report.as_ref().is_some_and(|item| !item.shell_failed);
+                let task = run
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == task_id)
+                    .filter(|task| {
+                        wants_commit
+                            && task.brief.role == Role::Implementer
+                            && !task.branch.is_empty()
+                    });
+                if let Some(task) = task {
+                    let workspace = self.settings.lock().await.workspace.clone();
+                    Some((
+                        workspace,
+                        PathBuf::from(&task.worktree),
+                        task.branch.clone(),
+                        format!("harn: {}", task.brief.label),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((workspace, worktree, branch, message)) = pending {
+                launch::commit_worktree(workspace, worktree, branch, message)
+                    .await
+                    .err()
+            } else {
+                None
+            }
+        };
+        let Some((run_id, branches)) = self
+            .record_swarm(parent_id, task_id, report, error, commit_error)
+            .await
+        else {
+            return;
+        };
+        for branch in branches {
+            self.merge_verified(parent_id, &run_id, &branch).await;
+        }
+        let _ = self.start_ready(parent_id, &run_id).await;
+    }
+
+    async fn record_swarm(
+        &self,
+        parent_id: &str,
+        task_id: &str,
+        report: Option<ChildReport>,
+        error: &str,
+        commit_error: Option<String>,
+    ) -> Option<(String, Vec<String>)> {
         let _guard = self.runs.lock().await;
-        let Some(run_id) = open_run_id(&self.root, parent_id) else {
-            return;
-        };
+        let run_id = open_run_id(&self.root, parent_id)?;
         let dir = run_dir(&self.root, parent_id, &run_id);
-        let Some(mut run) = load_run(&dir) else {
-            return;
-        };
-        let (limits, workspace) = {
-            let settings = self.settings.lock().await;
-            (settings.limits, settings.workspace.clone())
-        };
+        let mut run = load_run(&dir)?;
+        let limits = self.settings.lock().await.limits;
         let mut report = report.unwrap_or(ChildReport {
             text: error.to_string(),
             tools: Vec::new(),
@@ -968,28 +1049,16 @@ Review them before using them:\n",
             prompt_tokens: 0,
             steps: 0,
         });
-        if let Some(task) = run.tasks.iter().find(|task| task.id == task_id)
-            && task.brief.role == Role::Implementer
-            && !task.branch.is_empty()
-            && !report.shell_failed
-        {
-            let message = format!("harn: {}", task.brief.label);
-            if let Err(error) = commit::commit_worktree(
-                &workspace,
-                Path::new(&task.worktree),
-                &task.branch,
-                &message,
-            ) {
-                let _ = append_log(
-                    &dir,
-                    &format!(r#"{{"event":"commit_failed","task":"{task_id}","error":"{error}"}}"#),
-                );
-                report.shell_failed = true;
-                report.text = format!(
-                    "{}\nHarn could not commit the worktree: {error}",
-                    report.text
-                );
-            }
+        if let Some(error) = commit_error {
+            let _ = append_log(
+                &dir,
+                &format!(r#"{{"event":"commit_failed","task":"{task_id}","error":"{error}"}}"#),
+            );
+            report.shell_failed = true;
+            report.text = format!(
+                "{}\nHarn could not commit the worktree: {error}",
+                report.text
+            );
         }
         let effect = apply_report(&mut run, task_id, &report, &limits);
         let _ = append_log(
@@ -1019,14 +1088,7 @@ Review them before using them:\n",
         branches.sort();
         branches.dedup();
         let _ = save_run(&dir, &run);
-        drop(_guard);
-        for branch in branches {
-            self.merge_verified(parent_id, &run_id, &branch).await;
-        }
-        let _guard = self.runs.lock().await;
-        if let Some(mut run) = load_run(&dir) {
-            let _ = self.start_ready(parent_id, &run_id, &mut run).await;
-        }
+        Some((run_id, branches))
     }
 
     async fn merge_verified(self: &Arc<Self>, parent_id: &str, run_id: &str, branch: &str) {
@@ -1043,9 +1105,12 @@ Review them before using them:\n",
             let _ = append_log(&dir, r#"{"event":"merge_refused"}"#);
             return;
         }
-        match swarm::merge_branch(&workspace, branch) {
+        match launch::merge_branch(workspace, branch.to_string()).await {
             Ok(()) => {
-                if let Some(mut run) = load_run(&dir) {
+                let _guard = self.runs.lock().await;
+                if let Some(mut run) = load_run(&dir)
+                    && !run.merged.iter().any(|merged| merged == branch)
+                {
                     run.merged.push(branch.to_string());
                     let _ = save_run(&dir, &run);
                 }

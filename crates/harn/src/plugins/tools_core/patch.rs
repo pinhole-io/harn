@@ -662,20 +662,20 @@ fn preview(text: &str) -> String {
 async fn read_existing(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<String, String> {
     match sandbox {
         harn_sandbox::SandboxType::Off => read_host(path),
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::read_all(path).await,
-        harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
+        harn_sandbox::SandboxType::Bubblewrap => Ok(harn_sandbox::read_all(path).await?),
+        harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
     }
 }
 
 async fn path_exists(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<bool, String> {
     match sandbox {
         harn_sandbox::SandboxType::Off => Ok(path.exists()),
-        harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
+        harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
         harn_sandbox::SandboxType::Bubblewrap => match harn_sandbox::read_all(path).await {
             Ok(_) => Ok(true),
-            Err(message) if message == "not found" => Ok(false),
-            Err(message) if message == "not a file" => Ok(true),
-            Err(message) => Err(message),
+            Err(harn_sandbox::SandboxError::NotFound) => Ok(false),
+            Err(harn_sandbox::SandboxError::NotAFile) => Ok(true),
+            Err(error) => Err(error.into()),
         },
     }
 }
@@ -689,10 +689,14 @@ async fn write_path(
     match sandbox {
         harn_sandbox::SandboxType::Off => write_host(path, content, create_only),
         harn_sandbox::SandboxType::Bubblewrap if create_only => {
-            harn_sandbox::create(path, content).await
+            harn_sandbox::create(path, content).await?;
+            Ok(())
         }
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::write(path, content).await,
-        harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
+        harn_sandbox::SandboxType::Bubblewrap => {
+            harn_sandbox::write(path, content).await?;
+            Ok(())
+        }
+        harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
     }
 }
 
@@ -705,8 +709,11 @@ async fn delete_path(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<
             }
             std::fs::remove_file(path).map_err(io_message)
         }
-        harn_sandbox::SandboxType::Bubblewrap => harn_sandbox::delete(path).await,
-        harn_sandbox::SandboxType::Host => Err("sandbox unavailable".to_string()),
+        harn_sandbox::SandboxType::Bubblewrap => {
+            harn_sandbox::delete(path).await?;
+            Ok(())
+        }
+        harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
     }
 }
 

@@ -577,3 +577,20 @@ async fn shell_host_runs_rm_inside_the_workspace() {
     );
     assert!(!marker.exists());
 }
+
+#[tokio::test]
+async fn shell_host_refuses_a_root_wipe() {
+    let dir = temp_dir();
+    let marker = dir.0.join("kept.txt");
+    write_fixture(&marker, "kept");
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Shell,
+        sandbox: harn_sandbox::SandboxType::Host,
+        host_bins: harn_sandbox::HostBins::none(),
+        client: None,
+    };
+    let wiped = call(&tool, serde_json::json!({"command": "rm -rf /"})).await;
+    assert_error(&wiped, "destructive command");
+    assert_eq!(read_fixture(&marker), "kept");
+}

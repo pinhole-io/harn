@@ -2,15 +2,16 @@
 //!
 //! `Off` runs `sh -c` on the host and inherits the process environment.
 //! `Host` also runs `sh -c` on the host and inherits the process environment.
-//! A destructive `Host` command is gated by approval before this module runs.
 //! `Bubblewrap` runs the same command inside Sandy with a clean environment
 //! and no network. A missing `bwrap` does not run the command.
-//! A destructive command is refused before `Off` or `Bubblewrap` starts.
+//! A destructive command is refused before `Off`, `Host`, or `Bubblewrap` starts.
 
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use harn_sandbox::SandboxError;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -23,18 +24,17 @@ struct Finished {
 
 pub(crate) fn accept_command(root: &Path, command: &str) -> Result<(), String> {
     if command.is_empty() || command.contains('\0') {
-        return Err("invalid command".to_string());
+        return Err(SandboxError::InvalidCommand.into());
     }
     if command_pushes(command) {
-        return Err("git push is denied".to_string());
+        return Err(SandboxError::GitPushDenied.into());
     }
-    let cwd = root
-        .canonicalize()
-        .map_err(|_| "invalid path".to_string())?;
+    let cwd = root.canonicalize().map_err(|_| SandboxError::InvalidPath)?;
     if !cwd.is_dir() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath.into());
     }
-    harn_sandbox::check_command(&cwd, command)
+    harn_sandbox::check_command(&cwd, command)?;
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -45,23 +45,16 @@ pub(super) async fn run(
 ) -> Result<serde_json::Value, String> {
     let command = super::file::required_str(arguments, "command")?;
     if command.is_empty() || command.contains('\0') {
-        return Err("invalid command".to_string());
+        return Err(SandboxError::InvalidCommand.into());
     }
     if command_pushes(command) {
-        return Err("git push is denied".to_string());
+        return Err(SandboxError::GitPushDenied.into());
     }
-    let cwd = root
-        .canonicalize()
-        .map_err(|_| "invalid path".to_string())?;
+    let cwd = root.canonicalize().map_err(|_| SandboxError::InvalidPath)?;
     if !cwd.is_dir() {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath.into());
     }
-    match sandbox {
-        harn_sandbox::SandboxType::Off | harn_sandbox::SandboxType::Bubblewrap => {
-            harn_sandbox::check_command(&cwd, command)?;
-        }
-        harn_sandbox::SandboxType::Host => {}
-    }
+    harn_sandbox::check_command(&cwd, command)?;
     let finished = match sandbox {
         harn_sandbox::SandboxType::Off | harn_sandbox::SandboxType::Host => {
             host(&cwd, command).await?
@@ -85,16 +78,16 @@ pub(super) async fn run(
     }))
 }
 
-async fn host(cwd: &Path, command: &str) -> Result<Finished, String> {
+async fn host(cwd: &Path, command: &str) -> Result<Finished, SandboxError> {
     let cwd = cwd.to_path_buf();
     let command = command.to_string();
     match tokio::task::spawn_blocking(move || host_blocking(&cwd, &command)).await {
         Ok(result) => result,
-        Err(_) => Err("shell failed".to_string()),
+        Err(_) => Err(SandboxError::ShellFailed),
     }
 }
 
-fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
+fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, SandboxError> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -103,15 +96,9 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "shell failed".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "shell failed".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "shell failed".to_string())?;
+        .map_err(|_| SandboxError::ShellFailed)?;
+    let stdout = child.stdout.take().ok_or(SandboxError::ShellFailed)?;
+    let stderr = child.stderr.take().ok_or(SandboxError::ShellFailed)?;
     let stdout_thread = std::thread::spawn(move || read_all(stdout));
     let stderr_thread = std::thread::spawn(move || read_all(stderr));
     let status = match wait_timeout(&mut child) {
@@ -124,7 +111,7 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
     };
     let stdout = join_output(stdout_thread)?;
     let stderr = join_output(stderr_thread)?;
-    let exit_code = status.code().ok_or_else(|| "shell failed".to_string())?;
+    let exit_code = status.code().ok_or(SandboxError::ShellFailed)?;
     Ok(Finished {
         exit_code,
         stdout,
@@ -133,7 +120,7 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, String> {
     })
 }
 
-fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitStatus, String> {
+fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitStatus, SandboxError> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -141,22 +128,24 @@ fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitSta
             Ok(None) if start.elapsed() >= TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("timed out".to_string());
+                return Err(SandboxError::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Err("shell failed".to_string()),
+            Err(_) => return Err(SandboxError::ShellFailed),
         }
     }
 }
 
-fn join_output(handle: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
+fn join_output(
+    handle: std::thread::JoinHandle<Result<String, SandboxError>>,
+) -> Result<String, SandboxError> {
     match handle.join() {
         Ok(result) => result,
-        Err(_) => Err("shell failed".to_string()),
+        Err(_) => Err(SandboxError::ShellFailed),
     }
 }
 
-fn read_all(mut reader: impl Read) -> Result<String, String> {
+fn read_all(mut reader: impl Read) -> Result<String, SandboxError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -164,7 +153,7 @@ fn read_all(mut reader: impl Read) -> Result<String, String> {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err("shell failed".to_string()),
+            Err(_) => return Err(SandboxError::ShellFailed),
         };
         buf.extend_from_slice(&chunk[..n]);
     }

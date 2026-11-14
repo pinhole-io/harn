@@ -11,10 +11,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+use super::SandboxError;
 use crate::ShellOutput;
 use crate::command;
 
-const REFUSED: &str = "docker command refused";
 const INVALID_BIN: &str = "invalid host bin";
 const MAX_WORDS: usize = 64;
 const MAX_VALUE: usize = 4096;
@@ -84,7 +84,11 @@ pub(crate) struct Limits {
 ///
 /// `Ok(None)` means the command stays in the sandbox. A policy failure
 /// does not fall through to the sandbox.
-pub(crate) fn prepare(cwd: &Path, script: &str, bins: &HostBins) -> Result<Option<Plan>, String> {
+pub(crate) fn prepare(
+    cwd: &Path,
+    script: &str,
+    bins: &HostBins,
+) -> Result<Option<Plan>, SandboxError> {
     let Some(words) = command::single_command(script) else {
         return Ok(None);
     };
@@ -96,7 +100,7 @@ pub(crate) fn prepare(cwd: &Path, script: &str, bins: &HostBins) -> Result<Optio
         return Ok(None);
     }
     if words.len() > MAX_WORDS || name != "docker" {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     plan_docker(cwd, &words[1..]).map(Some)
 }
@@ -106,7 +110,7 @@ pub(crate) async fn execute(
     plan: &Plan,
     program: &Path,
     limits: Limits,
-) -> Result<ShellOutput, String> {
+) -> Result<ShellOutput, SandboxError> {
     let config = ConfigDir::create()?;
     let result = capture(program, cwd, &config.0, &plan.args, &limits).await;
     if let Some(name) = &plan.container {
@@ -132,10 +136,7 @@ pub(crate) async fn execute(
         .await;
     }
     let output = result?;
-    let exit_code = output
-        .status
-        .code()
-        .ok_or_else(|| "docker failed".to_string())?;
+    let exit_code = output.status.code().ok_or(SandboxError::DockerFailed)?;
     Ok(ShellOutput {
         exit_code,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -144,12 +145,12 @@ pub(crate) async fn execute(
     })
 }
 
-fn plan_docker(cwd: &Path, args: &[String]) -> Result<Plan, String> {
+fn plan_docker(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
     let Some(subcommand) = args.first() else {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     };
     if subcommand.starts_with('-') {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     match subcommand.as_str() {
         "version" => plan_query("version", VERSION, &args[1..], cwd),
@@ -157,14 +158,14 @@ fn plan_docker(cwd: &Path, args: &[String]) -> Result<Plan, String> {
         "images" => plan_query("images", IMAGES, &args[1..], cwd),
         "build" => plan_build(cwd, &args[1..]),
         "run" => plan_run(cwd, &args[1..]),
-        _ => Err(REFUSED.to_string()),
+        _ => Err(SandboxError::DockerRefused),
     }
 }
 
-fn plan_query(name: &str, opts: &[Opt], args: &[String], cwd: &Path) -> Result<Plan, String> {
+fn plan_query(name: &str, opts: &[Opt], args: &[String], cwd: &Path) -> Result<Plan, SandboxError> {
     let (flags, positionals) = parse_opts(args, opts)?;
     if !positionals.is_empty() {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     let mut planned = vec![name.to_string()];
     push_flags(&mut planned, cwd, &flags)?;
@@ -174,12 +175,12 @@ fn plan_query(name: &str, opts: &[Opt], args: &[String], cwd: &Path) -> Result<P
     })
 }
 
-fn plan_build(cwd: &Path, args: &[String]) -> Result<Plan, String> {
+fn plan_build(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
     let (flags, positionals) = parse_opts(args, BUILD)?;
     match positionals {
         [] => {}
         [one] if one == "." => {}
-        _ => return Err(REFUSED.to_string()),
+        _ => return Err(SandboxError::DockerRefused),
     }
     let mut planned = vec!["build".to_string()];
     push_flags(&mut planned, cwd, &flags)?;
@@ -190,19 +191,19 @@ fn plan_build(cwd: &Path, args: &[String]) -> Result<Plan, String> {
     })
 }
 
-fn plan_run(cwd: &Path, args: &[String]) -> Result<Plan, String> {
+fn plan_run(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
     let (flags, positionals) = parse_opts(args, RUN)?;
     let Some((image, command)) = positionals.split_first() else {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     };
     if !valid_image(image) {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     if command.iter().any(|arg| !valid_command_arg(arg)) {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     if container_wipes(cwd, &flags, command) {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     let source = mount_source(cwd)?;
     let name = container_name();
@@ -238,7 +239,7 @@ fn container_wipes(cwd: &Path, flags: &[Parsed], command: &[String]) -> bool {
     !words.is_empty() && command::command_wipes(cwd, &words)
 }
 
-fn push_flags(args: &mut Vec<String>, cwd: &Path, flags: &[Parsed]) -> Result<(), String> {
+fn push_flags(args: &mut Vec<String>, cwd: &Path, flags: &[Parsed]) -> Result<(), SandboxError> {
     for flag in flags {
         args.push(format!("--{}", flag.long));
         if let Some(value) = &flag.value {
@@ -248,7 +249,7 @@ fn push_flags(args: &mut Vec<String>, cwd: &Path, flags: &[Parsed]) -> Result<()
     Ok(())
 }
 
-fn accept_value(long: &str, value: &str, cwd: &Path) -> Result<String, String> {
+fn accept_value(long: &str, value: &str, cwd: &Path) -> Result<String, SandboxError> {
     let accepted = match long {
         "format" | "filter" => true,
         "last" => value.len() <= 8 && value.chars().all(|ch| ch.is_ascii_digit()),
@@ -256,7 +257,7 @@ fn accept_value(long: &str, value: &str, cwd: &Path) -> Result<String, String> {
         "file" => {
             return command::workspace_file(cwd, value)
                 .and_then(|path| path.to_str().map(str::to_string))
-                .ok_or_else(|| REFUSED.to_string());
+                .ok_or(SandboxError::DockerRefused);
         }
         "target" => valid_target(value),
         "build-arg" => valid_assignment(value, true),
@@ -272,7 +273,7 @@ fn accept_value(long: &str, value: &str, cwd: &Path) -> Result<String, String> {
     if accepted {
         Ok(value.to_string())
     } else {
-        Err(REFUSED.to_string())
+        Err(SandboxError::DockerRefused)
     }
 }
 
@@ -475,12 +476,15 @@ const RUN: &[Opt] = &[
     },
 ];
 
-fn parse_opts<'a>(args: &'a [String], opts: &[Opt]) -> Result<(Vec<Parsed>, &'a [String]), String> {
+fn parse_opts<'a>(
+    args: &'a [String],
+    opts: &[Opt],
+) -> Result<(Vec<Parsed>, &'a [String]), SandboxError> {
     let mut index = 0;
     let mut parsed = Vec::new();
     while index < args.len() {
         if parsed.len() == 32 {
-            return Err(REFUSED.to_string());
+            return Err(SandboxError::DockerRefused);
         }
         let arg = args[index].as_str();
         if arg == "--" {
@@ -505,13 +509,13 @@ fn parse_long(
     args: &[String],
     opts: &[Opt],
     index: &mut usize,
-) -> Result<Parsed, String> {
+) -> Result<Parsed, SandboxError> {
     let (name, inline) = match body.split_once('=') {
         Some((name, value)) => (name, Some(value)),
         None => (body, None),
     };
     let Some(opt) = opts.iter().find(|item| item.long == name) else {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     };
     if opt.value {
         let value = if let Some(value) = inline {
@@ -520,10 +524,10 @@ fn parse_long(
             *index += 1;
             args.get(*index)
                 .cloned()
-                .ok_or_else(|| REFUSED.to_string())?
+                .ok_or(SandboxError::DockerRefused)?
         };
         if !valid_flag_value(&value) {
-            return Err(REFUSED.to_string());
+            return Err(SandboxError::DockerRefused);
         }
         return Ok(Parsed {
             long: opt.long,
@@ -531,7 +535,7 @@ fn parse_long(
         });
     }
     if inline.is_some() {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     }
     Ok(Parsed {
         long: opt.long,
@@ -544,27 +548,27 @@ fn parse_short(
     args: &[String],
     opts: &[Opt],
     index: &mut usize,
-) -> Result<Vec<Parsed>, String> {
-    let body = arg.strip_prefix('-').ok_or_else(|| REFUSED.to_string())?;
+) -> Result<Vec<Parsed>, SandboxError> {
+    let body = arg.strip_prefix('-').ok_or(SandboxError::DockerRefused)?;
     let mut chars = body.chars();
     let Some(first) = chars.next() else {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     };
     let rest: String = chars.collect();
     let Some(opt) = opts.iter().find(|item| item.short == Some(first)) else {
-        return Err(REFUSED.to_string());
+        return Err(SandboxError::DockerRefused);
     };
     if opt.value {
         let value = if rest.is_empty() {
             *index += 1;
             args.get(*index)
                 .cloned()
-                .ok_or_else(|| REFUSED.to_string())?
+                .ok_or(SandboxError::DockerRefused)?
         } else {
             rest
         };
         if !valid_flag_value(&value) {
-            return Err(REFUSED.to_string());
+            return Err(SandboxError::DockerRefused);
         }
         return Ok(vec![Parsed {
             long: opt.long,
@@ -586,7 +590,7 @@ fn parse_short(
             .iter()
             .find(|item| item.short == Some(ch) && !item.value)
         else {
-            return Err(REFUSED.to_string());
+            return Err(SandboxError::DockerRefused);
         };
         parsed.push(Parsed {
             long: item.long,
@@ -674,24 +678,24 @@ fn valid_user(value: &str) -> bool {
     numeric || valid_name(value)
 }
 
-fn cwd_arg(cwd: &Path) -> Result<String, String> {
+fn cwd_arg(cwd: &Path) -> Result<String, SandboxError> {
     path_text(cwd)
 }
 
-fn mount_source(cwd: &Path) -> Result<String, String> {
+fn mount_source(cwd: &Path) -> Result<String, SandboxError> {
     let text = path_text(cwd)?;
     if text.contains(',') || text.contains('=') || text.contains(':') {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     Ok(text)
 }
 
-fn path_text(cwd: &Path) -> Result<String, String> {
+fn path_text(cwd: &Path) -> Result<String, SandboxError> {
     let Some(text) = cwd.to_str() else {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     };
     if text.is_empty() || has_control(text) {
-        return Err("invalid path".to_string());
+        return Err(SandboxError::InvalidPath);
     }
     Ok(text.to_string())
 }
@@ -709,7 +713,7 @@ fn base_name(word: &str) -> &str {
 struct ConfigDir(PathBuf);
 
 impl ConfigDir {
-    fn create() -> Result<Self, String> {
+    fn create() -> Result<Self, SandboxError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("harn-docker-{}-{n}", std::process::id()));
@@ -717,7 +721,7 @@ impl ConfigDir {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(&path)
-            .map_err(|_| "docker failed".to_string())?;
+            .map_err(|_| SandboxError::DockerFailed)?;
         Ok(Self(path))
     }
 }
@@ -740,7 +744,7 @@ async fn capture(
     config_dir: &Path,
     args: &[String],
     limits: &Limits,
-) -> Result<std::process::Output, String> {
+) -> Result<std::process::Output, SandboxError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -759,34 +763,25 @@ async fn capture(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err("docker unavailable".to_string());
+                return Err(SandboxError::DockerUnavailable);
             }
             // A just-written stand-in for `docker` can still be busy to execute.
             Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            Err(_) => return Err("docker failed".to_string()),
+            Err(_) => return Err(SandboxError::DockerFailed),
         }
     }
-    let mut child = child.ok_or_else(|| "docker failed".to_string())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "docker failed".to_string())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "docker failed".to_string())?;
+    let mut child = child.ok_or(SandboxError::DockerFailed)?;
+    let mut stdout = child.stdout.take().ok_or(SandboxError::DockerFailed)?;
+    let mut stderr = child.stderr.take().ok_or(SandboxError::DockerFailed)?;
     let max_output = limits.max_output;
     let run = async {
         let (stdout, stderr) = tokio::try_join!(
             read_bounded(&mut stdout, max_output),
             read_bounded(&mut stderr, max_output),
         )?;
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| "docker failed".to_string())?;
+        let status = child.wait().await.map_err(|_| SandboxError::DockerFailed)?;
         Ok(std::process::Output {
             status,
             stdout,
@@ -795,27 +790,27 @@ async fn capture(
     };
     match tokio::time::timeout(limits.timeout, run).await {
         Ok(result) => result,
-        Err(_) => Err("timed out".to_string()),
+        Err(_) => Err(SandboxError::TimedOut),
     }
 }
 
 async fn read_bounded<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_output: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, SandboxError> {
     let mut output = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         let count = reader
             .read(&mut chunk)
             .await
-            .map_err(|_| "docker failed".to_string())?;
+            .map_err(|_| SandboxError::DockerFailed)?;
         if count == 0 {
             return Ok(output);
         }
         let room = max_output.saturating_sub(output.len());
         if count > room {
-            return Err("output too large".to_string());
+            return Err(SandboxError::OutputTooLarge);
         }
         output.extend_from_slice(&chunk[..count]);
     }
@@ -873,7 +868,7 @@ mod tests {
         match prepare(cwd, command, &bins()) {
             Ok(Some(_)) => panic!("planned {command}"),
             Ok(None) => panic!("sandbox route for {command}"),
-            Err(err) => assert_eq!(err, "docker command refused"),
+            Err(err) => assert_eq!(err.to_string(), "docker command refused"),
         }
     }
 
@@ -999,7 +994,7 @@ mod tests {
         let cwd = canonical(&cwd);
         match prepare(&cwd, "docker run alpine", &bins()) {
             Ok(_) => panic!("comma workspace was mounted"),
-            Err(err) => assert_eq!(err, "invalid path"),
+            Err(err) => assert_eq!(err.to_string(), "invalid path"),
         }
     }
 
@@ -1071,7 +1066,7 @@ mod tests {
             Ok(_) => panic!("output was not capped"),
             Err(err) => err,
         };
-        assert_eq!(err, "output too large");
+        assert_eq!(err.to_string(), "output too large");
     }
 
     #[tokio::test]
@@ -1102,7 +1097,7 @@ mod tests {
             Ok(_) => panic!("run did not time out"),
             Err(err) => err,
         };
-        assert_eq!(err, "timed out");
+        assert_eq!(err.to_string(), "timed out");
         let text = match std::fs::read_to_string(&marker) {
             Ok(text) => text,
             Err(err) => panic!("marker: {err}"),

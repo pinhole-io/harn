@@ -104,7 +104,7 @@ Each body line starts with a space, '-', or '+'. @@ is optional seek context, no
         };
         Ok(match result {
             Ok(value) => value,
-            Err(message) => serde_json::json!({"ok": false, "error": message}),
+            Err(error) => serde_json::json!({"ok": false, "error": error}),
         })
     }
 }

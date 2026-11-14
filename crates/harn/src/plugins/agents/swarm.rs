@@ -3,7 +3,7 @@
 //! The conversation transcript is not the queue. A wake loads this directory.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -316,28 +316,7 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
 }
 
 pub(crate) fn scope_within(workspace: &Path, scope: &str) -> bool {
-    if scope.is_empty() || scope.contains('\0') {
-        return false;
-    }
-    let path = Path::new(scope);
-    if path.is_absolute() {
-        return path.starts_with(workspace);
-    }
-    let mut depth = 0i32;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+    crate::plugins::tools_core::contain(workspace, scope).is_ok()
 }
 
 pub(crate) fn child_prompt(task: &SwarmTask) -> String {
@@ -1125,8 +1104,10 @@ mod tests {
             "dependency": "independent",
             "depends_on": []
         });
+        let work = std::env::temp_dir().join(format!("harn-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&work).expect("workspace");
         let brief = parse_brief(&escaped).expect("shape");
-        assert!(!scope_within(Path::new("/work"), &brief.scope[0]));
+        assert!(!scope_within(&work, &brief.scope[0]));
         let inside = serde_json::json!({
             "label": "Look",
             "role": "explorer",
@@ -1138,9 +1119,10 @@ mod tests {
             "allowed_tools": ["read"]
         });
         assert!(parse_brief(&inside).is_ok());
-        assert!(scope_within(Path::new("/work"), "src/lib.rs"));
+        assert!(scope_within(&work, "src/lib.rs"));
         let long = "Read the checkout service. ".repeat(40);
-        assert!(scope_within(Path::new("/work"), &long));
+        assert!(scope_within(&work, &long));
+        let _ = std::fs::remove_dir_all(work);
         let wide = serde_json::json!({
             "label": "Look",
             "role": "explorer",

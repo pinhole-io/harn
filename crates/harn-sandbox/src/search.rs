@@ -14,26 +14,31 @@ use grep::searcher::{BinaryDetection, MmapChoice, SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 
+use super::SandboxError;
 use super::{GrepMatch, GrepResult, MAX_FILE_BYTES, MAX_GREP_MATCHES};
 
-pub(crate) fn find(path: &Path, pattern: &str, glob: Option<&str>) -> Result<GrepResult, String> {
+pub(crate) fn find(
+    path: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+) -> Result<GrepResult, SandboxError> {
     let root = canonicalize_start(path)?;
-    let meta = std::fs::metadata(&root).map_err(|_| "not found".to_string())?;
+    let meta = std::fs::metadata(&root).map_err(|_| SandboxError::NotFound)?;
     if !meta.is_file() && !meta.is_dir() {
-        return Err("not found".to_string());
+        return Err(SandboxError::NotFound);
     }
     let prefix = if meta.is_dir() {
         root.clone()
     } else {
         root.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| "invalid path".to_string())?
+            .ok_or(SandboxError::InvalidPath)?
             .to_path_buf()
     };
     let matcher = RegexMatcherBuilder::new()
         .multi_line(true)
         .build(pattern)
-        .map_err(|_| "invalid pattern".to_string())?;
+        .map_err(|_| SandboxError::InvalidPattern)?;
     let mut walker = WalkBuilder::new(&root);
     walker
         .follow_links(false)
@@ -44,10 +49,8 @@ pub(crate) fn find(path: &Path, pattern: &str, glob: Option<&str>) -> Result<Gre
         .parents(true);
     if let Some(glob) = glob {
         let mut overrides = OverrideBuilder::new(&prefix);
-        overrides
-            .add(glob)
-            .map_err(|_| "invalid glob".to_string())?;
-        let overrides = overrides.build().map_err(|_| "invalid glob".to_string())?;
+        overrides.add(glob).map_err(|_| SandboxError::InvalidGlob)?;
+        let overrides = overrides.build().map_err(|_| SandboxError::InvalidGlob)?;
         walker.overrides(overrides);
     }
     let mut searcher = SearcherBuilder::new()
@@ -105,12 +108,12 @@ pub(crate) fn find(path: &Path, pattern: &str, glob: Option<&str>) -> Result<Gre
     Ok(GrepResult { matches, truncated })
 }
 
-fn canonicalize_start(path: &Path) -> Result<PathBuf, String> {
+fn canonicalize_start(path: &Path) -> Result<PathBuf, SandboxError> {
     match path.canonicalize() {
-        Ok(path) if path == Path::new("/") => Err("invalid path".to_string()),
+        Ok(path) if path == Path::new("/") => Err(SandboxError::InvalidPath),
         Ok(path) => Ok(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("not found".to_string()),
-        Err(_) => Err("sandbox failed".to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(SandboxError::NotFound),
+        Err(_) => Err(SandboxError::Failed),
     }
 }
 

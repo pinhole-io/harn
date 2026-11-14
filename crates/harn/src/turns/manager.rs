@@ -71,6 +71,8 @@ pub(crate) struct ConversationManager {
     enabled: bool,
     durable: bool,
     runtimes: Mutex<HashMap<String, Arc<TurnHub>>>,
+    /// Ids reserved while `build_runtime` runs without the map lock.
+    reserved: Mutex<HashSet<String>>,
     focused: Mutex<Option<String>>,
     fork_acks: Mutex<HashMap<String, v1::CommandAck>>,
     approval_policy: Arc<ApprovalPolicy>,
@@ -165,6 +167,7 @@ impl ConversationManager {
             enabled,
             durable,
             runtimes: Mutex::new(HashMap::new()),
+            reserved: Mutex::new(HashSet::new()),
             focused: Mutex::new(None),
             fork_acks: Mutex::new(HashMap::new()),
             approval_policy,
@@ -228,7 +231,7 @@ impl ConversationManager {
         let workspace = workspace.unwrap_or_else(|| PathBuf::from(&self.cwd));
         let cwd = workspace.to_string_lossy().into_owned();
         let mut runtimes = self.runtimes.lock().await;
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
             return Err(ConversationManagerError::Capacity);
         }
         let mut session = if self.durable {
@@ -284,7 +287,7 @@ impl ConversationManager {
         if let Some(runtime) = runtimes.get(id).cloned() {
             return Ok(runtime);
         }
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
             return Err(ConversationManagerError::Capacity);
         }
         let session = Conversation::load_any(&self.root, id)
@@ -314,7 +317,7 @@ impl ConversationManager {
         if let Some(runtime) = runtimes.get(id) {
             return Ok(Arc::clone(runtime));
         }
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
             return Err(ConversationManagerError::Capacity);
         }
         let session = Conversation::load_any(&self.root, id)
@@ -360,21 +363,19 @@ impl ConversationManager {
         workspace: Option<PathBuf>,
     ) -> Result<(String, Arc<TurnHub>), ConversationManagerError> {
         self.ensure_enabled()?;
-        let mut runtimes = self.runtimes.lock().await;
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
-            return Err(ConversationManagerError::Capacity);
-        }
         let mut session = Conversation::disk_with_visibility(
             &self.root,
             &self.cwd,
             ConversationVisibility::Internal,
         );
-        session
-            .persist_header()
-            .map_err(|_| ConversationManagerError::Build)?;
         let id = session.id().to_string();
         let workspace = workspace.unwrap_or_else(|| PathBuf::from(&self.cwd));
-        let runtime = self
+        self.reserve_runtime(&id).await?;
+        if session.persist_header().is_err() {
+            self.release_runtime(&id).await;
+            return Err(ConversationManagerError::Build);
+        }
+        let runtime = match self
             .build_runtime(
                 session_handle(session),
                 profile,
@@ -382,8 +383,14 @@ impl ConversationManager {
                 &ClientOffer::default(),
             )
             .await
-            .map_err(|_| ConversationManagerError::Build)?;
-        runtimes.insert(id.clone(), Arc::clone(&runtime));
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                self.release_runtime(&id).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
+        self.publish_runtime(id.clone(), Arc::clone(&runtime)).await;
         Ok((id, runtime))
     }
 
@@ -401,7 +408,7 @@ impl ConversationManager {
         if let Some(runtime) = runtimes.get(id) {
             return Ok(Arc::clone(runtime));
         }
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
+        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
             return Err(ConversationManagerError::Capacity);
         }
         let session = Conversation::load_by_id(&self.root, &self.cwd, id)
@@ -551,16 +558,13 @@ impl ConversationManager {
             }
         }
         let source = self.runtime(id).await?;
-        let mut runtimes = self.runtimes.lock().await;
-        if runtimes.len() >= MAX_LOADED_CONVERSATIONS {
-            return Err(ConversationManagerError::Capacity);
-        }
         let session = source
             .fork_copy(entry_id)
             .await
             .map_err(|_| ConversationManagerError::NotFound)?;
         let new_id = conversation_id(&session);
-        let runtime = self
+        self.reserve_runtime(&new_id).await?;
+        let runtime = match self
             .build_runtime(
                 session,
                 RuntimeProfile::Primary,
@@ -568,8 +572,15 @@ impl ConversationManager {
                 &ClientOffer::default(),
             )
             .await
-            .map_err(|_| ConversationManagerError::Build)?;
-        runtimes.insert(new_id.clone(), Arc::clone(&runtime));
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                self.release_runtime(&new_id).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
+        self.publish_runtime(new_id.clone(), Arc::clone(&runtime))
+            .await;
         let ack = v1::CommandAck {
             command_id: command_id.to_string(),
             accepted: true,
@@ -735,6 +746,35 @@ impl ConversationManager {
         }
     }
 
+    async fn occupied(&self, runtimes: &HashMap<String, Arc<TurnHub>>) -> usize {
+        runtimes.len() + self.reserved.lock().await.len()
+    }
+
+    /// Reserve `id` so a build outside the map lock still counts toward capacity.
+    async fn reserve_runtime(&self, id: &str) -> Result<(), ConversationManagerError> {
+        let runtimes = self.runtimes.lock().await;
+        let mut reserved = self.reserved.lock().await;
+        if runtimes.contains_key(id) || reserved.contains(id) {
+            return Err(ConversationManagerError::Capacity);
+        }
+        if runtimes.len() + reserved.len() >= MAX_LOADED_CONVERSATIONS {
+            return Err(ConversationManagerError::Capacity);
+        }
+        reserved.insert(id.to_string());
+        Ok(())
+    }
+
+    async fn publish_runtime(&self, id: String, runtime: Arc<TurnHub>) {
+        let mut runtimes = self.runtimes.lock().await;
+        self.reserved.lock().await.remove(&id);
+        runtimes.insert(id, runtime);
+    }
+
+    async fn release_runtime(&self, id: &str) {
+        let _runtimes = self.runtimes.lock().await;
+        self.reserved.lock().await.remove(id);
+    }
+
     fn workspace_of(&self, session: &Conversation) -> Result<PathBuf, ConversationManagerError> {
         if session.cwd() == self.cwd {
             return Ok(PathBuf::from(&self.cwd));
@@ -755,7 +795,8 @@ impl ConversationManager {
         let bus = Arc::new(ToolBus::new(Arc::clone(&log), id.clone()));
         let input = Arc::new(InputBroker::new());
         let pending = {
-            let session_guard = lock_session(&session);
+            let session_guard =
+                lock_session(&session).map_err(|_| ConversationManagerError::Build)?;
             session_guard
                 .pending_records()
                 .into_iter()

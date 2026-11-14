@@ -2,14 +2,14 @@
 //!
 //! The check runs before the process starts. A hit does not spawn.
 
+use super::SandboxError;
 use std::path::{Component, Path, PathBuf};
 
-const REFUSED: &str = "destructive command";
 const MAX_DEPTH: usize = 8;
 
 /// Return an error when `command` would wipe `/`, the workspace, or a path
 /// outside `cwd`. `cwd` is the workspace root.
-pub fn check_command(cwd: &Path, command: &str) -> Result<(), String> {
+pub fn check_command(cwd: &Path, command: &str) -> Result<(), SandboxError> {
     check_script(cwd, command, 0)
 }
 
@@ -58,7 +58,7 @@ pub(crate) fn workspace_file(cwd: &Path, raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), String> {
+fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), SandboxError> {
     if depth > MAX_DEPTH {
         return refused();
     }
@@ -244,7 +244,7 @@ fn ask_nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> bool {
     }
 }
 
-fn check_one(cwd: &Path, words: &[String], depth: usize) -> Result<(), String> {
+fn check_one(cwd: &Path, words: &[String], depth: usize) -> Result<(), SandboxError> {
     if words.iter().any(|word| word == "--no-preserve-root") {
         return refused();
     }
@@ -257,7 +257,7 @@ fn check_one(cwd: &Path, words: &[String], depth: usize) -> Result<(), String> {
     nested_shell(cwd, &inv, depth)
 }
 
-fn nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> Result<(), String> {
+fn nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> Result<(), SandboxError> {
     match inv.program.as_str() {
         "eval" => refused(),
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
@@ -276,8 +276,8 @@ fn nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> Result<(), String
     }
 }
 
-fn refused() -> Result<(), String> {
-    Err(REFUSED.to_string())
+fn refused() -> Result<(), SandboxError> {
+    Err(SandboxError::DestructiveCommand)
 }
 
 struct Invocation {
@@ -733,7 +733,7 @@ mod tests {
     fn refused(cwd: &Path, command: &str) {
         match check_command(cwd, command) {
             Ok(()) => panic!("allowed {command}"),
-            Err(err) => assert_eq!(err, "destructive command"),
+            Err(err) => assert_eq!(err.to_string(), "destructive command"),
         }
     }
 
