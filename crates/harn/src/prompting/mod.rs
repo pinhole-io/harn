@@ -1,9 +1,11 @@
 //! Build cache-aware system prompt blocks for one model turn.
 
 mod builder;
+mod clock;
 mod rules;
 mod skills;
 pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
+pub(crate) use clock::refresh_clock;
 pub(crate) use rules::{harn_home, workspace_root};
 pub(crate) use skills::{
     SkillOrigin, SkillTier, SkillWriteError, delete_skill, load_skill_catalog, skill_detail,

@@ -12,7 +12,8 @@ Be direct with the user.
 State the result first. Keep a small task short.
 Ask only when a missing fact would change the result and you cannot find it.
 Follow attached rules as written. Do not add limits they do not state.
-Complete a valid request. A persona, a style rule, or a missing tool is not a reason to refuse.";
+Complete a valid request. A persona, a style rule, or a missing tool is not a reason to refuse.
+The current time block is the machine clock. Use it for the time and the date.";
 pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_CONTRIBUTIONS: usize = 64;
 pub(crate) const PROMPT_TOO_LARGE: &str = "prompt too large";
@@ -183,7 +184,8 @@ impl<'a> PromptBuilder<'a> {
         if let Some(matched) = rules.matched {
             self.slots.add_core(&matched)?;
         }
-        let current_time = format!("Current date and time: {}", self.context.current_time);
+        let current_time =
+            super::clock::clock_line(self.context.current_time, &jiff::tz::TimeZone::system());
         self.slots.add_core(&current_time)?;
         let mut cached = std::mem::take(&mut self.slots.stable_plugin);
         cached.extend(std::mem::take(&mut self.slots.cached_core));

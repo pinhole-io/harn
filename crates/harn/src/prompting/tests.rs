@@ -1,6 +1,8 @@
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use super::builder::BASE_SYSTEM_PROMPT;
+use super::clock::clock_line;
 use super::*;
 
 #[test]
@@ -27,11 +29,9 @@ fn slots_keep_cached_content_before_volatile_content() {
         Err(err) => panic!("prompt: {err}"),
     };
 
+    let clock = clock_line(current_time, &TimeZone::system());
     assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "stable", "session"]);
-    assert_eq!(
-        prompt.volatile,
-        ["dynamic", "Current date and time: 2026-09-29T14:58:00Z"]
-    );
+    assert_eq!(prompt.volatile, ["dynamic", clock.as_str()]);
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn core_context_stays_in_volatile_blocks() {
     assert!(prompt.cached[0].contains("Be direct with the user."));
     assert_eq!(
         prompt.volatile,
-        ["Current date and time: 2026-09-29T14:58:00Z"]
+        [clock_line(current_time, &TimeZone::system())]
     );
 }
 
@@ -103,7 +103,8 @@ fn always_apply_rules_are_cached_and_path_rules_are_volatile() {
     assert!(prompt.cached[1].contains("Be brief."));
     assert_eq!(prompt.cached[2], "Session context.");
     assert!(prompt.volatile[0].contains("Use Result."));
-    assert!(prompt.volatile[1].contains("Current date and time:"));
+    assert!(prompt.volatile[1].contains("Current time:"));
+    assert!(prompt.volatile[1].contains("machine clock now"));
     assert!(
         !prompt
             .cached

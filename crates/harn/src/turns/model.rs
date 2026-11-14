@@ -75,7 +75,8 @@ impl Completer for SuperGlueCompleter {
             options.provider_credentials = Some(Arc::new(
                 superglue::providers::ProviderCredentials::from_env(),
             ));
-            apply_prompt_blocks(&mut options, prompt);
+            let prompt = crate::prompting::refresh_clock(prompt);
+            apply_prompt_blocks(&mut options, &prompt);
             options.cancel = Some(cancel);
             // SuperGlue drops `reasoning_effort` for models outside its effort table.
             // gpt-6-luna then applies its own effort and rejects function tools.

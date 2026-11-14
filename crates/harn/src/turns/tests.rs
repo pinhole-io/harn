@@ -564,7 +564,8 @@ async fn submit_streams_deltas_and_stores_the_reply() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let seen = system.lock().await.clone();
     assert!(seen.starts_with("You are Harn, an agent."));
-    assert!(seen.contains("Current date and time: "));
+    assert!(seen.contains("Current time: "));
+    assert!(seen.contains("machine clock now"));
     assert!(seen.contains("RULE"), "{seen}");
     assert_eq!(hub.history_len().await, 2);
 }
