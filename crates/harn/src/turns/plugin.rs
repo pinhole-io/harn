@@ -335,19 +335,58 @@ pub(crate) enum Hook<'a> {
     Tool(&'a ToolNotice<'a>),
 }
 
+/// Metadata the host reads. A plugin keeps its tools and startup on the trait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PluginSpec {
+    /// Stable name used in the config list and in logs.
+    pub(crate) id: &'static str,
+    /// One sentence for the settings list and `harn plugins`.
+    pub(crate) description: &'static str,
+    /// Typed, non-sensitive settings. Empty when the plugin has none.
+    pub(crate) settings: &'static [PluginSettingSpec],
+}
+
+impl PluginSpec {
+    /// A plugin with no settings.
+    pub(crate) const fn new(id: &'static str, description: &'static str) -> Self {
+        Self {
+            id,
+            description,
+            settings: &[],
+        }
+    }
+
+    /// A test double that only needs an id.
+    #[cfg(test)]
+    pub(crate) const fn named(id: &'static str) -> Self {
+        Self::new(id, "")
+    }
+
+    /// Attach the plugin's settings slice.
+    pub(crate) const fn with_settings(mut self, settings: &'static [PluginSettingSpec]) -> Self {
+        self.settings = settings;
+        self
+    }
+}
+
 /// Hook set the base loop calls around one model request.
 pub(crate) trait TurnPlugin: Send + Sync {
+    /// Identity, description, and settings.
+    fn spec(&self) -> PluginSpec;
+
     /// Stable name used in the config list and in logs.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &'static str {
+        self.spec().id
+    }
 
     /// One sentence for the settings list and `harn plugins`.
     fn description(&self) -> &'static str {
-        ""
+        self.spec().description
     }
 
     /// Typed, non-sensitive settings this plugin exposes through `/config`.
     fn settings(&self) -> &'static [PluginSettingSpec] {
-        &[]
+        self.spec().settings
     }
 
     /// Tools this plugin adds. The default adds none.
@@ -803,8 +842,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Hook, PluginError, PluginRegistry, PromptContext, PromptSlots, TurnDone, TurnPlugin,
-        TurnPrep, catalog, plugin_report, run_hook, run_prompt,
+        Hook, PluginError, PluginRegistry, PluginSpec, PromptContext, PromptSlots, TurnDone,
+        TurnPlugin, TurnPrep, catalog, plugin_report, run_hook, run_prompt,
     };
     use crate::prompting::{PromptBuilder, PromptSlot};
     use crate::turns::{PluginSettingDefault, PluginSettingKind, PluginSettingSpec};
@@ -812,16 +851,16 @@ mod tests {
     struct Named(&'static str);
 
     impl TurnPlugin for Named {
-        fn id(&self) -> &'static str {
-            self.0
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named(self.0)
         }
     }
 
     struct PromptNamed(&'static str);
 
     impl TurnPlugin for PromptNamed {
-        fn id(&self) -> &'static str {
-            "prompt"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("prompt")
         }
 
         fn contribute_prompt<'a>(
@@ -836,11 +875,7 @@ mod tests {
     struct InvalidSettings;
 
     impl TurnPlugin for InvalidSettings {
-        fn id(&self) -> &'static str {
-            "invalid-settings"
-        }
-
-        fn settings(&self) -> &'static [PluginSettingSpec] {
+        fn spec(&self) -> PluginSpec {
             const SETTINGS: &[PluginSettingSpec] = &[
                 PluginSettingSpec {
                     key: "same",
@@ -859,7 +894,7 @@ mod tests {
                     environment: &[],
                 },
             ];
-            SETTINGS
+            PluginSpec::named("invalid-settings").with_settings(SETTINGS)
         }
     }
 

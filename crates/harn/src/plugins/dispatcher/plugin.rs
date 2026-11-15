@@ -7,9 +7,13 @@ use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
 use super::coordinator::DispatcherCoordinator;
 use super::job::DispatchRequest;
-use crate::turns::{PluginRouter, TurnPlugin};
+use crate::turns::{PluginRouter, PluginSpec, TurnPlugin};
 
 pub(crate) const ID: &str = "dispatcher";
+const SPEC: PluginSpec = PluginSpec::new(
+    ID,
+    "Run a prompt now or on a schedule in a new conversation.",
+);
 
 pub(crate) struct Dispatcher {
     coordinator: Arc<DispatcherCoordinator>,
@@ -22,12 +26,8 @@ impl Dispatcher {
 }
 
 impl TurnPlugin for Dispatcher {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Run a prompt now or on a schedule in a new conversation."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

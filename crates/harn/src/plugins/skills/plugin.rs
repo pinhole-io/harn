@@ -10,9 +10,10 @@ use crate::prompting::{
     PromptContext, PromptSlot, PromptSlots, SkillOrigin, SkillTier, SkillWriteError, delete_skill,
     load_skill_catalog, skill_detail, upsert_skill,
 };
-use crate::turns::{ApprovalResourceProjector, PluginTool, TurnPlugin};
+use crate::turns::{ApprovalResourceProjector, PluginSpec, PluginTool, TurnPlugin};
 
 pub(crate) const ID: &str = "skills";
+const SPEC: PluginSpec = PluginSpec::new(ID, "Create, read, update, and delete Harn skills.");
 
 const SKILLS_PROMPT: &str = "\
 Harn skills live only in the Harn skill catalog. Manage them only with the `skill` tool. \
@@ -45,12 +46,8 @@ impl Skills {
 }
 
 impl TurnPlugin for Skills {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Create, read, update, and delete Harn skills."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {

@@ -562,7 +562,7 @@ mod tests {
 
     use super::*;
     use crate::server::log::EventLog;
-    use crate::turns::plugin::{PluginTool, TurnError, TurnPlugin};
+    use crate::turns::plugin::{PluginSpec, PluginTool, TurnError, TurnPlugin};
 
     fn test_bus() -> Arc<ToolBus> {
         Arc::new(ToolBus::new(
@@ -664,8 +664,8 @@ password = "password-ref"
     }
 
     impl TurnPlugin for Counting {
-        fn id(&self) -> &'static str {
-            "counting"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("counting")
         }
 
         fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -678,8 +678,8 @@ password = "password-ref"
     struct Deny;
 
     impl TurnPlugin for Deny {
-        fn id(&self) -> &'static str {
-            "deny"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("deny")
         }
 
         fn on<'a>(
@@ -700,8 +700,8 @@ password = "password-ref"
     struct AlsoRead;
 
     impl TurnPlugin for AlsoRead {
-        fn id(&self) -> &'static str {
-            "also-read"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("also-read")
         }
 
         fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -788,8 +788,8 @@ password = "password-ref"
     struct Failing;
 
     impl TurnPlugin for Failing {
-        fn id(&self) -> &'static str {
-            "failing"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("failing")
         }
 
         fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -911,8 +911,8 @@ password = "password-ref"
     struct SkipPolicy;
 
     impl TurnPlugin for SkipPolicy {
-        fn id(&self) -> &'static str {
-            "skip-policy"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("skip-policy")
         }
 
         fn tool_registrations(&self) -> Vec<PluginTool> {
@@ -958,8 +958,8 @@ password = "password-ref"
     }
 
     impl TurnPlugin for Seen {
-        fn id(&self) -> &'static str {
-            "seen"
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("seen")
         }
 
         fn tools(&self) -> Vec<Arc<dyn Tool>> {

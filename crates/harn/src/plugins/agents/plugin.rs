@@ -8,7 +8,7 @@ use super::coordinator::{
     AgentCoordinator, AgentProfile, AgentTask, public_record, validate_label, validate_prompt,
 };
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
-use crate::turns::{Hook, PluginTool, TurnError, TurnPlugin};
+use crate::turns::{Hook, PluginSpec, PluginTool, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION_REST: &str = "\
 Do not send both forms. \
@@ -56,13 +56,11 @@ impl Agents {
     }
 }
 
-impl TurnPlugin for Agents {
-    fn id(&self) -> &'static str {
-        "agents"
-    }
+const SPEC: PluginSpec = PluginSpec::new("agents", "Start child agents from this conversation.");
 
-    fn description(&self) -> &'static str {
-        "Start child agents from this conversation."
+impl TurnPlugin for Agents {
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

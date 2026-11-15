@@ -14,13 +14,14 @@ use serde_json::Value;
 use superglue::mcp::{McpHttpConfig, McpSession, McpStdioConfig};
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolSpec};
 
-use crate::turns::{PluginTool, TurnError, TurnPlugin};
+use crate::turns::{PluginSpec, PluginTool, TurnError, TurnPlugin};
 
 const MAX_SERVERS: usize = 8;
 const MAX_NAME: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESULT_BYTES: usize = 256 * 1024;
 pub(crate) const ID: &str = "mcp";
+const SPEC: PluginSpec = PluginSpec::new(ID, "Call tools from MCP servers on this conversation.");
 
 /// One MCP server from `session/new` or `session/load`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,18 +256,14 @@ impl Tool for RemoteTool {
 pub(crate) struct McpPlugin;
 
 impl TurnPlugin for McpPlugin {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Call tools from MCP servers on this conversation."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 }
 
 impl TurnPlugin for McpRuntime {
-    fn id(&self) -> &'static str {
-        ID
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {

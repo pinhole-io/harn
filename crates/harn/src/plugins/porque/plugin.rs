@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{
     Hook, PluginModelCapability, PluginSettingDefault, PluginSettingKind, PluginSettingSpec,
-    TurnError, TurnPlugin,
+    PluginSpec, TurnError, TurnPlugin,
 };
 
 pub(crate) const ID: &str = "porque";
@@ -109,6 +109,8 @@ pub(crate) const SETTINGS: &[PluginSettingSpec] = &[
         environment: &["PORQUE_SYSTEM_ONE_MODEL"],
     },
 ];
+const SPEC: PluginSpec =
+    PluginSpec::new(ID, "Store and recall memory for the agent.").with_settings(SETTINGS);
 const HARN_PORQUE_NAMESPACE: Uuid = Uuid::from_bytes([
     0x09, 0xf9, 0xb6, 0xdf, 0x19, 0xa2, 0x52, 0x84, 0x8f, 0xea, 0x3d, 0x23, 0x80, 0xda, 0xe4, 0x97,
 ]);
@@ -343,16 +345,8 @@ fn embedding_model_setting(
 }
 
 impl TurnPlugin for Porque {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Store and recall memory for the agent."
-    }
-
-    fn settings(&self) -> &'static [PluginSettingSpec] {
-        SETTINGS
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn for_runtime(&self, parent_id: &str) -> Option<Arc<dyn TurnPlugin>> {

@@ -2,11 +2,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::file::{FileTool, Kind};
-use crate::turns::{ApprovalResourceProjector, PluginTool, StartedRuntime, TurnError, TurnPlugin};
+use crate::turns::{
+    ApprovalResourceProjector, PluginSpec, PluginTool, StartedRuntime, TurnError, TurnPlugin,
+};
 use superglue::tools::Tool;
 
 /// Plugin id. The default config enables this id.
 pub(crate) const ID: &str = "tools-core";
+const SPEC: PluginSpec = PluginSpec::new(
+    ID,
+    "Read, search, and edit workspace files. Run a shell command in the sandbox.",
+);
 
 /// Built-in file tools. The default config enables this plugin.
 pub(crate) struct ToolsCore {
@@ -69,12 +75,8 @@ impl ToolsCore {
 }
 
 impl TurnPlugin for ToolsCore {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Read, search, and edit workspace files. Run a shell command in the sandbox."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn start_runtime<'a>(

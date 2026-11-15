@@ -21,7 +21,7 @@ mod stream;
 mod workspace;
 
 pub(crate) use agent::{
-    AgentSpec, CoordinationSource, DoneCheck, RoundBudget, ToolPolicy, ToolSet,
+    AgentSpec, ChildAgent, CoordinationSource, DoneCheck, RoundBudget, ToolPolicy, ToolSet,
 };
 pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use client_broker::{ClientBroker, ClientSession};
@@ -53,8 +53,8 @@ pub(crate) use model::SuperGlueCompleter;
 pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
     ApprovalResourceProjector, Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter,
-    PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, StartedRuntime, TurnError,
-    TurnPlugin, TurnPrep, catalog_with, start_plugins_for_runtime, valid_plugin_id,
+    PluginSpec, PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, StartedRuntime,
+    TurnError, TurnPlugin, TurnPrep, catalog_with, start_plugins_for_runtime, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 #[cfg(any(test, feature = "porque", feature = "charlotte"))]

@@ -26,7 +26,7 @@ use crate::server::log::{EventLog, LiveEvent};
 use crate::turns::approval::ApprovalPolicy;
 use crate::turns::gate::{ToolSelection, registry_from_selected};
 use crate::turns::manager::{ConversationManager, ConversationManagerConfig};
-use crate::turns::plugin::TurnPlugin;
+use crate::turns::plugin::{PluginSpec, TurnPlugin};
 use crate::turns::{
     Completer, ContextWindows, ModelSlots, RuntimeToolState, TaskType, ToolBus, TurnHub,
     TurnHubConfig, WorkflowSpec,
@@ -176,8 +176,8 @@ struct EvalWorkflows {
 }
 
 impl TurnPlugin for EvalWorkflows {
-    fn id(&self) -> &'static str {
-        "eval"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("eval")
     }
 
     fn workflows(&self) -> Vec<WorkflowSpec> {

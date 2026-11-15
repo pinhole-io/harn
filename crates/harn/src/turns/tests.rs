@@ -193,8 +193,8 @@ impl superglue::tools::Tool for Ping {
 struct PingPlugin;
 
 impl TurnPlugin for PingPlugin {
-    fn id(&self) -> &'static str {
-        "ping"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("ping")
     }
 
     fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {
@@ -275,8 +275,8 @@ impl Completer for AskInput {
 struct Suffix;
 
 impl TurnPlugin for Suffix {
-    fn id(&self) -> &'static str {
-        "suffix"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("suffix")
     }
 
     fn contribute_prompt<'a>(
@@ -301,8 +301,8 @@ impl TurnPlugin for Suffix {
 struct FailPlugin;
 
 impl TurnPlugin for FailPlugin {
-    fn id(&self) -> &'static str {
-        "fail"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("fail")
     }
 
     fn on<'a>(
@@ -916,8 +916,8 @@ impl Completer for ChooserProbe {
 struct LookupWorkflowPlugin;
 
 impl TurnPlugin for LookupWorkflowPlugin {
-    fn id(&self) -> &'static str {
-        "lookup"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("lookup")
     }
 
     fn workflows(&self) -> Vec<super::WorkflowSpec> {
@@ -939,8 +939,8 @@ impl TurnPlugin for LookupWorkflowPlugin {
 struct MigrateWorkflowPlugin;
 
 impl TurnPlugin for MigrateWorkflowPlugin {
-    fn id(&self) -> &'static str {
-        "demo"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("demo")
     }
 
     fn workflows(&self) -> Vec<super::WorkflowSpec> {
@@ -1001,8 +1001,8 @@ impl superglue::tools::Tool for NamedTool {
 struct WorkspaceToolsPlugin;
 
 impl TurnPlugin for WorkspaceToolsPlugin {
-    fn id(&self) -> &'static str {
-        "workspace-tools"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("workspace-tools")
     }
 
     fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {
@@ -1021,8 +1021,8 @@ impl TurnPlugin for WorkspaceToolsPlugin {
 struct AgentsToolPlugin;
 
 impl TurnPlugin for AgentsToolPlugin {
-    fn id(&self) -> &'static str {
-        "agents-fixture"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("agents-fixture")
     }
 
     fn tools(&self) -> Vec<Arc<dyn superglue::tools::Tool>> {

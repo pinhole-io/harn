@@ -8,9 +8,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
-use crate::turns::{ApprovalResourceProjector, PluginTool, TurnPlugin};
+use crate::turns::{ApprovalResourceProjector, PluginSpec, PluginTool, TurnPlugin};
 
 pub(crate) const ID: &str = "plan";
+const SPEC: PluginSpec = PluginSpec::new(ID, "Save and update implementation plans.");
 
 const PLAN_PROMPT: &str = "\
 Saved plans live only in the plan registry, through the `plan` tool. \
@@ -53,12 +54,8 @@ impl Plans {
 }
 
 impl TurnPlugin for Plans {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Save and update implementation plans."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {

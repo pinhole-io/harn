@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use super::broker::{InputBroker, InputWaitError};
 use super::question::{InputAnswer, parse_question};
-use crate::turns::{StartedRuntime, TurnError, TurnPlugin};
+use crate::turns::{PluginSpec, StartedRuntime, TurnError, TurnPlugin};
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 const ID: &str = "user-input";
+const SPEC: PluginSpec = PluginSpec::new(ID, "Ask the user a question and wait for the answer.");
 const INPUT_CANCELLED: &str = "input cancelled";
 const INPUT_UNAVAILABLE: &str = "input unavailable";
 
@@ -21,12 +22,8 @@ impl UserInput {
 }
 
 impl TurnPlugin for UserInput {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Ask the user a question and wait for the answer."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn start_runtime<'a>(

@@ -1,8 +1,9 @@
 use super::request::FetchTool;
-use crate::turns::TurnPlugin;
+use crate::turns::{PluginSpec, TurnPlugin};
 use superglue::tools::Tool;
 
 pub(crate) const ID: &str = "fetch";
+const SPEC: PluginSpec = PluginSpec::new(ID, "Fetch text from an HTTP or HTTPS URL.");
 pub(crate) struct Fetch;
 
 impl Fetch {
@@ -12,12 +13,8 @@ impl Fetch {
 }
 
 impl TurnPlugin for Fetch {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Fetch text from an HTTP or HTTPS URL."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {

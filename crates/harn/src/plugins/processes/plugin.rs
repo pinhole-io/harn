@@ -3,11 +3,15 @@ use std::sync::Arc;
 
 use super::registry::ProcessRegistry;
 use crate::plugins::tools_core::required_str;
-use crate::turns::{StartedRuntime, TurnError, TurnPlugin};
+use crate::turns::{PluginSpec, StartedRuntime, TurnError, TurnPlugin};
 use harn_sandbox::ProcessSnapshot;
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 pub(crate) const ID: &str = "processes";
+const SPEC: PluginSpec = PluginSpec::new(
+    ID,
+    "Start and stop background commands for one conversation.",
+);
 
 pub(crate) struct Processes {
     root: Arc<PathBuf>,
@@ -49,12 +53,8 @@ impl Processes {
 }
 
 impl TurnPlugin for Processes {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        "Start and stop background commands for one conversation."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn start_runtime<'a>(

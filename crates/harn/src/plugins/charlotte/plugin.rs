@@ -26,9 +26,9 @@ use tokio::sync::{Mutex, watch};
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{
-    PluginSettingDefault, PluginSettingKind, PluginSettingSpec, PluginSettingValue, PluginTool,
-    ResolvedPluginSetting, RuntimePluginContext, RuntimeToolState, StartedRuntime, TurnError,
-    TurnPlugin,
+    PluginSettingDefault, PluginSettingKind, PluginSettingSpec, PluginSettingValue, PluginSpec,
+    PluginTool, ResolvedPluginSetting, RuntimePluginContext, RuntimeToolState, StartedRuntime,
+    TurnError, TurnPlugin,
 };
 
 pub(crate) const ID: &str = "charlotte";
@@ -143,6 +143,7 @@ const SETTINGS: &[PluginSettingSpec] = &[
         environment: &[],
     },
 ];
+const SPEC: PluginSpec = PluginSpec::new(ID, DESCRIPTION).with_settings(SETTINGS);
 
 pub(crate) struct Charlotte {
     host: Option<BrowserHost>,
@@ -237,16 +238,8 @@ impl Charlotte {
 }
 
 impl TurnPlugin for Charlotte {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        DESCRIPTION
-    }
-
-    fn settings(&self) -> &'static [PluginSettingSpec] {
-        SETTINGS
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn start_runtime<'a>(
@@ -316,12 +309,8 @@ impl TurnPlugin for Charlotte {
 struct CharlotteNoop;
 
 impl TurnPlugin for CharlotteNoop {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        DESCRIPTION
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 }
 
@@ -332,12 +321,8 @@ struct CharlotteRuntime {
 }
 
 impl TurnPlugin for CharlotteRuntime {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn description(&self) -> &'static str {
-        DESCRIPTION
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {

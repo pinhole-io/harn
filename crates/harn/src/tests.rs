@@ -25,7 +25,7 @@ use crate::server::routes::router;
 use crate::server::state::{boot_state, boot_with};
 use crate::turns::{
     Completer, CompleterError, ModelReply, PluginSettingDefault, PluginSettingKind,
-    PluginSettingSpec, StreamPiece, TurnPlugin,
+    PluginSettingSpec, PluginSpec, StreamPiece, TurnPlugin,
 };
 
 fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
@@ -391,20 +391,16 @@ const CONFIGURABLE_SETTINGS: &[PluginSettingSpec] = &[PluginSettingSpec {
 struct Configurable;
 
 impl TurnPlugin for Configurable {
-    fn id(&self) -> &'static str {
-        "configurable"
-    }
-
-    fn settings(&self) -> &'static [PluginSettingSpec] {
-        CONFIGURABLE_SETTINGS
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("configurable").with_settings(CONFIGURABLE_SETTINGS)
     }
 }
 
 struct FocusCounter(Arc<AtomicUsize>);
 
 impl TurnPlugin for FocusCounter {
-    fn id(&self) -> &'static str {
-        "focus-counter"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("focus-counter")
     }
 
     fn focus_lost(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -518,8 +514,8 @@ async fn config_route_lists_and_persists_registered_plugin_settings() {
 struct ListedPlugin;
 
 impl TurnPlugin for ListedPlugin {
-    fn id(&self) -> &'static str {
-        "skills"
+    fn spec(&self) -> PluginSpec {
+        PluginSpec::named("skills")
     }
 }
 

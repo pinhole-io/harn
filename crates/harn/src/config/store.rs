@@ -359,7 +359,7 @@ mod tests {
     use super::ConfigFileStore;
     use crate::turns::{
         PluginRegistry, PluginSettingDefault, PluginSettingKind, PluginSettingSpec,
-        PluginSettingValue, TurnPlugin,
+        PluginSettingValue, PluginSpec, TurnPlugin,
     };
 
     const SETTINGS: &[PluginSettingSpec] = &[PluginSettingSpec {
@@ -374,12 +374,8 @@ mod tests {
     struct Configurable;
 
     impl TurnPlugin for Configurable {
-        fn id(&self) -> &'static str {
-            "configurable"
-        }
-
-        fn settings(&self) -> &'static [PluginSettingSpec] {
-            SETTINGS
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named("configurable").with_settings(SETTINGS)
         }
     }
 
@@ -581,8 +577,8 @@ mod tests {
     struct NamedPlugin(&'static str);
 
     impl TurnPlugin for NamedPlugin {
-        fn id(&self) -> &'static str {
-            self.0
+        fn spec(&self) -> PluginSpec {
+            PluginSpec::named(self.0)
         }
     }
 

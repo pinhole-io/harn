@@ -96,6 +96,25 @@ impl ToolPolicy {
     }
 }
 
+/// Fields that differ for each coding child. Shared flags live in [`AgentSpec::child`].
+pub(crate) struct ChildAgent {
+    pub(crate) id: &'static str,
+    /// Role paragraph. The swarm task starts with this text.
+    pub(crate) role: &'static str,
+    /// System text. The catalog builds this from `role`.
+    pub(crate) prompt: &'static str,
+    pub(crate) tools: ToolPolicy,
+    pub(crate) max_tool_rounds: RoundBudget,
+    /// Driver ids the chooser may pick.
+    pub(crate) drivers: &'static [&'static str],
+    pub(crate) worktree: bool,
+    pub(crate) done_check: DoneCheck,
+    /// An implementer waits for its judges. Other roles verify themselves.
+    pub(crate) awaits_verify: bool,
+    /// Error when a brief names tools this agent cannot use.
+    pub(crate) tools_error: &'static str,
+}
+
 /// Definition the runtime loads for one agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AgentSpec {
@@ -124,6 +143,26 @@ pub(crate) struct AgentSpec {
 }
 
 impl AgentSpec {
+    /// A child agent. Coordination is single, it has no children, and it is not primary.
+    pub(crate) const fn child(child: ChildAgent) -> Self {
+        Self {
+            id: child.id,
+            prompt: child.prompt,
+            instructions: child.role,
+            tools: child.tools,
+            max_tool_rounds: child.max_tool_rounds,
+            coordination: CoordinationSource::Single,
+            drivers: child.drivers,
+            worktree: child.worktree,
+            done_check: child.done_check,
+            children: &[],
+            swarm: false,
+            primary: false,
+            awaits_verify: child.awaits_verify,
+            tools_error: child.tools_error,
+        }
+    }
+
     pub(crate) fn allows_child(self, id: &str) -> bool {
         self.children.contains(&id)
     }

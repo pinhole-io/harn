@@ -5,7 +5,11 @@ use axum::Router;
 
 use super::store::{Conversation, Session};
 use crate::server::state::AppState;
-use crate::turns::{PluginRouter, SessionHandle, StartedRuntime, TurnError, TurnPlugin};
+use crate::turns::{
+    PluginRouter, PluginSpec, SessionHandle, StartedRuntime, TurnError, TurnPlugin,
+};
+
+const SPEC: PluginSpec = PluginSpec::new("sessions", "Store each conversation on disk.");
 
 pub(crate) struct Sessions {
     session: SessionHandle,
@@ -35,12 +39,8 @@ impl Sessions {
 }
 
 impl TurnPlugin for Sessions {
-    fn id(&self) -> &'static str {
-        "sessions"
-    }
-
-    fn description(&self) -> &'static str {
-        "Store each conversation on disk."
+    fn spec(&self) -> PluginSpec {
+        SPEC
     }
 
     fn start_runtime<'a>(
