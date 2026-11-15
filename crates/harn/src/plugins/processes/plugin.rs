@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::registry::ProcessRegistry;
 use crate::plugins::tools_core::required_str;
-use crate::turns::TurnPlugin;
+use crate::turns::{StartedRuntime, TurnError, TurnPlugin};
 use harn_sandbox::ProcessSnapshot;
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
@@ -51,6 +51,24 @@ impl Processes {
 impl TurnPlugin for Processes {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    fn description(&self) -> &'static str {
+        "Start and stop background commands for one conversation."
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a crate::turns::RuntimePluginContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(StartedRuntime::Replace(Arc::new(Self::with_host_bins(
+                context.workspace.clone(),
+                context.host_bins.clone(),
+            ))))
+        })
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

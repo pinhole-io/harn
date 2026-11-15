@@ -28,8 +28,8 @@ use crate::turns::gate::{ToolSelection, registry_from_selected};
 use crate::turns::manager::{ConversationManager, ConversationManagerConfig};
 use crate::turns::plugin::TurnPlugin;
 use crate::turns::{
-    Completer, ContextWindows, LanePolicy, ModelSlots, RuntimeToolState, TaskType, ToolBus,
-    TurnHub, TurnHubConfig, WorkflowSpec,
+    Completer, ContextWindows, ModelSlots, RuntimeToolState, TaskType, ToolBus, TurnHub,
+    TurnHubConfig, WorkflowSpec,
 };
 
 /// Fake token. The bench checks that logs do not store it.
@@ -157,7 +157,7 @@ pub(super) fn spec_review_workflow() -> WorkflowSpec {
         description: "Use this when the user asks for the spec review workflow. \
 Read SPEC.md and report it. Do not edit."
             .to_string(),
-        lane: LanePolicy::Fixed(crate::turns::Lane::Read),
+        lane: "read".to_string(),
         tools: vec!["read".to_string(), "ls".to_string()],
         task_type: TaskType::Lookup,
         verifier_id: "unchecked".to_string(),
@@ -346,10 +346,10 @@ pub(super) async fn open(
         max_tool_rounds: options.max_tool_rounds,
         workflows,
         skip_approvals,
-        allow_plan_execute: true,
         context_windows: ContextWindows::new(),
         coordination: options.coordination,
         agents,
+        agent: &crate::plugins::coding::HARN,
     }));
     EvalSession {
         hub,
@@ -435,11 +435,18 @@ async fn started_charlotte(
             client: Arc::new(crate::turns::ClientSession::inactive(Arc::new(
                 crate::turns::ClientBroker::new(),
             ))),
+            workspace: PathBuf::from("."),
+            host_bins: harn_sandbox::HostBins::none(),
+            shell_host: false,
+            input: Arc::new(InputBroker::new()),
+            owns_session: false,
         })
         .await
     {
-        Ok(Some(runtime)) => runtime,
-        Ok(None) => panic!("charlotte runtime"),
+        Ok(crate::turns::StartedRuntime::Replace(runtime)) => runtime,
+        Ok(crate::turns::StartedRuntime::Keep | crate::turns::StartedRuntime::Skip) => {
+            panic!("charlotte runtime")
+        }
         Err(error) => panic!("charlotte: {}", error.message),
     };
     plugins.push(runtime);
@@ -495,6 +502,7 @@ async fn wire_manager(
         max_tool_rounds,
         tool_loop_rounds,
         host_bins: harn_sandbox::HostBins::none(),
+        shell_host: false,
         context_windows: ContextWindows::new(),
         coordination,
         swarm: SwarmLimits::default(),

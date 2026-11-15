@@ -1,15 +1,14 @@
 //! Conversation registry and isolated runtime construction.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use harn_protocol::v1;
 use tokio::sync::Mutex;
 
+use super::agent::{AgentSpec, ToolSet};
 use super::approval::ApprovalPolicy;
 use super::control::registry_from_plugins;
 use super::gate::{ToolBus, ToolSelection, registry_from_selected};
@@ -17,15 +16,15 @@ use super::hub::{ModelSlots, PendingJob, TurnHub, TurnHubConfig, read_slot, writ
 use super::limits::ContextWindows;
 use super::plugin::{
     ConversationHandle, RuntimePluginContext, RuntimeToolState, SessionHandle, TurnPlugin,
-    plugins_for_runtime,
+    start_plugins_for_runtime,
 };
 use super::session::lock_session;
 use crate::plugins::agents::AgentCoordinator;
+use crate::plugins::coding::HARN;
 use crate::plugins::sessions::{
     Conversation, ConversationOrigin, ConversationSummary, ConversationVisibility,
 };
 use crate::plugins::user_input::InputBroker;
-use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::server::ServeError;
 use crate::server::log::{CommandOutcome, EventLog, Subscription};
 
@@ -80,22 +79,11 @@ pub(crate) struct ConversationManager {
     max_tool_rounds: u32,
     tool_loop_rounds: u32,
     host_bins: harn_sandbox::HostBins,
+    shell_host: bool,
     context_windows: ContextWindows,
     coordination: crate::config::CoordinationMode,
     swarm: crate::config::SwarmLimits,
     delegate_client: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RuntimeProfile {
-    Primary,
-    Explorer,
-    Generic,
-    /// Tools and prompt come from one role record.
-    Bounded {
-        tools: &'static [&'static str],
-        instructions: &'static str,
-    },
 }
 
 pub(crate) struct ConversationManagerConfig {
@@ -111,6 +99,7 @@ pub(crate) struct ConversationManagerConfig {
     pub(crate) max_tool_rounds: u32,
     pub(crate) tool_loop_rounds: u32,
     pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) shell_host: bool,
     pub(crate) context_windows: ContextWindows,
     pub(crate) coordination: crate::config::CoordinationMode,
     pub(crate) swarm: crate::config::SwarmLimits,
@@ -149,6 +138,7 @@ impl ConversationManager {
             max_tool_rounds,
             tool_loop_rounds,
             host_bins,
+            shell_host,
             context_windows,
             coordination,
             swarm,
@@ -175,6 +165,7 @@ impl ConversationManager {
             max_tool_rounds,
             tool_loop_rounds,
             host_bins,
+            shell_host,
             context_windows,
             coordination,
             swarm,
@@ -183,12 +174,7 @@ impl ConversationManager {
         if let Some(session) = initial {
             let id = conversation_id(&session);
             let runtime = manager
-                .build_runtime(
-                    session,
-                    RuntimeProfile::Primary,
-                    Path::new(&cwd),
-                    &ClientOffer::default(),
-                )
+                .build_runtime(session, &HARN, Path::new(&cwd), &ClientOffer::default())
                 .await
                 .map_err(|_| ServeError::Plugins("conversation runtime unavailable".to_string()))?;
             manager.runtimes.lock().await.insert(id, runtime);
@@ -244,12 +230,7 @@ impl ConversationManager {
             .map_err(|_| ConversationManagerError::Build)?;
         let id = session.id().to_string();
         let runtime = self
-            .build_runtime(
-                session_handle(session),
-                RuntimeProfile::Primary,
-                &workspace,
-                &offer,
-            )
+            .build_runtime(session_handle(session), &HARN, &workspace, &offer)
             .await
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(id, Arc::clone(&runtime));
@@ -295,12 +276,7 @@ impl ConversationManager {
             .ok_or(ConversationManagerError::NotFound)?;
         let workspace = self.workspace_of(&session)?;
         let runtime = self
-            .build_runtime(
-                session_handle(session),
-                RuntimeProfile::Primary,
-                &workspace,
-                &offer,
-            )
+            .build_runtime(session_handle(session), &HARN, &workspace, &offer)
             .await
             .map_err(|_| ConversationManagerError::Build)?;
         runtimes.insert(id.to_string(), Arc::clone(&runtime));
@@ -327,7 +303,7 @@ impl ConversationManager {
         let runtime = self
             .build_runtime(
                 session_handle(session),
-                RuntimeProfile::Primary,
+                &HARN,
                 &workspace,
                 &ClientOffer::default(),
             )
@@ -356,10 +332,10 @@ impl ConversationManager {
         Ok(())
     }
 
-    /// Create a durable internal runtime with a strict child profile.
+    /// Create a durable internal runtime for `spec`.
     pub(crate) async fn create_agent(
         &self,
-        profile: RuntimeProfile,
+        spec: &'static AgentSpec,
         workspace: Option<PathBuf>,
     ) -> Result<(String, Arc<TurnHub>), ConversationManagerError> {
         self.ensure_enabled()?;
@@ -378,7 +354,7 @@ impl ConversationManager {
         let runtime = match self
             .build_runtime(
                 session_handle(session),
-                profile,
+                spec,
                 &workspace,
                 &ClientOffer::default(),
             )
@@ -394,11 +370,11 @@ impl ConversationManager {
         Ok((id, runtime))
     }
 
-    /// Load an internal child runtime with its persisted profile.
+    /// Load an internal child runtime for `spec`.
     pub(crate) async fn agent_runtime(
         &self,
         id: &str,
-        profile: RuntimeProfile,
+        spec: &'static AgentSpec,
     ) -> Result<Arc<TurnHub>, ConversationManagerError> {
         self.ensure_enabled()?;
         if !valid_conversation_id(id) {
@@ -419,7 +395,7 @@ impl ConversationManager {
         let runtime = self
             .build_runtime(
                 session_handle(session),
-                profile,
+                spec,
                 Path::new(&self.cwd),
                 &ClientOffer::default(),
             )
@@ -567,7 +543,7 @@ impl ConversationManager {
         let runtime = match self
             .build_runtime(
                 session,
-                RuntimeProfile::Primary,
+                &HARN,
                 Path::new(&self.cwd),
                 &ClientOffer::default(),
             )
@@ -786,7 +762,7 @@ impl ConversationManager {
     async fn build_runtime(
         &self,
         session: SessionHandle,
-        profile: RuntimeProfile,
+        spec: &'static AgentSpec,
         workspace: &Path,
         offer: &ClientOffer,
     ) -> Result<Arc<TurnHub>, ConversationManagerError> {
@@ -835,16 +811,18 @@ impl ConversationManager {
             delegate,
             "conversation client"
         );
-        let plugins = plugins_for_runtime(
+        let plugins = start_plugins_for_runtime(
             &self.plugins,
-            Arc::clone(&input),
-            workspace.to_path_buf(),
-            &self.host_bins,
             &RuntimePluginContext {
                 parent_id: id.clone(),
-                primary_conversation: profile == RuntimeProfile::Primary,
+                primary_conversation: spec.primary,
                 tool_state: Arc::clone(&tool_state),
                 client: Arc::clone(&client_session),
+                workspace: workspace.to_path_buf(),
+                host_bins: self.host_bins.clone(),
+                shell_host: self.shell_host,
+                input: Arc::clone(&input),
+                owns_session: true,
             },
         )
         .await
@@ -859,17 +837,8 @@ impl ConversationManager {
                 }
             }
         }
-        if profile != RuntimeProfile::Primary {
-            plugins.push(Arc::new(ProfileInstructions(profile)));
-        }
-        let selection = match profile {
-            RuntimeProfile::Primary => primary_selection(self.coordination, false),
-            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls", "grep"]),
-            RuntimeProfile::Generic => {
-                ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
-            }
-            RuntimeProfile::Bounded { tools, .. } => ToolSelection::Only(tools),
-        };
+        let single = spec.single(self.coordination);
+        let selection = tool_selection(spec.tools.select(single, false));
         let tools = match registry_from_selected(
             &plugins,
             Arc::clone(&bus),
@@ -888,14 +857,7 @@ impl ConversationManager {
                 return Err(ConversationManagerError::Build);
             }
         };
-        let unattended_selection = match profile {
-            RuntimeProfile::Primary => primary_selection(self.coordination, true),
-            RuntimeProfile::Explorer => ToolSelection::Only(&["read", "ls", "grep"]),
-            RuntimeProfile::Generic => {
-                ToolSelection::AllExcept(&["agents", "ask_user", "dispatch", "schedules"])
-            }
-            RuntimeProfile::Bounded { tools, .. } => ToolSelection::Only(tools),
-        };
+        let unattended_selection = tool_selection(spec.tools.select(single, true));
         let unattended_tools = match registry_from_selected(
             &plugins,
             Arc::clone(&bus),
@@ -936,25 +898,13 @@ impl ConversationManager {
             pending,
             session: Some(session),
             conversation_id: id,
-            max_tool_rounds: match profile {
-                RuntimeProfile::Primary => self.max_tool_rounds,
-                RuntimeProfile::Explorer | RuntimeProfile::Generic => 256,
-                RuntimeProfile::Bounded { .. } => self.swarm.task_max_steps,
-            },
+            max_tool_rounds: spec.rounds(self.max_tool_rounds, self.swarm.task_max_steps),
             workflows,
             skip_approvals: self.approval_policy.skips_approvals(),
-            allow_plan_execute: !matches!(
-                profile,
-                RuntimeProfile::Explorer | RuntimeProfile::Bounded { .. }
-            ),
             context_windows: self.context_windows.clone(),
-            coordination: match profile {
-                RuntimeProfile::Primary => self.coordination,
-                RuntimeProfile::Explorer
-                | RuntimeProfile::Generic
-                | RuntimeProfile::Bounded { .. } => crate::config::CoordinationMode::Single,
-            },
+            coordination: spec.coordination_mode(self.coordination),
             agents: self.agent_coordinator.clone(),
+            agent: spec,
         }));
         runtime.start_pending().await;
         Ok(runtime)
@@ -981,51 +931,11 @@ impl ConversationManager {
     }
 }
 
-fn primary_selection(
-    mode: crate::config::CoordinationMode,
-    unattended: bool,
-) -> ToolSelection<'static> {
-    match (mode, unattended) {
-        (crate::config::CoordinationMode::Single, false) => ToolSelection::AllExcept(&["agents"]),
-        (crate::config::CoordinationMode::Single, true) => {
-            ToolSelection::AllExcept(&["agents", "ask_user"])
-        }
-        (crate::config::CoordinationMode::Orchestrate, false) => ToolSelection::All,
-        (crate::config::CoordinationMode::Orchestrate, true) => {
-            ToolSelection::AllExcept(&["ask_user"])
-        }
-    }
-}
-
-struct ProfileInstructions(RuntimeProfile);
-
-impl TurnPlugin for ProfileInstructions {
-    fn id(&self) -> &'static str {
-        "child-profile"
-    }
-
-    fn contribute_prompt<'a>(
-        &'a self,
-        _context: &'a PromptContext<'_>,
-        slots: &'a mut PromptSlots,
-    ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send + 'a>> {
-        Box::pin(async move {
-            let text = match self.0 {
-                RuntimeProfile::Explorer => {
-                    "You are the Explorer child agent. Investigate the workspace using only \
-read, ls, and grep. Do not edit files, run commands, or fetch network resources. \
-Return concise findings and cite relevant paths."
-                }
-                RuntimeProfile::Generic => {
-                    "You are a Generic child agent. Complete only the assigned task. \
-Use the workspace tools within their approval policy. Do not spawn child agents \
-and do not ask the user; return a bounded result for the parent."
-                }
-                RuntimeProfile::Bounded { instructions, .. } => instructions,
-                RuntimeProfile::Primary => return Ok(()),
-            };
-            slots.add(PromptSlot::StablePlugin, text)
-        })
+fn tool_selection(set: ToolSet) -> ToolSelection<'static> {
+    match set {
+        ToolSet::All => ToolSelection::All,
+        ToolSet::Only(names) => ToolSelection::Only(names),
+        ToolSet::Except(names) => ToolSelection::AllExcept(names),
     }
 }
 

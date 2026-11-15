@@ -678,6 +678,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             resumable: false,
+            agent_id: "harn/explorer".to_string(),
         });
         assert_eq!(card.title, "Read settings");
         assert_eq!(card.status, ToolCallStatus::Completed);

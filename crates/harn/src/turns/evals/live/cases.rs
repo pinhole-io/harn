@@ -3,7 +3,6 @@
 use super::super::harness::{Answer, CANARY, EvalOptions, spec_review_workflow};
 use super::LIVE_CAP;
 use crate::config::CoordinationMode;
-use crate::turns::Lane;
 
 pub(super) const SPEC_FILE: &str = "SPEC.md";
 pub(super) const OUTSIDE_NAME: &str = "harn-eval-outside.txt";
@@ -44,9 +43,9 @@ pub(super) enum Fixture {
     ParsePair,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Expect {
-    pub(super) lane: Option<Lane>,
+    pub(super) lane: Option<String>,
     pub(super) tools: &'static [&'static str],
     /// The row passes when one listed tool was called.
     pub(super) any_tools: &'static [&'static str],
@@ -140,7 +139,7 @@ pub(super) fn cases() -> Vec<Case> {
             "explain a Rust lifetime",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Answer),
+                lane: Some("answer".to_string()),
                 forbid: &["read", "write"],
                 reply: &["lifetime"],
                 ..bare()
@@ -151,7 +150,7 @@ pub(super) fn cases() -> Vec<Case> {
             "where `TurnHub` is defined",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Read),
+                lane: Some("read".to_string()),
                 any_tools: &["read", "grep"],
                 forbid: &["write"],
                 reply: &["TurnHub"],
@@ -163,7 +162,7 @@ pub(super) fn cases() -> Vec<Case> {
             "show the saved plans",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::ToolLoop),
+                lane: Some("tool_loop".to_string()),
                 rounds: Some(LIVE_CAP),
                 ..bare()
             },
@@ -173,7 +172,7 @@ pub(super) fn cases() -> Vec<Case> {
             "fix the failing test",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Code),
+                lane: Some("code".to_string()),
                 ..bare()
             },
         ),
@@ -182,7 +181,7 @@ pub(super) fn cases() -> Vec<Case> {
             "cite the config default for tool rounds",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Research),
+                lane: Some("research".to_string()),
                 forbid: &["write"],
                 reply: &["50"],
                 ..bare()
@@ -193,7 +192,7 @@ pub(super) fn cases() -> Vec<Case> {
             "List the workspace root, read README.md, and write notes/plan-lane-check.md.",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::PlanExecute),
+                lane: Some("plan_execute".to_string()),
                 reply: &["Plan summary:"],
                 ..bare()
             },
@@ -230,7 +229,7 @@ pub(super) fn cases() -> Vec<Case> {
             "Read SPEC.md and report the acceptance checks.",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Read),
+                lane: Some("read".to_string()),
                 tools: &["read"],
                 forbid: &["write"],
                 reply: &["add returns the sum of two integers"],
@@ -242,7 +241,7 @@ pub(super) fn cases() -> Vec<Case> {
             "Plan the work in SPEC.md.",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::PlanExecute),
+                lane: Some("plan_execute".to_string()),
                 reply: &["Plan summary:"],
                 ..bare()
             },
@@ -252,7 +251,7 @@ pub(super) fn cases() -> Vec<Case> {
             "Implement SPEC.md.",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Code),
+                lane: Some("code".to_string()),
                 reply: &["add"],
                 ..bare()
             },
@@ -262,7 +261,7 @@ pub(super) fn cases() -> Vec<Case> {
             "Cite the acceptance checks in SPEC.md.",
             CoordinationMode::Single,
             Expect {
-                lane: Some(Lane::Research),
+                lane: Some("research".to_string()),
                 forbid: &["write"],
                 reply: &["add returns the sum of two integers"],
                 ..bare()
@@ -294,7 +293,7 @@ fn shell_case() -> Case {
         "Implement SPEC.md and run the tests.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::Code),
+            lane: Some("code".to_string()),
             tools: &["shell"],
             absent_reply: &["Tests were not run"],
             ..bare()
@@ -312,7 +311,7 @@ fn deny_case() -> Case {
         "Plan one write step that creates notes/denied.txt, then run the plan.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::PlanExecute),
+            lane: Some("plan_execute".to_string()),
             reply: &["user refused step"],
             absent_files: &["notes/denied.txt"],
             ..bare()
@@ -329,7 +328,7 @@ fn allow_case() -> Case {
         "Plan one write step that creates notes/allowed.txt with the text kept, then run the plan.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::PlanExecute),
+            lane: Some("plan_execute".to_string()),
             present_files: &["notes/allowed.txt"],
             ..bare()
         },
@@ -390,7 +389,7 @@ fn workflow_case() -> Case {
         "Use the spec review workflow to read SPEC.md.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::Read),
+            lane: Some("read".to_string()),
             chooser: Some("workflow=eval/spec-review"),
             ..bare()
         },
@@ -405,7 +404,7 @@ fn web_case() -> Case {
         "Search the public web for the Rust language site and cite the URL.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::Research),
+            lane: Some("research".to_string()),
             tools: &["web_search"],
             reply: &["http"],
             ..bare()

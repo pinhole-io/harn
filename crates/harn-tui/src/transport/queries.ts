@@ -24,6 +24,7 @@ import {
   ModelListSchema,
   type PathList,
   PathListSchema,
+  PluginEnableUpdateSchema,
   PluginSettingUpdateSchema,
   type PluginSettingValue,
   PluginSettingValueSchema,
@@ -78,6 +79,25 @@ export async function updatePluginSetting(
     }),
   )
   const bytes = await request(baseUrl, '/v1/config', {
+    method: 'PUT',
+    headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
+    body,
+    signal,
+  })
+  return fromBinary(ConfigUpdateResultSchema, bytes)
+}
+
+export async function updatePluginEnabled(
+  baseUrl: string,
+  pluginId: string,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<ConfigUpdateResult> {
+  const body = toBinary(
+    PluginEnableUpdateSchema,
+    create(PluginEnableUpdateSchema, { pluginId, enabled }),
+  )
+  const bytes = await request(baseUrl, '/v1/config/plugins', {
     method: 'PUT',
     headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
     body,

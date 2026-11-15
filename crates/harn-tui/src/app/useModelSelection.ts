@@ -23,6 +23,7 @@ import {
   setModel,
   setThinking,
   updateCoreConfig,
+  updatePluginEnabled,
   updatePluginSetting,
   updateSchedule,
 } from '../transport'
@@ -82,6 +83,7 @@ export type ModelSelectionController = {
   closePluginSettings: () => void
   savePluginSetting: (pluginId: string, key: string, value: SettingValue) => Promise<void>
   saveCoreConfig: (update: CoreConfigPatch) => Promise<void>
+  savePluginEnabled: (pluginId: string, enabled: boolean) => Promise<void>
   changeSchedule: (id: string, action: ScheduleAction) => Promise<void>
   openModels: (fromCommands: boolean) => void
   openEnabled: () => void
@@ -401,6 +403,22 @@ export function useModelSelection({
     setPluginConfig((current) => (current ? { ...current, view } : null))
   }
 
+  async function savePluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
+    const result = await updatePluginEnabled(url, pluginId, enabled)
+    if (!result.saved || !result.restartRequired) throw new Error('plugin update failed')
+    const view = await fetchConfig(url)
+    const dispatcherOn = view.plugins.some((plugin) => plugin.id === 'dispatcher' && plugin.enabled)
+    const schedules =
+      pluginId === 'dispatcher' && dispatcherOn
+        ? await listSchedules(url)
+        : pluginId === 'dispatcher'
+          ? []
+          : null
+    setPluginConfig((current) =>
+      current ? { ...current, view, schedules: schedules ?? current.schedules } : null,
+    )
+  }
+
   async function saveCoreConfig(update: CoreConfigPatch): Promise<void> {
     const result = await updateCoreConfig(url, update)
     if (!result.saved || !result.restartRequired) throw new Error('setting save failed')
@@ -519,6 +537,7 @@ export function useModelSelection({
     closePluginSettings,
     savePluginSetting,
     saveCoreConfig,
+    savePluginEnabled,
     changeSchedule,
     openModels,
     openEnabled,

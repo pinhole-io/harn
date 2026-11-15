@@ -341,6 +341,9 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             let report = plugin_report(&config.plugins);
             for plugin in report.known {
                 println!("id={} enabled={}", plugin.id, plugin.enabled);
+                if !plugin.description.is_empty() {
+                    println!("  {}", plugin.description);
+                }
             }
             for id in report.unknown {
                 println!("unknown={id}");

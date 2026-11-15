@@ -16,6 +16,10 @@ impl TurnPlugin for Fetch {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        "Fetch text from an HTTP or HTTPS URL."
+    }
+
     fn tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {
         vec![std::sync::Arc::new(FetchTool)]
     }

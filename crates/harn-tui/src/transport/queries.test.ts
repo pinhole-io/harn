@@ -11,6 +11,7 @@ import {
   ConversationVisibility,
   CoreConfigUpdateSchema,
   PluginConfigDescriptorSchema,
+  PluginEnableUpdateSchema,
   PluginSettingUpdateSchema,
 } from '../gen/harn_pb'
 import {
@@ -22,6 +23,7 @@ import {
   listConversations,
   listSchedules,
   updateCoreConfig,
+  updatePluginEnabled,
   updatePluginSetting,
   updateSchedule,
 } from './queries'
@@ -130,6 +132,30 @@ test('core config query puts skip approvals to the core route', async () => {
     const swarm = fromBinary(CoreConfigUpdateSchema, updateBody)
     expect(swarm.coordination).toBe('orchestrate')
     expect(swarm.maxParallelAgents).toBe(4)
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('plugin enable query puts the id and flag', async () => {
+  const result = create(ConfigUpdateResultSchema, { saved: true, restartRequired: true })
+  const previous = globalThis.fetch
+  let path = ''
+  let updateBody = new Uint8Array()
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    path = `${request.method} ${new URL(request.url).pathname}`
+    updateBody = new Uint8Array(await request.arrayBuffer())
+    return new Response(toBinary(ConfigUpdateResultSchema, result))
+  }) as typeof fetch
+  try {
+    await expect(updatePluginEnabled('http://localhost:3000', 'porque', false)).resolves.toEqual(
+      result,
+    )
+    expect(path).toBe('PUT /v1/config/plugins')
+    const update = fromBinary(PluginEnableUpdateSchema, updateBody)
+    expect(update.pluginId).toBe('porque')
+    expect(update.enabled).toBe(false)
   } finally {
     globalThis.fetch = previous
   }

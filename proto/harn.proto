@@ -280,6 +280,8 @@ message PluginConfigDescriptor {
   string id = 1;
   bool enabled = 2;
   repeated PluginSettingDescriptor settings = 3;
+  // One sentence that says what the plugin does.
+  string description = 4;
 }
 
 // Server settings that no plugin owns. Values come from the config file.
@@ -342,6 +344,13 @@ message PluginSettingUpdate {
   string plugin_id = 1;
   string key = 2;
   PluginSettingValue value = 3;
+}
+
+// Turn one catalog plugin on or off in the config file.
+// The running server keeps the previous set until restart.
+message PluginEnableUpdate {
+  string plugin_id = 1;
+  bool enabled = 2;
 }
 
 message ConfigUpdateResult {
@@ -595,6 +604,8 @@ message SubAgentSummary {
   string created_at = 9;
   string updated_at = 10;
   bool resumable = 11;
+  // Spec id. This is the source of truth. `profile` stays for older clients.
+  string agent_id = 12;
 }
 
 message SubAgentUpdate {

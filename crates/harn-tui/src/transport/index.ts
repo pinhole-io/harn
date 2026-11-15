@@ -18,11 +18,6 @@ export {
 export { EVENT_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE, SOURCE } from './constants'
 export { ClientError, isAbort } from './errors'
 export { EventStream } from './eventStream'
-export {
-  EVENT_STREAM_RECONNECT_ATTEMPTS,
-  EVENT_STREAM_RECONNECT_DELAY_MS,
-  openEventStreamWithRetry,
-} from './reconnect'
 export { encodeFrame, FrameDecoder, MAX_FRAME_LEN } from './frame'
 export {
   clearConversations,
@@ -37,6 +32,12 @@ export {
   listSchedules,
   listSkills,
   updateCoreConfig,
+  updatePluginEnabled,
   updatePluginSetting,
   updateSchedule,
 } from './queries'
+export {
+  EVENT_STREAM_RECONNECT_ATTEMPTS,
+  EVENT_STREAM_RECONNECT_DELAY_MS,
+  openEventStreamWithRetry,
+} from './reconnect'

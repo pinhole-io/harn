@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::broker::{InputBroker, InputWaitError};
 use super::question::{InputAnswer, parse_question};
-use crate::turns::TurnPlugin;
+use crate::turns::{StartedRuntime, TurnError, TurnPlugin};
 use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolSpec};
 
 const ID: &str = "user-input";
@@ -23,6 +23,23 @@ impl UserInput {
 impl TurnPlugin for UserInput {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    fn description(&self) -> &'static str {
+        "Ask the user a question and wait for the answer."
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a crate::turns::RuntimePluginContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(StartedRuntime::Replace(Arc::new(UserInput::new(
+                Arc::clone(&context.input),
+            ))))
+        })
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

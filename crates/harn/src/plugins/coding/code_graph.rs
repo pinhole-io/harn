@@ -11,16 +11,14 @@ use superglue::graph::{Graph, GraphCall, GraphError};
 use superglue::http::{ClientConfig, HttpClient};
 use tokio::sync::Mutex;
 
-use super::machine::{
-    CODE_LANE_NO_SHELL, CODE_LANE_PROMPT, FailureTracker, intersect_tools, with_workflow_prompt,
+use crate::turns::control::{
+    CODE_ID, CODE_LANE_NO_SHELL, CODE_LANE_PROMPT, FailureTracker, RunState, ToolRoundLimit,
+    WorkflowSpec, intersect_tools, with_workflow_prompt,
 };
-use super::state::{Budget, Lane, RunState, TaskType};
-use super::verify::CODE_ID;
-use super::workflow::WorkflowSpec;
-use crate::turns::completion::{ModelReply, PromptBlocks, TokenCounts};
-use crate::turns::hub::{Job, TurnHub, TurnStop};
-use crate::turns::limits::{CODE_GRAPH_FAILED, TURN_CANCELLED};
-use crate::turns::plugin::TurnPrep;
+use crate::turns::{
+    Budget, CODE_GRAPH_FAILED, Finished, Job, ModelReply, PromptBlocks, TURN_CANCELLED, TaskType,
+    TokenCounts, TurnHub, TurnPrep, TurnStop,
+};
 
 /// Edits allowed in one Code-lane run, including the first edit.
 pub(super) const EDIT_VISITS: u32 = 3;
@@ -78,13 +76,13 @@ pub(super) fn code_edit_graph(
 }
 
 impl TurnHub {
-    pub(super) async fn run_code_graph(
+    pub(crate) async fn run_code_graph(
         self: &Arc<Self>,
         job: &Job,
         prep: &TurnPrep,
         prompt: &PromptBlocks,
         workflow: &WorkflowSpec,
-    ) -> Result<crate::turns::hub::Finished, TurnStop> {
+    ) -> Result<Finished, TurnStop> {
         let last = Arc::new(Mutex::new(None));
         let edit = Arc::new(EditNode {
             hub: Arc::clone(self),
@@ -113,7 +111,7 @@ impl TurnHub {
             return Err(TurnStop::Static(CODE_GRAPH_FAILED));
         };
         let saved = last.lock().await.take();
-        Ok(crate::turns::hub::Finished {
+        Ok(Finished {
             reply: ModelReply {
                 text: text.clone(),
                 usage: saved.as_ref().and_then(|record| {
@@ -182,7 +180,7 @@ impl GraphCall for EditNode {
                 &self.prep,
                 &prompt,
                 &tools,
-                super::ToolRoundLimit {
+                ToolRoundLimit {
                     max_tool_rounds: self.workflow.max_rounds.max(1),
                     failures: Arc::clone(&tracker),
                     answer_after_tool_cap: !has_shell,
@@ -307,7 +305,7 @@ fn report_text(state: &Value) -> String {
 fn empty_code_state() -> RunState {
     RunState {
         workflow_id: String::new(),
-        lane: Lane::Code,
+        lane: "code".to_string(),
         task_type: TaskType::Code,
         success_criteria: String::new(),
         verifier_id: CODE_ID.to_string(),
@@ -315,7 +313,7 @@ fn empty_code_state() -> RunState {
         step_idx: 0,
         retries: 0,
         failure_signatures: Vec::new(),
-        budget: Budget::for_lane(Lane::Code),
+        budget: Budget::code(),
         pending_approval: None,
         notes: String::new(),
         verified: false,

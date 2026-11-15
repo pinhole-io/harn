@@ -34,6 +34,50 @@ impl ConfigFileStore {
         })
     }
 
+    /// Saved plugin ids. `None` means the file does not set the list.
+    pub(crate) fn plugin_ids(&self) -> Result<Option<Vec<String>>, ConfigError> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
+        Ok(file.plugins.clone())
+    }
+
+    /// Write the plugin list with `plugin_id` added or removed.
+    ///
+    /// A missing file list starts from `running_ids`. `environment_overrides`
+    /// rejects the write because `HARN_PLUGINS` replaces the file at startup.
+    pub(crate) fn set_plugin_enabled(
+        &self,
+        registry: &PluginRegistry,
+        running_ids: &[String],
+        plugin_id: &str,
+        enabled: bool,
+        environment_overrides: bool,
+    ) -> Result<(), ConfigError> {
+        if !crate::turns::valid_plugin_id(plugin_id) || !registry.ids().contains(&plugin_id) {
+            return Err(ConfigError::InvalidPlugin);
+        }
+        if environment_overrides {
+            return Err(ConfigError::PluginListFromEnvironment);
+        }
+        let saved = self.plugin_ids()?;
+        let mut ids = saved.unwrap_or_else(|| running_ids.to_vec());
+        if enabled {
+            if !ids.iter().any(|id| id == plugin_id) {
+                ids.push(plugin_id.to_string());
+            }
+        } else {
+            ids.retain(|id| id != plugin_id);
+        }
+        if needs_sessions(&ids) && !ids.iter().any(|id| id == "sessions") {
+            return Err(ConfigError::PluginNeedsSessions);
+        }
+        let mut checked = Vec::new();
+        super::set_plugins(&mut checked, &ids)?;
+        self.update(|next| next.plugins = Some(checked))
+    }
+
     pub(crate) fn plugin_settings(&self) -> Result<PluginSettings, ConfigError> {
         let file = self
             .file
@@ -194,6 +238,11 @@ impl ConfigFileStore {
         *file = next;
         Ok(())
     }
+}
+
+fn needs_sessions(ids: &[String]) -> bool {
+    ids.iter()
+        .any(|id| matches!(id.as_str(), "agents" | "dispatcher" | "porque"))
 }
 
 /// Core menu values read from the file layer.
@@ -524,6 +573,80 @@ mod tests {
         };
         assert!(!text.contains("skip_approvals"));
         assert!(text.contains("decision = \"deny\""));
+        if let Err(error) = std::fs::remove_dir_all(directory) {
+            panic!("remove temp config directory: {error}");
+        }
+    }
+
+    struct NamedPlugin(&'static str);
+
+    impl TurnPlugin for NamedPlugin {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+    }
+
+    #[test]
+    fn plugin_enable_writes_the_list_and_keeps_sessions() {
+        let directory = std::env::temp_dir().join(format!(
+            "harn-plugin-enable-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            panic!("create temp config directory: {error}");
+        }
+        let path = directory.join("config.toml");
+        let store = match ConfigFileStore::load(path.clone()) {
+            Ok(store) => store,
+            Err(error) => panic!("load config store: {error}"),
+        };
+        let mut registry = PluginRegistry::new();
+        for id in ["skills", "sessions", "agents"] {
+            if let Err(error) = registry.register(Arc::new(NamedPlugin(id))) {
+                panic!("register {id}: {}", error.message);
+            }
+        }
+        let registry = registry;
+        let running = Vec::new();
+
+        if let Err(error) = store.set_plugin_enabled(&registry, &running, "skills", true, false) {
+            panic!("enable skills: {error}");
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read config: {error}"),
+        };
+        assert!(text.contains("plugins = [\"skills\"]") || text.contains("\"skills\""));
+
+        let blocked = store.set_plugin_enabled(&registry, &running, "agents", true, false);
+        assert_eq!(blocked, Err(crate::ConfigError::PluginNeedsSessions));
+
+        if let Err(error) = store.set_plugin_enabled(&registry, &running, "sessions", true, false) {
+            panic!("enable sessions: {error}");
+        }
+        if let Err(error) = store.set_plugin_enabled(&registry, &running, "agents", true, false) {
+            panic!("enable agents: {error}");
+        }
+        let kept = store.set_plugin_enabled(&registry, &running, "sessions", false, false);
+        assert_eq!(kept, Err(crate::ConfigError::PluginNeedsSessions));
+        let locked = store.set_plugin_enabled(&registry, &running, "skills", false, true);
+        assert_eq!(locked, Err(crate::ConfigError::PluginListFromEnvironment));
+        let unknown = store.set_plugin_enabled(&registry, &running, "missing", true, false);
+        assert_eq!(unknown, Err(crate::ConfigError::InvalidPlugin));
+
+        let ids = match store.plugin_ids() {
+            Ok(ids) => ids,
+            Err(error) => panic!("read plugin ids: {error}"),
+        };
+        assert_eq!(
+            ids,
+            Some(vec![
+                "skills".to_string(),
+                "sessions".to_string(),
+                "agents".to_string()
+            ])
+        );
         if let Err(error) = std::fs::remove_dir_all(directory) {
             panic!("remove temp config directory: {error}");
         }

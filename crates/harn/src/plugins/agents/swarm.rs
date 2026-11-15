@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::SwarmLimits;
+use crate::plugins::coding::{EXPLORER, GENERIC, IMPLEMENTER, REVIEWER, TESTER};
+use crate::turns::{AgentSpec, DoneCheck};
 
 const LEASE_TTL_SECS: u64 = 15 * 60;
 
@@ -59,52 +61,35 @@ impl Role {
         }
     }
 
-    pub(crate) fn launch(self) -> RoleLaunch {
+    fn disk_name(self) -> &'static str {
         match self {
-            Self::Generic => RoleLaunch {
-                tools: &[],
-                instructions: "You are a Generic child agent. Complete only the assigned task. \
-Use the workspace tools within their approval policy. Do not spawn child agents \
-and do not ask the user; return a bounded result for the parent.",
-                worktree: false,
-            },
-            Self::Explorer => RoleLaunch {
-                tools: &["read", "ls", "grep"],
-                instructions: "You are the Explorer. Investigate with read, ls, and grep only. \
-Do not edit files or run commands. Cite the paths you opened. \
-End with a line `done: yes` only after a tool returned the evidence.",
-                worktree: false,
-            },
-            Self::Implementer => RoleLaunch {
-                tools: &[
-                    "read",
-                    "ls",
-                    "grep",
-                    "write",
-                    "apply_patch",
-                    "delete",
-                    "shell",
-                ],
-                instructions: "You are the Implementer. Change only files inside this worktree \
-and the brief scope. Harn commits your changes on this branch when you finish, \
-so do not run `git commit`. Do not merge. Do not push. \
-Do not treat your own summary as success.",
-                worktree: true,
-            },
-            Self::Tester => RoleLaunch {
-                tools: &["read", "ls", "grep", "shell"],
-                instructions: "You are the Tester. Run the checks named in the brief. \
-Do not edit source. A failing command is a failed task. \
-Do not push.",
-                worktree: true,
-            },
-            Self::Reviewer => RoleLaunch {
-                tools: &["read", "ls", "grep"],
-                instructions: "You are the Reviewer. You did not write this change. \
-Read the diff and the test output. Do not edit files. \
-End with one line: `verdict: accept` or `verdict: reject`.",
-                worktree: true,
-            },
+            Self::Generic => "generic",
+            Self::Explorer => "explorer",
+            Self::Implementer => "implementer",
+            Self::Tester => "tester",
+            Self::Reviewer => "reviewer",
+        }
+    }
+
+    pub(crate) fn spec(self) -> &'static AgentSpec {
+        if let Some(spec) = crate::plugins::coding::spec_for_disk_role(self.disk_name()) {
+            return spec;
+        }
+        match self {
+            Self::Generic => &GENERIC,
+            Self::Explorer => &EXPLORER,
+            Self::Implementer => &IMPLEMENTER,
+            Self::Tester => &TESTER,
+            Self::Reviewer => &REVIEWER,
+        }
+    }
+
+    pub(crate) fn launch(self) -> RoleLaunch {
+        let spec = self.spec();
+        RoleLaunch {
+            tools: spec.tools.single_attended.only_names(),
+            instructions: spec.instructions,
+            worktree: spec.worktree,
         }
     }
 }
@@ -257,15 +242,11 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     let supplied = string_list(value, "allowed_tools").unwrap_or_default();
     let depends_on = string_list(value, "depends_on").unwrap_or_default();
     let launch = role.launch();
-    let allowed_tools: Vec<String> = if role == Role::Generic {
+    let spec = role.spec();
+    let allowed_tools: Vec<String> = if launch.tools.is_empty() {
         supplied
             .into_iter()
-            .filter(|name| {
-                !matches!(
-                    name.as_str(),
-                    "agents" | "ask_user" | "dispatch" | "schedules"
-                )
-            })
+            .filter(|name| spec.tools.single_attended.allows(name))
             .collect()
     } else if supplied.is_empty() {
         launch
@@ -323,7 +304,7 @@ pub(crate) fn child_prompt(task: &SwarmTask) -> String {
     let launch = task.brief.role.launch();
     let tools = if !task.brief.allowed_tools.is_empty() {
         task.brief.allowed_tools.join(", ")
-    } else if task.brief.role == Role::Generic {
+    } else if launch.tools.is_empty() {
         "workspace tools except agents, ask_user, dispatch, and schedules".to_string()
     } else {
         launch.tools.join(", ")
@@ -481,17 +462,7 @@ pub(crate) fn stop_error(report: &str) -> &'static str {
 }
 
 fn role_tools_error(role: Role) -> &'static str {
-    match role {
-        Role::Generic => {
-            "generic tools are workspace tools except agents, ask_user, dispatch, and schedules"
-        }
-        Role::Explorer => "explorer tools are read, ls, grep",
-        Role::Reviewer => "reviewer tools are read, ls, grep",
-        Role::Tester => "tester tools are read, ls, grep, shell",
-        Role::Implementer => {
-            "implementer tools are read, ls, grep, write, apply_patch, delete, shell"
-        }
-    }
+    role.spec().tools_error
 }
 
 pub(crate) fn budget_block(run: &SwarmRun, limits: &SwarmLimits) -> Option<String> {
@@ -526,9 +497,10 @@ pub(crate) fn apply_report(
     run.tasks[index].shell_ok = report.shell_ok;
     run.tasks[index].shell_failed = report.shell_failed;
     let role = run.tasks[index].brief.role;
-    let passed = role_passed(role, report);
+    let spec = role.spec();
+    let passed = done_passed(spec, report);
     if passed {
-        run.tasks[index].status = if role == Role::Implementer {
+        run.tasks[index].status = if spec.awaits_verify {
             TaskStatus::AwaitingVerify
         } else {
             TaskStatus::Verified
@@ -563,20 +535,26 @@ pub(crate) fn apply_report(
     GateEffect::Continue
 }
 
-fn role_passed(role: Role, report: &ChildReport) -> bool {
-    match role {
-        Role::Generic => !report.text.is_empty(),
-        Role::Explorer => {
+fn is_judge(role: Role) -> bool {
+    matches!(
+        role.spec().done_check,
+        DoneCheck::ShellOk | DoneCheck::VerdictAccept
+    )
+}
+
+fn done_passed(spec: &AgentSpec, report: &ChildReport) -> bool {
+    match spec.done_check {
+        DoneCheck::None | DoneCheck::NonEmpty => !report.text.is_empty(),
+        DoneCheck::EvidenceLine => {
             report
                 .tools
                 .iter()
-                .any(|name| matches!(name.as_str(), "read" | "ls" | "grep"))
+                .any(|name| spec.tools.single_attended.allows(name))
                 && has_line(&report.text, "done: yes")
         }
         // A failed command, such as a denied `git push`, must not skip the judges.
-        Role::Implementer => !report.text.is_empty(),
-        Role::Tester => report.shell_ok && !report.shell_failed,
-        Role::Reviewer => has_line(&report.text, "verdict: accept"),
+        DoneCheck::ShellOk => report.shell_ok && !report.shell_failed,
+        DoneCheck::VerdictAccept => has_line(&report.text, "verdict: accept"),
     }
 }
 
@@ -584,7 +562,7 @@ fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
     let implementers: Vec<(String, String)> = run
         .tasks
         .iter()
-        .filter(|task| task.brief.role == Role::Implementer)
+        .filter(|task| task.brief.role.spec().awaits_verify)
         .map(|task| (task.id.clone(), task.brief.label.clone()))
         .collect();
     for (id, label) in implementers {
@@ -597,15 +575,15 @@ fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
                     .iter()
                     .any(|dep| dep == &id || dep == &label)
             })
-            .filter(|task| matches!(task.brief.role, Role::Tester | Role::Reviewer))
+            .filter(|task| is_judge(task.brief.role))
             .map(|task| (task.brief.role, task.status, task.failure.clone()))
             .collect();
-        let tester_ok = judges
-            .iter()
-            .any(|(role, status, _)| *role == Role::Tester && *status == TaskStatus::Verified);
-        let reviewer_ok = judges
-            .iter()
-            .any(|(role, status, _)| *role == Role::Reviewer && *status == TaskStatus::Verified);
+        let tester_ok = judges.iter().any(|(role, status, _)| {
+            role.spec().done_check == DoneCheck::ShellOk && *status == TaskStatus::Verified
+        });
+        let reviewer_ok = judges.iter().any(|(role, status, _)| {
+            role.spec().done_check == DoneCheck::VerdictAccept && *status == TaskStatus::Verified
+        });
         let judge_failed = judges
             .iter()
             .any(|(_, status, _)| matches!(status, TaskStatus::Failed | TaskStatus::Stopped));
@@ -660,13 +638,13 @@ fn settle_stacked(run: &mut SwarmRun) {
             .tasks
             .iter()
             .filter(|task| {
-                task.brief.role == Role::Implementer
+                task.brief.role.spec().awaits_verify
                     && task.status == TaskStatus::AwaitingVerify
                     && !task.branch.is_empty()
             })
             .filter(|task| {
                 run.tasks.iter().any(|later| {
-                    later.brief.role == Role::Implementer
+                    later.brief.role.spec().awaits_verify
                         && later.status == TaskStatus::Verified
                         && later.branch == task.branch
                         && later
@@ -710,11 +688,11 @@ fn reset_judges(run: &mut SwarmRun) {
     let retrying: Vec<(String, String)> = run
         .tasks
         .iter()
-        .filter(|task| task.brief.role == Role::Implementer && task.status == TaskStatus::Pending)
+        .filter(|task| task.brief.role.spec().awaits_verify && task.status == TaskStatus::Pending)
         .map(|task| (task.id.clone(), task.brief.label.clone()))
         .collect();
     for task in &mut run.tasks {
-        if !matches!(task.brief.role, Role::Tester | Role::Reviewer) {
+        if !is_judge(task.brief.role) {
             continue;
         }
         if task.status == TaskStatus::Pending {

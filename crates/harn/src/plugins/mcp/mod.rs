@@ -258,6 +258,10 @@ impl TurnPlugin for McpPlugin {
     fn id(&self) -> &'static str {
         ID
     }
+
+    fn description(&self) -> &'static str {
+        "Call tools from MCP servers on this conversation."
+    }
 }
 
 impl TurnPlugin for McpRuntime {

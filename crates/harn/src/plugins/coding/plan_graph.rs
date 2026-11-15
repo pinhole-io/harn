@@ -12,18 +12,15 @@ use superglue::graph::{Graph, GraphCall, GraphError};
 use tokio::sync::Mutex;
 
 use super::code_graph::host_client;
-use super::machine::{
-    DecideAction, FailureTracker, GateOutcome, decide, intersect_tools, step_prompt,
-    synthesize_plan, with_step_user,
+use crate::turns::control::{
+    ChooserPick, DecideAction, FailureTracker, GateOutcome, MAX_STEP_RETRIES, PLAN_STEP_CAP,
+    RunState, StepStatus, ToolRoundLimit, WorkflowSpec, decide, intersect_tools, mark_task,
+    set_status, step_prompt, synthesize_plan, triage, with_step_user,
 };
-use super::saved_plan;
-use super::state::{Budget, Lane, MAX_STEP_RETRIES, PLAN_STEP_CAP, RunState, StepStatus};
-use super::triage::{ChooserPick, triage};
-use super::workflow::WorkflowSpec;
-use crate::turns::completion::{ModelReply, PromptBlocks, TokenCounts};
-use crate::turns::hub::{Finished, Job, TurnHub, TurnStop};
-use crate::turns::limits::{PLAN_GRAPH_FAILED, TURN_CANCELLED};
-use crate::turns::plugin::TurnPrep;
+use crate::turns::{
+    Budget, Finished, Job, ModelReply, PLAN_GRAPH_FAILED, PromptBlocks, TURN_CANCELLED,
+    TokenCounts, TurnHub, TurnPrep, TurnStop,
+};
 
 /// Reply text when another draft or step would pass its visit cap.
 const PLAN_VISIT_CAP: &str = "Stopped: plan visit cap.";
@@ -80,7 +77,7 @@ impl PlanRoute {
 
 /// How many times the draft may run again. This is not a step count.
 pub(super) fn plan_draft_visits() -> u32 {
-    Budget::for_lane(Lane::PlanExecute).steps_left
+    Budget::code().steps_left
 }
 
 /// Room for every accepted step, including retries.
@@ -117,7 +114,7 @@ pub(super) fn plan_route_graph(
 }
 
 impl TurnHub {
-    pub(super) async fn run_plan_graph(
+    pub(crate) async fn run_plan_graph(
         self: &Arc<Self>,
         job: &Job,
         prep: &TurnPrep,
@@ -181,7 +178,7 @@ impl TurnHub {
             workflow_id: Some(workflow.id.clone()),
             lane: None,
         };
-        triage(&self.workflows, Some(&pick)).state
+        triage(&self.workflows, Some(&pick), &[], &self.drivers).state
     }
 }
 
@@ -293,7 +290,7 @@ impl GraphCall for FinishNode {
         if let Some(id) = run.saved_plan_id.clone()
             && !run.plan.is_empty()
             && run.plan.iter().all(|step| step.status == StepStatus::Done)
-            && let Err(error) = saved_plan::set_status(self.ctx.tools(), &id, "completed").await
+            && let Err(error) = set_status(self.ctx.tools(), &id, "completed").await
         {
             tracing::warn!(error = %error, "saved plan was not marked completed");
         }
@@ -330,7 +327,7 @@ impl PlanCtx {
             GateOutcome::Continue => {}
         }
         state.plan[idx].status = StepStatus::Running;
-        saved_plan::mark_task(
+        mark_task(
             tools,
             state.saved_plan_id.as_deref(),
             state.saved_task_refs.get(idx).map(String::as_str),
@@ -350,7 +347,7 @@ impl PlanCtx {
                 &step_messages,
                 &step_blocks,
                 &step_tools,
-                super::ToolRoundLimit {
+                ToolRoundLimit {
                     max_tool_rounds: self.workflow.max_rounds.max(1),
                     failures: Arc::clone(&tracker),
                     answer_after_tool_cap: false,
@@ -362,7 +359,7 @@ impl PlanCtx {
             Ok(finished) => {
                 state.plan[idx].status = StepStatus::Done;
                 state.plan[idx].result = finished.reply.text.clone();
-                saved_plan::mark_task(
+                mark_task(
                     tools,
                     state.saved_plan_id.as_deref(),
                     state.saved_task_refs.get(idx).map(String::as_str),

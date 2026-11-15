@@ -47,6 +47,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/paths", get(paths))
         .route("/v1/config", get(config_view).put(update_config))
         .route("/v1/config/core", put(update_core_config))
+        .route("/v1/config/plugins", put(update_plugin_enabled))
         .route("/v1/events", get(events))
         .route("/v1/command", post(command))
         .route(
@@ -256,14 +257,21 @@ async fn paths() -> Response {
 }
 
 async fn config_view(State(state): State<AppState>) -> Response {
-    let (file, core) = match &state.config_store {
-        Some(store) => match (store.plugin_settings(), store.core_settings()) {
-            (Ok(settings), Ok(core)) => (settings, core),
-            _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
-        },
+    let (file, core, configured) = match &state.config_store {
+        Some(store) => {
+            match (
+                store.plugin_settings(),
+                store.core_settings(),
+                store.plugin_ids(),
+            ) {
+                (Ok(settings), Ok(core), Ok(ids)) => (settings, core, ids),
+                _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "config read failed"),
+            }
+        }
         None => (
             crate::turns::PluginSettings::new(),
             crate::config::CoreSettings::default(),
+            None,
         ),
     };
     let resolved = match state.plugin_registry.resolve_settings(&file) {
@@ -287,11 +295,15 @@ async fn config_view(State(state): State<AppState>) -> Response {
                 .collect();
             v1::PluginConfigDescriptor {
                 id: plugin.id().to_string(),
-                enabled: state
-                    .plugins
-                    .iter()
-                    .any(|enabled| enabled.id() == plugin.id()),
+                enabled: match &configured {
+                    Some(ids) => ids.iter().any(|id| id == plugin.id()),
+                    None => state
+                        .plugins
+                        .iter()
+                        .any(|enabled| enabled.id() == plugin.id()),
+                },
                 settings,
+                description: plugin.description().to_string(),
             }
         })
         .collect();
@@ -501,6 +513,62 @@ async fn update_config(State(state): State<AppState>, headers: HeaderMap, body: 
         Err(crate::ConfigError::Invalid(_)) => {
             text(StatusCode::BAD_REQUEST, "invalid plugin setting")
         }
+        Err(crate::ConfigError::TooLarge) => {
+            text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
+        }
+        Err(_) => text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+    }
+}
+
+async fn update_plugin_enabled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !header_matches(&headers, header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE) {
+        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, CONTENT_TYPE_REQUIRED);
+    }
+    let request = match decode_message::<v1::PluginEnableUpdate>(&body) {
+        Ok(request) => request,
+        Err(_) => return text(StatusCode::BAD_REQUEST, INVALID_PROTOBUF),
+    };
+    let Some(store) = &state.config_store else {
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config file is unavailable",
+        );
+    };
+    let running: Vec<String> = state
+        .plugins
+        .iter()
+        .map(|plugin| plugin.id().to_string())
+        .collect();
+    let environment_overrides = std::env::var("HARN_PLUGINS")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    match store.set_plugin_enabled(
+        state.plugin_registry.as_ref(),
+        &running,
+        &request.plugin_id,
+        request.enabled,
+        environment_overrides,
+    ) {
+        Ok(()) => protobuf(
+            v1::ConfigUpdateResult {
+                saved: true,
+                restart_required: true,
+            }
+            .encode_to_vec(),
+        ),
+        Err(crate::ConfigError::InvalidPlugin) => text(StatusCode::BAD_REQUEST, "invalid plugin"),
+        Err(crate::ConfigError::PluginNeedsSessions) => text(
+            StatusCode::BAD_REQUEST,
+            "sessions stays on while agents, dispatcher, or porque is on",
+        ),
+        Err(crate::ConfigError::PluginListFromEnvironment) => text(
+            StatusCode::CONFLICT,
+            "HARN_PLUGINS overrides the plugin list",
+        ),
         Err(crate::ConfigError::TooLarge) => {
             text(StatusCode::PAYLOAD_TOO_LARGE, "config file is too large")
         }

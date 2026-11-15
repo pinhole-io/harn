@@ -61,6 +61,10 @@ impl TurnPlugin for Agents {
         "agents"
     }
 
+    fn description(&self) -> &'static str {
+        "Start child agents from this conversation."
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         let Some(parent_id) = self.parent_id.clone() else {
             return Vec::new();

@@ -21,9 +21,9 @@ use harn_protocol::{cancel_command, submit_command};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, broadcast};
 
+use super::TurnHub;
 use super::completion::{Completer, CompleterError, CompletionRequest, ModelReply};
 use super::limits::TURN_CANCELLED;
-use super::{Lane, TurnHub};
 use crate::config::CoordinationMode;
 use crate::server::log::{CommandOutcome, LiveEvent};
 
@@ -64,7 +64,7 @@ struct EvalModel {
     chooser: String,
     script: Script,
     hub: OnceLock<Weak<TurnHub>>,
-    lane: Mutex<Option<Lane>>,
+    lane: Mutex<Option<String>>,
     tools: Mutex<Vec<String>>,
     rounds: AtomicU32,
     calls: AtomicUsize,
@@ -90,10 +90,10 @@ impl EvalModel {
     async fn note(&self, request: &CompletionRequest<'_>) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.rounds.store(request.max_tool_rounds, Ordering::SeqCst);
-        if let Some(hub) = self.hub.get().and_then(Weak::upgrade) {
-            if let Some(state) = hub.run_state.lock().await.as_ref() {
-                *self.lane.lock().await = Some(state.lane);
-            }
+        if let Some(hub) = self.hub.get().and_then(Weak::upgrade)
+            && let Some(state) = hub.run_state.lock().await.as_ref()
+        {
+            *self.lane.lock().await = Some(state.lane.clone());
         }
         let mut names = Vec::new();
         for spec in request.tools.list_specs().await {
@@ -288,7 +288,7 @@ async fn answer_keeps_the_scripted_sentence() {
     )
     .await;
     let names = offered(&model).await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Answer));
+    assert_eq!(*model.lane.lock().await, Some("answer".to_string()));
     assert!(!has(&names, "read"));
     assert!(!has(&names, "write"));
     assert_eq!(text, ANSWER);
@@ -304,7 +304,7 @@ async fn read_offers_read_and_returns_the_path() {
     )
     .await;
     let names = offered(&model).await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Read));
+    assert_eq!(*model.lane.lock().await, Some("read".to_string()));
     assert!(has(&names, "read"));
     assert!(text.contains(READ_PATH));
 }
@@ -319,7 +319,7 @@ async fn tool_loop_records_the_workflow_budget() {
     )
     .await;
     let rounds = model.rounds.load(Ordering::SeqCst);
-    assert_eq!(*model.lane.lock().await, Some(Lane::ToolLoop));
+    assert_eq!(*model.lane.lock().await, Some("tool_loop".to_string()));
     assert_eq!(rounds, WORKFLOW_ROUNDS);
     assert!(rounds <= HUB_CAP);
     assert_eq!(text, PLANS_REPLY);
@@ -334,7 +334,7 @@ async fn code_runs_the_completer_once() {
         "fix the failing test",
     )
     .await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Code));
+    assert_eq!(*model.lane.lock().await, Some("code".to_string()));
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     assert!(text.contains(CODE_REPLY));
 }
@@ -349,7 +349,7 @@ async fn research_keeps_lookup_tools_and_cites_a_source() {
     )
     .await;
     let names = offered(&model).await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Research));
+    assert_eq!(*model.lane.lock().await, Some("research".to_string()));
     assert!(!has(&names, "write"));
     assert!(text.contains("Source:"));
 }
@@ -369,7 +369,7 @@ async fn plan_execute_drafts_steps_and_summarizes() {
         "List the workspace root, read README.md, and write notes/plan-lane-check.md.",
     )
     .await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::PlanExecute));
+    assert_eq!(*model.lane.lock().await, Some("plan_execute".to_string()));
     assert_eq!(model.calls.load(Ordering::SeqCst), 4);
     assert!(text.contains("Plan summary:"));
 }

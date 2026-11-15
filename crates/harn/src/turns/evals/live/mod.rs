@@ -32,7 +32,7 @@ use crate::plugins::agents::{RunStatus, SwarmRun, load_run};
 use crate::turns::completion::{
     ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply,
 };
-use crate::turns::{ChooserPick, Lane, SuperGlueCompleter, TurnHub};
+use crate::turns::{ChooserPick, SuperGlueCompleter, TurnHub};
 
 use cases::{Case, Expect, Fixture, Need, SPEC_FILE, Step};
 
@@ -42,7 +42,7 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(120);
 struct LiveProbe {
     inner: SuperGlueCompleter,
     hub: std::sync::Mutex<Weak<TurnHub>>,
-    lane: Mutex<Option<Lane>>,
+    lane: Mutex<Option<String>>,
     rounds: AtomicU32,
     chooser: Mutex<String>,
 }
@@ -60,7 +60,7 @@ impl LiveProbe {
         if let Some(hub) = hub
             && let Some(state) = hub.run_state.lock().await.as_ref()
         {
-            *self.lane.lock().await = Some(state.lane);
+            *self.lane.lock().await = Some(state.lane.clone());
         }
     }
 }
@@ -90,7 +90,7 @@ impl Completer for LiveProbe {
 
 struct Row {
     name: &'static str,
-    lane: Option<Lane>,
+    lane: Option<String>,
     expect: Expect,
     tools: Vec<String>,
     rounds: u32,
@@ -109,7 +109,7 @@ fn chooser_line(result: &Result<ChooserPick, CompleterError>) -> String {
     match result {
         Ok(pick) => format!(
             "lane={} workflow={}",
-            lane_name(pick.lane),
+            lane_name(pick.lane.as_deref()),
             pick.workflow_id.as_deref().unwrap_or("none")
         ),
         Err(CompleterError::Cancelled) => "chooser error: cancelled".to_string(),
@@ -121,16 +121,8 @@ fn chooser_line(result: &Result<ChooserPick, CompleterError>) -> String {
     }
 }
 
-fn lane_name(lane: Option<Lane>) -> &'static str {
-    match lane {
-        Some(Lane::Answer) => "answer",
-        Some(Lane::Read) => "read",
-        Some(Lane::ToolLoop) => "tool_loop",
-        Some(Lane::Code) => "code",
-        Some(Lane::Research) => "research",
-        Some(Lane::PlanExecute) => "plan_execute",
-        None => "none",
-    }
+fn lane_name(lane: Option<&str>) -> &str {
+    lane.unwrap_or("none")
 }
 
 fn plain_reply(text: &str) -> String {
@@ -149,7 +141,7 @@ fn clip(text: &str) -> String {
 
 fn passed(
     expect: &Expect,
-    lane: Option<Lane>,
+    lane: Option<String>,
     tools: &[String],
     rounds: u32,
     text: &str,
@@ -681,7 +673,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
         }
         text.push_str(&step_text);
     }
-    let lane = *probe.lane.lock().await;
+    let lane = probe.lane.lock().await.clone();
     let rounds = probe.rounds.load(Ordering::SeqCst);
     let chooser = probe.chooser.lock().await.clone();
     if case.processes_quiet {
@@ -697,7 +689,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     let status = if !early
         && passed(
             &case.expect,
-            lane,
+            lane.clone(),
             &tools,
             rounds,
             &text,
@@ -713,7 +705,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     Row {
         name: case.name,
         lane,
-        expect: case.expect,
+        expect: case.expect.clone(),
         tools,
         rounds,
         text,
@@ -726,7 +718,7 @@ fn skipped(case: &Case, reason: &'static str) -> Row {
     Row {
         name: case.name,
         lane: None,
-        expect: case.expect,
+        expect: case.expect.clone(),
         tools: Vec::new(),
         rounds: 0,
         text: reason.to_string(),
@@ -822,14 +814,14 @@ fn render(rows: &[Row]) -> String {
         } else {
             row.tools.join(", ")
         };
-        let want = match row.expect.lane {
+        let want = match row.expect.lane.as_deref() {
             Some(lane) => lane_name(Some(lane)),
             None => "any",
         };
         out.push_str(&format!(
             "[{mark}] {}\n  lane: {} (want {want})\n  chooser: {}\n  tools: {tools}\n  rounds: {}\n  reply: {}\n\n",
             row.name,
-            lane_name(row.lane),
+            lane_name(row.lane.as_deref()),
             row.chooser,
             row.rounds,
             clip(&row.text)

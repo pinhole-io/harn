@@ -202,6 +202,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             plugin_registry,
             config_store,
             host_bins: context.host_bins.clone(),
+            shell_host,
             delegate_client,
         },
     )
@@ -234,6 +235,7 @@ pub(crate) async fn boot_with(
             plugin_registry,
             config_store: None,
             host_bins: harn_sandbox::HostBins::docker(),
+            shell_host: false,
             delegate_client: false,
         },
     )
@@ -259,6 +261,7 @@ async fn boot_with_shared(
         plugin_registry,
         config_store,
         host_bins,
+        shell_host,
         delegate_client,
     } = extras;
     if let Some(agents) = &agent_coordinator {
@@ -301,6 +304,11 @@ async fn boot_with_shared(
             primary_conversation: false,
             tool_state: Arc::clone(&tool_state),
             client: Arc::clone(&client_session),
+            workspace: workspace.clone(),
+            host_bins: host_bins.clone(),
+            shell_host,
+            input: Arc::clone(&input),
+            owns_session: false,
         },
     )
     .await
@@ -357,6 +365,7 @@ async fn boot_with_shared(
         max_tool_rounds,
         tool_loop_rounds,
         host_bins,
+        shell_host,
         context_windows: context_windows.clone(),
         coordination,
         swarm,
@@ -417,10 +426,10 @@ async fn boot_with_shared(
         max_tool_rounds,
         workflows,
         skip_approvals: approval_policy.skips_approvals(),
-        allow_plan_execute: true,
         context_windows: context_windows.clone(),
         coordination,
         agents: agent_coordinator.clone(),
+        agent: &crate::plugins::coding::HARN,
     }));
     Ok(AppState {
         server_id,
@@ -455,6 +464,7 @@ struct BootExtras<'a> {
     plugin_registry: Arc<PluginRegistry>,
     config_store: Option<Arc<crate::config::ConfigFileStore>>,
     host_bins: harn_sandbox::HostBins,
+    shell_host: bool,
     delegate_client: bool,
 }
 

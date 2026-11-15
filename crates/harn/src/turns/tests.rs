@@ -20,7 +20,7 @@ use crate::server::log::{CommandOutcome, EventLog, LiveEvent};
 
 struct FailChooser {
     hub: std::sync::Mutex<std::sync::Weak<TurnHub>>,
-    lane: Mutex<Option<Lane>>,
+    lane: Mutex<Option<String>>,
 }
 
 impl Completer for FailChooser {
@@ -33,7 +33,7 @@ impl Completer for FailChooser {
             if let Some(hub) = hub
                 && let Some(state) = hub.run_state.lock().await.as_ref()
             {
-                *self.lane.lock().await = Some(state.lane);
+                *self.lane.lock().await = Some(state.lane.clone());
             }
             Ok(ModelReply {
                 text: "still running".to_string(),
@@ -409,10 +409,10 @@ async fn hub_with_options(
         max_tool_rounds: 10_000,
         workflows,
         skip_approvals,
-        allow_plan_execute: true,
         context_windows: super::ContextWindows::new(),
         coordination: crate::config::CoordinationMode::Single,
         agents: None,
+        agent: &crate::plugins::coding::HARN,
     }));
     (hub, live)
 }
@@ -540,7 +540,7 @@ async fn chooser_failure_finishes_on_tool_loop() {
         }
         _ => panic!("expected assistant"),
     }
-    assert_eq!(*completer.lane.lock().await, Some(Lane::ToolLoop));
+    assert_eq!(*completer.lane.lock().await, Some("tool_loop".to_string()));
 }
 
 #[tokio::test]
@@ -924,7 +924,7 @@ impl TurnPlugin for LookupWorkflowPlugin {
         vec![super::WorkflowSpec {
             id: "files".to_string(),
             description: "Look up files with read tools.".to_string(),
-            lane: super::LanePolicy::Fixed(super::Lane::ToolLoop),
+            lane: "tool_loop".to_string(),
             tools: vec!["ping".to_string()],
             task_type: super::TaskType::Lookup,
             verifier_id: "unchecked".to_string(),
@@ -947,7 +947,7 @@ impl TurnPlugin for MigrateWorkflowPlugin {
         vec![super::WorkflowSpec {
             id: "migrate".to_string(),
             description: "Multi-step migration.".to_string(),
-            lane: super::LanePolicy::Fixed(super::Lane::PlanExecute),
+            lane: "plan_execute".to_string(),
             tools: Vec::new(),
             task_type: super::TaskType::Config,
             verifier_id: "unchecked".to_string(),
@@ -966,14 +966,17 @@ impl TurnPlugin for MigrateWorkflowPlugin {
 #[test]
 fn omitted_chooser_lane_uses_the_workflow_lane() {
     let registry = super::WorkflowRegistry::with_chat(4);
+    let drivers = super::catalog();
     let decision = super::triage(
         &registry,
         Some(&super::ChooserPick {
             workflow_id: Some("chat".to_string()),
             lane: None,
         }),
+        &[],
+        &drivers,
     );
-    assert_eq!(decision.state.lane, super::Lane::ToolLoop);
+    assert_eq!(decision.state.lane, "tool_loop");
     assert_eq!(decision.state.workflow_id, "chat");
 }
 

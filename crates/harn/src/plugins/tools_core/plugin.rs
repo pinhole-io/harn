@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::file::{FileTool, Kind};
-use crate::turns::{ApprovalResourceProjector, PluginTool, TurnPlugin};
+use crate::turns::{ApprovalResourceProjector, PluginTool, StartedRuntime, TurnError, TurnPlugin};
 use superglue::tools::Tool;
 
 /// Plugin id. The default config enables this id.
@@ -73,15 +73,23 @@ impl TurnPlugin for ToolsCore {
         ID
     }
 
-    fn for_workspace(&self, workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
-        Some(Arc::new(self.with_root(workspace.to_path_buf())))
+    fn description(&self) -> &'static str {
+        "Read, search, and edit workspace files. Run a shell command in the sandbox."
     }
 
-    fn bind_client(
-        &self,
-        session: &Arc<crate::turns::ClientSession>,
-    ) -> Option<Arc<dyn TurnPlugin>> {
-        Some(Arc::new(self.with_client(Arc::clone(session))))
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a crate::turns::RuntimePluginContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let rooted = self
+                .with_root(context.workspace.clone())
+                .with_shell_host(self.shell_host || context.shell_host)
+                .with_client(Arc::clone(&context.client));
+            Ok(StartedRuntime::Replace(Arc::new(rooted)))
+        })
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

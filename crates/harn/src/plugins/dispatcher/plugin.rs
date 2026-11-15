@@ -26,6 +26,10 @@ impl TurnPlugin for Dispatcher {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        "Run a prompt now or on a schedule in a new conversation."
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![
             Arc::new(DispatchTool {

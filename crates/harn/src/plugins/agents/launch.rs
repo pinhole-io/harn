@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
+use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 
 use super::swarm::{self, Role, add_worktree};
 
@@ -16,7 +16,7 @@ pub(super) struct LaunchJob {
     pub(super) label: String,
     pub(super) retries: u32,
     pub(super) prompt: String,
-    pub(super) profile: RuntimeProfile,
+    pub(super) spec: &'static AgentSpec,
     pub(super) repo: PathBuf,
     pub(super) worktree: String,
     pub(super) branch: String,
@@ -45,7 +45,7 @@ pub(super) async fn prepare(
     for job in jobs {
         let (workspace, branch) = place(&job).await?;
         let (child_id, runtime) = manager
-            .create_agent(job.profile, Some(workspace.clone()))
+            .create_agent(job.spec, Some(workspace.clone()))
             .await
             .map_err(|_| "agent runtime unavailable".to_string())?;
         prepared.push(PreparedChild {

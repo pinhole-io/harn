@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use super::{EvalModel, Script, finish_prompt, has, offered, scratch};
 use crate::config::CoordinationMode;
-use crate::turns::Lane;
 
 const SPEC_FILE: &str = "SPEC.md";
 pub(super) const ACCEPT_SUM: &str = "add returns the sum of two integers.";
@@ -53,7 +52,7 @@ async fn spec_read_returns_the_acceptance_line() {
     )
     .await;
     let names = offered(&model).await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Read));
+    assert_eq!(*model.lane.lock().await, Some("read".to_string()));
     assert!(has(&names, "read"));
     assert!(!has(&names, "write"));
     assert!(text.contains(ACCEPT_SUM));
@@ -76,7 +75,7 @@ async fn spec_plan_keeps_each_acceptance_check() {
         "Plan the work in SPEC.md.",
     )
     .await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::PlanExecute));
+    assert_eq!(*model.lane.lock().await, Some("plan_execute".to_string()));
     assert_eq!(model.calls.load(Ordering::SeqCst), 4);
     assert!(text.contains("Plan summary:"));
     assert!(text.contains(ACCEPT_SUM));
@@ -101,7 +100,7 @@ async fn spec_plan_with_two_steps_still_runs() {
         "Plan a short change from SPEC.md.",
     )
     .await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::PlanExecute));
+    assert_eq!(*model.lane.lock().await, Some("plan_execute".to_string()));
     assert!(text.contains("Plan summary:"));
     assert!(text.contains(ACCEPT_SUM));
     assert!(text.contains(ACCEPT_SIGN));
@@ -118,7 +117,7 @@ async fn spec_code_runs_once() {
         "Implement SPEC.md.",
     )
     .await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Code));
+    assert_eq!(*model.lane.lock().await, Some("code".to_string()));
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     assert!(text.contains(CODE_REPLY));
 }
@@ -135,7 +134,7 @@ async fn spec_research_cites_the_spec_and_cannot_write() {
     )
     .await;
     let names = offered(&model).await;
-    assert_eq!(*model.lane.lock().await, Some(Lane::Research));
+    assert_eq!(*model.lane.lock().await, Some("research".to_string()));
     assert!(!has(&names, "write"));
     assert!(text.contains("Source: SPEC.md"));
     assert!(text.contains(ACCEPT_SUM));

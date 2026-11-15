@@ -20,10 +20,10 @@ use crate::server::log::SOURCE_SERVER;
 struct CancelPrime(Vec<Arc<dyn super::plugin::TurnPlugin>>);
 
 /// Tool-round cap for one [`TurnHub::drive_limited`] call.
-pub(super) struct ToolRoundLimit {
-    pub(super) max_tool_rounds: u32,
-    pub(super) failures: Arc<Mutex<FailureTracker>>,
-    pub(super) answer_after_tool_cap: bool,
+pub(crate) struct ToolRoundLimit {
+    pub(crate) max_tool_rounds: u32,
+    pub(crate) failures: Arc<Mutex<FailureTracker>>,
+    pub(crate) answer_after_tool_cap: bool,
 }
 
 impl Drop for CancelPrime {
@@ -41,7 +41,7 @@ impl Drop for ActiveToolState<'_> {
 }
 
 impl TurnHub {
-    pub(super) async fn run_turn(self: &Arc<Self>, job: Job) {
+    pub(crate) async fn run_turn(self: &Arc<Self>, job: Job) {
         let command_id = job.command_id.clone();
         let conversation_id = self.conversation_id.clone();
         let span = tracing::info_span!(
@@ -95,7 +95,7 @@ impl TurnHub {
             system_note: &projection.system_note,
             current_time: jiff::Timestamp::now(),
         };
-        let mut prompt_slots = PromptSlots::new();
+        let mut prompt_slots = PromptSlots::with_identity(self.agent.prompt);
         if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots).await {
             self.store_error(&job.command_id, err.message).await;
             return;
@@ -169,7 +169,7 @@ impl TurnHub {
     ///
     /// Plan approval runs after the draft model call has cleared its lane.
     /// This installs a lane only for the question, stores the request, then waits.
-    pub(super) async fn ask(
+    pub(crate) async fn ask(
         &self,
         question: crate::plugins::user_input::InputQuestion,
     ) -> Result<crate::plugins::user_input::InputAnswer, &'static str> {
@@ -198,7 +198,7 @@ impl TurnHub {
     }
 
     /// One Act call with an explicit tool-round cap and failure tracker.
-    pub(super) async fn drive_limited(
+    pub(crate) async fn drive_limited(
         &self,
         job: &Job,
         prep: &TurnPrep,
@@ -417,7 +417,7 @@ impl TurnHub {
         Ok(())
     }
 
-    pub(super) async fn publish_delta(
+    pub(crate) async fn publish_delta(
         &self,
         command_id: &str,
         text: &str,
@@ -479,7 +479,7 @@ impl TurnHub {
         }
     }
 
-    pub(super) async fn store_error(&self, command_id: &str, reason: &str) {
+    pub(crate) async fn store_error(&self, command_id: &str, reason: &str) {
         tracing::warn!(reason, "turn failed");
         let mut log = self.log.lock().await;
         if log

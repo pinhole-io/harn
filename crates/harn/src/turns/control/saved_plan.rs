@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 
 use super::state::Step;
 
-pub(super) struct SavedPlan {
-    pub(super) public_id: String,
-    pub(super) task_refs: Vec<String>,
+pub(crate) struct SavedPlan {
+    pub(crate) public_id: String,
+    pub(crate) task_refs: Vec<String>,
 }
 
-pub(super) async fn save_drafted_plan(
+pub(crate) async fn save_drafted_plan(
     tools: &superglue::tools::ToolRegistry,
     title: &str,
     steps: &[Step],
@@ -59,7 +59,7 @@ pub(super) async fn save_drafted_plan(
     })
 }
 
-pub(super) async fn set_status(
+pub(crate) async fn set_status(
     tools: &superglue::tools::ToolRegistry,
     plan_id: &str,
     status: &str,
@@ -78,7 +78,7 @@ pub(super) async fn set_status(
         .map_err(|error| clip_line(&error.to_string(), 160))
 }
 
-pub(super) async fn mark_task(
+pub(crate) async fn mark_task(
     tools: &superglue::tools::ToolRegistry,
     plan_id: Option<&str>,
     task_id: Option<&str>,

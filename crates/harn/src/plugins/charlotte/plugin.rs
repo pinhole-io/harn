@@ -27,10 +27,12 @@ use tokio::sync::{Mutex, watch};
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{
     PluginSettingDefault, PluginSettingKind, PluginSettingSpec, PluginSettingValue, PluginTool,
-    ResolvedPluginSetting, RuntimePluginContext, RuntimeToolState, TurnError, TurnPlugin,
+    ResolvedPluginSetting, RuntimePluginContext, RuntimeToolState, StartedRuntime, TurnError,
+    TurnPlugin,
 };
 
 pub(crate) const ID: &str = "charlotte";
+const DESCRIPTION: &str = "Search the public web, fetch pages, and open a browser.";
 
 const READY_PROMPT: &str = "\
 ## Charlotte web tools
@@ -239,6 +241,10 @@ impl TurnPlugin for Charlotte {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        DESCRIPTION
+    }
+
     fn settings(&self) -> &'static [PluginSettingSpec] {
         SETTINGS
     }
@@ -246,14 +252,13 @@ impl TurnPlugin for Charlotte {
     fn start_runtime<'a>(
         &'a self,
         context: &'a RuntimePluginContext,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Arc<dyn TurnPlugin>>, TurnError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>> {
         Box::pin(async move {
             if !context.primary_conversation {
-                return Ok(Some(Arc::new(CharlotteNoop) as Arc<dyn TurnPlugin>));
+                return Ok(StartedRuntime::Replace(Arc::new(CharlotteNoop)));
             }
             let Some(host) = &self.host else {
-                return Ok(Some(Arc::new(CharlotteNoop) as Arc<dyn TurnPlugin>));
+                return Ok(StartedRuntime::Replace(Arc::new(CharlotteNoop)));
             };
             let Some(http) = &self.http else {
                 return Err(TurnError {
@@ -291,11 +296,11 @@ impl TurnPlugin for Charlotte {
                     )
                 })
                 .collect();
-            Ok(Some(Arc::new(CharlotteRuntime {
+            Ok(StartedRuntime::Replace(Arc::new(CharlotteRuntime {
                 activation,
                 tools,
                 ready_prompt: self.ready_prompt.clone(),
-            }) as Arc<dyn TurnPlugin>))
+            })))
         })
     }
 
@@ -314,6 +319,10 @@ impl TurnPlugin for CharlotteNoop {
     fn id(&self) -> &'static str {
         ID
     }
+
+    fn description(&self) -> &'static str {
+        DESCRIPTION
+    }
 }
 
 struct CharlotteRuntime {
@@ -325,6 +334,10 @@ struct CharlotteRuntime {
 impl TurnPlugin for CharlotteRuntime {
     fn id(&self) -> &'static str {
         ID
+    }
+
+    fn description(&self) -> &'static str {
+        DESCRIPTION
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {

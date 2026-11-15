@@ -64,6 +64,8 @@ type Page =
 type ListItem = PluginConfigDescriptor | PluginSettingDescriptor | DispatchSchedule | string
 
 const CORE = 'core'
+const CORE_DESCRIPTION = 'Server settings for approvals, the shell, coordination, and limits.'
+const PLUGIN_ENABLED = 'plugin-enabled'
 const SKIP_APPROVALS = 'skip_approvals'
 const SHELL_HOST = 'shell_host'
 const DELEGATE_CLIENT = 'delegate_client_capabilities'
@@ -90,6 +92,7 @@ export function PluginSettings({
   onClose,
   onSave,
   onSaveCore,
+  onTogglePlugin,
   onScheduleAction,
 }: {
   view: ConfigView
@@ -99,13 +102,11 @@ export function PluginSettings({
   onClose: () => void
   onSave: (pluginId: string, key: string, value: SettingValue) => Promise<void>
   onSaveCore: (update: CoreConfigPatch) => Promise<void>
+  onTogglePlugin: (pluginId: string, enabled: boolean) => Promise<void>
   onScheduleAction: (id: string, action: ScheduleAction) => Promise<void>
 }) {
   const dimensions = useTerminalDimensions()
-  const plugins = useMemo(
-    () => view.plugins.filter((plugin) => plugin.settings.length > 0 || plugin.id === 'dispatcher'),
-    [view],
-  )
+  const plugins = useMemo(() => view.plugins, [view])
   const topItems: readonly ListItem[] = useMemo(() => [CORE, ...plugins], [plugins])
   const skipApprovals = view.core?.skipApprovals ?? false
   const shellHost = view.core?.shellHost ?? false
@@ -138,8 +139,8 @@ export function PluginSettings({
     ) {
       return ['confirm']
     }
-    if (page.kind === 'settings') return plugin?.settings ?? []
-    if (page.kind === 'schedules') return schedules
+    if (page.kind === 'settings') return [PLUGIN_ENABLED, ...(plugin?.settings ?? [])]
+    if (page.kind === 'schedules') return [PLUGIN_ENABLED, ...schedules]
     if (page.kind === 'schedule') return schedule ? scheduleActions(schedule) : []
     if (page.kind === 'confirm-cancel') return ['confirm']
     if (page.kind === 'choices') return choices
@@ -159,10 +160,10 @@ export function PluginSettings({
       else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
         setPage({ kind: 'plugins' })
       } else if (
-      page.kind === 'confirm-skip-approvals' ||
-      page.kind === 'confirm-shell-host' ||
-      page.kind === 'confirm-delegate-off' ||
-      page.kind === 'confirm-orchestrate' ||
+        page.kind === 'confirm-skip-approvals' ||
+        page.kind === 'confirm-shell-host' ||
+        page.kind === 'confirm-delegate-off' ||
+        page.kind === 'confirm-orchestrate' ||
         page.kind === 'core-choices' ||
         page.kind === 'core-edit'
       ) {
@@ -178,6 +179,14 @@ export function PluginSettings({
       return
     }
     if (page.kind === 'edit' || page.kind === 'core-edit' || saving) return
+    if (key.name === 'space' && page.kind === 'plugins') {
+      key.preventDefault()
+      const selectedItem = topItems[active]
+      if (selectedItem && typeof selectedItem !== 'string' && 'settings' in selectedItem) {
+        void togglePlugin(selectedItem)
+      }
+      return
+    }
     if (key.name === 'up' || key.name === 'down') {
       key.preventDefault()
       setSelected((index) => clamp(index + (key.name === 'up' ? -1 : 1), items.length))
@@ -280,13 +289,17 @@ export function PluginSettings({
       void saveCore({ coordination: choice })
     }
     if (page.kind === 'schedules') {
-      const selectedSchedule = schedules[active]
-      if (selectedSchedule) {
+      const selectedItem = items[active]
+      if (selectedItem === PLUGIN_ENABLED) {
+        if (plugin) void togglePlugin(plugin)
+        return
+      }
+      if (typeof selectedItem !== 'string' && selectedItem && 'status' in selectedItem) {
         setMessage('')
         setPage({
           kind: 'schedule',
           pluginId: page.pluginId,
-          scheduleId: selectedSchedule.id,
+          scheduleId: selectedItem.id,
         })
       }
       return
@@ -311,8 +324,13 @@ export function PluginSettings({
       return
     }
     if (page.kind === 'settings') {
-      const selectedSetting = plugin?.settings[active]
-      if (!selectedSetting) return
+      const selectedItem = items[active]
+      if (selectedItem === PLUGIN_ENABLED) {
+        if (plugin) void togglePlugin(plugin)
+        return
+      }
+      if (typeof selectedItem === 'string' || !selectedItem || !('key' in selectedItem)) return
+      const selectedSetting = selectedItem
       if (selectedSetting.type === PluginSettingType.BOOLEAN) {
         const value = toggledValue(selectedSetting)
         if (value) void save(selectedSetting, value)
@@ -360,6 +378,19 @@ export function PluginSettings({
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Schedule update failed.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function togglePlugin(selectedPlugin: PluginConfigDescriptor): Promise<void> {
+    setSaving(true)
+    setMessage('')
+    try {
+      await onTogglePlugin(selectedPlugin.id, !selectedPlugin.enabled)
+      setMessage('Saved. Restart Harn to apply this setting.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Plugin update failed.')
     } finally {
       setSaving(false)
     }
@@ -428,7 +459,8 @@ export function PluginSettings({
         ? 'No schedules'
         : 'Dispatcher is disabled'
       : 'No plugin settings'
-  const listHeight = modalBodyRows(layout, 3)
+  const listHeight = modalBodyRows(layout, 4)
+  const description = selectedDescription(page, topItems, active, plugin)
   const start = windowStart(active, items.length, listHeight)
   const shown = items.slice(start, start + listHeight)
   const footerError = message.includes('failed') || message.startsWith('Enter')
@@ -440,10 +472,15 @@ export function PluginSettings({
         style={{
           backgroundColor: theme.surface,
           flexShrink: 0,
-          height: 1,
+          height: 2,
+          overflow: 'hidden',
           width: '100%',
         }}
-      />
+      >
+        <text bg={theme.surface} fg={theme.textMuted} wrapMode="word">
+          {description}
+        </text>
+      </box>
       <ModalBody>
         {page.kind === 'edit' || page.kind === 'core-edit' ? (
           <box
@@ -557,7 +594,9 @@ export function PluginSettings({
           </box>
         )}
       </ModalBody>
-      <ModalFooter error={footerError}>{saving ? 'Saving…' : message}</ModalFooter>
+      <ModalFooter error={footerError}>
+        {saving ? 'Saving…' : message || (page.kind === 'plugins' ? 'space toggles' : '')}
+      </ModalFooter>
     </ModalShell>
   )
 }
@@ -582,6 +621,25 @@ function pageTitle(
   if (page.kind === 'confirm-cancel')
     return `Cancel ${schedule?.name ?? schedule?.id ?? 'schedule'}`
   return setting?.label ?? 'Edit setting'
+}
+
+function selectedDescription(
+  page: Page,
+  topItems: readonly ListItem[],
+  active: number,
+  plugin?: PluginConfigDescriptor,
+): string {
+  if ('pluginId' in page) return plugin?.description ?? ''
+  if (page.kind === 'plugins') {
+    const item = topItems[active]
+    if (item && typeof item !== 'string' && 'description' in item) return item.description
+  }
+  return CORE_DESCRIPTION
+}
+
+function pluginEnabled(view: ConfigView, page: Page): boolean {
+  if (!('pluginId' in page)) return false
+  return view.plugins.some((item) => item.id === page.pluginId && item.enabled)
 }
 
 function rowText(
@@ -637,6 +695,14 @@ function rowText(
   }
   if (page.kind === 'confirm-orchestrate') {
     return { key: 'confirm', label: 'Turn on: orchestrate', detail: '' }
+  }
+  if (item === PLUGIN_ENABLED && (page.kind === 'settings' || page.kind === 'schedules')) {
+    const current = pluginEnabled(view, page)
+    return {
+      key: PLUGIN_ENABLED,
+      label: 'Enabled',
+      detail: current ? 'enabled' : 'disabled',
+    }
   }
   if (page.kind === 'plugins' && typeof item !== 'string' && 'settings' in item) {
     return { key: item.id, label: item.id, detail: item.enabled ? 'enabled' : 'disabled' }

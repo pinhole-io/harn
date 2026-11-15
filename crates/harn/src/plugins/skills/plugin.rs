@@ -49,6 +49,10 @@ impl TurnPlugin for Skills {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        "Create, read, update, and delete Harn skills."
+    }
+
     fn tool_registrations(&self) -> Vec<PluginTool> {
         let mut registration = PluginTool::new(Arc::new(SkillTool));
         registration.approval_resource = Some(skill_action_resource());

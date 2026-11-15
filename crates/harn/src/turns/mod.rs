@@ -2,11 +2,12 @@
 //!
 //! Lock `inner` before `log`. Do not hold either lock across the model call.
 
+mod agent;
 mod approval;
 mod client_broker;
 mod command;
 mod completion;
-mod control;
+pub(crate) mod control;
 mod execution;
 mod gate;
 mod hub;
@@ -19,34 +20,41 @@ mod settings;
 mod stream;
 mod workspace;
 
+pub(crate) use agent::{
+    AgentSpec, CoordinationSource, DoneCheck, RoundBudget, ToolPolicy, ToolSet,
+};
 pub(crate) use approval::{ApprovalPolicy, PolicyDecision, Rule};
 pub(crate) use client_broker::{ClientBroker, ClientSession};
 pub(crate) use completion::{
     ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply, PromptBlocks,
     TokenCounts,
 };
+pub(crate) use control::{Budget, LoopLane, TurnDriver};
 #[cfg(test)]
-pub(crate) use control::{ChooserPick, Lane, WorkflowRegistry, is_chooser_prompt, triage};
+pub(crate) use control::{ChooserPick, WorkflowRegistry, catalog, is_chooser_prompt, triage};
 #[allow(unused_imports)]
-pub(crate) use control::{LanePolicy, TaskType, WorkflowSpec, registry_from_plugins};
+pub(crate) use control::{TaskType, WorkflowSpec, registry_from_plugins};
 pub(crate) use gate::{ToolBus, ToolSelection, registry_from_selected};
 #[cfg(test)]
 pub(super) use gate::{registry_from, registry_from_excluding};
 #[cfg(test)]
 pub(super) use hub::write_slot;
+pub(crate) use hub::{Finished, Job, TurnStop};
 pub(crate) use hub::{ModelSlots, TurnHub, TurnHubConfig, read_slot};
-pub(crate) use limits::{ContextWindows, ModelBudget, model_budget};
+pub(crate) use limits::{
+    CODE_GRAPH_FAILED, ContextWindows, ModelBudget, PLAN_GRAPH_FAILED, TURN_CANCELLED, model_budget,
+};
 pub(crate) use manager::{
     ClientOffer, ConversationManager, ConversationManagerConfig, ConversationManagerError,
-    RuntimeProfile, valid_conversation_id,
+    valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
 #[cfg(all(test, feature = "porque"))]
 pub(crate) use plugin::TurnDone;
 pub(crate) use plugin::{
     ApprovalResourceProjector, Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter,
-    PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, TurnError, TurnPlugin,
-    catalog_with, start_plugins_for_runtime, valid_plugin_id,
+    PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, StartedRuntime, TurnError,
+    TurnPlugin, TurnPrep, catalog_with, start_plugins_for_runtime, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 #[cfg(any(test, feature = "porque", feature = "charlotte"))]

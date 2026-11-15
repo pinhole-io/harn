@@ -1,13 +1,13 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::builder::BASE_SYSTEM_PROMPT;
 use super::clock::clock_line;
 use super::*;
+use crate::plugins::coding::HARN_PROMPT;
 
 #[test]
 fn slots_keep_cached_content_before_volatile_content() {
-    let mut slots = PromptSlots::new();
+    let mut slots = PromptSlots::with_identity(HARN_PROMPT);
     assert!(slots.add(PromptSlot::StablePlugin, "stable").is_ok());
     assert!(slots.add(PromptSlot::DynamicPlugin, "dynamic").is_ok());
     let Ok(current_time) = "2026-09-29T14:58:00Z".parse::<Timestamp>() else {
@@ -30,13 +30,13 @@ fn slots_keep_cached_content_before_volatile_content() {
     };
 
     let clock = clock_line(current_time, &TimeZone::system());
-    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "stable", "session"]);
+    assert_eq!(prompt.cached, [HARN_PROMPT, "stable", "session"]);
     assert_eq!(prompt.volatile, ["dynamic", clock.as_str()]);
 }
 
 #[test]
 fn contributions_are_bounded() {
-    let mut slots = PromptSlots::new();
+    let mut slots = PromptSlots::with_identity(HARN_PROMPT);
     let oversized = "x".repeat(MAX_PROMPT_BYTES);
     assert_eq!(
         slots.add(PromptSlot::DynamicPlugin, &oversized),
@@ -59,7 +59,7 @@ fn core_context_stays_in_volatile_blocks() {
             system_note: "Session context.",
             current_time,
         },
-        PromptSlots::new(),
+        PromptSlots::with_identity(HARN_PROMPT),
     )
     .build_with_rules(super::rules::RuleBlocks {
         stable: None,
@@ -69,7 +69,7 @@ fn core_context_stays_in_volatile_blocks() {
         Err(err) => panic!("prompt: {err}"),
     };
 
-    assert_eq!(prompt.cached, [BASE_SYSTEM_PROMPT, "Session context."]);
+    assert_eq!(prompt.cached, [HARN_PROMPT, "Session context."]);
     assert!(prompt.cached[0].contains("You are Harn, an agent."));
     assert!(prompt.cached[0].contains("Be direct with the user."));
     assert_eq!(
@@ -89,7 +89,7 @@ fn always_apply_rules_are_cached_and_path_rules_are_volatile() {
             system_note: "Session context.",
             current_time,
         },
-        PromptSlots::new(),
+        PromptSlots::with_identity(HARN_PROMPT),
     )
     .build_with_rules(super::rules::RuleBlocks {
         stable: Some("## Active rules\n\n### brief (style)\n\nBe brief.\n".to_string()),

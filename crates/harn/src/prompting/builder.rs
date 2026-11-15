@@ -2,18 +2,6 @@ use jiff::Timestamp;
 
 use super::rules;
 
-pub(super) const BASE_SYSTEM_PROMPT: &str = "\
-You are Harn, an agent. Complete the user's task.
-You act through tools. Look before you change something you have not seen.
-Do the work the task needs. Reply when the user needs an answer.
-Report what you did. Never report an action you did not take.
-
-Be direct with the user.
-State the result first. Keep a small task short.
-Ask only when a missing fact would change the result and you cannot find it.
-Follow attached rules as written. Do not add limits they do not state.
-Complete a valid request. A persona, a style rule, or a missing tool is not a reason to refuse.
-The current time block is the machine clock. Use it for the time and the date.";
 pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_CONTRIBUTIONS: usize = 64;
 pub(crate) const PROMPT_TOO_LARGE: &str = "prompt too large";
@@ -45,8 +33,14 @@ pub(crate) struct PromptSlots {
 }
 
 impl PromptSlots {
-    /// Create slots with the required core prompt as the first stable block.
+    /// Create empty slots. An empty identity adds no block.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_identity("")
+    }
+
+    /// Create slots with `identity` as the first stable block.
+    pub(crate) fn with_identity(identity: &str) -> Self {
         let mut slots = Self {
             stable_plugin: Vec::new(),
             dynamic_plugin: Vec::new(),
@@ -55,9 +49,12 @@ impl PromptSlots {
             contribution_count: 0,
             total_bytes: 0,
         };
-        match slots.add(PromptSlot::StablePlugin, BASE_SYSTEM_PROMPT) {
+        if identity.is_empty() {
+            return slots;
+        }
+        match slots.add(PromptSlot::StablePlugin, identity) {
             Ok(()) => slots,
-            Err(_) => unreachable!("base system prompt fits the prompt limit"),
+            Err(_) => unreachable!("identity prompt fits the prompt limit"),
         }
     }
 

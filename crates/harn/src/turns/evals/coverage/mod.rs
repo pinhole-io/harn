@@ -27,8 +27,8 @@ use super::harness::{
 use super::{HUB_CAP, WORKFLOW_ROUNDS};
 use crate::config::CoordinationMode;
 use crate::prompting::{SkillTier, delete_skill};
+use crate::turns::TurnHub;
 use crate::turns::completion::{Completer, CompleterError, CompletionRequest, ModelReply};
-use crate::turns::{Lane, TurnHub};
 
 fn reply(text: impl Into<String>) -> ModelReply {
     ModelReply {
@@ -43,7 +43,7 @@ fn chooser_json(lane: &str, workflow: &str) -> String {
 
 struct Note {
     hub: OnceLock<Weak<TurnHub>>,
-    lane: Mutex<Option<Lane>>,
+    lane: Mutex<Option<String>>,
     workflow: Mutex<String>,
     calls: AtomicUsize,
 }
@@ -68,7 +68,7 @@ impl Note {
             return;
         };
         if let Some(state) = hub.run_state.lock().await.as_ref() {
-            *self.lane.lock().expect("lane") = Some(state.lane);
+            *self.lane.lock().expect("lane") = Some(state.lane.clone());
             *self.workflow.lock().expect("workflow") = state.workflow_id.clone();
         }
     }

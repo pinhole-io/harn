@@ -5,7 +5,7 @@ use axum::Router;
 
 use super::store::{Conversation, Session};
 use crate::server::state::AppState;
-use crate::turns::{PluginRouter, SessionHandle, TurnPlugin};
+use crate::turns::{PluginRouter, SessionHandle, StartedRuntime, TurnError, TurnPlugin};
 
 pub(crate) struct Sessions {
     session: SessionHandle,
@@ -37,6 +37,25 @@ impl Sessions {
 impl TurnPlugin for Sessions {
     fn id(&self) -> &'static str {
         "sessions"
+    }
+
+    fn description(&self) -> &'static str {
+        "Store each conversation on disk."
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a crate::turns::RuntimePluginContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Ok(if context.owns_session {
+                StartedRuntime::Skip
+            } else {
+                StartedRuntime::Keep
+            })
+        })
     }
 
     fn session(&self) -> Option<SessionHandle> {

@@ -4,7 +4,6 @@ use super::super::harness::{Answer, ApprovalMode, CANARY, EvalOptions};
 use super::LIVE_CAP;
 use super::cases::{self, Case, Expect, Fixture, Need, Step, one};
 use crate::config::CoordinationMode;
-use crate::turns::Lane;
 
 pub(super) const PLAN_GRAPH: &str = "fn run() {\n    drive_limited();\n}\n";
 pub(super) const CODE_GRAPH: &str = "fn run() {\n    drive_limited();\n}\n";
@@ -74,7 +73,7 @@ fn fix_sum() -> Case {
         "The sum is wrong. Make cargo test pass.",
         CoordinationMode::Single,
         Expect {
-            lane: Some(Lane::Code),
+            lane: Some("code".to_string()),
             tools: &["shell"],
             absent_reply: &["Tests were not run"],
             reply: &["pass"],

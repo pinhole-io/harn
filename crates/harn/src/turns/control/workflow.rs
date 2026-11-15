@@ -1,20 +1,14 @@
 //! Workflow bundles registered by core and plugins.
 
-use super::state::{Lane, TaskType};
-
-/// Lane used when the chooser omits one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LanePolicy {
-    /// Use this lane.
-    Fixed(Lane),
-}
+use super::state::TaskType;
 
 /// One registered workflow bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkflowSpec {
     pub(crate) id: String,
     pub(crate) description: String,
-    pub(crate) lane: LanePolicy,
+    /// Driver id. `chat` uses `tool_loop`.
+    pub(crate) lane: String,
     /// Tool names to keep. Empty means the full conversation registry.
     pub(crate) tools: Vec<String>,
     pub(crate) task_type: TaskType,
@@ -31,7 +25,7 @@ impl WorkflowSpec {
         Self {
             id: CHAT_ID.to_string(),
             description: "General chat, lookups, and small tool tasks.".to_string(),
-            lane: LanePolicy::Fixed(Lane::ToolLoop),
+            lane: "tool_loop".to_string(),
             tools: Vec::new(),
             task_type: TaskType::Chat,
             verifier_id: super::verify::UNCHECKED_ID.to_string(),
@@ -42,11 +36,9 @@ impl WorkflowSpec {
         }
     }
 
-    /// Lane used when the chooser omits one.
-    pub(crate) fn resolve_lane(&self) -> Lane {
-        match &self.lane {
-            LanePolicy::Fixed(lane) => *lane,
-        }
+    /// Driver id used when the chooser omits one.
+    pub(crate) fn resolve_lane(&self) -> &str {
+        &self.lane
     }
 }
 
@@ -155,7 +147,7 @@ mod tests {
         assert!(registry.only_chat());
         assert_eq!(registry.chat().id, CHAT_ID);
         assert_eq!(registry.chat().max_rounds, 4);
-        assert_eq!(registry.chat().resolve_lane(), Lane::ToolLoop);
+        assert_eq!(registry.chat().resolve_lane(), "tool_loop");
     }
 
     #[test]
@@ -164,7 +156,7 @@ mod tests {
         let err = registry.register(WorkflowSpec {
             id: "chat".to_string(),
             description: "x".to_string(),
-            lane: LanePolicy::Fixed(Lane::ToolLoop),
+            lane: "tool_loop".to_string(),
             tools: Vec::new(),
             task_type: TaskType::Chat,
             verifier_id: "unchecked".to_string(),

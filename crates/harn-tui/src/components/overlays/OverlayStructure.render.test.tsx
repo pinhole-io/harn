@@ -52,6 +52,7 @@ test('model and plugin overlays use the shared header and body structure', async
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveCore={async () => undefined}
+      onTogglePlugin={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -61,6 +62,37 @@ test('model and plugin overlays use the shared header and body structure', async
   expect(plugins).toContain('Settings')
   expect(plugins).toContain('core')
   expect(plugins).toContain('server')
+  expect(plugins).toContain('Server settings for approvals')
+  expect(plugins).toContain('space toggles')
+})
+
+test('plugin list shows each plugin as enabled or disabled', async () => {
+  const plugins = await capture(
+    <PluginSettings
+      view={create(ConfigViewSchema, {
+        plugins: [
+          {
+            id: 'porque',
+            enabled: true,
+            description: 'Store and recall memory for the agent.',
+          },
+          { id: 'charlotte', enabled: false, description: 'Search the public web.' },
+        ],
+      })}
+      models={[]}
+      schedules={[]}
+      onClose={() => undefined}
+      onSave={async () => undefined}
+      onSaveCore={async () => undefined}
+      onTogglePlugin={async () => undefined}
+      onScheduleAction={async () => undefined}
+    />,
+  )
+
+  expect(plugins).toContain('porque')
+  expect(plugins).toContain('charlotte')
+  expect(plugins).toContain('enabled')
+  expect(plugins).toContain('disabled')
 })
 
 test('tool approvals open on the core settings page', async () => {
@@ -73,6 +105,7 @@ test('tool approvals open on the core settings page', async () => {
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveCore={async () => undefined}
+      onTogglePlugin={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -94,6 +127,7 @@ test('host shell shows on when enabled', async () => {
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveCore={async () => undefined}
+      onTogglePlugin={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
   )
@@ -114,6 +148,7 @@ test('core settings lists the swarm coordination fields', async () => {
       onClose={() => undefined}
       onSave={async () => undefined}
       onSaveCore={async () => undefined}
+      onTogglePlugin={async () => undefined}
       onScheduleAction={async () => undefined}
     />,
     80,

@@ -59,6 +59,7 @@ type OverlayModels = Pick<
   | 'reasoningLevels'
   | 'savePluginSetting'
   | 'saveCoreConfig'
+  | 'savePluginEnabled'
   | 'thinking'
   | 'toggleModel'
 >
@@ -163,6 +164,7 @@ export function AppOverlays({
           onClose={models.closePluginSettings}
           onSave={models.savePluginSetting}
           onSaveCore={models.saveCoreConfig}
+          onTogglePlugin={models.savePluginEnabled}
           onScheduleAction={models.changeSchedule}
         />
       ) : null}

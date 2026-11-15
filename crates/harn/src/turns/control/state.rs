@@ -1,19 +1,5 @@
 //! Sidecar control state for one conversation run.
 
-/// Lane selected after triage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lane {
-    Answer,
-    /// Workspace inspection. The machine keeps read-only tools.
-    Read,
-    ToolLoop,
-    /// Code changes. The model must run tests before it reports done.
-    Code,
-    /// Investigation. The machine keeps read and lookup tools.
-    Research,
-    PlanExecute,
-}
-
 /// Risk level for one plan step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Risk {
@@ -81,28 +67,31 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    pub(crate) fn for_lane(lane: Lane) -> Self {
-        match lane {
-            Lane::Answer => Self {
-                steps_left: 1,
-                tokens_left: 32_000,
-            },
-            Lane::Read => Self {
-                steps_left: 8,
-                tokens_left: 64_000,
-            },
-            Lane::ToolLoop | Lane::Research => Self {
-                steps_left: 4,
-                tokens_left: 64_000,
-            },
-            Lane::Code => Self {
-                steps_left: 8,
-                tokens_left: 128_000,
-            },
-            Lane::PlanExecute => Self {
-                steps_left: 8,
-                tokens_left: 128_000,
-            },
+    pub(crate) fn answer() -> Self {
+        Self {
+            steps_left: 1,
+            tokens_left: 32_000,
+        }
+    }
+
+    pub(crate) fn tool_loop() -> Self {
+        Self {
+            steps_left: 4,
+            tokens_left: 64_000,
+        }
+    }
+
+    pub(crate) fn read() -> Self {
+        Self {
+            steps_left: 8,
+            tokens_left: 64_000,
+        }
+    }
+
+    pub(crate) fn code() -> Self {
+        Self {
+            steps_left: 8,
+            tokens_left: 128_000,
         }
     }
 }
@@ -119,7 +108,8 @@ pub(crate) struct Pause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunState {
     pub(crate) workflow_id: String,
-    pub(crate) lane: Lane,
+    /// Driver id selected for this run.
+    pub(crate) lane: String,
     pub(crate) task_type: TaskType,
     pub(crate) success_criteria: String,
     pub(crate) verifier_id: String,

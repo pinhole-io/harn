@@ -140,6 +140,16 @@ impl RuntimeToolState {
     }
 }
 
+/// What one plugin contributes to a runtime.
+pub(crate) enum StartedRuntime {
+    /// Keep the server instance.
+    Keep,
+    /// Use this instance instead.
+    Replace(Arc<dyn TurnPlugin>),
+    /// Leave this plugin out of the runtime.
+    Skip,
+}
+
 /// Inputs for asynchronous per-conversation plugin construction.
 pub(crate) struct RuntimePluginContext {
     pub(crate) parent_id: String,
@@ -155,6 +165,12 @@ pub(crate) struct RuntimePluginContext {
     )]
     pub(crate) tool_state: Arc<RuntimeToolState>,
     pub(crate) client: Arc<super::ClientSession>,
+    pub(crate) workspace: PathBuf,
+    pub(crate) host_bins: harn_sandbox::HostBins,
+    pub(crate) shell_host: bool,
+    pub(crate) input: Arc<InputBroker>,
+    /// The conversation runtime owns the session handle. The sessions plugin stays out.
+    pub(crate) owns_session: bool,
 }
 
 /// Server-owned inputs used while constructing built-in plugins.
@@ -172,54 +188,9 @@ pub(crate) struct PluginContext {
     pub(crate) shell_host: bool,
 }
 
-/// Build plugin state that is safe to share with one conversation runtime.
+/// Build the plugin list for one runtime.
 ///
-/// The sessions plugin is replaced by the runtime-owned conversation handle.
-/// The user-input plugin gets a fresh broker so requests cannot cross runtimes.
-pub(crate) async fn plugins_for_runtime(
-    plugins: &[Arc<dyn TurnPlugin>],
-    input: Arc<InputBroker>,
-    workspace: PathBuf,
-    host_bins: &harn_sandbox::HostBins,
-    context: &RuntimePluginContext,
-) -> Result<Vec<Arc<dyn TurnPlugin>>, TurnError> {
-    let mut runtime_plugins: Vec<Arc<dyn TurnPlugin>> = Vec::with_capacity(plugins.len());
-    for plugin in plugins {
-        let runtime =
-            match plugin.id() {
-                "tools-core" => {
-                    let rooted = plugin
-                        .for_workspace(&workspace)
-                        .unwrap_or_else(|| Arc::clone(plugin));
-                    rooted.bind_client(&context.client).or_else(|| Some(rooted))
-                }
-                "sessions" => None,
-                "user-input" => Some(Arc::new(crate::plugins::user_input::UserInput::new(
-                    Arc::clone(&input),
-                )) as Arc<dyn TurnPlugin>),
-                "processes" => Some(
-                    Arc::new(crate::plugins::processes::Processes::with_host_bins(
-                        workspace.clone(),
-                        host_bins.clone(),
-                    )) as Arc<dyn TurnPlugin>,
-                ),
-                _ => match plugin.start_runtime(context).await {
-                    Ok(runtime) => runtime.or_else(|| Some(Arc::clone(plugin))),
-                    Err(error) => {
-                        for runtime in runtime_plugins {
-                            runtime.shutdown().await;
-                        }
-                        return Err(error);
-                    }
-                },
-            };
-        if let Some(runtime) = runtime {
-            runtime_plugins.push(runtime);
-        }
-    }
-    Ok(runtime_plugins)
-}
-
+/// [`StartedRuntime::Skip`] leaves that plugin out. [`StartedRuntime::Keep`] uses the server instance.
 pub(crate) async fn start_plugins_for_runtime(
     plugins: &[Arc<dyn TurnPlugin>],
     context: &RuntimePluginContext,
@@ -227,7 +198,9 @@ pub(crate) async fn start_plugins_for_runtime(
     let mut runtime_plugins: Vec<Arc<dyn TurnPlugin>> = Vec::with_capacity(plugins.len());
     for plugin in plugins {
         let runtime = match plugin.start_runtime(context).await {
-            Ok(runtime) => runtime.unwrap_or_else(|| Arc::clone(plugin)),
+            Ok(StartedRuntime::Replace(runtime)) => runtime,
+            Ok(StartedRuntime::Keep) => Arc::clone(plugin),
+            Ok(StartedRuntime::Skip) => continue,
             Err(error) => {
                 for runtime in runtime_plugins {
                     runtime.shutdown().await;
@@ -367,6 +340,11 @@ pub(crate) trait TurnPlugin: Send + Sync {
     /// Stable name used in the config list and in logs.
     fn id(&self) -> &'static str;
 
+    /// One sentence for the settings list and `harn plugins`.
+    fn description(&self) -> &'static str {
+        ""
+    }
+
     /// Typed, non-sensitive settings this plugin exposes through `/config`.
     fn settings(&self) -> &'static [PluginSettingSpec] {
         &[]
@@ -401,24 +379,18 @@ pub(crate) trait TurnPlugin: Send + Sync {
         None
     }
 
-    /// A copy of this plugin rooted at `workspace`.
-    fn for_workspace(&self, _workspace: &std::path::Path) -> Option<Arc<dyn TurnPlugin>> {
-        None
-    }
-
-    /// A copy that sends filesystem and terminal calls to the editor.
-    fn bind_client(&self, _session: &Arc<super::ClientSession>) -> Option<Arc<dyn TurnPlugin>> {
-        None
-    }
-
     /// Build asynchronous runtime-local state.
     #[allow(clippy::type_complexity)]
     fn start_runtime<'a>(
         &'a self,
         context: &'a RuntimePluginContext,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Arc<dyn TurnPlugin>>, TurnError>> + Send + 'a>>
-    {
-        Box::pin(async move { Ok(self.for_runtime(&context.parent_id)) })
+    ) -> Pin<Box<dyn Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(match self.for_runtime(&context.parent_id) {
+                Some(plugin) => StartedRuntime::Replace(plugin),
+                None => StartedRuntime::Keep,
+            })
+        })
     }
 
     /// Release resources that only belong to the focused conversation.
@@ -510,6 +482,8 @@ pub struct PluginStatus {
     pub id: &'static str,
     /// `true` when `enabled` contains this id.
     pub enabled: bool,
+    /// One sentence. Empty when the plugin does not provide one.
+    pub description: &'static str,
 }
 
 /// Catalog rows plus config ids that are not in the catalog.
@@ -734,11 +708,13 @@ pub fn plugin_report(enabled: &[String]) -> PluginReport {
         };
     };
     let ids = catalog.ids();
-    let known = ids
+    let known = catalog
+        .plugins()
         .iter()
-        .map(|id| PluginStatus {
-            id,
-            enabled: enabled.iter().any(|name| name == id),
+        .map(|plugin| PluginStatus {
+            id: plugin.id(),
+            enabled: enabled.iter().any(|name| name == plugin.id()),
+            description: plugin.description(),
         })
         .collect();
     let unknown = enabled
@@ -993,6 +969,12 @@ mod tests {
             expected
         );
         assert!(report.known.iter().all(|plugin| !plugin.enabled));
+        assert!(
+            report
+                .known
+                .iter()
+                .all(|plugin| !plugin.description.is_empty())
+        );
         assert_eq!(report.unknown, ["missing".to_string()]);
         let ids = match catalog() {
             Ok(catalog) => catalog.ids(),

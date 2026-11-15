@@ -173,6 +173,12 @@ pub enum ConfigError {
     /// A plugin id is empty, too long, or repeated.
     #[error("invalid plugin")]
     InvalidPlugin,
+    /// `HARN_PLUGINS` replaces the file list at startup.
+    #[error("HARN_PLUGINS overrides the plugin list")]
+    PluginListFromEnvironment,
+    /// `agents`, `dispatcher`, or `porque` is on without `sessions`.
+    #[error("sessions stays on while agents, dispatcher, or porque is on")]
+    PluginNeedsSessions,
     /// The thinking level is not one of the known names.
     #[error("invalid thinking level")]
     InvalidThinking,

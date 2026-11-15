@@ -162,7 +162,7 @@ impl Completer for SuperGlueCompleter {
     ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
             let state = chooser_state(request.request);
-            let questions = chooser_questions(request.workflows);
+            let questions = chooser_questions(request.workflows, request.lanes);
             let body = superglue::systemone::SystemOneRequest::new(state, questions)
                 .with_model(TRIAGE_MODEL);
             let credentials = superglue::providers::ProviderCredentials::from_env();
@@ -176,11 +176,15 @@ impl Completer for SuperGlueCompleter {
                 result = &mut call => result,
             };
             match response {
-                Ok(response) => Ok(pick_from_answers(
-                    &response,
-                    request.workflows,
-                    CHOOSER_MIN_CONFIDENCE,
-                )),
+                Ok(response) => {
+                    let allowed: Vec<&str> = request.lanes.iter().map(|(id, _)| *id).collect();
+                    Ok(pick_from_answers(
+                        &response,
+                        request.workflows,
+                        CHOOSER_MIN_CONFIDENCE,
+                        &allowed,
+                    ))
+                }
                 Err(err) => Err(map_system_one(&err)),
             }
         })

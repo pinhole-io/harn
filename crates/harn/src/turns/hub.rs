@@ -6,8 +6,9 @@ use harn_protocol::v1::{self, UiCommand};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::agent::AgentSpec;
 use super::completion::{Completer, ModelReply};
-use super::control::{RunState, VerifierRegistry, WorkflowRegistry};
+use super::control::{RunState, TurnDriver, VerifierRegistry, WorkflowRegistry, drivers_for};
 use super::gate::ToolBus;
 use super::limits::{COMPACT_FAILED, ContextWindows};
 use super::plugin::{RuntimeToolState, SessionHandle, TurnPlugin};
@@ -30,37 +31,37 @@ pub(crate) fn write_slot(slot: &std::sync::Mutex<String>, value: &str) {
     }
 }
 
-pub(super) struct ActiveTurn {
-    pub(super) command_id: String,
-    pub(super) cancel: CancellationToken,
+pub(crate) struct ActiveTurn {
+    pub(crate) command_id: String,
+    pub(crate) cancel: CancellationToken,
 }
 
-pub(super) struct TurnInner {
-    pub(super) session: Option<SessionHandle>,
-    pub(super) active: Option<ActiveTurn>,
-    pub(super) plugins: Vec<Arc<dyn TurnPlugin>>,
-    pub(super) pending: VecDeque<PendingJob>,
+pub(crate) struct TurnInner {
+    pub(crate) session: Option<SessionHandle>,
+    pub(crate) active: Option<ActiveTurn>,
+    pub(crate) plugins: Vec<Arc<dyn TurnPlugin>>,
+    pub(crate) pending: VecDeque<PendingJob>,
 }
 
-pub(super) struct Finished {
-    pub(super) reply: ModelReply,
-    pub(super) reasoning: String,
+pub(crate) struct Finished {
+    pub(crate) reply: ModelReply,
+    pub(crate) reasoning: String,
 }
 
-pub(super) enum TurnStop {
+pub(crate) enum TurnStop {
     Static(&'static str),
     Detail(String),
 }
 
 impl TurnStop {
-    pub(super) fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Static(text) => text,
             Self::Detail(text) => text,
         }
     }
 
-    pub(super) fn static_reason(&self) -> &'static str {
+    pub(crate) fn static_reason(&self) -> &'static str {
         match self {
             Self::Static(text) => text,
             Self::Detail(_) => COMPACT_FAILED,
@@ -74,64 +75,66 @@ impl From<&'static str> for TurnStop {
     }
 }
 
-pub(super) struct Job {
-    pub(super) command_id: String,
-    pub(super) prompt: String,
-    pub(super) images: Vec<StoredImage>,
-    pub(super) unattended: bool,
-    pub(super) cancel: CancellationToken,
+pub(crate) struct Job {
+    pub(crate) command_id: String,
+    pub(crate) prompt: String,
+    pub(crate) images: Vec<StoredImage>,
+    pub(crate) unattended: bool,
+    pub(crate) cancel: CancellationToken,
 }
 
 pub(crate) struct PendingJob {
-    pub(super) command_id: String,
-    pub(super) prompt: String,
-    pub(super) images: Vec<StoredImage>,
-    pub(super) unattended: bool,
-    pub(super) mode: v1::PromptMode,
-    pub(super) target_command_id: String,
+    pub(crate) command_id: String,
+    pub(crate) prompt: String,
+    pub(crate) images: Vec<StoredImage>,
+    pub(crate) unattended: bool,
+    pub(crate) mode: v1::PromptMode,
+    pub(crate) target_command_id: String,
 }
 
 /// Transcript, plugin list, and the single active turn.
 pub(crate) struct TurnHub {
-    pub(super) log: Arc<Mutex<EventLog>>,
-    pub(super) inner: Mutex<TurnInner>,
-    pub(super) completer: Arc<dyn Completer>,
-    pub(super) tools: superglue::tools::ToolRegistry,
-    pub(super) unattended_tools: superglue::tools::ToolRegistry,
-    pub(super) bus: Arc<ToolBus>,
-    pub(super) input: Arc<InputBroker>,
-    pub(super) client: Arc<super::ClientBroker>,
+    pub(crate) log: Arc<Mutex<EventLog>>,
+    pub(crate) inner: Mutex<TurnInner>,
+    pub(crate) completer: Arc<dyn Completer>,
+    pub(crate) tools: superglue::tools::ToolRegistry,
+    pub(crate) unattended_tools: superglue::tools::ToolRegistry,
+    pub(crate) bus: Arc<ToolBus>,
+    pub(crate) input: Arc<InputBroker>,
+    pub(crate) client: Arc<super::ClientBroker>,
     /// `trusted` session mode. Shared with both approval gates.
-    pub(super) trusted: Arc<AtomicBool>,
-    pub(super) tool_state: Arc<RuntimeToolState>,
-    pub(super) steering: Arc<Mutex<VecDeque<super::plugin::TurnMessage>>>,
+    pub(crate) trusted: Arc<AtomicBool>,
+    pub(crate) tool_state: Arc<RuntimeToolState>,
+    pub(crate) steering: Arc<Mutex<VecDeque<super::plugin::TurnMessage>>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
-    pub(super) model: Arc<std::sync::Mutex<String>>,
+    pub(crate) model: Arc<std::sync::Mutex<String>>,
     /// Shared with [`SuperGlueCompleter`]. `complete` copies it at the start of the call.
-    pub(super) thinking: Arc<std::sync::Mutex<String>>,
+    pub(crate) thinking: Arc<std::sync::Mutex<String>>,
     /// Model from config. A new session restores this when the path has no model.
-    pub(super) boot_model: String,
+    pub(crate) boot_model: String,
     /// Thinking level from config. A new session restores this when the path has none.
-    pub(super) boot_thinking: String,
+    pub(crate) boot_thinking: String,
     /// Session id for this runtime. Empty on the legacy hub.
-    pub(super) conversation_id: String,
-    pub(super) max_tool_rounds: u32,
+    pub(crate) conversation_id: String,
+    pub(crate) max_tool_rounds: u32,
     /// Workflows registered for this runtime, including built-in `chat`.
-    pub(super) workflows: WorkflowRegistry,
+    pub(crate) workflows: WorkflowRegistry,
     /// Verifiers available to the control machine.
-    pub(super) verifiers: VerifierRegistry,
+    pub(crate) verifiers: VerifierRegistry,
     /// In-flight control sidecar. Cleared when a run finishes.
-    pub(super) run_state: Mutex<Option<RunState>>,
+    pub(crate) run_state: Mutex<Option<RunState>>,
     /// Mirrors [`super::ApprovalPolicy::skips_approvals`] for plan RiskGate.
-    pub(super) skip_approvals: bool,
-    /// Explorer children stay off `PlanExecute`.
-    pub(super) allow_plan_execute: bool,
+    pub(crate) skip_approvals: bool,
     /// Published context windows from the model catalog.
-    pub(super) context_windows: ContextWindows,
+    pub(crate) context_windows: ContextWindows,
     /// `orchestrate` on the primary runtime. Children stay `single`.
-    pub(super) coordination: crate::config::CoordinationMode,
+    pub(crate) coordination: crate::config::CoordinationMode,
     /// Child-agent coordinator. Empty on a hub that cannot spawn.
-    pub(super) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    /// Agent this runtime is running.
+    pub(crate) agent: &'static AgentSpec,
+    /// Drivers this agent may run.
+    pub(crate) drivers: Vec<Arc<dyn TurnDriver>>,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -160,10 +163,16 @@ pub(crate) struct TurnHubConfig {
     pub(crate) max_tool_rounds: u32,
     pub(crate) workflows: WorkflowRegistry,
     pub(crate) skip_approvals: bool,
-    pub(crate) allow_plan_execute: bool,
     pub(crate) context_windows: ContextWindows,
     pub(crate) coordination: crate::config::CoordinationMode,
     pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
+    pub(crate) agent: &'static AgentSpec,
+}
+
+fn coding_verifiers() -> VerifierRegistry {
+    let mut verifiers = VerifierRegistry::with_builtins();
+    crate::plugins::coding::register_verifiers(&mut verifiers);
+    verifiers
 }
 
 impl TurnHub {
@@ -187,10 +196,10 @@ impl TurnHub {
             max_tool_rounds,
             workflows,
             skip_approvals,
-            allow_plan_execute,
             context_windows,
             coordination,
             agents,
+            agent,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -233,13 +242,14 @@ impl TurnHub {
             conversation_id,
             max_tool_rounds,
             workflows,
-            verifiers: VerifierRegistry::with_builtins(),
+            verifiers: coding_verifiers(),
             run_state: Mutex::new(None),
             skip_approvals,
-            allow_plan_execute,
             context_windows,
             coordination,
             agents,
+            agent,
+            drivers: drivers_for(agent.drivers),
         }
     }
 

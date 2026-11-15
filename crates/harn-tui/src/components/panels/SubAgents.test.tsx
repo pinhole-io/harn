@@ -13,6 +13,7 @@ function summary(state: SubAgentState): SubAgentSummary {
     id: 'agent-1',
     label: 'project-exploration',
     profile: SubAgentProfile.EXPLORER,
+    agentId: 'harn/explorer',
     state,
   })
 }

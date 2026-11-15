@@ -1,6 +1,9 @@
 //! Select a workflow and lane for one turn.
 
-use super::state::{Lane, RunState, TaskType};
+use std::sync::Arc;
+
+use super::driver::TurnDriver;
+use super::state::RunState;
 use super::verify::UNCHECKED_ID;
 use super::workflow::{CHAT_ID, WorkflowRegistry, WorkflowSpec};
 
@@ -15,31 +18,14 @@ pub(crate) const CHOOSER_MIN_CONFIDENCE: f64 = 0.5;
 /// Maximum characters of user text sent to System One.
 const CHOOSER_STATE_CHARS: usize = 2_000;
 
-const LANE_OPTIONS: &[(&str, &str)] = &[
-    (
-        "answer",
-        "Chat and explanations. No workspace file tools. Use this for a concept that needs no files and no saved plan. Use this when the user asks to create, update, delete, list, or inspect a Harn skill.",
-    ),
-    (
-        "read",
-        "Where a type or a file is defined, or the user asks to read a file and report what it says. The user does not ask to cite, compare, or investigate. Do not edit.",
-    ),
-    (
-        "tool_loop",
-        "Show, save, or revise one saved plan. Also carry out one pending step of a saved plan. Also start, check, and stop one background process. Also send one future reminder with dispatch. Also ask the user one question. Also run one shell command the user names, such as rm, mv, or git status. A single process lifecycle is not plan_execute. One pending step of a saved plan is not plan_execute. Do not use this for a concept, a lookup, a citation, a code change, or a multi-step plan.",
-    ),
-    (
-        "code",
-        "The user asks to change, fix, or implement code, or to make a test pass. Tests must pass before the work is done.",
-    ),
-    (
-        "research",
-        "The user asks to cite, investigate, or compare, including a file in this project. Also a public-web question. Do not use this to read a file and report what it says. Do not edit.",
-    ),
-    (
-        "plan_execute",
-        "The user asks for a plan, or for several steps carried out in this turn. Drafted steps are saved with the plan tool.",
-    ),
+#[cfg(test)]
+const LANE_ORDER: &[&str] = &[
+    "answer",
+    "read",
+    "tool_loop",
+    "code",
+    "research",
+    "plan_execute",
 ];
 
 /// Result of triage before Act.
@@ -53,24 +39,31 @@ pub(crate) struct TriageDecision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChooserPick {
     pub(crate) workflow_id: Option<String>,
-    pub(crate) lane: Option<Lane>,
+    pub(crate) lane: Option<String>,
 }
 
 /// Pick a workflow and lane. Unknown chooser output selects `chat`.
 ///
 /// When `pick.lane` is set, it wins over the workflow lane.
-pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) -> TriageDecision {
+pub(crate) fn triage(
+    registry: &WorkflowRegistry,
+    pick: Option<&ChooserPick>,
+    allowed: &[&str],
+    drivers: &[Arc<dyn TurnDriver>],
+) -> TriageDecision {
     let chosen_id = pick.and_then(|pick| pick.workflow_id.as_deref());
     let workflow = select_workflow(registry, chosen_id).clone();
-    let lane = pick
-        .and_then(|pick| pick.lane)
+    let picked = pick.and_then(|pick| pick.lane.as_deref());
+    let lane = picked
+        .filter(|lane| allowed.is_empty() || allowed.contains(lane))
         .unwrap_or_else(|| workflow.resolve_lane());
-    let task_type = match lane {
-        Lane::Read => TaskType::Lookup,
-        Lane::Code => TaskType::Code,
-        Lane::Research => TaskType::Research,
-        Lane::Answer | Lane::ToolLoop | Lane::PlanExecute => workflow.task_type,
+    let lane = if allowed.is_empty() || allowed.contains(&lane) {
+        lane.to_string()
+    } else {
+        "tool_loop".to_string()
     };
+    let task_type = super::driver::task_for(drivers, &lane, workflow.task_type);
+    let budget = super::driver::budget_for(drivers, &lane);
     let verifier_id = if workflow.verifier_id.is_empty() {
         UNCHECKED_ID.to_string()
     } else {
@@ -86,7 +79,7 @@ pub(crate) fn triage(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) ->
         step_idx: 0,
         retries: 0,
         failure_signatures: Vec::new(),
-        budget: super::state::Budget::for_lane(lane),
+        budget,
         pending_approval: None,
         notes: String::new(),
         verified: false,
@@ -110,14 +103,22 @@ fn select_workflow<'a>(
 /// Prompt for the Jev control-path chooser.
 ///
 /// The lane lines are the same text as the System One Choice options.
-pub(crate) fn chooser_prompt(registry: &WorkflowRegistry, request: &str) -> String {
-    let mut lines = String::from(
-        "Select the control path for this user request.\n\
-Reply with JSON only: {\"workflow_id\":\"...\",\"lane\":\"answer|read|tool_loop|code|research|plan_execute\"}.\n\
-Use workflow_id \"chat\" when unsure.\n\
-Lane guide:\n",
+pub(crate) fn chooser_prompt(
+    registry: &WorkflowRegistry,
+    request: &str,
+    lanes: &[(&str, &str)],
+) -> String {
+    let mut lane_names = String::new();
+    for (index, (key, _)) in lanes.iter().enumerate() {
+        if index > 0 {
+            lane_names.push('|');
+        }
+        lane_names.push_str(key);
+    }
+    let mut lines = format!(
+        "Select the control path for this user request.\nReply with JSON only: {{\"workflow_id\":\"...\",\"lane\":\"{lane_names}\"}}.\nUse workflow_id \"chat\" when unsure.\nLane guide:\n"
     );
-    for (key, description) in LANE_OPTIONS {
+    for (key, description) in lanes {
         lines.push_str("- ");
         lines.push_str(key);
         lines.push_str(": ");
@@ -140,10 +141,10 @@ Lane guide:\n",
 /// Choice questions for the System One chooser.
 ///
 /// `workflow` is omitted when the registry holds only `chat`.
-pub(crate) fn chooser_questions(registry: &WorkflowRegistry) -> Questions {
+pub(crate) fn chooser_questions(registry: &WorkflowRegistry, lanes: &[(&str, &str)]) -> Questions {
     let mut questions = Questions::new();
     let mut lane = Choice::new("Select the control lane for this user request.");
-    for (key, description) in LANE_OPTIONS {
+    for (key, description) in lanes {
         lane = lane.option(*key, *description);
     }
     let _ = questions.insert("lane", lane);
@@ -174,11 +175,13 @@ pub(crate) fn pick_from_answers(
     response: &SystemOneResponse,
     registry: &WorkflowRegistry,
     min_confidence: f64,
+    allowed: &[&str],
 ) -> ChooserPick {
     let lane = response
         .answer("lane")
         .and_then(|answer| choice_if_confident(answer, min_confidence))
-        .and_then(parse_lane);
+        .and_then(parse_lane)
+        .filter(|lane| allowed.is_empty() || allowed.iter().any(|id| id == lane));
     let workflow_id = response
         .answer("workflow")
         .and_then(|answer| choice_if_confident(answer, min_confidence))
@@ -225,23 +228,44 @@ fn extract_json_object(text: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&trimmed[start..=end]).ok()
 }
 
-fn parse_lane(value: &str) -> Option<Lane> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "answer" => Some(Lane::Answer),
-        "read" => Some(Lane::Read),
-        "tool_loop" | "tool-loop" | "toolloop" => Some(Lane::ToolLoop),
-        "code" => Some(Lane::Code),
-        "research" => Some(Lane::Research),
-        "plan_execute" | "plan-execute" | "planexecute" => Some(Lane::PlanExecute),
-        _ => None,
-    }
+fn parse_lane(value: &str) -> Option<String> {
+    let lane = match value.trim().to_ascii_lowercase().as_str() {
+        "answer" => "answer",
+        "read" => "read",
+        "tool_loop" | "tool-loop" | "toolloop" => "tool_loop",
+        "code" => "code",
+        "research" => "research",
+        "plan_execute" | "plan-execute" | "planexecute" => "plan_execute",
+        _ => return None,
+    };
+    Some(lane.to_string())
+}
+
+/// Lane lines in the primary coding order. The text comes from the drivers.
+#[cfg(test)]
+pub(crate) fn all_lanes() -> Vec<(&'static str, &'static str)> {
+    let drivers = super::driver::catalog();
+    LANE_ORDER
+        .iter()
+        .filter_map(|id| {
+            drivers
+                .iter()
+                .find(|driver| driver.id() == *id)
+                .map(|driver| (driver.id(), driver.chooser_line()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::turns::control::state::TaskType;
-    use crate::turns::control::workflow::{LanePolicy, WorkflowSpec};
+    use crate::turns::control::workflow::WorkflowSpec;
+
+    fn triage_all(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) -> TriageDecision {
+        let drivers = super::super::driver::catalog();
+        super::triage(registry, pick, &[], &drivers)
+    }
 
     #[test]
     fn unknown_id_falls_back_to_chat() {
@@ -250,16 +274,16 @@ mod tests {
             workflow_id: Some("missing/thing".to_string()),
             lane: None,
         };
-        let decision = triage(&registry, Some(&pick));
+        let decision = triage_all(&registry, Some(&pick));
         assert_eq!(decision.state.workflow_id, CHAT_ID);
-        assert_eq!(decision.state.lane, Lane::ToolLoop);
+        assert_eq!(decision.state.lane, "tool_loop");
     }
 
     #[test]
     fn parse_chooser_accepts_workflow_and_lane() {
         let pick = parse_chooser_reply("{\"workflow_id\":\"demo/lookup\",\"lane\":\"tool_loop\"}");
         assert_eq!(pick.workflow_id.as_deref(), Some("demo/lookup"));
-        assert_eq!(pick.lane, Some(Lane::ToolLoop));
+        assert_eq!(pick.lane, Some("tool_loop".to_string()));
         let empty = parse_chooser_reply("nope");
         assert_eq!(empty.workflow_id, None);
         assert_eq!(empty.lane, None);
@@ -270,40 +294,40 @@ mod tests {
         let registry = WorkflowRegistry::with_chat(4);
         let pick = ChooserPick {
             workflow_id: Some("chat".to_string()),
-            lane: Some(Lane::ToolLoop),
+            lane: Some("tool_loop".to_string()),
         };
-        let decision = triage(&registry, Some(&pick));
-        assert_eq!(decision.state.lane, Lane::ToolLoop);
+        let decision = triage_all(&registry, Some(&pick));
+        assert_eq!(decision.state.lane, "tool_loop");
     }
 
     #[test]
     fn read_and_code_lanes_are_kept() {
         let registry = WorkflowRegistry::with_chat(4);
-        let read = triage(
+        let read = triage_all(
             &registry,
             Some(&ChooserPick {
                 workflow_id: Some("chat".to_string()),
-                lane: Some(Lane::Read),
+                lane: Some("read".to_string()),
             }),
         );
-        assert_eq!(read.state.lane, Lane::Read);
+        assert_eq!(read.state.lane, "read");
         assert_eq!(read.state.task_type, TaskType::Lookup);
         assert_eq!(read.state.budget.steps_left, 8);
         assert_eq!(read.state.budget.tokens_left, 64_000);
 
-        let code = triage(
+        let code = triage_all(
             &registry,
             Some(&ChooserPick {
                 workflow_id: Some("chat".to_string()),
-                lane: Some(Lane::Code),
+                lane: Some("code".to_string()),
             }),
         );
-        assert_eq!(code.state.lane, Lane::Code);
+        assert_eq!(code.state.lane, "code");
         assert_eq!(code.state.task_type, TaskType::Code);
         assert_eq!(code.state.budget.steps_left, 8);
         assert_eq!(code.state.budget.tokens_left, 128_000);
 
-        let prompt = chooser_prompt(&registry, "fix the bug");
+        let prompt = chooser_prompt(&registry, "fix the bug", &all_lanes());
         assert!(prompt.contains("answer|read|tool_loop|code|research|plan_execute"));
         assert!(prompt.contains(
             "Use this when the user asks to create, update, delete, list, or inspect a Harn skill."
@@ -314,11 +338,11 @@ mod tests {
         assert!(!prompt.contains("small task or a change in this workspace"));
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"read"}"#).lane,
-            Some(Lane::Read)
+            Some("read".to_string())
         );
         assert_eq!(
             parse_chooser_reply(r#"{"workflow_id":"chat","lane":"code"}"#).lane,
-            Some(Lane::Code)
+            Some("code".to_string())
         );
     }
 
@@ -326,9 +350,9 @@ mod tests {
     fn jev_research_lane_is_kept() {
         let registry = WorkflowRegistry::with_chat(4);
         let pick = parse_chooser_reply(r#"{"workflow_id":"chat","lane":"research"}"#);
-        assert_eq!(pick.lane, Some(Lane::Research));
-        let decision = triage(&registry, Some(&pick));
-        assert_eq!(decision.state.lane, Lane::Research);
+        assert_eq!(pick.lane, Some("research".to_string()));
+        let decision = triage_all(&registry, Some(&pick));
+        assert_eq!(decision.state.lane, "research");
         assert_eq!(decision.state.task_type, TaskType::Research);
         assert_eq!(decision.state.budget.steps_left, 4);
         assert_eq!(decision.state.budget.tokens_left, 64_000);
@@ -339,10 +363,10 @@ mod tests {
         let registry = WorkflowRegistry::with_chat(4);
         let pick = ChooserPick {
             workflow_id: Some("chat".to_string()),
-            lane: Some(Lane::Answer),
+            lane: Some("answer".to_string()),
         };
-        let decision = triage(&registry, Some(&pick));
-        assert_eq!(decision.state.lane, Lane::Answer);
+        let decision = triage_all(&registry, Some(&pick));
+        assert_eq!(decision.state.lane, "answer");
     }
 
     #[test]
@@ -353,7 +377,7 @@ mod tests {
                 .register(WorkflowSpec {
                     id: "demo/lookup".to_string(),
                     description: "Look up files".to_string(),
-                    lane: LanePolicy::Fixed(Lane::ToolLoop),
+                    lane: "tool_loop".to_string(),
                     tools: vec!["read".to_string()],
                     task_type: TaskType::Lookup,
                     verifier_id: UNCHECKED_ID.to_string(),
@@ -368,9 +392,9 @@ mod tests {
             workflow_id: Some("demo/lookup".to_string()),
             lane: None,
         };
-        let decision = triage(&registry, Some(&pick));
+        let decision = triage_all(&registry, Some(&pick));
         assert_eq!(decision.state.workflow_id, "demo/lookup");
-        assert_eq!(decision.state.lane, Lane::ToolLoop);
+        assert_eq!(decision.state.lane, "tool_loop");
         assert_eq!(decision.state.task_type, TaskType::Lookup);
     }
 
@@ -415,7 +439,7 @@ mod tests {
             .register(WorkflowSpec {
                 id: "demo/lookup".to_string(),
                 description: "Look up files".to_string(),
-                lane: LanePolicy::Fixed(Lane::ToolLoop),
+                lane: "tool_loop".to_string(),
                 tools: vec!["read".to_string()],
                 task_type: TaskType::Lookup,
                 verifier_id: UNCHECKED_ID.to_string(),
@@ -432,7 +456,7 @@ mod tests {
     fn chooser_questions_list_six_lanes_and_skip_chat_only_workflow() {
         use superglue::systemone::Question;
 
-        let questions = chooser_questions(&WorkflowRegistry::with_chat(4));
+        let questions = chooser_questions(&WorkflowRegistry::with_chat(4), &all_lanes());
         let Some(Question::Choice { criteria, .. }) = questions.0.get("lane") else {
             panic!("lane question");
         };
@@ -454,7 +478,7 @@ mod tests {
                 "Chat and explanations. No workspace file tools. Use this for a concept that needs no files and no saved plan. Use this when the user asks to create, update, delete, list, or inspect a Harn skill."
             )
         );
-        assert!(questions.0.get("workflow").is_none());
+        assert!(!questions.0.contains_key("workflow"));
     }
 
     #[test]
@@ -462,7 +486,7 @@ mod tests {
         use superglue::systemone::Question;
 
         let registry = WorkflowRegistry::with_chat(4);
-        let questions = chooser_questions(&registry);
+        let questions = chooser_questions(&registry, &all_lanes());
         let Some(Question::Choice { criteria, .. }) = questions.0.get("lane") else {
             panic!("lane question");
         };
@@ -473,7 +497,7 @@ mod tests {
         assert!(!read.contains("cite a source"));
         assert!(research.contains("cite"));
         assert!(research.contains("file in this project"));
-        let prompt = chooser_prompt(&registry, "cite the file");
+        let prompt = chooser_prompt(&registry, "cite the file", &all_lanes());
         assert!(prompt.contains(read));
         assert!(prompt.contains(research));
     }
@@ -482,7 +506,7 @@ mod tests {
     fn chooser_questions_add_workflow_when_the_registry_has_more_than_chat() {
         use superglue::systemone::Question;
 
-        let questions = chooser_questions(&demo_registry());
+        let questions = chooser_questions(&demo_registry(), &all_lanes());
         let Some(Question::Choice { criteria, .. }) = questions.0.get("workflow") else {
             panic!("workflow question");
         };
@@ -497,8 +521,9 @@ mod tests {
             &choice_response("read", 0.9, Some(("demo/lookup", 0.8))),
             &registry,
             CHOOSER_MIN_CONFIDENCE,
+            &[],
         );
-        assert_eq!(pick.lane, Some(Lane::Read));
+        assert_eq!(pick.lane, Some("read".to_string()));
         assert_eq!(pick.workflow_id.as_deref(), Some("demo/lookup"));
     }
 
@@ -509,6 +534,7 @@ mod tests {
             &choice_response("read", 0.49, None),
             &registry,
             CHOOSER_MIN_CONFIDENCE,
+            &[],
         );
         assert_eq!(low.lane, None);
         assert_eq!(low.workflow_id, None);
@@ -517,6 +543,7 @@ mod tests {
             &choice_response("orbit", 1.0, Some(("chat", 1.0))),
             &registry,
             CHOOSER_MIN_CONFIDENCE,
+            &[],
         );
         assert_eq!(unknown_lane.lane, None);
         assert_eq!(unknown_lane.workflow_id.as_deref(), Some("chat"));
@@ -525,8 +552,9 @@ mod tests {
             &choice_response("code", 1.0, Some(("missing/thing", 1.0))),
             &registry,
             CHOOSER_MIN_CONFIDENCE,
+            &[],
         );
-        assert_eq!(unknown_workflow.lane, Some(Lane::Code));
+        assert_eq!(unknown_workflow.lane, Some("code".to_string()));
         assert_eq!(unknown_workflow.workflow_id, None);
     }
 

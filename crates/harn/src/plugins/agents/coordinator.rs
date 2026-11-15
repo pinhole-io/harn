@@ -11,8 +11,9 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CoordinationMode, SwarmLimits};
+use crate::plugins::coding::{EXPLORER, GENERIC};
 use crate::server::log::CommandOutcome;
-use crate::turns::{ConversationManager, RuntimeProfile, TurnHub};
+use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 
 use super::launch::{self, LaunchJob};
 use super::swarm::{
@@ -52,10 +53,20 @@ impl AgentProfile {
         }
     }
 
-    fn runtime_profile(self) -> RuntimeProfile {
+    fn agent_id(self) -> &'static str {
         match self {
-            Self::Explorer => RuntimeProfile::Explorer,
-            Self::Generic => RuntimeProfile::Generic,
+            Self::Explorer => crate::plugins::coding::EXPLORER_ID,
+            Self::Generic => crate::plugins::coding::GENERIC_ID,
+        }
+    }
+
+    fn spec(self) -> &'static AgentSpec {
+        match crate::plugins::coding::get(self.agent_id()) {
+            Some(spec) => spec,
+            None => match self {
+                Self::Explorer => &EXPLORER,
+                Self::Generic => &GENERIC,
+            },
         }
     }
 }
@@ -88,14 +99,21 @@ impl AgentState {
     }
 }
 
+fn proto_profile(agent_id: &str) -> i32 {
+    match agent_id {
+        "harn/explorer" => v1::SubAgentProfile::Explorer as i32,
+        "harn/generic" => v1::SubAgentProfile::Generic as i32,
+        _ => v1::SubAgentProfile::Unspecified as i32,
+    }
+}
+
 fn proto_summary(record: &AgentRecord) -> v1::SubAgentSummary {
+    let agent_id = record.profile.spec().id.to_string();
     v1::SubAgentSummary {
         id: record.id.clone(),
         label: record.label.clone(),
-        profile: match record.profile {
-            AgentProfile::Explorer => v1::SubAgentProfile::Explorer as i32,
-            AgentProfile::Generic => v1::SubAgentProfile::Generic as i32,
-        },
+        profile: proto_profile(&agent_id),
+        agent_id,
         state: match record.state {
             AgentState::Queued => v1::SubAgentState::Queued as i32,
             AgentState::Running => v1::SubAgentState::Running as i32,
@@ -483,6 +501,24 @@ Review them before using them:\n",
             .map(|hit| hit.agent_id)
     }
 
+    async fn allowed_child(
+        &self,
+        parent_id: &str,
+        spec: &'static AgentSpec,
+    ) -> Result<&'static AgentSpec, &'static str> {
+        let manager = self.manager().await?;
+        let parent = match manager.runtime(parent_id).await {
+            Ok(parent) => parent,
+            Err(crate::turns::ConversationManagerError::NotFound) => return Ok(spec),
+            Err(_) => return Err("agent runtime unavailable"),
+        };
+        if parent.agent.allows_child(spec.id) {
+            Ok(spec)
+        } else {
+            Err("invalid profile")
+        }
+    }
+
     fn task_hit(&self, parent_id: &str, id: &str) -> Option<TaskHit> {
         let run_id = open_run_id(&self.root, parent_id)?;
         let run = load_run(&run_dir(&self.root, parent_id, &run_id))?;
@@ -539,8 +575,9 @@ Review them before using them:\n",
         let now = timestamp();
         let mut prepared = Vec::with_capacity(tasks.len());
         for task in tasks {
+            let spec = self.allowed_child(parent_id, task.profile.spec()).await?;
             let (child_id, runtime) = manager
-                .create_agent(task.profile.runtime_profile(), None)
+                .create_agent(spec, None)
                 .await
                 .map_err(|_| "agent runtime unavailable")?;
             let record = AgentRecord {
@@ -598,7 +635,7 @@ Review them before using them:\n",
         let manager = self.manager().await?;
         let profile = records[index].profile;
         let runtime = manager
-            .agent_runtime(&records[index].child_id, profile.runtime_profile())
+            .agent_runtime(&records[index].child_id, profile.spec())
             .await
             .map_err(|_| "agent runtime unavailable")?;
         records[index].run_number = records[index].run_number.saturating_add(1);
@@ -689,7 +726,7 @@ Review them before using them:\n",
         let record = self.status(parent_id, agent_id).await?;
         let manager = self.manager().await?;
         let runtime = manager
-            .agent_runtime(&record.child_id, record.profile.runtime_profile())
+            .agent_runtime(&record.child_id, record.profile.spec())
             .await
             .map_err(|_| "agent runtime unavailable")?;
         runtime.answer_input(request_id, answer).await
@@ -758,22 +795,14 @@ Review them before using them:\n",
                 let Some(task) = run.tasks.iter().find(|task| task.id == *id) else {
                     continue;
                 };
-                let spec = task.brief.role.launch();
-                let profile = if task.brief.role == Role::Generic {
-                    RuntimeProfile::Generic
-                } else {
-                    RuntimeProfile::Bounded {
-                        tools: spec.tools,
-                        instructions: spec.instructions,
-                    }
-                };
+                let spec = task.brief.role.spec();
                 jobs.push(LaunchJob {
                     task_id: task.id.clone(),
                     role: task.brief.role,
                     label: task.brief.label.clone(),
                     retries: task.retries,
                     prompt: child_prompt(task),
-                    profile,
+                    spec,
                     repo: settings.workspace.clone(),
                     worktree: task.worktree.clone(),
                     branch: task.branch.clone(),
@@ -799,6 +828,15 @@ Review them before using them:\n",
                 return self.fail_unstarted(parent_id, run_id, &mut run, &ids, error);
             }
         };
+        for job in &jobs {
+            if let Err(error) = self.allowed_child(parent_id, job.spec).await {
+                let _guard = self.runs.lock().await;
+                let Some(mut run) = load_run(&dir) else {
+                    return Err("swarm store unavailable");
+                };
+                return self.fail_unstarted(parent_id, run_id, &mut run, &ids, error);
+            }
+        }
         let prepared = match launch::prepare(&manager, jobs).await {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -868,7 +906,9 @@ Review them before using them:\n",
         ids: &[String],
         error: &str,
     ) -> Result<(), &'static str> {
-        let reason: &'static str = if error == "workspace is not a git root" {
+        let reason: &'static str = if error == "invalid profile" {
+            "invalid profile"
+        } else if error == "workspace is not a git root" {
             "workspace is not a git root"
         } else if error == "agent runtime unavailable" {
             "agent runtime unavailable"
@@ -993,7 +1033,7 @@ Review them before using them:\n",
                     .find(|task| task.id == task_id)
                     .filter(|task| {
                         wants_commit
-                            && task.brief.role == Role::Implementer
+                            && task.brief.role.spec().awaits_verify
                             && !task.branch.is_empty()
                     });
                 if let Some(task) = task {
@@ -1078,7 +1118,7 @@ Review them before using them:\n",
             .tasks
             .iter()
             .filter(|task| {
-                task.brief.role == Role::Implementer
+                task.brief.role.spec().awaits_verify
                     && task.status == TaskStatus::Verified
                     && !task.branch.is_empty()
                     && !run.merged.iter().any(|merged| merged == &task.branch)

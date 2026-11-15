@@ -55,6 +55,8 @@ pub(crate) struct ChooseRequest<'a> {
     pub(crate) request: &'a str,
     /// Workflows the chooser may name.
     pub(crate) workflows: &'a WorkflowRegistry,
+    /// Driver id and chooser line pairs the spec allows.
+    pub(crate) lanes: &'a [(&'static str, &'static str)],
     /// Stops the call when the turn is cancelled.
     pub(crate) cancel: CancellationToken,
 }
@@ -79,7 +81,7 @@ pub(crate) trait Completer: Send + Sync {
         request: ChooseRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
-            let prompt_text = chooser_prompt(request.workflows, request.request);
+            let prompt_text = chooser_prompt(request.workflows, request.request, request.lanes);
             let messages = [TurnMessage {
                 role: TurnRole::User,
                 text: prompt_text,

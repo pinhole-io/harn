@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use harn_protocol::v1::{
-    self, CommandAck, ConfigUpdateResult, ConfigView, CoreConfigUpdate, PluginSettingUpdate,
-    PluginSettingValue, ServerInfo, SessionSnapshot, UiCommand,
+    self, CommandAck, ConfigUpdateResult, ConfigView, CoreConfigUpdate, PluginEnableUpdate,
+    PluginSettingUpdate, PluginSettingValue, ServerInfo, SessionSnapshot, UiCommand,
 };
 use harn_protocol::{
     FrameDecoder, fork_command, hello_command, new_session_command, set_model_command,
@@ -512,6 +512,102 @@ async fn config_route_lists_and_persists_registered_plugin_settings() {
 
     if let Err(error) = std::fs::remove_dir_all(directory) {
         panic!("remove config route directory: {error}");
+    }
+}
+
+struct ListedPlugin;
+
+impl TurnPlugin for ListedPlugin {
+    fn id(&self) -> &'static str {
+        "skills"
+    }
+}
+
+#[tokio::test]
+async fn plugin_enable_route_rejects_an_unknown_id() {
+    let mut state = match boot_state().await {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    let mut registry = crate::turns::PluginRegistry::new();
+    if let Err(error) = registry.register(Arc::new(ListedPlugin)) {
+        panic!("register skills: {}", error.message);
+    }
+    state.plugin_registry = Arc::new(registry);
+    let directory = std::env::temp_dir().join(format!(
+        "harn-plugin-enable-route-{}-{}",
+        std::process::id(),
+        unique_test_suffix()
+    ));
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        panic!("create plugin enable directory: {error}");
+    }
+    let path = directory.join("config.toml");
+    let store = match crate::config::ConfigFileStore::load(path.clone()) {
+        Ok(store) => store,
+        Err(error) => panic!("config store: {error}"),
+    };
+    state.config_store = Some(Arc::new(store));
+    let app = router(state);
+
+    let unknown = PluginEnableUpdate {
+        plugin_id: "missing".to_string(),
+        enabled: true,
+    };
+    let (status, _) = call(
+        &app,
+        put(
+            "/v1/config/plugins",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            unknown.encode_to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let update = PluginEnableUpdate {
+        plugin_id: "skills".to_string(),
+        enabled: true,
+    };
+    let (status, body) = call(
+        &app,
+        put(
+            "/v1/config/plugins",
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+            update.encode_to_vec(),
+        ),
+    )
+    .await;
+    if std::env::var("HARN_PLUGINS")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        assert_eq!(status, StatusCode::CONFLICT);
+    } else {
+        assert_eq!(status, StatusCode::OK);
+        let result = match ConfigUpdateResult::decode(body.as_slice()) {
+            Ok(result) => result,
+            Err(error) => panic!("decode config result: {error}"),
+        };
+        assert!(result.saved);
+        assert!(result.restart_required);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("read persisted config: {error}"),
+        };
+        assert!(text.contains("skills"));
+        let (status, body) = call(&app, get("/v1/config")).await;
+        assert_eq!(status, StatusCode::OK);
+        let view = match ConfigView::decode(body.as_slice()) {
+            Ok(view) => view,
+            Err(error) => panic!("decode config view: {error}"),
+        };
+        assert_eq!(view.plugins.len(), 1);
+        assert!(view.plugins[0].enabled);
+    }
+
+    if let Err(error) = std::fs::remove_dir_all(directory) {
+        panic!("remove plugin enable directory: {error}");
     }
 }
 

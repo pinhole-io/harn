@@ -386,7 +386,7 @@ async fn plugin_workflow_sets_the_read_lane() {
     note.bind(&session.hub);
     let text = submit(&mut session, "Use the spec review workflow.", Vec::new()).await;
     assert_eq!(text, "read the spec");
-    assert_eq!(*note.lane.lock().expect("lane"), Some(Lane::Read));
+    assert_eq!(*note.lane.lock().expect("lane"), Some("read".to_string()));
     assert_eq!(
         note.workflow.lock().expect("workflow").as_str(),
         "eval/spec-review"

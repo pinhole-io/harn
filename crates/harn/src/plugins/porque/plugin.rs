@@ -347,6 +347,10 @@ impl TurnPlugin for Porque {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        "Store and recall memory for the agent."
+    }
+
     fn settings(&self) -> &'static [PluginSettingSpec] {
         SETTINGS
     }

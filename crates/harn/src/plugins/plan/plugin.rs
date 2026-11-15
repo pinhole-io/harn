@@ -57,6 +57,10 @@ impl TurnPlugin for Plans {
         ID
     }
 
+    fn description(&self) -> &'static str {
+        "Save and update implementation plans."
+    }
+
     fn tool_registrations(&self) -> Vec<PluginTool> {
         let mut registration = PluginTool::new(plan_agent_tool(Arc::clone(&self.state)));
         registration.retry_policy = notepad::plan_tool_retry_policy();
