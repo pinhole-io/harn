@@ -172,7 +172,30 @@ impl Session {
 
     /// Delete one durable conversation by id.
     pub(crate) fn delete_by_id(root: &Path, cwd: &str, id: &str) -> Result<bool, SessionError> {
-        let dir = root.join(encode_cwd(cwd));
+        Self::delete_in_dir(&root.join(encode_cwd(cwd)), id)
+    }
+
+    /// Delete one conversation when its workspace differs from the server workspace.
+    pub(crate) fn delete_any(root: &Path, id: &str) -> Result<bool, SessionError> {
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(false);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && Self::delete_in_dir(&path, id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn delete_in_dir(dir: &Path, id: &str) -> Result<bool, SessionError> {
+        if id.is_empty() {
+            return Ok(false);
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return Ok(false);
         };

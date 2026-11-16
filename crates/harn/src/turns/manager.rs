@@ -663,6 +663,38 @@ impl ConversationManager {
         })
     }
 
+    /// Remove one conversation from memory and from disk.
+    pub(crate) async fn delete(&self, id: &str) -> Result<(), ConversationManagerError> {
+        self.ensure_enabled()?;
+        if !valid_conversation_id(id) {
+            return Err(ConversationManagerError::NotFound);
+        }
+        let mut runtimes = self.runtimes.lock().await;
+        if let Some(runtime) = runtimes.get(id) {
+            let (state, _, _) = runtime.runtime_metadata().await;
+            if state != v1::ConversationTurnState::Idle {
+                return Err(ConversationManagerError::Busy);
+            }
+        }
+        let removed = runtimes.remove(id);
+        drop(runtimes);
+        let found = removed.is_some();
+        if let Some(runtime) = removed {
+            runtime.shutdown().await;
+        }
+        let mut focused = self.focused.lock().await;
+        if focused.as_deref() == Some(id) {
+            *focused = None;
+        }
+        drop(focused);
+        let deleted = Conversation::delete_any(&self.root, id)
+            .map_err(|_| ConversationManagerError::Build)?;
+        if !found && !deleted {
+            return Err(ConversationManagerError::NotFound);
+        }
+        Ok(())
+    }
+
     /// Delete all visible conversations after checking for active turns.
     pub(crate) async fn clear_user(&self) -> Result<usize, ConversationManagerError> {
         self.ensure_enabled()?;

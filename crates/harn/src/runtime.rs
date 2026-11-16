@@ -3,7 +3,7 @@
 //! The HTTP server stays down. Porque recalls and stores memory when the
 //! `porque` feature is on. A tool ask is answered once, by the caller.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -63,11 +63,67 @@ impl RuntimeError {
     }
 }
 
+/// One row in the thread list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// Conversation id.
+    pub id: String,
+    /// First user prompt. Empty when the thread has no prompt yet.
+    pub preview: String,
+    /// UTC timestamp from the conversation store.
+    pub updated_at: String,
+}
+
+/// One visible transcript line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadLine {
+    /// True when the line is the user's text.
+    pub user: bool,
+    /// Line text.
+    pub text: String,
+}
+
+/// The thread the window is showing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadView {
+    /// Conversation id.
+    pub id: String,
+    /// First user prompt. Empty when the thread has no prompt yet.
+    pub preview: String,
+    /// UTC timestamp from the conversation store.
+    pub updated_at: String,
+    /// Model for the next turn.
+    pub model: String,
+    /// Thinking level for the next turn.
+    pub thinking: String,
+    /// Visible user and assistant lines, newest last.
+    pub lines: Vec<ThreadLine>,
+}
+
+/// Model ids the picker can offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoices {
+    /// Model for the next turn.
+    pub current: String,
+    /// Thinking level for the next turn.
+    pub thinking: String,
+    /// Catalog ids. Embedding models are left out.
+    pub models: Vec<String>,
+    /// Reasoning levels the active model accepts.
+    pub levels: Vec<String>,
+}
+
+/// Levels the reasoning picker may offer for one model.
+pub fn thinking_levels(model: &str) -> Vec<String> {
+    crate::server::catalog::reasoning_levels(model)
+}
+
 /// One conversation. Drop does not stop plugins. Call [`Session::shutdown`].
 pub struct Session {
-    hub: Arc<TurnHub>,
+    hub: Mutex<Arc<TurnHub>>,
     state: Mutex<Option<AppState>>,
     next: AtomicU64,
+    workspace: PathBuf,
 }
 
 impl Session {
@@ -119,7 +175,7 @@ impl Session {
             .create_with_client(
                 crate::plugins::sessions::ConversationVisibility::User,
                 crate::plugins::sessions::ConversationOrigin::User,
-                Some(workspace),
+                Some(workspace.clone()),
                 crate::turns::ClientOffer::default(),
             )
             .await
@@ -131,10 +187,159 @@ impl Session {
             }
         };
         Ok(Self {
-            hub,
+            hub: Mutex::new(hub),
             state: Mutex::new(Some(state)),
             next: AtomicU64::new(1),
+            workspace,
         })
+    }
+
+    /// User conversations in this workspace, newest first.
+    pub async fn threads(&self) -> Result<Vec<ThreadRow>, RuntimeError> {
+        let conversations = self.conversations().await?;
+        let listed = conversations
+            .list(false)
+            .await
+            .map_err(|error| RuntimeError::message(error.message()))?;
+        let mut rows = Vec::new();
+        for summary in listed.conversations {
+            if !self.same_workspace(&summary.cwd) {
+                continue;
+            }
+            push_row(&mut rows, summary.id, summary.preview, summary.updated_at);
+        }
+        let disk = crate::plugins::sessions::Conversation::list_summaries(
+            &crate::plugins::sessions::session_root(),
+            &self.workspace.to_string_lossy(),
+            false,
+        );
+        for summary in disk {
+            push_row(&mut rows, summary.id, summary.preview, summary.updated_at);
+        }
+        rows.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(rows)
+    }
+
+    /// Focus `id`, or create a thread when `id` is empty.
+    pub async fn open_thread(&self, id: Option<&str>) -> Result<ThreadView, RuntimeError> {
+        let conversations = self.conversations().await?;
+        let current = self.hub.lock().await.clone();
+        if !current.is_idle().await {
+            return Err(RuntimeError::message("a turn is already running"));
+        }
+        let hub = match id {
+            Some(id) => conversations
+                .open_with_client(id, crate::turns::ClientOffer::default())
+                .await
+                .map_err(|error| RuntimeError::message(error.message()))?,
+            None => conversations
+                .create_with_client(
+                    crate::plugins::sessions::ConversationVisibility::User,
+                    crate::plugins::sessions::ConversationOrigin::User,
+                    Some(self.workspace.clone()),
+                    crate::turns::ClientOffer::default(),
+                )
+                .await
+                .map_err(|error| RuntimeError::message(error.message()))?,
+        };
+        let view = view_of(&hub).await?;
+        *self.hub.lock().await = hub;
+        Ok(view)
+    }
+
+    /// Remove one thread. When it was active, the result is the thread now on screen.
+    pub async fn delete_thread(&self, id: &str) -> Result<Option<ThreadView>, RuntimeError> {
+        let conversations = self.conversations().await?;
+        let current = self.hub.lock().await.clone();
+        if !current.is_idle().await {
+            return Err(RuntimeError::message("a turn is already running"));
+        }
+        let active = current.conversation_id.clone();
+        conversations
+            .delete(id)
+            .await
+            .map_err(|error| RuntimeError::message(error.message()))?;
+        if active != id {
+            return Ok(None);
+        }
+        let rows = self.threads().await?;
+        let next = rows.into_iter().find(|row| row.id != id);
+        let view = match next {
+            Some(row) => self.open_thread(Some(&row.id)).await?,
+            None => self.open_thread(None).await?,
+        };
+        Ok(Some(view))
+    }
+
+    /// Catalog ids and the model on the active thread.
+    ///
+    /// A catalog failure returns an error. The active model stays as it was.
+    pub async fn models(&self) -> Result<ModelChoices, RuntimeError> {
+        let hub = self.hub.lock().await.clone();
+        let catalog = crate::server::catalog::fetch_model_catalog()
+            .await
+            .map_err(|_| RuntimeError::message("model catalog failed"))?;
+        let current = hub.current_model();
+        Ok(ModelChoices {
+            current: current.clone(),
+            thinking: hub.current_thinking(),
+            models: catalog
+                .models
+                .into_iter()
+                .filter(|id| !crate::turns::is_embedding_model(id))
+                .collect(),
+            levels: thinking_levels(&current),
+        })
+    }
+
+    /// Set the model on the active thread.
+    ///
+    /// The returned list is the reasoning levels for that model.
+    pub async fn set_model(&self, model: &str) -> Result<Vec<String>, RuntimeError> {
+        let hub = self.hub.lock().await.clone();
+        if !hub.is_idle().await {
+            return Err(RuntimeError::message("a turn is already running"));
+        }
+        let command = harn_protocol::set_model_command(&self.fresh_id(), model, SOURCE);
+        match hub.handle(command).await {
+            CommandOutcome::Ack(ack) if ack.accepted => Ok(()),
+            CommandOutcome::Ack(ack) => Err(RuntimeError::message(if ack.error.is_empty() {
+                "invalid model"
+            } else {
+                ack.error.as_str()
+            })),
+            CommandOutcome::BadRequest(reason) => Err(RuntimeError::message(reason)),
+        }?;
+        Ok(thinking_levels(model))
+    }
+
+    /// Set the reasoning level on the active thread.
+    pub async fn set_thinking(&self, level: &str) -> Result<(), RuntimeError> {
+        let hub = self.hub.lock().await.clone();
+        if !hub.is_idle().await {
+            return Err(RuntimeError::message("a turn is already running"));
+        }
+        let command = harn_protocol::set_thinking_command(&self.fresh_id(), level, SOURCE);
+        match hub.handle(command).await {
+            CommandOutcome::Ack(ack) if ack.accepted => Ok(()),
+            CommandOutcome::Ack(ack) => Err(RuntimeError::message(if ack.error.is_empty() {
+                "invalid thinking level"
+            } else {
+                ack.error.as_str()
+            })),
+            CommandOutcome::BadRequest(reason) => Err(RuntimeError::message(reason)),
+        }
+    }
+
+    /// At most 20 workspace paths for an `@` query.
+    pub async fn paths(&self, query: &str) -> Result<Vec<String>, RuntimeError> {
+        let paths = crate::plugins::tools_core::mention_paths().await;
+        Ok(filter_paths(query, &paths))
     }
 
     /// Run one prompt.
@@ -151,18 +356,16 @@ impl Session {
         F: FnMut(&str) + Send,
         A: Fn(ToolAsk) -> ToolAnswer + Send + Sync + 'static,
     {
+        let hub = self.hub.lock().await.clone();
         let command_id = self.fresh_id();
         let subscription = {
-            let log = self.hub.log.lock().await;
+            let log = hub.log.lock().await;
             log.subscribe(log.last_seq())
         };
         if subscription.gap {
             return Err(RuntimeError::message("event stream lagged"));
         }
-        let outcome = self
-            .hub
-            .handle(submit_command(&command_id, text, SOURCE))
-            .await;
+        let outcome = hub.handle(submit_command(&command_id, text, SOURCE)).await;
         let CommandOutcome::Ack(ack) = outcome else {
             return Err(RuntimeError::message("the prompt was rejected"));
         };
@@ -196,7 +399,14 @@ impl Session {
                 continue;
             };
             if let Some(reply) = self
-                .dispatch(&command_id, envelope, &mut on_text, &on_ask, &mut streamed)
+                .dispatch(
+                    &hub,
+                    &command_id,
+                    envelope,
+                    &mut on_text,
+                    &on_ask,
+                    &mut streamed,
+                )
                 .await?
             {
                 return Ok(PromptReply {
@@ -213,7 +423,32 @@ impl Session {
             state.shutdown_resources().await;
             return;
         }
-        self.hub.shutdown().await;
+        self.hub.lock().await.shutdown().await;
+    }
+
+    async fn conversations(&self) -> Result<Arc<crate::turns::ConversationManager>, RuntimeError> {
+        self.state
+            .lock()
+            .await
+            .as_ref()
+            .map(|state| Arc::clone(&state.conversations))
+            .ok_or_else(|| RuntimeError::message("sessions plugin is disabled"))
+    }
+
+    fn same_workspace(&self, cwd: &str) -> bool {
+        if cwd.is_empty() {
+            return false;
+        }
+        if cwd == self.workspace.to_string_lossy() {
+            return true;
+        }
+        let Ok(left) = Path::new(cwd).canonicalize() else {
+            return false;
+        };
+        let Ok(right) = self.workspace.canonicalize() else {
+            return false;
+        };
+        left == right
     }
 
     fn fresh_id(&self) -> String {
@@ -222,6 +457,7 @@ impl Session {
 
     async fn dispatch<F>(
         &self,
+        hub: &Arc<TurnHub>,
         command_id: &str,
         envelope: AgentEventEnvelope,
         on_text: &mut F,
@@ -258,7 +494,7 @@ impl Session {
                 Err(RuntimeError::message("the turn was cancelled"))
             }
             v1::agent_event::Event::InputRequest(request) if request.command_id == command_id => {
-                self.answer_input(request, on_ask).await?;
+                self.answer_input(hub, request, on_ask).await?;
                 Ok(None)
             }
             _ => Ok(None),
@@ -267,6 +503,7 @@ impl Session {
 
     async fn answer_input(
         &self,
+        hub: &Arc<TurnHub>,
         request: &v1::InputRequest,
         on_ask: &Arc<impl Fn(ToolAsk) -> ToolAnswer + Send + Sync + 'static>,
     ) -> Result<(), RuntimeError> {
@@ -285,7 +522,7 @@ impl Session {
                 SOURCE,
             ),
         };
-        match self.hub.handle(command).await {
+        match hub.handle(command).await {
             CommandOutcome::Ack(ack) if ack.accepted => Ok(()),
             CommandOutcome::Ack(ack) => Err(RuntimeError::message(if ack.error.is_empty() {
                 "tool approval failed"
@@ -295,6 +532,125 @@ impl Session {
             CommandOutcome::BadRequest(reason) => Err(RuntimeError::message(reason)),
         }
     }
+}
+
+fn push_row(rows: &mut Vec<ThreadRow>, id: String, preview: String, updated_at: String) {
+    if rows.iter().any(|row| row.id == id) {
+        return;
+    }
+    rows.push(ThreadRow {
+        id,
+        preview,
+        updated_at,
+    });
+}
+
+async fn view_of(hub: &TurnHub) -> Result<ThreadView, RuntimeError> {
+    let snapshot = hub
+        .snapshot()
+        .await
+        .ok_or_else(|| RuntimeError::message("conversation not found"))?;
+    let id = if hub.conversation_id.is_empty() {
+        snapshot.id.clone()
+    } else {
+        hub.conversation_id.clone()
+    };
+    Ok(ThreadView {
+        id,
+        preview: snapshot.preview.clone(),
+        updated_at: snapshot.updated_at.clone(),
+        model: hub.current_model(),
+        thinking: hub.current_thinking(),
+        lines: cap_lines(lines_from(&snapshot)),
+    })
+}
+
+fn lines_from(snapshot: &v1::SessionSnapshot) -> Vec<ThreadLine> {
+    let mut by_id = std::collections::HashMap::new();
+    for entry in &snapshot.entries {
+        by_id.insert(entry.id.as_str(), entry);
+    }
+    let mut chain = Vec::new();
+    let mut cursor = snapshot.leaf_id.as_str();
+    let mut guard = 0usize;
+    while !cursor.is_empty() && guard < 10_000 {
+        let Some(entry) = by_id.get(cursor) else {
+            break;
+        };
+        chain.push(*entry);
+        cursor = entry.parent_id.as_str();
+        guard += 1;
+    }
+    chain.reverse();
+    let mut lines = Vec::new();
+    for entry in chain {
+        match entry.body.as_ref() {
+            Some(v1::session_entry::Body::User(user)) if !user.text.is_empty() => {
+                lines.push(ThreadLine {
+                    user: true,
+                    text: user.text.clone(),
+                });
+            }
+            Some(v1::session_entry::Body::Assistant(reply)) if !reply.text.is_empty() => {
+                lines.push(ThreadLine {
+                    user: false,
+                    text: reply.text.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn cap_lines(lines: Vec<ThreadLine>) -> Vec<ThreadLine> {
+    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_LINES: usize = 200;
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for line in lines.into_iter().rev() {
+        if kept.len() == MAX_LINES {
+            break;
+        }
+        let next = bytes.saturating_add(line.text.len());
+        if next > MAX_BYTES && !kept.is_empty() {
+            break;
+        }
+        bytes = next;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept
+}
+
+fn filter_paths(query: &str, paths: &[String]) -> Vec<String> {
+    const MAX: usize = 20;
+    let needle = query.trim().to_lowercase();
+    let mut starts = Vec::new();
+    let mut rest = Vec::new();
+    for path in paths {
+        let lower = path.to_lowercase();
+        if needle.is_empty() || lower.starts_with(&needle) || name_starts(&lower, &needle) {
+            starts.push(path.clone());
+        } else if lower.contains(&needle) {
+            rest.push(path.clone());
+        }
+        if needle.is_empty() && starts.len() == MAX {
+            break;
+        }
+    }
+    starts.truncate(MAX);
+    if starts.len() < MAX {
+        let room = MAX - starts.len();
+        starts.extend(rest.into_iter().take(room));
+    }
+    starts
+}
+
+fn name_starts(path: &str, needle: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = name.trim_end_matches('/');
+    name.starts_with(needle)
 }
 
 fn tool_ask(approval: &v1::ApprovalQuestion) -> ToolAsk {
@@ -510,9 +866,10 @@ mod tests {
             agent: &crate::plugins::coding::HARN,
         }));
         Ok(Session {
-            hub,
+            hub: Mutex::new(hub),
             state: Mutex::new(None),
             next: AtomicU64::new(1),
+            workspace,
         })
     }
 
@@ -586,6 +943,96 @@ mod tests {
             return Err(format!("plugins were {plugins:?}"));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_threads_and_a_bad_model_name() -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let workspace =
+            std::env::temp_dir().join(format!("mancer-threads-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        let model = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::config::DEFAULT_MODEL.to_string(),
+        ));
+        let thinking = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::config::DEFAULT_THINKING.to_string(),
+        ));
+        let sessions = crate::plugins::sessions::Sessions::memory(&workspace.to_string_lossy());
+        let state = crate::server::state::boot_with(
+            std::sync::Arc::new(ShellOnce {
+                invoked: AtomicBool::new(false),
+            }),
+            vec![std::sync::Arc::new(sessions)],
+            model,
+            thinking,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let hub = std::sync::Arc::clone(&state.hub);
+        let session = Session {
+            hub: tokio::sync::Mutex::new(hub),
+            state: tokio::sync::Mutex::new(Some(state)),
+            next: std::sync::atomic::AtomicU64::new(1),
+            workspace: workspace.clone(),
+        };
+        let created = session
+            .open_thread(None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = session.threads().await.map_err(|error| error.to_string())?;
+        let bad = session.set_model("bad model").await;
+        let lowered = session.set_thinking("low").await;
+        let bad_level = session.set_thinking("nope").await;
+        let focused = session
+            .open_thread(Some(&created.id))
+            .await
+            .map_err(|error| error.to_string())?;
+        let removed = session
+            .delete_thread(&created.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let after = session.threads().await.map_err(|error| error.to_string())?;
+        session.shutdown().await;
+        let _ = std::fs::remove_dir_all(&workspace);
+        if rows.len() < 2 {
+            return Err(format!("thread count was {}", rows.len()));
+        }
+        if !rows.iter().any(|row| row.id == created.id) {
+            return Err("the new thread was missing".to_string());
+        }
+        if after.iter().any(|row| row.id == created.id) {
+            return Err("the deleted thread was still listed".to_string());
+        }
+        if after.len() + 1 != rows.len() {
+            return Err(format!(
+                "thread count went from {} to {}",
+                rows.len(),
+                after.len()
+            ));
+        }
+        if removed.is_none() {
+            return Err("the active thread did not switch".to_string());
+        }
+        if lowered.is_err() {
+            return Err("a low reasoning level was rejected".to_string());
+        }
+        if focused.thinking != "low" {
+            return Err(format!("thinking was {}", focused.thinking));
+        }
+        if !bad_level
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("invalid thinking"))
+        {
+            return Err("an unknown reasoning level was accepted".to_string());
+        }
+        match bad {
+            Err(error) if error.to_string().contains("invalid model") => Ok(()),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Err("a bad model name was accepted".to_string()),
+        }
     }
 
     #[test]
