@@ -10,6 +10,7 @@ mod config;
 pub mod examples;
 mod plugins;
 mod prompting;
+pub mod runtime;
 mod server;
 mod turns;
 mod utilities;
