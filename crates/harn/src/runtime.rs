@@ -73,8 +73,8 @@ pub struct Session {
 impl Session {
     /// Open one conversation in `workspace`.
     ///
-    /// Settings come from Harn's config. Porque is enabled. A missing Porque
-    /// backend fails here.
+    /// Settings come from Harn's config. Porque is enabled. Child agents and
+    /// the scheduler stay off. A missing Porque backend fails here.
     pub async fn open(workspace: &Path) -> Result<Self, RuntimeError> {
         let config = crate::Config::load(crate::CliOverrides::default())
             .map_err(|error| RuntimeError::message(crate::fault::safe_error(&error)))?;
@@ -82,9 +82,7 @@ impl Session {
         let catalog = crate::turns::catalog_with(&context)
             .map_err(|error| RuntimeError::message(error.message))?;
         let known = catalog.ids();
-        let mut plugins = known_ids(&config.plugins, &known);
-        ensure_plugin(&mut plugins, "sessions");
-        ensure_plugin(&mut plugins, "porque");
+        let plugins = window_plugins(&config.plugins, &known);
         let plugin_settings = known_plugin_settings(&config.plugin_settings, &known);
         let mut capabilities = config.capabilities.clone();
         capabilities.skip_approvals = false;
@@ -103,7 +101,7 @@ impl Session {
             thinking: &config.thinking,
             max_tool_rounds: config.max_tool_rounds,
             tool_loop_rounds: config.tool_loop_rounds,
-            coordination: config.coordination,
+            coordination: crate::config::CoordinationMode::Single,
             swarm: config.swarm,
             capabilities: &capabilities,
             plugin_settings: &plugin_settings,
@@ -333,6 +331,16 @@ fn approval_command(command_id: &str, request_id: &str, answer: ToolAnswer) -> v
     }
 }
 
+const NOT_IN_WINDOW: &[&str] = &["agents", "dispatcher"];
+
+fn window_plugins(ids: &[String], known: &[&str]) -> Vec<String> {
+    let mut plugins = known_ids(ids, known);
+    plugins.retain(|id| !NOT_IN_WINDOW.contains(&id.as_str()));
+    ensure_plugin(&mut plugins, "sessions");
+    ensure_plugin(&mut plugins, "porque");
+    plugins
+}
+
 fn known_ids(ids: &[String], known: &[&str]) -> Vec<String> {
     ids.iter()
         .filter(|id| known.iter().any(|name| *name == id.as_str()))
@@ -554,6 +562,28 @@ mod tests {
         let kept = known_plugin_settings(&settings, &["porque"]);
         if !kept.contains_key("porque") || kept.contains_key("charlotte") {
             return Err("settings were not filtered".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_window_does_not_start_child_agents() -> Result<(), String> {
+        let plugins = window_plugins(
+            &[
+                "tools-core".to_string(),
+                "agents".to_string(),
+                "dispatcher".to_string(),
+                "charlotte".to_string(),
+            ],
+            &["tools-core", "agents", "dispatcher", "sessions", "porque"],
+        );
+        let expected = [
+            "tools-core".to_string(),
+            "sessions".to_string(),
+            "porque".to_string(),
+        ];
+        if plugins != expected {
+            return Err(format!("plugins were {plugins:?}"));
         }
         Ok(())
     }
