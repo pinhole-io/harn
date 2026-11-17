@@ -33,4 +33,31 @@ impl TurnHub {
             _ => Err("invalid merge approval"),
         }
     }
+
+    /// Ask the user before a task worktree or its branch is removed.
+    pub(crate) async fn approve_worktree(&self, detail: &str) -> Result<bool, &'static str> {
+        if self.skip_approvals {
+            return Ok(true);
+        }
+        let question = InputQuestion::Approval {
+            tool: "manage_worktrees".to_string(),
+            resources: vec![detail.to_string()],
+            detail: format!("Remove {detail}. Push stays denied."),
+        };
+        match self
+            .ask(question)
+            .await
+            .map_err(|_| "worktree approval unavailable")?
+        {
+            InputAnswer::Approval {
+                decision: ApprovalDecision::Allow,
+                ..
+            } => Ok(true),
+            InputAnswer::Approval {
+                decision: ApprovalDecision::Deny,
+                ..
+            } => Ok(false),
+            _ => Err("invalid worktree approval"),
+        }
+    }
 }

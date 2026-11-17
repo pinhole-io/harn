@@ -7,6 +7,7 @@ use superglue::tools::{OnToolError, Tool, ToolInvokeError, ToolRetryPolicy, Tool
 use super::coordinator::{
     AgentCoordinator, AgentProfile, AgentTask, public_record, validate_label, validate_prompt,
 };
+use super::manage::ManageWorktrees;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, PluginSpec, PluginTool, TurnError, TurnPlugin};
 
@@ -23,6 +24,7 @@ Generic uses workspace tools except `agents`, `ask_user`, `dispatch`, and `sched
 A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
 Harn `fetch` is available to `generic` only when Charlotte is off. \
 `list` returns a JSON array. `spawn` returns `{agents}`. \
+After a coding run, use `manage_worktrees` to diff, merge, or remove a task worktree. \
 `wait` with `id` returns one record. `wait` with `ids` (array or JSON array string) returns `{agents}`. \
 `status`, `wait`, `cancel`, and `resume` accept the spawn `id` or the `task_id`. \
 Child agents cannot spawn agents or ask the user directly.";
@@ -67,10 +69,16 @@ impl TurnPlugin for Agents {
         let Some(parent_id) = self.parent_id.clone() else {
             return Vec::new();
         };
-        vec![Arc::new(AgentsTool {
-            coordinator: Arc::clone(&self.coordinator),
-            parent_id,
-        })]
+        vec![
+            Arc::new(AgentsTool {
+                coordinator: Arc::clone(&self.coordinator),
+                parent_id: parent_id.clone(),
+            }),
+            Arc::new(ManageWorktrees::new(
+                Arc::clone(&self.coordinator),
+                parent_id,
+            )),
+        ]
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {
@@ -421,7 +429,7 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
             "profile": {
                 "type": "string",
                 "enum": ["generic", "explorer"],
-                "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+                "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
             },
             "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
             "tasks": {
@@ -441,7 +449,7 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
                         "profile": {
                             "type": "string",
                             "enum": ["generic", "explorer"],
-                            "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+                            "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
                         },
                         "prompt": {"type": "string", "minLength": 1, "maxLength": 16384}
                     },
@@ -588,7 +596,7 @@ mod tests {
             .as_str()
             .expect("role description");
         assert!(role_description.contains(
-            "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+            "Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
         ));
         assert!(role_description.contains("Explorer is read-only: read, ls, and grep."));
         assert!(schema.get("allOf").is_none());
@@ -722,8 +730,12 @@ mod tests {
         let plugin = Agents::new(coordinator);
         let runtime = TurnPlugin::for_runtime(&plugin, "aa").expect("runtime");
         let registrations = runtime.tool_registrations();
-        assert_eq!(registrations.len(), 1);
-        assert_eq!(registrations[0].retry_policy.on_error, OnToolError::Skip);
+        assert_eq!(registrations.len(), 2);
+        assert!(
+            registrations
+                .iter()
+                .all(|registration| registration.retry_policy.on_error == OnToolError::Skip)
+        );
     }
 
     #[test]

@@ -71,7 +71,13 @@ const IMPLEMENTER_TOOLS: &[&str] = &[
     "delete",
     "shell",
 ];
-const GENERIC_EXCEPT: &[&str] = &["agents", "ask_user", "dispatch", "schedules"];
+const GENERIC_EXCEPT: &[&str] = &[
+    "agents",
+    "manage_worktrees",
+    "ask_user",
+    "dispatch",
+    "schedules",
+];
 const PRIMARY_SINGLE: &[&str] = &["agents"];
 const PRIMARY_UNATTENDED: &[&str] = &["ask_user"];
 const PRIMARY_SINGLE_UNATTENDED: &[&str] = &["agents", "ask_user"];
@@ -146,7 +152,7 @@ pub(crate) const GENERIC: AgentSpec = child!(
     false,
     DoneCheck::NonEmpty,
     false,
-    "generic tools are workspace tools except agents, ask_user, dispatch, and schedules",
+    "generic tools are workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules",
     "You are a Generic child agent. Complete only the assigned task. \
 Use the workspace tools within their approval policy. Do not spawn child agents \
 and do not ask the user; return a bounded result for the parent."

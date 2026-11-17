@@ -52,7 +52,7 @@ impl Role {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::Generic => {
-                "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+                "Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
             }
             Self::Explorer => "Explorer is read-only: read, ls, and grep.",
             Self::Reviewer => "Reviewer uses read, ls, and grep.",
@@ -305,7 +305,8 @@ pub(crate) fn child_prompt(task: &SwarmTask) -> String {
     let tools = if !task.brief.allowed_tools.is_empty() {
         task.brief.allowed_tools.join(", ")
     } else if launch.tools.is_empty() {
-        "workspace tools except agents, ask_user, dispatch, and schedules".to_string()
+        "workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules"
+            .to_string()
     } else {
         launch.tools.join(", ")
     };
@@ -827,6 +828,9 @@ pub(crate) struct Worktree {
 
 pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, String> {
     require_git_root(repo)?;
+    if !safe_task(task_id) {
+        return Err("refusing a protected branch".to_string());
+    }
     let branch = format!("harn/{task_id}");
     if protected_branch(&branch) {
         return Err("refusing a protected branch".to_string());
@@ -835,6 +839,7 @@ pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, Strin
     if path.join(".git").exists() {
         return Ok(Worktree { path, branch });
     }
+    let head = head_sha(repo)?;
     let status = host_git(repo)
         .args(["worktree", "add", "-b"])
         .arg(&branch)
@@ -844,7 +849,44 @@ pub(crate) fn add_worktree(repo: &Path, task_id: &str) -> Result<Worktree, Strin
     if !status.success() {
         return Err("git worktree add failed".to_string());
     }
+    write_base(repo, task_id, &head)?;
     Ok(Worktree { path, branch })
+}
+
+pub(super) fn safe_task(task: &str) -> bool {
+    !task.is_empty()
+        && task
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn head_sha(repo: &Path) -> Result<String, String> {
+    let output = host_git(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err("git could not read HEAD".to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub(super) fn read_base(repo: &Path, task: &str) -> String {
+    fs::read_to_string(
+        repo.join(".harn")
+            .join("worktrees")
+            .join(format!("{task}.base")),
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string()
+}
+
+fn write_base(repo: &Path, task: &str, sha: &str) -> Result<(), String> {
+    let dir = repo.join(".harn").join("worktrees");
+    fs::create_dir_all(&dir).map_err(|_| "worktree base cannot be saved".to_string())?;
+    fs::write(dir.join(format!("{task}.base")), sha)
+        .map_err(|_| "worktree base cannot be saved".to_string())
 }
 
 /// Merge `branch` into the current branch. Never pushes. Refuses `main` and `master`.

@@ -1171,6 +1171,65 @@ Review them before using them:\n",
         }
     }
 
+    pub(crate) async fn workspace_path(&self) -> PathBuf {
+        self.settings.lock().await.workspace.clone()
+    }
+
+    pub(crate) async fn approve_merge_branch(
+        &self,
+        parent_id: &str,
+        branch: &str,
+    ) -> Result<bool, &'static str> {
+        let runtime = self
+            .manager()
+            .await?
+            .runtime(parent_id)
+            .await
+            .map_err(|_| "agent runtime unavailable")?;
+        runtime.approve_merge(branch).await
+    }
+
+    pub(crate) async fn approve_remove(
+        &self,
+        parent_id: &str,
+        detail: &str,
+    ) -> Result<bool, &'static str> {
+        let runtime = self
+            .manager()
+            .await?
+            .runtime(parent_id)
+            .await
+            .map_err(|_| "agent runtime unavailable")?;
+        runtime.approve_worktree(detail).await
+    }
+
+    pub(crate) fn group_branches(
+        &self,
+        parent_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<Vec<String>, &'static str> {
+        if let Some(id) = group_id
+            && !id.chars().all(|ch| ch.is_ascii_alphanumeric())
+        {
+            return Err("unknown worktree group");
+        }
+        let run_id = match group_id {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => open_run_id(&self.root, parent_id).ok_or("no open worktree group")?,
+        };
+        let run =
+            load_run(&run_dir(&self.root, parent_id, &run_id)).ok_or("swarm store unavailable")?;
+        let mut branches: Vec<String> = run
+            .tasks
+            .into_iter()
+            .map(|task| task.branch)
+            .filter(|branch| !branch.is_empty())
+            .collect();
+        branches.sort();
+        branches.dedup();
+        Ok(branches)
+    }
+
     async fn manager(&self) -> Result<Arc<ConversationManager>, &'static str> {
         self.manager
             .lock()

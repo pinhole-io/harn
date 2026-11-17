@@ -20,7 +20,7 @@ A tester or reviewer depends on the implementer. Spawn them without waiting for 
 A test is role tester. A review is role reviewer. Do not give either job to role generic.\n\
 Wait once with `ids` for the tester and the reviewer.\n\
 Every brief includes an objective, a scope, allowed tools, an output format, and a definition of done.\n\
-Omit role for generic. Generic uses workspace tools except agents, ask_user, dispatch, and schedules.\n\
+Omit role for generic. Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules.\n\
 Use role generic, explorer, implementer, tester, or reviewer.\n\
 Explorer tools: read, ls, grep.\n\
 Reviewer tools: read, ls, grep.\n\
@@ -101,7 +101,7 @@ mod tests {
         assert!(ORCHESTRATE_NOTE.contains("tester and a fresh reviewer"));
         assert!(ORCHESTRATE_NOTE.contains("Do not give either job to role generic."));
         assert!(ORCHESTRATE_NOTE.contains(
-            "Generic uses workspace tools except agents, ask_user, dispatch, and schedules."
+            "Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
         ));
         assert!(ORCHESTRATE_NOTE.contains("Explorer tools: read, ls, grep."));
         assert!(ORCHESTRATE_NOTE.contains("Reviewer tools: read, ls, grep."));
