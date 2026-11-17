@@ -74,13 +74,37 @@ pub struct ThreadRow {
     pub updated_at: String,
 }
 
+/// Who produced one transcript line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// The user's prompt.
+    User,
+    /// The assistant reply.
+    Assistant,
+    /// Model reasoning for that reply.
+    Thinking,
+    /// One tool call, result, or block.
+    Tool,
+}
+
 /// One visible transcript line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadLine {
-    /// True when the line is the user's text.
-    pub user: bool,
-    /// Line text.
+    /// The kind of line.
+    pub kind: LineKind,
+    /// Line text. Tool text is one short line.
     pub text: String,
+}
+
+/// One live piece of a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnTrace {
+    /// Assistant text.
+    Text(String),
+    /// Model reasoning.
+    Thinking(String),
+    /// A tool call, result, or block.
+    Tool(String),
 }
 
 /// The thread the window is showing.
@@ -344,16 +368,16 @@ impl Session {
 
     /// Run one prompt.
     ///
-    /// `on_text` receives each assistant chunk. `on_ask` answers one tool ask.
-    /// Harn's own deny does not call `on_ask`.
+    /// `on_trace` receives assistant text, reasoning, and tool lines.
+    /// `on_ask` answers one tool ask. Harn's own deny does not call `on_ask`.
     pub async fn prompt<F, A>(
         &self,
         text: &str,
-        mut on_text: F,
+        mut on_trace: F,
         on_ask: A,
     ) -> Result<PromptReply, RuntimeError>
     where
-        F: FnMut(&str) + Send,
+        F: FnMut(TurnTrace) + Send,
         A: Fn(ToolAsk) -> ToolAnswer + Send + Sync + 'static,
     {
         let hub = self.hub.lock().await.clone();
@@ -403,7 +427,7 @@ impl Session {
                     &hub,
                     &command_id,
                     envelope,
-                    &mut on_text,
+                    &mut on_trace,
                     &on_ask,
                     &mut streamed,
                 )
@@ -460,12 +484,12 @@ impl Session {
         hub: &Arc<TurnHub>,
         command_id: &str,
         envelope: AgentEventEnvelope,
-        on_text: &mut F,
+        on_trace: &mut F,
         on_ask: &Arc<impl Fn(ToolAsk) -> ToolAnswer + Send + Sync + 'static>,
         streamed: &mut bool,
     ) -> Result<Option<String>, RuntimeError>
     where
-        F: FnMut(&str),
+        F: FnMut(TurnTrace),
     {
         let Some(event) = envelope
             .event
@@ -477,8 +501,21 @@ impl Session {
         match event {
             v1::agent_event::Event::Delta(delta) if delta.command_id == command_id => {
                 if !delta.text.is_empty() {
-                    on_text(&delta.text);
+                    on_trace(TurnTrace::Text(delta.text.clone()));
                     *streamed = true;
+                }
+                Ok(None)
+            }
+            v1::agent_event::Event::Reasoning(reason) if reason.command_id == command_id => {
+                if !reason.text.is_empty() {
+                    on_trace(TurnTrace::Thinking(reason.text.clone()));
+                }
+                Ok(None)
+            }
+            v1::agent_event::Event::Tool(tool) if tool.command_id == command_id => {
+                let text = tool_line(&tool.name, tool.phase, &tool.error, &tool.arguments);
+                if !text.is_empty() {
+                    on_trace(TurnTrace::Tool(text));
                 }
                 Ok(None)
             }
@@ -534,6 +571,44 @@ impl Session {
     }
 }
 
+fn tool_line(name: &str, phase: i32, error: &str, arguments: &str) -> String {
+    let phase = if phase == v1::ToolPhase::Call as i32 {
+        "call"
+    } else if phase == v1::ToolPhase::Result as i32 {
+        "result"
+    } else if phase == v1::ToolPhase::Blocked as i32 {
+        "blocked"
+    } else {
+        "tool"
+    };
+    let detail = if error.is_empty() { arguments } else { error };
+    let detail = one_line(detail, 180);
+    if name.is_empty() && detail.is_empty() {
+        return String::new();
+    }
+    if detail.is_empty() {
+        format!("{name} {phase}")
+    } else {
+        format!("{name} {phase} {detail}")
+    }
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&flat, max)
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() + ch.len_utf8() > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn push_row(rows: &mut Vec<ThreadRow>, id: String, preview: String, updated_at: String) {
     if rows.iter().any(|row| row.id == id) {
         return;
@@ -587,15 +662,32 @@ fn lines_from(snapshot: &v1::SessionSnapshot) -> Vec<ThreadLine> {
         match entry.body.as_ref() {
             Some(v1::session_entry::Body::User(user)) if !user.text.is_empty() => {
                 lines.push(ThreadLine {
-                    user: true,
+                    kind: LineKind::User,
                     text: user.text.clone(),
                 });
             }
-            Some(v1::session_entry::Body::Assistant(reply)) if !reply.text.is_empty() => {
-                lines.push(ThreadLine {
-                    user: false,
-                    text: reply.text.clone(),
-                });
+            Some(v1::session_entry::Body::Assistant(reply)) => {
+                if !reply.reasoning.is_empty() {
+                    lines.push(ThreadLine {
+                        kind: LineKind::Thinking,
+                        text: clip_chars(&reply.reasoning, 8_000),
+                    });
+                }
+                if !reply.text.is_empty() {
+                    lines.push(ThreadLine {
+                        kind: LineKind::Assistant,
+                        text: reply.text.clone(),
+                    });
+                }
+            }
+            Some(v1::session_entry::Body::Tool(tool)) => {
+                let text = tool_line(&tool.name, tool.phase, &tool.error, &tool.arguments);
+                if !text.is_empty() {
+                    lines.push(ThreadLine {
+                        kind: LineKind::Tool,
+                        text,
+                    });
+                }
             }
             _ => {}
         }
@@ -881,11 +973,18 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let asks = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&asks);
+        let traces = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&traces);
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             session.prompt(
                 "run the command",
-                |_| {},
+                move |trace| {
+                    record
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push(trace);
+                },
                 move |ask| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     if ask.tool != "shell" {
@@ -907,6 +1006,77 @@ mod tests {
         }
         if reply.text != "noted" {
             return Err(format!("assistant text was {}", reply.text));
+        }
+        let traces = traces
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if !traces
+            .iter()
+            .any(|trace| matches!(trace, TurnTrace::Tool(text) if text.contains("shell")))
+        {
+            return Err(format!("the tool line was missing: {traces:?}"));
+        }
+        if !traces
+            .iter()
+            .any(|trace| matches!(trace, TurnTrace::Text(text) if text.contains("noted")))
+        {
+            return Err("the assistant text was not traced".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_transcript_keeps_reasoning_and_a_tool() -> Result<(), String> {
+        let user = v1::SessionEntry {
+            id: "u".to_string(),
+            parent_id: String::new(),
+            body: Some(v1::session_entry::Body::User(v1::SessionUser {
+                text: "run it".to_string(),
+                images: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        let assistant = v1::SessionEntry {
+            id: "a".to_string(),
+            parent_id: "u".to_string(),
+            body: Some(v1::session_entry::Body::Assistant(v1::SessionAssistant {
+                text: "done".to_string(),
+                reasoning: "check the file".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let tool = v1::SessionEntry {
+            id: "t".to_string(),
+            parent_id: "a".to_string(),
+            body: Some(v1::session_entry::Body::Tool(v1::SessionTool {
+                name: "shell".to_string(),
+                phase: v1::ToolPhase::Call as i32,
+                arguments: "echo hello".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let snapshot = v1::SessionSnapshot {
+            leaf_id: "t".to_string(),
+            entries: vec![user, assistant, tool],
+            ..Default::default()
+        };
+        let lines = lines_from(&snapshot);
+        let kinds: Vec<_> = lines.iter().map(|line| line.kind).collect();
+        if kinds
+            != [
+                LineKind::User,
+                LineKind::Thinking,
+                LineKind::Assistant,
+                LineKind::Tool,
+            ]
+        {
+            return Err(format!("kinds were {kinds:?}"));
+        }
+        if lines[1].text != "check the file" || !lines[3].text.contains("echo hello") {
+            return Err(format!("text was {lines:?}"));
         }
         Ok(())
     }
