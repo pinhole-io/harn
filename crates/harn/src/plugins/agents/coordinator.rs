@@ -91,7 +91,7 @@ pub(crate) enum AgentState {
 }
 
 impl AgentState {
-    fn terminal(self) -> bool {
+    pub(crate) fn terminal(self) -> bool {
         matches!(
             self,
             Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted

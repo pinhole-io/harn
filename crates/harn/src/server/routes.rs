@@ -58,7 +58,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/conversations/{conversation_id}",
-            get(conversation_view),
+            get(conversation_view).delete(delete_conversation),
         )
         .route(
             "/v1/conversations/{conversation_id}/focus",
@@ -904,6 +904,16 @@ async fn attach_client(
 async fn clear_conversations(State(state): State<AppState>) -> Response {
     match state.conversations.clear_user().await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => conversation_error(err),
+    }
+}
+
+async fn delete_conversation(
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> Response {
+    match state.conversations.delete(&conversation_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => conversation_error(err),
     }
 }

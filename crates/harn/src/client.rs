@@ -218,6 +218,21 @@ pub async fn list_conversations(
     Ok(decode_message::<v1::ConversationList>(&bytes)?)
 }
 
+/// Remove one conversation from the server.
+pub async fn delete_conversation(base_url: &str, conversation_id: &str) -> Result<(), ClientError> {
+    let url = conversation_endpoint(base_url, conversation_id, "")?;
+    let response = short_client()?
+        .delete(url)
+        .send()
+        .await
+        .map_err(request_error)?;
+    let (status, bytes) = read_limited(response, harn_protocol::MAX_FRAME_LEN).await?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &bytes));
+    }
+    Ok(())
+}
+
 /// Fetch one conversation transcript.
 pub async fn fetch_conversation(
     base_url: &str,

@@ -243,12 +243,7 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     let depends_on = string_list(value, "depends_on").unwrap_or_default();
     let launch = role.launch();
     let spec = role.spec();
-    let allowed_tools: Vec<String> = if launch.tools.is_empty() {
-        supplied
-            .into_iter()
-            .filter(|name| spec.tools.single_attended.allows(name))
-            .collect()
-    } else if supplied.is_empty() {
+    let allowed_tools: Vec<String> = if supplied.is_empty() {
         launch
             .tools
             .iter()
@@ -257,7 +252,13 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     } else {
         let kept: Vec<String> = supplied
             .into_iter()
-            .filter(|name| launch.tools.contains(&name.as_str()))
+            .filter(|name| {
+                if launch.tools.is_empty() {
+                    spec.tools.single_attended.allows(name)
+                } else {
+                    launch.tools.contains(&name.as_str())
+                }
+            })
             .collect();
         if kept.is_empty() {
             return Err(role_tools_error(role));
@@ -1378,6 +1379,21 @@ mod tests {
             "definition_of_done": "a verdict line"
         });
         assert_eq!(parse_brief(&none), Err("reviewer tools are read, ls, grep"));
+        let parent_tool = serde_json::json!({
+            "label": "List trees",
+            "role": "generic",
+            "objective": "List the task worktrees.",
+            "scope": ["."],
+            "allowed_tools": ["manage_worktrees"],
+            "output_format": "text",
+            "definition_of_done": "the list is returned"
+        });
+        assert_eq!(
+            parse_brief(&parent_tool),
+            Err(
+                "generic tools are workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules"
+            )
+        );
     }
 
     #[test]

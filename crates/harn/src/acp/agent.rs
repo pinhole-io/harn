@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification,
-    ClientCapabilities, CloseSessionRequest, CloseSessionResponse, Implementation,
-    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, LogoutRequest, LogoutResponse, McpCapabilities,
-    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities,
-    SessionConfigOption, SessionId, SessionInfo, SessionListCapabilities, SessionMode,
-    SessionModeState, SessionNotification, SessionResumeCapabilities, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse,
+    ClientCapabilities, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+    DeleteSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    LogoutRequest, LogoutResponse, McpCapabilities, NewSessionRequest, NewSessionResponse,
+    PromptCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
+    SessionCapabilities, SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities,
+    SessionId, SessionInfo, SessionListCapabilities, SessionMode, SessionModeState,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 
@@ -270,6 +270,30 @@ pub async fn serve(
         .on_receive_request(
             {
                 let bridge = Arc::clone(&bridge);
+                async move |request: DeleteSessionRequest, responder, cx| {
+                    let bridge = Arc::clone(&bridge);
+                    cx.spawn(async move {
+                        match delete_session(&bridge, request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = Arc::clone(&bridge);
                 async move |request: CloseSessionRequest, responder, cx| {
                     let bridge = Arc::clone(&bridge);
                     cx.spawn(async move {
@@ -332,6 +356,7 @@ fn initialize_response(request: InitializeRequest) -> InitializeResponse {
                 .session_capabilities(
                     SessionCapabilities::new()
                         .list(SessionListCapabilities::new())
+                        .delete(SessionDeleteCapabilities::new())
                         .resume(SessionResumeCapabilities::new())
                         .close(SessionCloseCapabilities::new()),
                 ),
@@ -414,6 +439,18 @@ async fn resume_session(
     Ok(ResumeSessionResponse::new()
         .modes(modes("ask"))
         .config_options(bridge.choices.session_options(&id).await))
+}
+
+async fn delete_session(
+    bridge: &Bridge,
+    request: DeleteSessionRequest,
+) -> Result<DeleteSessionResponse, AcpError> {
+    let id = request.session_id.0.to_string();
+    crate::client::delete_conversation(&bridge.base_url, &id)
+        .await
+        .map_err(|_| acp_error("session was not deleted"))?;
+    bridge.choices.forget(&id);
+    Ok(DeleteSessionResponse::new())
 }
 
 async fn close_session(

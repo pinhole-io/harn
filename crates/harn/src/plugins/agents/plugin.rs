@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -24,6 +25,8 @@ Generic uses workspace tools except `agents`, `ask_user`, `dispatch`, and `sched
 A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
 Harn `fetch` is available to `generic` only when Charlotte is off. \
 `list` returns a JSON array. `spawn` returns `{agents}`. \
+`list`, `status`, and `log` wait until every running child replies. \
+A later check of that finished reply does not poll. \
 After a coding run, use `manage_worktrees` to diff, merge, or remove a task worktree. \
 `wait` with `id` returns one record. `wait` with `ids` (array or JSON array string) returns `{agents}`. \
 `status`, `wait`, `cancel`, and `resume` accept the spawn `id` or the `task_id`. \
@@ -70,10 +73,10 @@ impl TurnPlugin for Agents {
             return Vec::new();
         };
         vec![
-            Arc::new(AgentsTool {
-                coordinator: Arc::clone(&self.coordinator),
-                parent_id: parent_id.clone(),
-            }),
+            Arc::new(AgentsTool::new(
+                Arc::clone(&self.coordinator),
+                parent_id.clone(),
+            )),
             Arc::new(ManageWorktrees::new(
                 Arc::clone(&self.coordinator),
                 parent_id,
@@ -138,6 +141,50 @@ impl TurnPlugin for Agents {
 struct AgentsTool {
     coordinator: Arc<AgentCoordinator>,
     parent_id: String,
+    told: AtomicBool,
+}
+
+impl AgentsTool {
+    fn new(coordinator: Arc<AgentCoordinator>, parent_id: String) -> Self {
+        Self {
+            coordinator,
+            parent_id,
+            told: AtomicBool::new(false),
+        }
+    }
+
+    /// Wait for every running child, then return their records.
+    ///
+    /// `None` means this parent already received that finished snapshot.
+    async fn snapshot(
+        &self,
+    ) -> Result<Option<Vec<super::coordinator::AgentRecord>>, ToolInvokeError> {
+        let mut records = self.coordinator.list(&self.parent_id).await;
+        if records.iter().any(|record| !record.state.terminal()) {
+            self.told.store(false, Ordering::Release);
+            for record in &records {
+                if !record.state.terminal() {
+                    self.coordinator
+                        .wait(&self.parent_id, &record.id)
+                        .await
+                        .map_err(invalid)?;
+                }
+            }
+            records = self.coordinator.list(&self.parent_id).await;
+        }
+        if repeated_terminal_read(
+            &self.told,
+            !records.is_empty(),
+            records.iter().all(|record| record.state.terminal()),
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(records))
+    }
+
+    fn mark_told(&self, any: bool, all_terminal: bool) {
+        self.told.store(any && all_terminal, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -186,21 +233,34 @@ impl Tool for AgentsTool {
                     "agents": records.iter().map(public_record).collect::<Vec<_>>()
                 }))
             }
-            "list" => {
-                let records = self.coordinator.list(&self.parent_id).await;
-                Ok(Value::Array(records.iter().map(public_record).collect()))
-            }
+            "list" => match self.snapshot().await? {
+                None => Ok(finished_agents()),
+                Some(records) => {
+                    self.mark_told(
+                        !records.is_empty(),
+                        records.iter().all(|record| record.state.terminal()),
+                    );
+                    Ok(Value::Array(records.iter().map(public_record).collect()))
+                }
+            },
             "status" => {
                 let id = call_id(&arguments)?;
+                if self.snapshot().await?.is_none() {
+                    return Ok(finished_agents());
+                }
                 let record = self
                     .coordinator
                     .status(&self.parent_id, id)
                     .await
                     .map_err(invalid)?;
+                self.mark_told(true, record.state.terminal());
                 Ok(public_record(&record))
             }
             "wait" => {
                 let ids = agent_ids(&arguments)?;
+                if self.snapshot().await?.is_none() {
+                    return Ok(finished_agents());
+                }
                 let mut records = Vec::with_capacity(ids.len());
                 for id in &ids {
                     records.push(
@@ -210,6 +270,7 @@ impl Tool for AgentsTool {
                             .map_err(invalid)?,
                     );
                 }
+                self.mark_told(true, records.iter().all(|record| record.state.terminal()));
                 if records.len() == 1 {
                     return Ok(public_record(&records[0]));
                 }
@@ -226,9 +287,18 @@ impl Tool for AgentsTool {
                     .map_err(invalid)?;
                 Ok(public_record(&record))
             }
-            "log" => Ok(json!({
-                "log": self.coordinator.log_text(&self.parent_id).await
-            })),
+            "log" => match self.snapshot().await? {
+                None => Ok(finished_agents()),
+                Some(records) => {
+                    self.mark_told(
+                        !records.is_empty(),
+                        records.iter().all(|record| record.state.terminal()),
+                    );
+                    Ok(json!({
+                        "log": self.coordinator.log_text(&self.parent_id).await
+                    }))
+                }
+            },
             "resume" => {
                 let id = call_id(&arguments)?;
                 let prompt = required_string(&arguments, "prompt")?;
@@ -510,7 +580,7 @@ fn brief_fields() -> Value {
             "minItems": 1,
             "maxItems": 16,
             "items": {"type": "string", "minLength": 1, "maxLength": 64},
-            "description": "Omit this to use the role list. Explorer and reviewer: read, ls, grep. Tester adds shell. Implementer adds write, apply_patch, delete, and shell. Names outside the role are dropped."
+            "description": "Omit this to use the role list. Explorer and reviewer: read, ls, grep. Tester adds shell. Implementer adds write, apply_patch, delete, and shell. Names outside the role are dropped. A list that keeps no tool is rejected. Call manage_worktrees from the parent."
         },
         "output_format": {"type": "string", "minLength": 1, "maxLength": 1024},
         "definition_of_done": {"type": "string", "minLength": 1, "maxLength": 1024},
@@ -544,6 +614,21 @@ fn invalid(message: &str) -> ToolInvokeError {
     ToolInvokeError::handler(message, Some("agents".to_string()))
 }
 
+fn finished_agents() -> Value {
+    json!({
+        "finished": true,
+        "close_tools": true,
+        "message": "The child agents have replied. Use the previous result. Do not call list, status, log, or wait again."
+    })
+}
+
+/// A later read of the same finished children is a repeat.
+///
+/// The flag stays clear until the caller returns that snapshot.
+fn repeated_terminal_read(told: &AtomicBool, any: bool, all_terminal: bool) -> bool {
+    told.load(Ordering::Acquire) && any && all_terminal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,10 +636,7 @@ mod tests {
     #[test]
     fn single_schema_keeps_label_as_the_only_task_requirement() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
-        let tool = AgentsTool {
-            coordinator,
-            parent_id: "aa".to_string(),
-        };
+        let tool = AgentsTool::new(coordinator, "aa".to_string());
         let schema = tool.spec().parameters_schema;
         assert_eq!(
             schema["properties"]["tasks"]["items"]["required"],
@@ -581,10 +663,7 @@ mod tests {
                 std::path::PathBuf::from("."),
             )
             .await;
-        let tool = AgentsTool {
-            coordinator,
-            parent_id: "aa".to_string(),
-        };
+        let tool = AgentsTool::new(coordinator, "aa".to_string());
         let spec = tool.spec();
         let schema = spec.parameters_schema;
         let task_required = schema["properties"]["tasks"]["items"]["required"]
@@ -708,10 +787,7 @@ mod tests {
     #[tokio::test]
     async fn wait_without_an_id_names_the_missing_field() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
-        let tool = AgentsTool {
-            coordinator,
-            parent_id: "aa".to_string(),
-        };
+        let tool = AgentsTool::new(coordinator, "aa".to_string());
         let error = tool
             .call(json!({"action": "wait"}))
             .await
@@ -722,6 +798,19 @@ mod tests {
                 .contains("status, wait, cancel, and resume need `id` or `ids`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_second_finished_read_does_not_poll() {
+        let told = AtomicBool::new(false);
+        assert!(!repeated_terminal_read(&told, false, true));
+        assert!(!repeated_terminal_read(&told, true, false));
+        assert!(!repeated_terminal_read(&told, true, true));
+        told.store(true, Ordering::Release);
+        assert!(repeated_terminal_read(&told, true, true));
+        assert_eq!(finished_agents()["close_tools"], json!(true));
+        assert!(!repeated_terminal_read(&told, true, false));
+        assert!(!repeated_terminal_read(&told, false, true));
     }
 
     #[test]
