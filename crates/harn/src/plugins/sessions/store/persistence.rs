@@ -220,41 +220,24 @@ impl Session {
         cwd: &str,
         include_internal: bool,
     ) -> Vec<ConversationSummary> {
-        let dir = root.join(encode_cwd(cwd));
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let mut summaries = summaries_in(&root.join(encode_cwd(cwd)), include_internal);
+        sort_summaries(&mut summaries);
+        summaries
+    }
+
+    /// User conversations in every workspace.
+    pub(crate) fn list_user_summaries(root: &Path) -> Vec<ConversationSummary> {
+        let Ok(entries) = fs::read_dir(root) else {
             return Vec::new();
         };
         let mut summaries = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(id) = session_id_from_path(&path) else {
-                continue;
-            };
-            let list_path = dir.join(format!("{id}.list"));
-            if let Some(summary) = read_summary(&list_path) {
-                if include_internal || summary.visibility == ConversationVisibility::User {
-                    summaries.push(summary);
-                }
-                continue;
+            if path.is_dir() {
+                summaries.extend(summaries_in(&path, false));
             }
-            let Ok(session) = load_file(&path) else {
-                continue;
-            };
-            if !include_internal && session.visibility() == ConversationVisibility::Internal {
-                continue;
-            }
-            let summary = summary_of(&session);
-            if let Ok(body) = serde_json::to_string(&list_record(&session)) {
-                let _ = write_list(&list_path, &body);
-            }
-            summaries.push(summary);
         }
-        summaries.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| right.id.cmp(&left.id))
-        });
+        sort_summaries(&mut summaries);
         summaries
     }
 
@@ -532,6 +515,47 @@ pub(crate) fn format_utc(secs: u64, millis: u32) -> String {
 }
 
 /// Howard Hinnant's `civil_from_days`. `days` counts from 1970-01-01.
+fn summaries_in(dir: &Path, include_internal: bool) -> Vec<ConversationSummary> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut summaries = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = session_id_from_path(&path) else {
+            continue;
+        };
+        let list_path = dir.join(format!("{id}.list"));
+        if let Some(summary) = read_summary(&list_path) {
+            if include_internal || summary.visibility == ConversationVisibility::User {
+                summaries.push(summary);
+            }
+            continue;
+        }
+        let Ok(session) = load_file(&path) else {
+            continue;
+        };
+        if !include_internal && session.visibility() == ConversationVisibility::Internal {
+            continue;
+        }
+        let summary = summary_of(&session);
+        if let Ok(body) = serde_json::to_string(&list_record(&session)) {
+            let _ = write_list(&list_path, &body);
+        }
+        summaries.push(summary);
+    }
+    summaries
+}
+
+fn sort_summaries(summaries: &mut [ConversationSummary]) {
+    summaries.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+}
+
 fn civil_from_days(days: u64) -> (i32, u32, u32) {
     let z = days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

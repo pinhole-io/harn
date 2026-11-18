@@ -72,6 +72,8 @@ pub struct ThreadRow {
     pub preview: String,
     /// UTC timestamp from the conversation store.
     pub updated_at: String,
+    /// Absolute directory for this conversation.
+    pub folder: String,
 }
 
 /// Who produced one transcript line.
@@ -120,6 +122,8 @@ pub struct ThreadView {
     pub model: String,
     /// Thinking level for the next turn.
     pub thinking: String,
+    /// Absolute directory for this conversation.
+    pub folder: String,
     /// Visible user and assistant lines, newest last.
     pub lines: Vec<ThreadLine>,
 }
@@ -227,18 +231,25 @@ impl Session {
             .map_err(|error| RuntimeError::message(error.message()))?;
         let mut rows = Vec::new();
         for summary in listed.conversations {
-            if !self.same_workspace(&summary.cwd) {
-                continue;
-            }
-            push_row(&mut rows, summary.id, summary.preview, summary.updated_at);
+            push_row(
+                &mut rows,
+                summary.id,
+                summary.preview,
+                summary.updated_at,
+                summary.cwd,
+            );
         }
-        let disk = crate::plugins::sessions::Conversation::list_summaries(
+        let disk = crate::plugins::sessions::Conversation::list_user_summaries(
             &crate::plugins::sessions::session_root(),
-            &self.workspace.to_string_lossy(),
-            false,
         );
         for summary in disk {
-            push_row(&mut rows, summary.id, summary.preview, summary.updated_at);
+            push_row(
+                &mut rows,
+                summary.id,
+                summary.preview,
+                summary.updated_at,
+                summary.cwd,
+            );
         }
         rows.sort_by(|left, right| {
             right
@@ -261,15 +272,35 @@ impl Session {
 
     /// Focus `id`, or create a thread when `id` is empty.
     pub async fn open_thread(&self, id: Option<&str>) -> Result<ThreadView, RuntimeError> {
+        self.open_in(id, None).await
+    }
+
+    /// Focus `id`, or create a thread in `folder` when `id` is empty.
+    ///
+    /// An existing thread keeps the folder it was created in.
+    pub async fn open_in(
+        &self,
+        id: Option<&str>,
+        folder: Option<&Path>,
+    ) -> Result<ThreadView, RuntimeError> {
         let conversations = self.conversations().await?;
         let current = self.hub.lock().await.clone();
+        let workspace = if id.is_none_or(|value| value.is_empty()) {
+            match folder {
+                Some(path) => crate::turns::validate_workspace(&path.to_string_lossy())
+                    .map_err(RuntimeError::message)?,
+                None => self.workspace.clone(),
+            }
+        } else {
+            self.workspace.clone()
+        };
         if !current.is_idle().await {
             if id.is_none_or(|value| value.is_empty()) {
                 let hub = conversations
                     .create_with_client(
                         crate::plugins::sessions::ConversationVisibility::User,
                         crate::plugins::sessions::ConversationOrigin::User,
-                        Some(self.workspace.clone()),
+                        Some(workspace),
                         crate::turns::ClientOffer::default(),
                     )
                     .await
@@ -287,7 +318,7 @@ impl Session {
                 .create_with_client(
                     crate::plugins::sessions::ConversationVisibility::User,
                     crate::plugins::sessions::ConversationOrigin::User,
-                    Some(self.workspace.clone()),
+                    Some(workspace),
                     crate::turns::ClientOffer::default(),
                 )
                 .await
@@ -336,6 +367,7 @@ impl Session {
             updated_at: session.updated_at().to_string(),
             model: session.saved_model(),
             thinking: session.saved_thinking(),
+            folder: session.cwd().to_string(),
             lines: cap_lines(lines),
         })
     }
@@ -523,22 +555,6 @@ impl Session {
             .ok_or_else(|| RuntimeError::message("sessions plugin is disabled"))
     }
 
-    fn same_workspace(&self, cwd: &str) -> bool {
-        if cwd.is_empty() {
-            return false;
-        }
-        if cwd == self.workspace.to_string_lossy() {
-            return true;
-        }
-        let Ok(left) = Path::new(cwd).canonicalize() else {
-            return false;
-        };
-        let Ok(right) = self.workspace.canonicalize() else {
-            return false;
-        };
-        left == right
-    }
-
     fn fresh_id(&self) -> String {
         format!("m{}", self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -673,7 +689,13 @@ fn clip_chars(text: &str, max: usize) -> String {
     out
 }
 
-fn push_row(rows: &mut Vec<ThreadRow>, id: String, preview: String, updated_at: String) {
+fn push_row(
+    rows: &mut Vec<ThreadRow>,
+    id: String,
+    preview: String,
+    updated_at: String,
+    folder: String,
+) {
     if rows.iter().any(|row| row.id == id) {
         return;
     }
@@ -681,6 +703,7 @@ fn push_row(rows: &mut Vec<ThreadRow>, id: String, preview: String, updated_at: 
         id,
         preview,
         updated_at,
+        folder,
     });
 }
 
@@ -694,12 +717,18 @@ async fn view_of(hub: &TurnHub) -> Result<ThreadView, RuntimeError> {
     } else {
         hub.conversation_id.clone()
     };
+    let folder = hub
+        .workspace_path()
+        .await
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Ok(ThreadView {
         id,
         preview: snapshot.preview.clone(),
         updated_at: snapshot.updated_at.clone(),
         model: hub.current_model(),
         thinking: hub.current_thinking(),
+        folder,
         lines: cap_lines(lines_from(&snapshot)),
     })
 }
