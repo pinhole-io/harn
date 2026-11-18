@@ -413,6 +413,15 @@ async fn orchestrate_lead_records_the_hub_cap() {
     .await;
     assert_eq!(model.rounds.load(Ordering::SeqCst), HUB_CAP);
     assert_eq!(text, LEAD_REPLY);
+    let tools = model.tools.lock().await.clone();
+    assert!(
+        tools.iter().any(|name| name == "read"),
+        "the lead keeps workspace tools: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|name| name == "agents"),
+        "the lead can still spawn a chunk: {tools:?}"
+    );
 }
 
 #[tokio::test]

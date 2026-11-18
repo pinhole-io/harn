@@ -114,6 +114,8 @@ pub(crate) struct ClientOffer {
     pub(crate) terminal: bool,
     pub(crate) elicitation: bool,
     pub(crate) mcp: Vec<crate::plugins::mcp::McpLaunch>,
+    /// The caller supplies memory. This conversation does not use Harn's Porque plugin.
+    pub(crate) external_host: bool,
 }
 
 impl ClientOffer {
@@ -836,6 +838,7 @@ impl ConversationManager {
             fs_write: offer.fs_write,
             terminal: offer.terminal,
             elicitation: offer.elicitation,
+            external_host: offer.external_host,
             broker: Arc::clone(&client_broker),
         });
         tracing::debug!(

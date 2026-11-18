@@ -219,7 +219,7 @@ pub enum ConfigError {
 pub enum CoordinationMode {
     /// The primary agent keeps its tools and cannot spawn children.
     Single,
-    /// The primary agent only delegates to children.
+    /// The primary agent does the work and may spawn a child for a chunk.
     Orchestrate,
 }
 

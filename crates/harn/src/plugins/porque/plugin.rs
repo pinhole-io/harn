@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{
     Hook, PluginModelCapability, PluginSettingDefault, PluginSettingKind, PluginSettingSpec,
-    PluginSpec, TurnError, TurnPlugin,
+    PluginSpec, StartedRuntime, TurnError, TurnPlugin,
 };
 
 pub(crate) const ID: &str = "porque";
@@ -353,6 +353,21 @@ impl TurnPlugin for Porque {
         self.turns
             .as_ref()
             .map(|_| Arc::new(self.for_conversation(parent_id)) as Arc<dyn TurnPlugin>)
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a crate::turns::RuntimePluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>> {
+        Box::pin(async move {
+            if context.client.external_host {
+                return Ok(StartedRuntime::Skip);
+            }
+            Ok(match self.for_runtime(&context.parent_id) {
+                Some(plugin) => StartedRuntime::Replace(plugin),
+                None => StartedRuntime::Keep,
+            })
+        })
     }
 
     fn prime_prompt(&self, user_text: &str) {

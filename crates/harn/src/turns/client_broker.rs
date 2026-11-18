@@ -56,6 +56,8 @@ pub(crate) struct ClientSession {
     pub(crate) fs_write: bool,
     pub(crate) terminal: bool,
     pub(crate) elicitation: bool,
+    /// The host supplies memory. Harn's Porque plugin stays out of this conversation.
+    pub(crate) external_host: bool,
     pub(crate) broker: Arc<ClientBroker>,
 }
 
@@ -72,6 +74,7 @@ impl ClientSession {
             fs_write: false,
             terminal: false,
             elicitation: false,
+            external_host: false,
             broker,
         }
     }

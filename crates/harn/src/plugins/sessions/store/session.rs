@@ -18,6 +18,51 @@ pub(super) enum Persist {
     Disk { root: PathBuf },
 }
 
+/// One saved transcript line.
+pub(crate) struct SavedLine {
+    pub role: SavedRole,
+    pub text: String,
+}
+
+/// Who wrote a [`SavedLine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedRole {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+}
+
+impl SavedLine {
+    fn user(text: String) -> Self {
+        Self {
+            role: SavedRole::User,
+            text,
+        }
+    }
+
+    fn assistant(text: String) -> Self {
+        Self {
+            role: SavedRole::Assistant,
+            text,
+        }
+    }
+
+    fn thinking(text: String) -> Self {
+        Self {
+            role: SavedRole::Thinking,
+            text,
+        }
+    }
+
+    fn tool(text: String) -> Self {
+        Self {
+            role: SavedRole::Tool,
+            text,
+        }
+    }
+}
+
 /// One conversation tree.
 pub(crate) struct Session {
     pub(super) header: Header,
@@ -138,6 +183,87 @@ impl Session {
             .last()
             .map(|entry| entry.timestamp.as_str())
             .unwrap_or(self.created_at())
+    }
+
+    /// Lines along the leaf path. A busy turn can show another thread from this.
+    pub(crate) fn saved_lines(&self) -> Vec<SavedLine> {
+        let mut lines = Vec::new();
+        for entry in self.leaf_chain() {
+            match &entry.body {
+                Body::User { text, .. } if !text.is_empty() => {
+                    lines.push(SavedLine::user(text.clone()));
+                }
+                Body::Assistant {
+                    text, reasoning, ..
+                } => {
+                    if let Some(reasoning) = reasoning.as_ref().filter(|text| !text.is_empty()) {
+                        lines.push(SavedLine::thinking(reasoning.clone()));
+                    }
+                    if !text.is_empty() {
+                        lines.push(SavedLine::assistant(text.clone()));
+                    }
+                }
+                Body::Tool {
+                    name, phase, error, ..
+                } => {
+                    let text = if error.is_empty() {
+                        format!("{name} {phase}")
+                    } else {
+                        format!("{name} {phase} {error}")
+                    };
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        lines.push(SavedLine::tool(text));
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    pub(crate) fn saved_model(&self) -> String {
+        self.leaf_chain()
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.body {
+                Body::Model { model } => Some(model.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn saved_thinking(&self) -> String {
+        self.leaf_chain()
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.body {
+                Body::Thinking { level } => Some(level.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn leaf_chain(&self) -> Vec<&Entry> {
+        let mut chain = Vec::new();
+        let mut cursor = self.leaf_id.clone();
+        let mut guard = 0usize;
+        while let Some(id) = cursor {
+            if guard == 10_000 {
+                break;
+            }
+            let Some(index) = self.index.get(&id).copied() else {
+                break;
+            };
+            let Some(entry) = self.entries.get(index) else {
+                break;
+            };
+            chain.push(entry);
+            cursor = entry.parent_id.clone();
+            guard += 1;
+        }
+        chain.reverse();
+        chain
     }
 
     pub(crate) fn preview(&self) -> String {

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use super::format::{Body, encode_cwd};
 use super::{
-    AssistantDraft, ConversationOrigin, ConversationVisibility, MAX_SESSION_BYTES, Session,
-    SessionError,
+    AssistantDraft, ConversationOrigin, ConversationVisibility, MAX_SESSION_BYTES, SavedRole,
+    Session, SessionError,
 };
 
 fn temp_root(label: &str) -> PathBuf {
@@ -448,6 +448,27 @@ fn tool_inflated_prompt_tokens_do_not_force_compact() {
             .any(|message| message.text.contains("plan DY1E7F31")),
         "history should still be in the model projection"
     );
+}
+
+#[test]
+fn a_saved_leaf_keeps_the_turn_order() {
+    let mut session = Session::memory("/work");
+    must(session.append_model("openai:test"), "model");
+    must(session.append_thinking("high"), "thinking");
+    must(session.append_user("hello"), "user");
+    let mut reply = assistant("there");
+    reply.reasoning = "because".to_string();
+    must(session.append_assistant(reply), "assistant");
+    let lines = session.saved_lines();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].role, SavedRole::User);
+    assert_eq!(lines[0].text, "hello");
+    assert_eq!(lines[1].role, SavedRole::Thinking);
+    assert_eq!(lines[1].text, "because");
+    assert_eq!(lines[2].role, SavedRole::Assistant);
+    assert_eq!(lines[2].text, "there");
+    assert_eq!(session.saved_model(), "openai:test");
+    assert_eq!(session.saved_thinking(), "high");
 }
 
 #[test]

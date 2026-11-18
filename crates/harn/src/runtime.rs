@@ -1,7 +1,7 @@
 //! One Harn conversation for an embedded caller.
 //!
-//! The HTTP server stays down. Porque recalls and stores memory when the
-//! `porque` feature is on. A tool ask is answered once, by the caller.
+//! The HTTP server stays down. Mancer supplies memory. A tool ask is answered
+//! once, by the caller.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -153,8 +153,8 @@ pub struct Session {
 impl Session {
     /// Open one conversation in `workspace`.
     ///
-    /// Settings come from Harn's config. Porque is enabled. Child agents and
-    /// the scheduler stay off. A missing Porque backend fails here.
+    /// Settings come from Harn's config. Child agents, the scheduler, and
+    /// Porque stay off. Mancer supplies memory for this session.
     pub async fn open(workspace: &Path) -> Result<Self, RuntimeError> {
         let config = crate::Config::load(crate::CliOverrides::default())
             .map_err(|error| RuntimeError::message(crate::fault::safe_error(&error)))?;
@@ -249,12 +249,34 @@ impl Session {
         Ok(rows)
     }
 
+    /// The open conversation. Creates one when none is open.
+    pub async fn ensure_thread(&self) -> Result<String, RuntimeError> {
+        let current = self.hub.lock().await.conversation_id.clone();
+        if !current.is_empty() {
+            return Ok(current);
+        }
+        let view = self.open_thread(None).await?;
+        Ok(view.id)
+    }
+
     /// Focus `id`, or create a thread when `id` is empty.
     pub async fn open_thread(&self, id: Option<&str>) -> Result<ThreadView, RuntimeError> {
         let conversations = self.conversations().await?;
         let current = self.hub.lock().await.clone();
         if !current.is_idle().await {
-            return Err(RuntimeError::message("a turn is already running"));
+            if id.is_none_or(|value| value.is_empty()) {
+                let hub = conversations
+                    .create_with_client(
+                        crate::plugins::sessions::ConversationVisibility::User,
+                        crate::plugins::sessions::ConversationOrigin::User,
+                        Some(self.workspace.clone()),
+                        crate::turns::ClientOffer::default(),
+                    )
+                    .await
+                    .map_err(|error| RuntimeError::message(error.message()))?;
+                return view_of(&hub).await;
+            }
+            return self.view_while_busy(&current, id).await;
         }
         let hub = match id {
             Some(id) => conversations
@@ -274,6 +296,48 @@ impl Session {
         let view = view_of(&hub).await?;
         *self.hub.lock().await = hub;
         Ok(view)
+    }
+
+    /// A thread view that does not replace the live conversation.
+    async fn view_while_busy(
+        &self,
+        current: &crate::turns::TurnHub,
+        id: Option<&str>,
+    ) -> Result<ThreadView, RuntimeError> {
+        match id {
+            Some(id) if !id.is_empty() && id != current.conversation_id => self.disk_view(id),
+            _ => view_of(current).await,
+        }
+    }
+
+    fn disk_view(&self, id: &str) -> Result<ThreadView, RuntimeError> {
+        use crate::plugins::sessions::{Conversation, SavedRole, session_root};
+        let root = session_root();
+        let cwd = self.workspace.to_string_lossy();
+        let session = Conversation::load_by_id(&root, cwd.as_ref(), id)
+            .or_else(|| Conversation::load_any(&root, id))
+            .ok_or_else(|| RuntimeError::message("conversation not found"))?;
+        let lines = session
+            .saved_lines()
+            .into_iter()
+            .map(|line| ThreadLine {
+                kind: match line.role {
+                    SavedRole::User => LineKind::User,
+                    SavedRole::Assistant => LineKind::Assistant,
+                    SavedRole::Thinking => LineKind::Thinking,
+                    SavedRole::Tool => LineKind::Tool,
+                },
+                text: line.text,
+            })
+            .collect();
+        Ok(ThreadView {
+            id: id.to_string(),
+            preview: session.preview(),
+            updated_at: session.updated_at().to_string(),
+            model: session.saved_model(),
+            thinking: session.saved_thinking(),
+            lines: cap_lines(lines),
+        })
     }
 
     /// Remove one thread. When it was active, the result is the thread now on screen.
@@ -784,8 +848,8 @@ const NOT_IN_WINDOW: &[&str] = &["agents", "dispatcher"];
 fn window_plugins(ids: &[String], known: &[&str]) -> Vec<String> {
     let mut plugins = known_ids(ids, known);
     plugins.retain(|id| !NOT_IN_WINDOW.contains(&id.as_str()));
+    plugins.retain(|id| id != "porque");
     ensure_plugin(&mut plugins, "sessions");
-    ensure_plugin(&mut plugins, "porque");
     plugins
 }
 
@@ -1104,11 +1168,7 @@ mod tests {
             ],
             &["tools-core", "agents", "dispatcher", "sessions", "porque"],
         );
-        let expected = [
-            "tools-core".to_string(),
-            "sessions".to_string(),
-            "porque".to_string(),
-        ];
+        let expected = ["tools-core".to_string(), "sessions".to_string()];
         if plugins != expected {
             return Err(format!("plugins were {plugins:?}"));
         }

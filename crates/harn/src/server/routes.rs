@@ -833,6 +833,7 @@ async fn create_conversation(
         terminal: caps.terminal,
         elicitation: caps.elicitation,
         mcp,
+        external_host: request.client_capabilities.is_some(),
     };
     let runtime = match state
         .conversations
@@ -890,6 +891,7 @@ async fn attach_client(
         terminal: caps.terminal,
         elicitation: caps.elicitation,
         mcp,
+        external_host: request.client_capabilities.is_some(),
     };
     match state
         .conversations

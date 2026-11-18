@@ -15,7 +15,7 @@ pub(crate) use format::{
     ConversationOrigin, ConversationVisibility, MAX_SESSION_BYTES, StoredImage, StoredPending,
 };
 pub(crate) use persistence::{ConversationSummary, apply_pending_disk, session_root};
-pub(crate) use session::{AssistantDraft, Session, ToolDraft};
+pub(crate) use session::{AssistantDraft, SavedRole, Session, ToolDraft};
 
 /// New vocabulary for the durable message tree.
 pub(crate) type Conversation = Session;

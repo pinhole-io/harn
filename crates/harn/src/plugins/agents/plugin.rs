@@ -35,6 +35,7 @@ Child agents cannot spawn agents or ask the user directly.";
 fn agents_description(cap: usize) -> String {
     format!(
         "Manage durable background sub-agents. \
+Spawn a child only for a chunk of work. Do the rest of the turn yourself. \
 Spawn with `tasks` (one to {cap} briefs) or with singular `label`, `profile`, and `prompt`. \
 {AGENTS_DESCRIPTION_REST}"
     )
@@ -476,7 +477,8 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log"]
+                "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log"],
+                "description": "spawn starts one chunk of work. Do the rest of this turn yourself."
             },
             "id": {
                 "type": "string",
@@ -587,7 +589,7 @@ fn brief_fields() -> Value {
         "dependency": {
             "type": "string",
             "enum": ["independent", "dependent"],
-            "description": "Set this to independent or dependent. Omit it for one independent worker."
+            "description": "independent when this chunk waits on nothing. dependent when it names tasks in depends_on."
         },
         "depends_on": {
             "type": "array",
@@ -699,6 +701,7 @@ mod tests {
         assert!(text.contains("Charlotte is off"));
         assert!(text.contains("tasks"));
         assert!(text.contains("singular"));
+        assert!(text.contains("Spawn a child only for a chunk of work."));
         assert!(text.contains(&format!("one to {cap}")));
     }
 
