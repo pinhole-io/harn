@@ -301,6 +301,74 @@ pub(crate) fn scope_within(workspace: &Path, scope: &str) -> bool {
     crate::plugins::tools_core::contain(workspace, scope).is_ok()
 }
 
+/// Where one child runs.
+pub(crate) struct ChildPlace {
+    pub(crate) worktree: String,
+    pub(crate) branch: String,
+    pub(crate) needs_worktree: bool,
+}
+
+/// A scope inside `<workspace>/.mancer/worktrees/<id>` uses that worktree.
+///
+/// The child edits the review branch. A new `harn/<task>` worktree would hide it.
+pub(crate) fn review_tree(workspace: &Path, scopes: &[String]) -> Option<PathBuf> {
+    let root = workspace.canonicalize().ok()?;
+    let trees = root.join(".mancer").join("worktrees");
+    for scope in scopes {
+        let Ok(path) = crate::plugins::tools_core::contain(&root, scope) else {
+            continue;
+        };
+        let mut cursor = if path.is_dir() {
+            path
+        } else {
+            path.parent()?.to_path_buf()
+        };
+        loop {
+            let parent = cursor.parent()?.to_path_buf();
+            if parent == trees && cursor.join(".git").exists() {
+                return Some(cursor);
+            }
+            if cursor == root {
+                break;
+            }
+            cursor = parent;
+        }
+    }
+    None
+}
+
+/// Pick the child directory. An existing review worktree wins over a new task tree.
+pub(crate) fn child_place(
+    workspace: &Path,
+    role: Role,
+    scope: &[String],
+    current_worktree: &str,
+    current_branch: &str,
+) -> ChildPlace {
+    if !current_worktree.is_empty() {
+        return ChildPlace {
+            worktree: current_worktree.to_string(),
+            branch: current_branch.to_string(),
+            needs_worktree: false,
+        };
+    }
+    if let Some(tree) = review_tree(workspace, scope)
+        && let Some(id) = tree.file_name().and_then(|name| name.to_str())
+        && safe_task(id)
+    {
+        return ChildPlace {
+            worktree: tree.display().to_string(),
+            branch: format!("mancer/{id}"),
+            needs_worktree: false,
+        };
+    }
+    ChildPlace {
+        worktree: String::new(),
+        branch: current_branch.to_string(),
+        needs_worktree: role.spec().worktree,
+    }
+}
+
 pub(crate) fn child_prompt(task: &SwarmTask) -> String {
     let launch = task.brief.role.launch();
     let tools = if !task.brief.allowed_tools.is_empty() {
@@ -438,9 +506,13 @@ fn deps_met(run: &SwarmRun, task: &SwarmTask) -> bool {
     }
 }
 
-/// `token` is a task id or the task label. A batch can name a sibling by label.
+/// `token` is a task id, the spawn agent id, or the task label.
 pub(crate) fn names_task(task: &SwarmTask, token: &str) -> bool {
-    task.id == token || task.brief.label == token
+    names_saved(&task.id, &task.brief.label, &task.agent_id, token)
+}
+
+fn names_saved(id: &str, label: &str, agent_id: &str, token: &str) -> bool {
+    id == token || label == token || (!agent_id.is_empty() && agent_id == token)
 }
 
 /// Every task has finished. An empty run is still open.
@@ -561,21 +633,31 @@ fn done_passed(spec: &AgentSpec, report: &ChildReport) -> bool {
 }
 
 fn settle_coding(run: &mut SwarmRun, limits: &SwarmLimits) {
-    let implementers: Vec<(String, String)> = run
+    let implementers: Vec<String> = run
         .tasks
         .iter()
         .filter(|task| task.brief.role.spec().awaits_verify)
-        .map(|task| (task.id.clone(), task.brief.label.clone()))
+        .map(|task| task.id.clone())
         .collect();
-    for (id, label) in implementers {
+    for id in implementers {
+        let named = run.tasks.iter().find(|task| task.id == id).map(|task| {
+            (
+                task.id.clone(),
+                task.brief.label.clone(),
+                task.agent_id.clone(),
+            )
+        });
         let judges: Vec<(Role, TaskStatus, String)> = run
             .tasks
             .iter()
             .filter(|task| {
+                let Some((task_id, label, agent_id)) = &named else {
+                    return false;
+                };
                 task.brief
                     .depends_on
                     .iter()
-                    .any(|dep| dep == &id || dep == &label)
+                    .any(|dep| names_saved(task_id, label, agent_id, dep))
             })
             .filter(|task| is_judge(task.brief.role))
             .map(|task| (task.brief.role, task.status, task.failure.clone()))
@@ -681,17 +763,22 @@ fn retry_implementer(task: &mut SwarmTask, failure: &str, limits: &SwarmLimits) 
     task.status = TaskStatus::Pending;
     task.failure = failure.to_string();
     task.result.clear();
-    task.agent_id.clear();
     task.shell_ok = false;
     task.shell_failed = false;
 }
 
 fn reset_judges(run: &mut SwarmRun) {
-    let retrying: Vec<(String, String)> = run
+    let retrying: Vec<(String, String, String)> = run
         .tasks
         .iter()
         .filter(|task| task.brief.role.spec().awaits_verify && task.status == TaskStatus::Pending)
-        .map(|task| (task.id.clone(), task.brief.label.clone()))
+        .map(|task| {
+            (
+                task.id.clone(),
+                task.brief.label.clone(),
+                task.agent_id.clone(),
+            )
+        })
         .collect();
     for task in &mut run.tasks {
         if !is_judge(task.brief.role) {
@@ -703,13 +790,18 @@ fn reset_judges(run: &mut SwarmRun) {
         if task.brief.depends_on.iter().any(|token| {
             retrying
                 .iter()
-                .any(|(id, label)| token == id || token == label)
+                .any(|(id, label, agent_id)| names_saved(id, label, agent_id, token))
         }) {
             task.status = TaskStatus::Pending;
             task.agent_id.clear();
             task.result.clear();
             task.shell_ok = false;
             task.shell_failed = false;
+        }
+    }
+    for task in &mut run.tasks {
+        if task.brief.role.spec().awaits_verify && task.status == TaskStatus::Pending {
+            task.agent_id.clear();
         }
     }
 }
@@ -1725,5 +1817,125 @@ mod tests {
         run.tasks.push(writer);
         run.tasks.push(copier);
         assert_eq!(ready_ids(&run, 4), vec!["copier-id".to_string()]);
+    }
+
+    #[test]
+    fn a_spawn_id_dependency_starts_and_verifies_the_judges() {
+        let limits = SwarmLimits {
+            task_retries: 1,
+            ..SwarmLimits::default()
+        };
+        let mut run = new_run("run".to_string(), "fix");
+        let mut writer = task("impl", Role::Implementer, Dependency::Independent, &[]);
+        writer.status = TaskStatus::AwaitingVerify;
+        writer.agent_id = "agent-1".to_string();
+        run.tasks.push(writer);
+        run.tasks.push(task(
+            "test",
+            Role::Tester,
+            Dependency::Dependent,
+            &["agent-1"],
+        ));
+        run.tasks.push(task(
+            "rev",
+            Role::Reviewer,
+            Dependency::Dependent,
+            &["agent-1"],
+        ));
+        assert_eq!(
+            ready_ids(&run, 4),
+            vec!["test".to_string(), "rev".to_string()]
+        );
+        let failed = ChildReport {
+            text: "tests failed".to_string(),
+            tools: vec!["shell".to_string()],
+            shell_ok: false,
+            shell_failed: true,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        apply_report(&mut run, "test", &failed, &limits);
+        assert_eq!(run.tasks[0].status, TaskStatus::Pending);
+        assert!(run.tasks[0].agent_id.is_empty());
+        assert_eq!(run.tasks[1].status, TaskStatus::Pending);
+        run.tasks[0].status = TaskStatus::AwaitingVerify;
+        run.tasks[0].agent_id = "agent-1".to_string();
+        let tested = ChildReport {
+            text: "tests passed".to_string(),
+            tools: vec!["shell".to_string()],
+            shell_ok: true,
+            shell_failed: false,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        apply_report(&mut run, "test", &tested, &limits);
+        let accepted = ChildReport {
+            text: "verdict: accept".to_string(),
+            tools: vec!["read".to_string()],
+            shell_ok: false,
+            shell_failed: false,
+            prompt_tokens: 4,
+            steps: 1,
+        };
+        apply_report(&mut run, "rev", &accepted, &limits);
+        assert_eq!(run.tasks[0].status, TaskStatus::Verified);
+    }
+
+    #[test]
+    fn a_review_scope_uses_the_existing_worktree() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-review-place-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Harn Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Harn Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let tree = root.join(".mancer").join("worktrees").join("review1");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["worktree", "add", "-b", "mancer/review1"])
+            .arg(&tree)
+            .arg("HEAD")
+            .status()
+            .expect("worktree");
+        assert!(status.success());
+        let scope = vec![".mancer/worktrees/review1/note.txt".to_string()];
+        let placed = child_place(&root, Role::Implementer, &scope, "", "");
+        assert_eq!(placed.branch, "mancer/review1");
+        assert!(!placed.needs_worktree);
+        assert_eq!(
+            PathBuf::from(&placed.worktree)
+                .canonicalize()
+                .expect("tree"),
+            tree.canonicalize().expect("review")
+        );
+        let plain = child_place(
+            &root,
+            Role::Implementer,
+            &["src/lib.rs".to_string()],
+            "",
+            "",
+        );
+        assert!(plain.needs_worktree);
+        assert!(plain.worktree.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

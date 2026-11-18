@@ -80,7 +80,10 @@ A task branch is `harn/<task>`. \
             .and_then(Value::as_str)
             .filter(|action| !action.is_empty())
             .ok_or_else(|| refused("action is required"))?;
-        let workspace = self.coordinator.workspace_path().await;
+        let workspace = self
+            .coordinator
+            .conversation_workspace(&self.parent_id)
+            .await;
         match action {
             "list" => {
                 let group = optional_string(&arguments, "group_id");

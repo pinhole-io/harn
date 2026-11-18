@@ -305,17 +305,17 @@ impl AgentCoordinator {
         mut briefs: Vec<Brief>,
     ) -> Result<Vec<serde_json::Value>, &'static str> {
         let settings = self.settings.lock().await.clone();
+        let workspace = self.conversation_workspace(parent_id).await;
         if briefs.is_empty() || briefs.len() > settings.limits.max_parallel_agents as usize {
             return Err("spawn exceeds the parallel cap");
         }
         for brief in &briefs {
             for scope in &brief.scope {
-                if !scope_within(&settings.workspace, scope) {
+                if !scope_within(&workspace, scope) {
                     return Err("brief scope escapes the workspace");
                 }
             }
         }
-        let workspace = settings.workspace.clone();
         let git_root = tokio::task::spawn_blocking(move || swarm::is_git_root(&workspace))
             .await
             .unwrap_or(false);
@@ -779,6 +779,7 @@ Review them before using them:\n",
         run_id: &str,
     ) -> Result<(), &'static str> {
         let settings = self.settings.lock().await.clone();
+        let workspace = self.conversation_workspace(parent_id).await;
         let (dir, jobs, ids) = {
             let _guard = self.runs.lock().await;
             let dir = run_dir(&self.root, parent_id, run_id);
@@ -796,6 +797,13 @@ Review them before using them:\n",
                     continue;
                 };
                 let spec = task.brief.role.spec();
+                let placed = swarm::child_place(
+                    &workspace,
+                    task.brief.role,
+                    &task.brief.scope,
+                    &task.worktree,
+                    &task.branch,
+                );
                 jobs.push(LaunchJob {
                     task_id: task.id.clone(),
                     role: task.brief.role,
@@ -803,11 +811,11 @@ Review them before using them:\n",
                     retries: task.retries,
                     prompt: child_prompt(task),
                     spec,
-                    repo: settings.workspace.clone(),
-                    worktree: task.worktree.clone(),
-                    branch: task.branch.clone(),
+                    repo: workspace.clone(),
+                    worktree: placed.worktree,
+                    branch: placed.branch,
                     inherited: inherited_worktree(&run, &task.brief.depends_on),
-                    needs_worktree: spec.worktree,
+                    needs_worktree: placed.needs_worktree,
                 });
             }
             for id in &ids {
@@ -1017,6 +1025,7 @@ Review them before using them:\n",
         report: Option<ChildReport>,
         error: &str,
     ) {
+        let workspace = self.conversation_workspace(parent_id).await;
         let commit_error = {
             let pending = {
                 let _guard = self.runs.lock().await;
@@ -1037,9 +1046,8 @@ Review them before using them:\n",
                             && !task.branch.is_empty()
                     });
                 if let Some(task) = task {
-                    let workspace = self.settings.lock().await.workspace.clone();
                     Some((
-                        workspace,
+                        workspace.clone(),
                         PathBuf::from(&task.worktree),
                         task.branch.clone(),
                         format!("harn: {}", task.brief.label),
@@ -1132,7 +1140,7 @@ Review them before using them:\n",
     }
 
     async fn merge_verified(self: &Arc<Self>, parent_id: &str, run_id: &str, branch: &str) {
-        let workspace = self.settings.lock().await.workspace.clone();
+        let workspace = self.conversation_workspace(parent_id).await;
         let approved = match self.manager().await {
             Ok(manager) => match manager.runtime(parent_id).await {
                 Ok(runtime) => runtime.approve_merge(branch).await.unwrap_or(false),
@@ -1171,8 +1179,16 @@ Review them before using them:\n",
         }
     }
 
-    pub(crate) async fn workspace_path(&self) -> PathBuf {
-        self.settings.lock().await.workspace.clone()
+    /// Workspace of the parent conversation. The server workspace is the fallback.
+    pub(crate) async fn conversation_workspace(&self, parent_id: &str) -> PathBuf {
+        let fallback = self.settings.lock().await.workspace.clone();
+        let Ok(manager) = self.manager().await else {
+            return fallback;
+        };
+        let Ok(runtime) = manager.runtime(parent_id).await else {
+            return fallback;
+        };
+        runtime.workspace_path().await.unwrap_or(fallback)
     }
 
     pub(crate) async fn approve_merge_branch(
@@ -1880,5 +1896,94 @@ mod tests {
         assert_eq!(mirrored.name, "read");
         assert_eq!(short_tool_step(&tool), "read settings.json");
         assert!(parent_tool("", "agent", "Explorer", &tool).is_none());
+    }
+
+    struct QuietCompleter;
+
+    impl crate::turns::Completer for QuietCompleter {
+        fn complete<'a>(
+            &'a self,
+            _request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(crate::turns::ModelReply {
+                    text: String::new(),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_uses_the_conversation_workspace() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let server = std::env::temp_dir().join(format!("harn-ws-server-{stamp}"));
+        let client = std::env::temp_dir().join(format!("harn-ws-client-{stamp}"));
+        let sessions = std::env::temp_dir().join(format!("harn-ws-sessions-{stamp}"));
+        fs::create_dir_all(&server).expect("server");
+        fs::create_dir_all(&client).expect("client");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let server = server.canonicalize().expect("server path");
+        let client = client.canonicalize().expect("client path");
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                CoordinationMode::Orchestrate,
+                SwarmLimits::default(),
+                server.clone(),
+            )
+            .await;
+        let initial =
+            crate::plugins::sessions::Conversation::disk(&sessions, &server.to_string_lossy());
+        let manager =
+            crate::turns::ConversationManager::new(crate::turns::ConversationManagerConfig {
+                root: sessions.clone(),
+                cwd: server.to_string_lossy().into_owned(),
+                completer: Arc::new(QuietCompleter),
+                plugins: Vec::new(),
+                model: Arc::new(std::sync::Mutex::new(String::new())),
+                thinking: Arc::new(std::sync::Mutex::new(String::new())),
+                initial: Some(Arc::new(std::sync::Mutex::new(initial))),
+                approval_policy: Arc::new(crate::turns::ApprovalPolicy::safe(&server)),
+                agent_coordinator: Some(Arc::clone(&coordinator)),
+                max_tool_rounds: 4,
+                tool_loop_rounds: 4,
+                host_bins: harn_sandbox::HostBins::none(),
+                shell_host: false,
+                context_windows: crate::turns::ContextWindows::new(),
+                coordination: CoordinationMode::Orchestrate,
+                swarm: SwarmLimits::default(),
+                delegate_client: false,
+            })
+            .await
+            .expect("manager");
+        let manager = Arc::new(manager);
+        coordinator.set_manager(Arc::downgrade(&manager)).await;
+        let hub = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(client.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .expect("conversation");
+        let found = coordinator
+            .conversation_workspace(&hub.conversation_id)
+            .await;
+        assert_eq!(found.canonicalize().expect("found"), client);
+        let _ = fs::remove_dir_all(&server);
+        let _ = fs::remove_dir_all(&client);
+        let _ = fs::remove_dir_all(&sessions);
     }
 }

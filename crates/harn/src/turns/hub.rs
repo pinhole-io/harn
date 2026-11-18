@@ -258,6 +258,18 @@ impl TurnHub {
         self.inner.lock().await.active.is_none()
     }
 
+    /// Directory this conversation was opened in.
+    pub(crate) async fn workspace_path(&self) -> Option<std::path::PathBuf> {
+        let inner = self.inner.lock().await;
+        let session = inner.session.as_ref()?;
+        let session = lock_session(session).ok()?;
+        let cwd = session.cwd();
+        if cwd.is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(cwd))
+    }
+
     /// Cancel the active turn and close every runtime plugin.
     pub(crate) async fn shutdown(&self) {
         let plugins = {

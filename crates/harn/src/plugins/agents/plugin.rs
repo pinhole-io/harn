@@ -593,7 +593,7 @@ fn brief_fields() -> Value {
             "type": "array",
             "maxItems": 8,
             "items": {"type": "string", "minLength": 1, "maxLength": 128},
-            "description": "Task ids or labels this task waits on. Use an empty array when dependency is independent."
+            "description": "Task ids, spawn ids, or labels this task waits on. Use an empty array when dependency is independent."
         }
     })
 }

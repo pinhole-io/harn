@@ -5,7 +5,7 @@
 //! Plumbing commands run no hooks. Attributes come from the empty tree, so no
 //! filter driver runs, even in `git status`. Global and system Git config are
 //! not read.
-//! Only `refs/heads/harn/<task>` moves.
+//! Only `refs/heads/harn/<task>` or the matching `refs/heads/mancer/<id>` moves.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -22,8 +22,9 @@ const MAX_MESSAGE_CHARS: usize = 200;
 
 /// Commit every change in `worktree` on `branch`.
 ///
-/// `worktree` must be `<workspace>/.harn/worktrees/<task>` and `branch` must be
-/// `harn/<task>`. Returns `false` when the worktree has no change.
+/// `worktree` must be `<workspace>/.harn/worktrees/<task>` on `harn/<task>`,
+/// or `<workspace>/.mancer/worktrees/<id>` on `mancer/<id>`.
+/// Returns `false` when the worktree has no change.
 pub(crate) fn commit_worktree(
     workspace: &Path,
     worktree: &Path,
@@ -152,9 +153,19 @@ fn task_worktree(workspace: &Path, worktree: &Path, branch: &str) -> Result<Path
         .canonicalize()
         .map_err(|_| "worktree is missing".to_string())?;
     let task = tree.file_name().and_then(OsStr::to_str);
-    let inside = tree.parent() == Some(workspace.join(".harn").join("worktrees").as_path());
+    let harn_trees = workspace.join(".harn").join("worktrees");
+    let review_trees = workspace.join(".mancer").join("worktrees");
+    let inside_harn = tree.parent() == Some(harn_trees.as_path());
+    let inside_review = tree.parent() == Some(review_trees.as_path());
     match task {
-        Some(task) if inside && branch == format!("harn/{task}") => Ok(tree),
+        Some(task) if inside_harn && branch == format!("harn/{task}") => Ok(tree),
+        Some(task)
+            if inside_review
+                && super::swarm::safe_task(task)
+                && branch == format!("mancer/{task}") =>
+        {
+            Ok(tree)
+        }
         _ => Err("worktree is not a Harn task worktree".to_string()),
     }
 }
@@ -425,5 +436,27 @@ mod tests {
         git(&tree, &["init", "-q", "inner"]);
         fs::write(tree.join("inner/file.txt"), "x\n").expect("inner file");
         assert!(commit_worktree(&repo.0, &tree, "harn/t1", "m").is_err());
+    }
+
+    #[test]
+    fn a_review_worktree_commit_lands_on_its_branch() {
+        let (repo, _) = repo();
+        let tree = repo.0.join(".mancer").join("worktrees").join("review1");
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo.0)
+            .args(["worktree", "add", "-b", "mancer/review1"])
+            .arg(&tree)
+            .arg("HEAD")
+            .status()
+            .expect("worktree");
+        assert!(status.success());
+        fs::write(tree.join("note.txt"), "hello\n").expect("note");
+        assert_eq!(
+            commit_worktree(&repo.0, &tree, "mancer/review1", "note"),
+            Ok(true)
+        );
+        assert_eq!(git(&repo.0, &["show", "mancer/review1:note.txt"]), "hello");
+        assert!(commit_worktree(&repo.0, &tree, "harn/review1", "note").is_err());
     }
 }
