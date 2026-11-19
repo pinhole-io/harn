@@ -314,6 +314,7 @@ impl AgentCoordinator {
                 if !scope_within(&workspace, scope) {
                     return Err("brief scope escapes the workspace");
                 }
+                swarm::chunk_scope(&workspace, scope)?;
             }
         }
         let git_root = tokio::task::spawn_blocking(move || swarm::is_git_root(&workspace))
@@ -1614,6 +1615,26 @@ fn unique_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sentence_scope_does_not_start_a_child() {
+        let coordinator = AgentCoordinator::new(std::env::temp_dir());
+        let brief = swarm::parse_brief(&serde_json::json!({
+            "label": "Clarify request",
+            "role": "generic",
+            "objective": "Assess the user message.",
+            "scope": ["Interpret only the user input and conversation context"],
+            "output_format": "One line",
+            "definition_of_done": "The assessment is present.",
+            "dependency": "independent",
+            "depends_on": []
+        }))
+        .expect("brief");
+        assert_eq!(
+            coordinator.enqueue("parent", vec![brief]).await,
+            Err(swarm::CHUNK_SCOPE)
+        );
+    }
 
     fn explorer_brief(label: &str) -> Brief {
         swarm::parse_brief(&serde_json::json!({

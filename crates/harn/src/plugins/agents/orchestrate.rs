@@ -14,7 +14,9 @@ const ORCHESTRATE_NOTE: &str = "\
 You do the work on this turn.\n\
 Use your tools to read, edit, search, and run commands.\n\
 Spawn a child only for a chunk of work.\n\
-A chunk is one bounded piece that can finish on its own.\n\
+A chunk is one existing file or directory inside the workspace.\n\
+A sentence is not a scope. The workspace root is not a scope.\n\
+When the work has no such path, answer on this turn and do not spawn.\n\
 Do not spawn a child for a greeting.\n\
 Do not spawn a child for a short reply.\n\
 Do not spawn a child for one step you can do here.\n\
@@ -102,6 +104,8 @@ mod tests {
     fn orchestrate_lead_does_the_work_and_spawns_chunks() {
         assert!(ORCHESTRATE_NOTE.contains("You do the work on this turn."));
         assert!(ORCHESTRATE_NOTE.contains("Spawn a child only for a chunk of work."));
+        assert!(ORCHESTRATE_NOTE.contains("A sentence is not a scope."));
+        assert!(ORCHESTRATE_NOTE.contains("answer on this turn and do not spawn."));
         assert!(ORCHESTRATE_NOTE.contains("Do not spawn a child for a greeting."));
         assert!(ORCHESTRATE_NOTE.contains("Do not spawn a child for a short reply."));
         assert!(!ORCHESTRATE_NOTE.contains("Prefer one worker"));

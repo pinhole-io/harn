@@ -220,6 +220,12 @@ impl Tool for AgentsTool {
                                 "error": "workspace is not a git root. Spawn role generic."
                             }));
                         }
+                        Err(error) if error == super::swarm::CHUNK_SCOPE => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": error
+                            }));
+                        }
                         Err(error) => return Err(invalid(error)),
                     };
                     return Ok(json!({ "agents": agents }));
@@ -575,6 +581,7 @@ fn brief_fields() -> Value {
             "type": "array",
             "minItems": 1,
             "maxItems": 32,
+            "description": "Existing file or directory inside the workspace. A new file uses its parent directory. A sentence and the workspace root are not a scope. Answer this turn yourself when the work has no such path.",
             "items": {"type": "string", "minLength": 1, "maxLength": 2048}
         },
         "allowed_tools": {
@@ -686,6 +693,11 @@ mod tests {
         let description = spec.description.expect("description");
         assert!(description.contains("objective"));
         assert!(description.contains("depends_on"));
+        let scope = schema["properties"]["scope"]["description"]
+            .as_str()
+            .expect("scope description");
+        assert!(scope.contains("Existing file or directory"));
+        assert!(scope.contains("sentence"));
         assert!(description.contains("one to 16"));
         assert_eq!(schema["properties"]["tasks"]["maxItems"].as_u64(), Some(16));
     }

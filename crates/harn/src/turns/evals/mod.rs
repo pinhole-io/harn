@@ -425,6 +425,23 @@ async fn orchestrate_lead_records_the_hub_cap() {
 }
 
 #[tokio::test]
+async fn orchestrate_answer_lane_does_not_spawn() {
+    let model = EvalModel::new("answer", Script::Reply("Hi! How can I help?"));
+    let text = run_prompt(
+        Arc::clone(&model),
+        CoordinationMode::Orchestrate,
+        "What is the meaning of life?",
+    )
+    .await;
+    assert_eq!(text, "Hi! How can I help?");
+    let tools = model.tools.lock().await.clone();
+    assert!(
+        !tools.iter().any(|name| name == "agents"),
+        "an answer lane has no spawn tool: {tools:?}"
+    );
+}
+
+#[tokio::test]
 async fn cancel_stops_the_waiting_turn() {
     let entered = Arc::new(Notify::new());
     let model = EvalModel::new(

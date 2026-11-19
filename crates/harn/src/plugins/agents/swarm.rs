@@ -301,6 +301,22 @@ pub(crate) fn scope_within(workspace: &Path, scope: &str) -> bool {
     crate::plugins::tools_core::contain(workspace, scope).is_ok()
 }
 
+/// Error when a spawn scope is not one chunk of workspace work.
+pub(crate) const CHUNK_SCOPE: &str = "spawn scope must be an existing file or directory inside the workspace. Answer this turn yourself.";
+
+/// A spawn scope is one existing file or directory inside the workspace.
+///
+/// The workspace root is the whole tree, not a chunk. A missing path and a
+/// sentence are not a chunk.
+pub(crate) fn chunk_scope(workspace: &Path, scope: &str) -> Result<(), &'static str> {
+    let path = crate::plugins::tools_core::contain(workspace, scope).map_err(|_| CHUNK_SCOPE)?;
+    let root = workspace.canonicalize().map_err(|_| CHUNK_SCOPE)?;
+    if path == root || !path.exists() {
+        return Err(CHUNK_SCOPE);
+    }
+    Ok(())
+}
+
 /// Where one child runs.
 pub(crate) struct ChildPlace {
     pub(crate) worktree: String,
@@ -1233,6 +1249,19 @@ mod tests {
         });
         assert!(parse_brief(&inside).is_ok());
         assert!(scope_within(&work, "src/lib.rs"));
+        std::fs::create_dir_all(work.join("src")).expect("src");
+        std::fs::write(work.join("src/lib.rs"), "fn main() {}\n").expect("file");
+        assert!(chunk_scope(&work, "src/lib.rs").is_ok());
+        assert!(chunk_scope(&work, "src").is_ok());
+        assert_eq!(chunk_scope(&work, "."), Err(CHUNK_SCOPE));
+        assert_eq!(
+            chunk_scope(
+                &work,
+                "Interpret only the user input and conversation context"
+            ),
+            Err(CHUNK_SCOPE)
+        );
+        assert_eq!(chunk_scope(&work, "src/missing.rs"), Err(CHUNK_SCOPE));
         let long = "Read the checkout service. ".repeat(40);
         assert!(scope_within(&work, &long));
         let _ = std::fs::remove_dir_all(work);

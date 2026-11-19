@@ -68,6 +68,13 @@ Do not call it. Make the edit, then stop calling tools. Say that tests were not 
 
 const DRAFT_READ_TOOLS: &[&str] = &["read", "ls"];
 
+/// Lanes that can split into a chunk. `answer` stays with the lead.
+const WORK_LANES: &[&str] = &["read", "tool_loop", "code", "research", "plan_execute"];
+
+fn work_lane(lane: &str) -> bool {
+    WORK_LANES.contains(&lane)
+}
+
 impl TurnHub {
     /// Run triage, then the lane for the selected workflow.
     pub(in crate::turns) async fn run_control(
@@ -77,15 +84,28 @@ impl TurnHub {
         prompt: &PromptBlocks,
         tools: &superglue::tools::ToolRegistry,
     ) -> Result<Finished, TurnStop> {
-        if self.agent.swarm && self.coordination == crate::config::CoordinationMode::Orchestrate {
-            return crate::plugins::agents::run_orchestrate(self, job, prep, prompt, tools).await;
-        }
-        let decision = if self.drivers.len() == 1 {
-            sole_driver_decision(&self.workflows, &self.drivers)
+        let orchestrate =
+            self.agent.swarm && self.coordination == crate::config::CoordinationMode::Orchestrate;
+        let (decision, named_lane) = if self.drivers.len() == 1 {
+            let decision = sole_driver_decision(&self.workflows, &self.drivers);
+            let lane = decision.state.lane.clone();
+            (decision, Some(lane))
         } else {
             let pick = self.choose_path(job, &job.prompt).await?;
+            let named = pick.lane.clone();
             let allowed: Vec<&str> = self.drivers.iter().map(|driver| driver.id()).collect();
-            triage(&self.workflows, Some(&pick), &allowed, &self.drivers)
+            let decision = triage(&self.workflows, Some(&pick), &allowed, &self.drivers);
+            (decision, named)
+        };
+        if orchestrate && named_lane.as_deref().is_some_and(work_lane) {
+            return crate::plugins::agents::run_orchestrate(self, job, prep, prompt, tools).await;
+        }
+        let quiet_tools;
+        let tools = if orchestrate {
+            quiet_tools = without_spawn_tools(tools).await;
+            &quiet_tools
+        } else {
+            tools
         };
         {
             let previous = self.run_state.lock().await.take();
@@ -714,6 +734,21 @@ The checks are not a script for the steps. \
 JSON shape: {{\"steps\":[{{\"id\":\"1\",\"intent\":\"...\",\
 \"tools\":[\"read\"],\"expected\":\"...\",\"risk\":\"read|write|destructive\"}}]}}.\n\nRequest:\n{request}"
     )
+}
+
+async fn without_spawn_tools(
+    source: &superglue::tools::ToolRegistry,
+) -> superglue::tools::ToolRegistry {
+    let dest = superglue::tools::ToolRegistry::new();
+    for spec in source.list_specs().await {
+        if spec.name == "agents" || spec.name == "manage_worktrees" {
+            continue;
+        }
+        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
+            let _ = dest.register_with_policy(tool, policy).await;
+        }
+    }
+    dest
 }
 
 pub(crate) async fn intersect_tools<N>(

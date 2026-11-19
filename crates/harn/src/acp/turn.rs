@@ -128,6 +128,9 @@ async fn follow(
             if let Some(reason) = mapping::stop_reason(&event)
                 && event_command(&event).is_none_or(|id| id == command_id)
             {
+                if let Some(message) = failure_message(&event) {
+                    return Err(message);
+                }
                 emit(cx, choices, session_id, &event, &mut seen_agents).await?;
                 return Ok(reason);
             }
@@ -147,6 +150,17 @@ async fn follow(
                 _ => emit(cx, choices, session_id, &event, &mut seen_agents).await?,
             }
         }
+    }
+}
+
+fn failure_message(event: &v1::AgentEvent) -> Option<String> {
+    let reason = mapping::stop_reason(event)?;
+    if reason == StopReason::Cancelled {
+        return None;
+    }
+    match event.event.as_ref()? {
+        Event::Error(error) => Some(crate::utilities::fault::sanitize(&error.message)),
+        _ => None,
     }
 }
 
@@ -300,6 +314,32 @@ pub(crate) async fn publish_commands(cx: &Conn, base_url: &str, session_id: &str
         sid(session_id),
         SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(commands)),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_message;
+    use harn_protocol::v1;
+
+    #[test]
+    fn a_model_error_is_not_a_successful_stop() {
+        let failed = v1::AgentEvent {
+            event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
+                message: "missing API key for provider openai".to_string(),
+                command_id: "c".to_string(),
+            })),
+        };
+        let message = failure_message(&failed).expect("model error");
+        assert!(message.contains("provider openai"));
+        assert!(!message.contains("sk-"));
+        let cancelled = v1::AgentEvent {
+            event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
+                message: "turn cancelled".to_string(),
+                command_id: "c".to_string(),
+            })),
+        };
+        assert!(failure_message(&cancelled).is_none());
+    }
 }
 
 fn submit_command(command_id: &str, text: &str, images: Vec<v1::ImageAttachment>) -> v1::UiCommand {

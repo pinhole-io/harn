@@ -80,7 +80,7 @@ pub struct Config {
     pub host_bins: Vec<String>,
     /// Run the shell tool as the server user. Destructive commands still ask.
     pub shell_host: bool,
-    /// `single` hides child agents. `orchestrate` makes the lead delegate.
+    /// `single` hides child agents. `orchestrate` spawns on a work lane.
     pub coordination: CoordinationMode,
     /// Caps for an orchestrate run. A swarm spends many times one chat.
     pub swarm: SwarmLimits,
@@ -219,7 +219,7 @@ pub enum ConfigError {
 pub enum CoordinationMode {
     /// The primary agent keeps its tools and cannot spawn children.
     Single,
-    /// The primary agent does the work and may spawn a child for a chunk.
+    /// The primary agent spawns a child when the lane is work.
     Orchestrate,
 }
 
