@@ -52,8 +52,8 @@ pub(crate) enum PluginSettingKind {
         max: i64,
     },
     #[cfg_attr(
-        all(not(test), not(feature = "porque"), not(feature = "charlotte")),
-        expect(dead_code, reason = "text settings remain part of the plugin contract")
+        not(test),
+        expect(dead_code, reason = "no plugin schema uses a text setting yet")
     )]
     Text {
         max_bytes: usize,
