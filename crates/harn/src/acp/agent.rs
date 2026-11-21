@@ -13,8 +13,9 @@ use agent_client_protocol::v1::schema::{
     PromptCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
     SessionCapabilities, SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities,
     SessionId, SessionInfo, SessionListCapabilities, SessionMode, SessionModeState,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 
@@ -168,10 +169,8 @@ pub async fn serve(
                             Ok(reason) => {
                                 let _ = responder.respond(PromptResponse::new(reason));
                             }
-                            Err(_) => {
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                            Err(error) => {
+                                let _ = responder.respond_with_error(turn::prompt_failure(&error));
                             }
                         }
                         Ok(())
@@ -358,7 +357,8 @@ fn initialize_response(request: InitializeRequest) -> InitializeResponse {
                         .list(SessionListCapabilities::new())
                         .delete(SessionDeleteCapabilities::new())
                         .resume(SessionResumeCapabilities::new())
-                        .close(SessionCloseCapabilities::new()),
+                        .close(SessionCloseCapabilities::new())
+                        .system_prompt(SessionSystemPromptCapabilities::new()),
                 ),
         )
 }
@@ -368,7 +368,8 @@ async fn create_session(
     cx: &ConnectionTo<Client>,
     request: NewSessionRequest,
 ) -> Result<NewSessionResponse, AcpError> {
-    let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
+    let system = client_system_prompt(request.system_prompt.as_ref())?;
+    let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     let id = crate::client::create_conversation_body(&bridge.base_url, &body)
         .await
         .map_err(|_| acp_error("conversation was not created"))?;
@@ -385,7 +386,8 @@ async fn load_session(
     request: LoadSessionRequest,
 ) -> Result<LoadSessionResponse, AcpError> {
     let id = request.session_id.0.to_string();
-    let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
+    let system = client_system_prompt(request.system_prompt.as_ref())?;
+    let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
         .map_err(|_| acp_error("conversation was not attached"))?;
@@ -423,7 +425,8 @@ async fn resume_session(
     request: ResumeSessionRequest,
 ) -> Result<ResumeSessionResponse, AcpError> {
     let id = request.session_id.0.to_string();
-    let body = create_body(bridge, &request.cwd, &request.mcp_servers)?;
+    let system = client_system_prompt(request.system_prompt.as_ref())?;
+    let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
         .map_err(|_| acp_error("conversation was not attached"))?;
@@ -535,10 +538,36 @@ async fn set_option(
     Ok(bridge.choices.session_options(session).await)
 }
 
+fn client_system_prompt(
+    prompt: Option<&agent_client_protocol::v1::schema::SystemPrompt>,
+) -> Result<String, AcpError> {
+    let Some(prompt) = prompt else {
+        return Ok(String::new());
+    };
+    if !matches!(
+        prompt.mode,
+        agent_client_protocol::v1::schema::SystemPromptMode::Append
+    ) {
+        return Err(acp_error("system prompt mode is unsupported"));
+    }
+    if prompt.content.is_empty() {
+        return Err(acp_error("system prompt is empty"));
+    }
+    let mut parts = Vec::new();
+    for block in &prompt.content {
+        let agent_client_protocol::v1::schema::ContentBlock::Text(text) = block else {
+            return Err(acp_error("system prompt block is not text"));
+        };
+        parts.push(text.text.as_str());
+    }
+    Ok(parts.join("\n\n"))
+}
+
 fn create_body(
     bridge: &Bridge,
     cwd: &std::path::Path,
     servers: &[agent_client_protocol::v1::schema::McpServer],
+    system_prompt: String,
 ) -> Result<harn_protocol::v1::CreateConversation, AcpError> {
     let caps = bridge
         .client
@@ -554,6 +583,7 @@ fn create_body(
             elicitation: caps.elicitation.is_some(),
         }),
         mcp_servers: servers.iter().filter_map(mcp_server).collect(),
+        system_prompt,
     })
 }
 
@@ -593,6 +623,42 @@ fn mcp_server(
         }
         agent_client_protocol::v1::schema::McpServer::Sse(_) => None,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, SystemPrompt, SystemPromptMode, TextContent,
+    };
+
+    use super::client_system_prompt;
+
+    fn kept(prompt: Option<&SystemPrompt>) -> String {
+        match client_system_prompt(prompt) {
+            Ok(text) => text,
+            Err(error) => panic!("{}", error.reason),
+        }
+    }
+
+    #[test]
+    fn an_append_prompt_is_kept_and_override_is_rejected() {
+        assert_eq!(kept(None), "");
+        let append = SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+            "Prefer small diffs.",
+        ))])
+        .mode(SystemPromptMode::Append);
+        assert_eq!(kept(Some(&append)), "Prefer small diffs.");
+        let joined = SystemPrompt::new(vec![
+            ContentBlock::Text(TextContent::new("one")),
+            ContentBlock::Text(TextContent::new("two")),
+        ]);
+        assert_eq!(kept(Some(&joined)), "one\n\ntwo");
+        let override_mode = SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("no"))])
+            .mode(SystemPromptMode::Override);
+        assert!(client_system_prompt(Some(&override_mode)).is_err());
+        let empty = SystemPrompt::new(Vec::new());
+        assert!(client_system_prompt(Some(&empty)).is_err());
     }
 }
 

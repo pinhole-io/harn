@@ -775,6 +775,15 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     }
 }
 
+/// Empty is valid. A NUL or a prompt past the cap is rejected without echoing it.
+fn client_prompt(text: &str) -> Result<String, &'static str> {
+    const LIMIT: usize = 16 * 1024;
+    if text.as_bytes().contains(&0) || text.len() > LIMIT {
+        return Err("system prompt is invalid");
+    }
+    Ok(text.trim().to_string())
+}
+
 async fn conversations(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let include_internal = match parse_include_internal(query.as_deref()) {
         Ok(value) => value,
@@ -834,6 +843,10 @@ async fn create_conversation(
         elicitation: caps.elicitation,
         mcp,
         external_host: request.client_capabilities.is_some(),
+        system_prompt: match client_prompt(&request.system_prompt) {
+            Ok(text) => text,
+            Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+        },
     };
     let runtime = match state
         .conversations
@@ -892,6 +905,10 @@ async fn attach_client(
         elicitation: caps.elicitation,
         mcp,
         external_host: request.client_capabilities.is_some(),
+        system_prompt: match client_prompt(&request.system_prompt) {
+            Ok(text) => text,
+            Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+        },
     };
     match state
         .conversations

@@ -350,6 +350,7 @@ pub(super) async fn open(
         coordination: options.coordination,
         agents,
         agent: &crate::plugins::coding::HARN,
+        client_prompt: String::new(),
     }));
     EvalSession {
         hub,

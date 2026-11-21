@@ -430,6 +430,7 @@ async fn boot_with_shared(
         coordination,
         agents: agent_coordinator.clone(),
         agent: &crate::plugins::coding::HARN,
+        client_prompt: String::new(),
     }));
     Ok(AppState {
         server_id,

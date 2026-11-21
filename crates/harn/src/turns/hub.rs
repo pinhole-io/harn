@@ -133,6 +133,8 @@ pub(crate) struct TurnHub {
     pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     /// Agent this runtime is running.
     pub(crate) agent: &'static AgentSpec,
+    /// ACP client instructions. Empty when the client sent none.
+    pub(crate) client_prompt: String,
     /// Drivers this agent may run.
     pub(crate) drivers: Vec<Arc<dyn TurnDriver>>,
 }
@@ -167,6 +169,7 @@ pub(crate) struct TurnHubConfig {
     pub(crate) coordination: crate::config::CoordinationMode,
     pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     pub(crate) agent: &'static AgentSpec,
+    pub(crate) client_prompt: String,
 }
 
 fn coding_verifiers() -> VerifierRegistry {
@@ -200,6 +203,7 @@ impl TurnHub {
             coordination,
             agents,
             agent,
+            client_prompt,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
@@ -249,6 +253,7 @@ impl TurnHub {
             coordination,
             agents,
             agent,
+            client_prompt,
             drivers: drivers_for(agent.drivers),
         }
     }

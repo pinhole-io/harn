@@ -116,6 +116,8 @@ pub(crate) struct ClientOffer {
     pub(crate) mcp: Vec<crate::plugins::mcp::McpLaunch>,
     /// The caller supplies memory. This conversation does not use Harn's Porque plugin.
     pub(crate) external_host: bool,
+    /// Client system prompt. Empty leaves the agent instructions unchanged.
+    pub(crate) system_prompt: String,
 }
 
 impl ClientOffer {
@@ -940,6 +942,7 @@ impl ConversationManager {
             coordination: spec.coordination_mode(self.coordination),
             agents: self.agent_coordinator.clone(),
             agent: spec,
+            client_prompt: offer.system_prompt.clone(),
         }));
         runtime.start_pending().await;
         Ok(runtime)

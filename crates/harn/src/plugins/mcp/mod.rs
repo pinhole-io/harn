@@ -3,7 +3,7 @@
 //! Each server starts on the host. Tool calls stay behind the approval gate.
 //! `skip_approvals` does not cover `mcp://` resources.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,6 +107,56 @@ fn parse_transport(server: &v1::AcpMcpServer) -> Result<McpTransport, &'static s
     }
 }
 
+const MODEL_NAME_MAX: usize = 64;
+
+/// A name the model API accepts. `^[a-zA-Z0-9_-]+$`, at most 64 bytes.
+///
+/// The MCP call still uses the server's own name. A `.` in `services.status`
+/// stays in that call and becomes `_` in the name sent to the model.
+fn model_tool_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(MODEL_NAME_MAX));
+    for ch in name.chars() {
+        if out.len() == MODEL_NAME_MAX {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// The Mancer server is named `mancer_services`. Other servers stay `mcp__{server}__{tool}`.
+fn model_facing_name(server: &str, mcp_name: &str) -> String {
+    if server == "mancer" {
+        format!("mancer_{mcp_name}")
+    } else {
+        format!("mcp__{server}__{mcp_name}")
+    }
+}
+
+fn unique_model_name(name: &str, seen: &mut HashSet<String>) -> String {
+    let base = model_tool_name(name);
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for index in 2..100u32 {
+        let suffix = format!("_{index}");
+        let room = MODEL_NAME_MAX.saturating_sub(suffix.len());
+        let stem = &base[..base.len().min(room)];
+        let candidate = format!("{stem}{suffix}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME
@@ -202,6 +252,7 @@ async fn collect_tools(session: &Arc<McpSession>, server: &str) -> Result<Vec<Pl
         .map_err(|_| ())?;
     let specs = registry.list_specs().await;
     let mut tools = Vec::with_capacity(specs.len());
+    let mut model_names = HashSet::new();
     for spec in specs {
         let Some(mcp_name) = spec.name.strip_prefix(&format!("{prefix}__")) else {
             continue;
@@ -211,8 +262,11 @@ async fn collect_tools(session: &Arc<McpSession>, server: &str) -> Result<Vec<Pl
         let tool = Arc::new(RemoteTool {
             session: Arc::clone(session),
             mcp_name: mcp_name.clone(),
-            spec: ToolSpec::new(spec.name.clone(), spec.parameters_schema.clone())
-                .with_description(spec.description.clone().unwrap_or_default()),
+            spec: ToolSpec::new(
+                unique_model_name(&model_facing_name(server, &mcp_name), &mut model_names),
+                spec.parameters_schema.clone(),
+            )
+            .with_description(spec.description.clone().unwrap_or_default()),
         });
         let mut registration = PluginTool::new(tool);
         registration.approval_resource = Some(Arc::new(move |_| resource.clone()));
@@ -281,7 +335,42 @@ impl TurnPlugin for McpRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_servers, valid_name};
+    use super::{model_facing_name, model_tool_name, parse_servers, unique_model_name, valid_name};
+
+    #[test]
+    fn the_mancer_server_uses_a_short_name() {
+        assert_eq!(model_facing_name("mancer", "services"), "mancer_services");
+        assert_eq!(
+            model_facing_name("mancer", "automations"),
+            "mancer_automations"
+        );
+        assert_eq!(
+            model_facing_name("other", "services"),
+            "mcp__other__services"
+        );
+        let shown = model_tool_name(&model_facing_name("mancer", "services.status"));
+        assert_eq!(shown, "mancer_services_status");
+    }
+
+    #[test]
+    fn dotted_mcp_names_match_the_model_pattern() {
+        let name = model_tool_name("mcp__mancer__services.status");
+        assert_eq!(name, "mcp__mancer__services_status");
+        assert!(name.len() <= 64);
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        );
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            unique_model_name("mcp__mancer__services.status", &mut seen),
+            "mcp__mancer__services_status"
+        );
+        assert_eq!(
+            unique_model_name("mcp__mancer__services.status", &mut seen),
+            "mcp__mancer__services_status_2"
+        );
+    }
 
     #[test]
     fn names_are_tokens() {

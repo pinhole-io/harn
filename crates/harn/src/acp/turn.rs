@@ -153,6 +153,17 @@ async fn follow(
     }
 }
 
+/// A failed turn keeps its reason. `invalid_params` hides that reason on the desk.
+pub(crate) fn prompt_failure(message: &str) -> agent_client_protocol::Error {
+    let message = message.trim();
+    let message = if message.is_empty() {
+        "the turn failed"
+    } else {
+        message
+    };
+    agent_client_protocol::Error::new(agent_client_protocol::ErrorCode::INTERNAL_ERROR, message)
+}
+
 fn failure_message(event: &v1::AgentEvent) -> Option<String> {
     let reason = mapping::stop_reason(event)?;
     if reason == StopReason::Cancelled {
@@ -320,6 +331,18 @@ pub(crate) async fn publish_commands(cx: &Conn, base_url: &str, session_id: &str
 mod tests {
     use super::failure_message;
     use harn_protocol::v1;
+
+    #[test]
+    fn a_failed_turn_keeps_its_reason() {
+        let error = super::prompt_failure("tool handler failed: tool denied by user");
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            error.to_string(),
+            "tool handler failed: tool denied by user"
+        );
+        let empty = super::prompt_failure("  ");
+        assert_eq!(empty.to_string(), "the turn failed");
+    }
 
     #[test]
     fn a_model_error_is_not_a_successful_stop() {

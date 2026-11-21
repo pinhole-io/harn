@@ -14,7 +14,7 @@ use super::plugin::{
 use super::session::{commit_session, empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
 use crate::plugins::sessions::{AssistantDraft, ToolDraft};
-use crate::prompting::{PromptBuilder, PromptContext, PromptSlots};
+use crate::prompting::{PromptBuilder, PromptContext, PromptSlot, PromptSlots};
 use crate::server::log::SOURCE_SERVER;
 
 struct CancelPrime(Vec<Arc<dyn super::plugin::TurnPlugin>>);
@@ -96,6 +96,10 @@ impl TurnHub {
             current_time: jiff::Timestamp::now(),
         };
         let mut prompt_slots = PromptSlots::with_identity(self.agent.prompt);
+        if let Err(reason) = prompt_slots.add(PromptSlot::StablePlugin, &self.client_prompt) {
+            self.store_error(&job.command_id, reason).await;
+            return;
+        }
         if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots).await {
             self.store_error(&job.command_id, err.message).await;
             return;

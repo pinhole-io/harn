@@ -413,6 +413,7 @@ async fn hub_with_options(
         coordination: crate::config::CoordinationMode::Single,
         agents: None,
         agent: &crate::plugins::coding::HARN,
+        client_prompt: String::new(),
     }));
     (hub, live)
 }

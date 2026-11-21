@@ -201,17 +201,23 @@ impl TurnHub {
         workflow: &WorkflowSpec,
     ) -> Result<Finished, TurnStop> {
         let mut prompt = with_workflow_prompt(prompt, workflow);
-        let answer_tools = intersect_tools(tools, &["plan", "skill"]).await;
+        let (answer_tools, mcp_names) = answer_registry(tools).await;
         let names = answer_tools.list_specs().await;
         let has_plan = names.iter().any(|spec| spec.name == "plan");
         let has_skill = names.iter().any(|spec| spec.name == "skill");
-        prompt.volatile.push(answer_lane_note(has_plan, has_skill));
+        prompt
+            .volatile
+            .push(answer_lane_note(has_plan, has_skill, &mcp_names));
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
-        let rounds = if has_plan || has_skill { 2 } else { 0 };
-        let tools = if has_plan || has_skill {
-            answer_tools
+        let rounds = if has_plan || has_skill || !mcp_names.is_empty() {
+            2
         } else {
+            0
+        };
+        let tools = if rounds == 0 {
             superglue::tools::ToolRegistry::new()
+        } else {
+            answer_tools
         };
         self.drive_limited(
             job,
@@ -698,7 +704,71 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
     Some(out)
 }
 
-fn answer_lane_note(has_plan: bool, has_skill: bool) -> String {
+/// Tools the answer lane may call.
+///
+/// `plan` and `skill` stay. Client MCP tools stay too. They are not workspace
+/// file tools. A chat turn still has to call the server the client attached.
+fn client_tool(name: &str) -> bool {
+    name.starts_with("mcp__") || name.starts_with("mancer_")
+}
+
+fn answer_keeps(name: &str) -> bool {
+    name == "plan" || name == "skill" || client_tool(name)
+}
+
+async fn answer_registry(
+    source: &superglue::tools::ToolRegistry,
+) -> (superglue::tools::ToolRegistry, Vec<String>) {
+    let dest = superglue::tools::ToolRegistry::new();
+    let mut mcp = Vec::new();
+    for spec in source.list_specs().await {
+        if !answer_keeps(&spec.name) {
+            continue;
+        }
+        if client_tool(&spec.name) {
+            mcp.push(spec.name.clone());
+        }
+        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
+            let _ = dest.register_with_policy(tool, policy).await;
+        }
+    }
+    mcp.sort();
+    (dest, mcp)
+}
+
+fn answer_lane_note(has_plan: bool, has_skill: bool, mcp: &[String]) -> String {
+    if mcp.is_empty() {
+        return answer_lane_base(has_plan, has_skill);
+    }
+    let mut names = Vec::new();
+    if has_plan {
+        names.push("plan".to_string());
+    }
+    if has_skill {
+        names.push("skill".to_string());
+    }
+    names.extend(mcp.iter().cloned());
+    let listed = names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut note = format!(
+        "This turn can answer with these tools: {listed}. \
+Do not claim you opened a file, listed a directory, or ran a command."
+    );
+    if has_plan {
+        note.push_str(" A plan id is real only when `plan` returns it. Do not invent one.");
+    }
+    if has_skill {
+        note.push_str(
+            " A Harn skill is saved only when `skill` returns ok. Do not write skill files by hand.",
+        );
+    }
+    note
+}
+
+fn answer_lane_base(has_plan: bool, has_skill: bool) -> String {
     match (has_plan, has_skill) {
         (true, true) => "This turn can answer, save a plan, or manage a Harn skill. \
 The tools are `plan` and `skill`. \
@@ -921,5 +991,76 @@ mod tests {
         assert_eq!(next.budget.steps_left, 1);
         assert_eq!(next.saved_plan_id.as_deref(), Some("plan-1"));
         assert_eq!(next.notes, "step 1 is done");
+    }
+
+    #[test]
+    fn answer_lane_names_mcp_tools() {
+        let note = answer_lane_note(true, true, &["mancer_services".to_string()]);
+        assert!(note.contains("`plan`"));
+        assert!(note.contains("`skill`"));
+        assert!(note.contains("`mancer_services`"));
+        assert!(!note.contains("The tools are `plan` and `skill`."));
+        let plain = answer_lane_note(true, true, &[]);
+        assert!(plain.contains("The tools are `plan` and `skill`."));
+    }
+
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl superglue::tools::Tool for NamedTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec::new(self.0, serde_json::json!({}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_registry_keeps_mcp_tools() {
+        let source = superglue::tools::ToolRegistry::new();
+        for name in [
+            "plan",
+            "skill",
+            "shell",
+            "mancer_services",
+            "mcp__other__ping",
+        ] {
+            source
+                .register(std::sync::Arc::new(NamedTool(name)))
+                .await
+                .expect("register");
+        }
+        let (kept, mcp) = answer_registry(&source).await;
+        let mut names = kept
+            .list_specs()
+            .await
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "mancer_services".to_string(),
+                "mcp__other__ping".to_string(),
+                "plan".to_string(),
+                "skill".to_string(),
+            ]
+        );
+        assert_eq!(
+            mcp,
+            vec![
+                "mancer_services".to_string(),
+                "mcp__other__ping".to_string(),
+            ]
+        );
+        assert!(!answer_keeps("shell"));
+        assert!(!answer_keeps("mcp"));
+        assert!(!answer_keeps("mancer"));
     }
 }

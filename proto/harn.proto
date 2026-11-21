@@ -752,6 +752,8 @@ message CreateConversation {
   string workspace = 2;
   AcpClientCapabilities client_capabilities = 3;
   repeated AcpMcpServer mcp_servers = 4;
+  // Standing instructions from the ACP client. Empty keeps the agent prompt.
+  string system_prompt = 5;
 }
 
 message ConversationRef {

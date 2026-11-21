@@ -35,6 +35,42 @@ fn slots_keep_cached_content_before_volatile_content() {
 }
 
 #[test]
+fn a_client_prompt_follows_the_agent_identity() {
+    let mut slots = PromptSlots::with_identity(HARN_PROMPT);
+    let client = "Prefer small diffs.";
+    assert!(slots.add(PromptSlot::StablePlugin, client).is_ok());
+    let Ok(current_time) = "2026-09-29T14:58:00Z".parse::<Timestamp>() else {
+        panic!("test timestamp must be valid");
+    };
+    let prompt = match PromptBuilder::new(
+        PromptContext {
+            user_text: "hello",
+            system_note: "",
+            current_time,
+        },
+        slots,
+    )
+    .build_with_rules(super::rules::RuleBlocks {
+        stable: None,
+        matched: None,
+    }) {
+        Ok(prompt) => prompt,
+        Err(err) => panic!("prompt: {err}"),
+    };
+    let identity = prompt
+        .cached
+        .iter()
+        .position(|block| *block == HARN_PROMPT)
+        .expect("identity");
+    let extra = prompt
+        .cached
+        .iter()
+        .position(|block| *block == client)
+        .expect("client prompt");
+    assert!(identity < extra);
+}
+
+#[test]
 fn contributions_are_bounded() {
     let mut slots = PromptSlots::with_identity(HARN_PROMPT);
     let oversized = "x".repeat(MAX_PROMPT_BYTES);

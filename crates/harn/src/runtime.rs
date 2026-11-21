@@ -1049,6 +1049,7 @@ mod tests {
             coordination: crate::config::CoordinationMode::Single,
             agents: None,
             agent: &crate::plugins::coding::HARN,
+            client_prompt: String::new(),
         }));
         Ok(Session {
             hub: Mutex::new(hub),
