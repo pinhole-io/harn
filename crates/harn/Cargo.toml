@@ -22,6 +22,7 @@ axum = { workspace = true }
 base64 = "0.22"
 clap = { workspace = true }
 futures-util = { workspace = true }
+jig = { path = "../../../jig" }
 harn-lua = { path = "../harn-lua" }
 harn-protocol = { path = "../harn-protocol" }
 harn-sandbox = { path = "../harn-sandbox" }

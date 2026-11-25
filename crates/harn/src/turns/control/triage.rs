@@ -1,266 +1,72 @@
 //! Select a workflow and lane for one turn.
+//!
+//! The chooser and the lane table live in `jig`. This module adapts
+//! Harn drivers onto that table.
 
 use std::sync::Arc;
 
+use jig::control::{LaneSpec, triage as triage_lanes};
+
 use super::driver::TurnDriver;
-use super::state::RunState;
-use super::verify::UNCHECKED_ID;
-use super::workflow::{CHAT_ID, WorkflowRegistry, WorkflowSpec};
-
-use superglue::systemone::{Choice, Questions, SystemOneResponse, choice_if_confident};
-
-/// Cheap model used only for the control-path chooser.
-pub(crate) const TRIAGE_MODEL: &str = "typesafe:jev-latest";
-
-/// Minimum System One confidence that keeps a lane or a workflow id.
-pub(crate) const CHOOSER_MIN_CONFIDENCE: f64 = 0.5;
-
-/// Maximum characters of user text sent to System One.
-const CHOOSER_STATE_CHARS: usize = 2_000;
-
 #[cfg(test)]
-const LANE_ORDER: &[&str] = &[
-    "answer",
-    "read",
-    "tool_loop",
-    "code",
-    "research",
-    "plan_execute",
-];
+pub(crate) use jig::control::is_chooser_prompt;
+#[cfg(test)]
+pub(crate) use jig::control::{
+    CHOOSER_MIN_CONFIDENCE, chooser_questions, chooser_state, pick_from_answers,
+};
+pub(crate) use jig::control::{
+    ChooserPick, TRIAGE_MODEL, TriageDecision, chooser_prompt, parse_chooser_reply,
+};
 
-/// Result of triage before Act.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TriageDecision {
-    pub(crate) state: RunState,
-    pub(crate) workflow: WorkflowSpec,
-}
-
-/// Structured pick from the Jev chooser.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChooserPick {
-    pub(crate) workflow_id: Option<String>,
-    pub(crate) lane: Option<String>,
-}
+use super::workflow::WorkflowRegistry;
 
 /// Pick a workflow and lane. Unknown chooser output selects `chat`.
-///
-/// When `pick.lane` is set, it wins over the workflow lane.
 pub(crate) fn triage(
     registry: &WorkflowRegistry,
     pick: Option<&ChooserPick>,
     allowed: &[&str],
     drivers: &[Arc<dyn TurnDriver>],
 ) -> TriageDecision {
-    let chosen_id = pick.and_then(|pick| pick.workflow_id.as_deref());
-    let workflow = select_workflow(registry, chosen_id).clone();
-    let picked = pick.and_then(|pick| pick.lane.as_deref());
-    let lane = picked
-        .filter(|lane| allowed.is_empty() || allowed.contains(lane))
-        .unwrap_or_else(|| workflow.resolve_lane());
-    let lane = if allowed.is_empty() || allowed.contains(&lane) {
-        lane.to_string()
-    } else {
-        "tool_loop".to_string()
-    };
-    let task_type = super::driver::task_for(drivers, &lane, workflow.task_type);
-    let budget = super::driver::budget_for(drivers, &lane);
-    let verifier_id = if workflow.verifier_id.is_empty() {
-        UNCHECKED_ID.to_string()
-    } else {
-        workflow.verifier_id.clone()
-    };
-    let state = RunState {
-        workflow_id: workflow.id.clone(),
-        lane,
-        task_type,
-        success_criteria: workflow.criteria.clone(),
-        verifier_id,
-        plan: Vec::new(),
-        step_idx: 0,
-        retries: 0,
-        failure_signatures: Vec::new(),
-        budget,
-        pending_approval: None,
-        notes: String::new(),
-        verified: false,
-        verify_evidence: String::new(),
-        saved_plan_id: None,
-        saved_task_refs: Vec::new(),
-        saved_plan_error: String::new(),
-    };
-    TriageDecision { state, workflow }
-}
-
-fn select_workflow<'a>(
-    registry: &'a WorkflowRegistry,
-    chosen_id: Option<&str>,
-) -> &'a WorkflowSpec {
-    chosen_id
-        .and_then(|id| registry.get(id))
-        .unwrap_or_else(|| registry.chat())
-}
-
-/// Prompt for the Jev control-path chooser.
-///
-/// The lane lines are the same text as the System One Choice options.
-pub(crate) fn chooser_prompt(
-    registry: &WorkflowRegistry,
-    request: &str,
-    lanes: &[(&str, &str)],
-) -> String {
-    let mut lane_names = String::new();
-    for (index, (key, _)) in lanes.iter().enumerate() {
-        if index > 0 {
-            lane_names.push('|');
-        }
-        lane_names.push_str(key);
-    }
-    let mut lines = format!(
-        "Select the control path for this user request.\nReply with JSON only: {{\"workflow_id\":\"...\",\"lane\":\"{lane_names}\"}}.\nUse workflow_id \"chat\" when unsure.\nLane guide:\n"
-    );
-    for (key, description) in lanes {
-        lines.push_str("- ");
-        lines.push_str(key);
-        lines.push_str(": ");
-        lines.push_str(description);
-        lines.push('\n');
-    }
-    lines.push_str("\nWorkflows:\n");
-    for workflow in registry.list() {
-        lines.push_str("- ");
-        lines.push_str(&workflow.id);
-        lines.push_str(": ");
-        lines.push_str(&workflow.description);
-        lines.push('\n');
-    }
-    lines.push_str("\nUser request:\n");
-    lines.push_str(request);
-    lines
-}
-
-/// Choice questions for the System One chooser.
-///
-/// `workflow` is omitted when the registry holds only `chat`.
-pub(crate) fn chooser_questions(registry: &WorkflowRegistry, lanes: &[(&str, &str)]) -> Questions {
-    let mut questions = Questions::new();
-    let mut lane = Choice::new("Select the control lane for this user request.");
-    for (key, description) in lanes {
-        lane = lane.option(*key, *description);
-    }
-    let _ = questions.insert("lane", lane);
-    if registry.list().iter().any(|spec| spec.id != CHAT_ID) {
-        let mut workflow = Choice::new("Select the workflow id. Use chat when unsure.");
-        for spec in registry.list() {
-            let description = if spec.description.is_empty() {
-                spec.id.as_str()
-            } else {
-                spec.description.as_str()
-            };
-            workflow = workflow.option(spec.id.clone(), description);
-        }
-        let _ = questions.insert("workflow", workflow);
-    }
-    questions
-}
-
-/// User text clipped for the System One state field.
-pub(crate) fn chooser_state(request: &str) -> String {
-    superglue::systemone::clip_state(request, CHOOSER_STATE_CHARS)
-}
-
-/// Map a System One reply onto a [`ChooserPick`].
-///
-/// A missing answer, a low confidence, an unknown lane, or an unknown workflow id becomes `None`.
-pub(crate) fn pick_from_answers(
-    response: &SystemOneResponse,
-    registry: &WorkflowRegistry,
-    min_confidence: f64,
-    allowed: &[&str],
-) -> ChooserPick {
-    let lane = response
-        .answer("lane")
-        .and_then(|answer| choice_if_confident(answer, min_confidence))
-        .and_then(parse_lane)
-        .filter(|lane| allowed.is_empty() || allowed.iter().any(|id| id == lane));
-    let workflow_id = response
-        .answer("workflow")
-        .and_then(|answer| choice_if_confident(answer, min_confidence))
-        .filter(|id| registry.get(id).is_some())
-        .map(str::to_string);
-    ChooserPick { workflow_id, lane }
-}
-
-/// True when a completion request is the control-path chooser.
-#[cfg(test)]
-pub(crate) fn is_chooser_prompt(text: &str) -> bool {
-    text.contains("Select the control path for this user request.")
-}
-
-/// Parse a chooser model reply into a workflow id and optional lane.
-pub(crate) fn parse_chooser_reply(text: &str) -> ChooserPick {
-    let Some(value) = extract_json_object(text) else {
-        return ChooserPick {
-            workflow_id: None,
-            lane: None,
-        };
-    };
-    let workflow_id = value
-        .get("workflow_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let lane = value
-        .get("lane")
-        .and_then(|v| v.as_str())
-        .and_then(parse_lane);
-    ChooserPick { workflow_id, lane }
-}
-
-fn extract_json_object(text: &str) -> Option<serde_json::Value> {
-    let trimmed = text.trim();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return Some(value);
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    serde_json::from_str(&trimmed[start..=end]).ok()
-}
-
-fn parse_lane(value: &str) -> Option<String> {
-    let lane = match value.trim().to_ascii_lowercase().as_str() {
-        "answer" => "answer",
-        "read" => "read",
-        "tool_loop" | "tool-loop" | "toolloop" => "tool_loop",
-        "code" => "code",
-        "research" => "research",
-        "plan_execute" | "plan-execute" | "planexecute" => "plan_execute",
-        _ => return None,
-    };
-    Some(lane.to_string())
-}
-
-/// Lane lines in the primary coding order. The text comes from the drivers.
-#[cfg(test)]
-pub(crate) fn all_lanes() -> Vec<(&'static str, &'static str)> {
-    let drivers = super::driver::catalog();
-    LANE_ORDER
+    let lanes: Vec<LaneSpec> = drivers
         .iter()
-        .filter_map(|id| {
-            drivers
-                .iter()
-                .find(|driver| driver.id() == *id)
-                .map(|driver| (driver.id(), driver.chooser_line()))
+        .map(|driver| LaneSpec {
+            id: driver.id(),
+            budget: driver.budget(),
+            task: driver.task_override(),
         })
-        .collect()
+        .collect();
+    triage_lanes(registry, pick, allowed, &lanes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LANE_ORDER: &[&str] = &[
+        "answer",
+        "read",
+        "tool_loop",
+        "code",
+        "research",
+        "plan_execute",
+    ];
+
+    fn all_lanes() -> Vec<(&'static str, &'static str)> {
+        let drivers = super::super::driver::catalog();
+        LANE_ORDER
+            .iter()
+            .filter_map(|id| {
+                drivers
+                    .iter()
+                    .find(|driver| driver.id() == *id)
+                    .map(|driver| (driver.id(), driver.chooser_line()))
+            })
+            .collect()
+    }
+
     use crate::turns::control::state::TaskType;
-    use crate::turns::control::workflow::WorkflowSpec;
+    use crate::turns::control::verify::UNCHECKED_ID;
+    use crate::turns::control::workflow::{CHAT_ID, WorkflowSpec};
 
     fn triage_all(registry: &WorkflowRegistry, pick: Option<&ChooserPick>) -> TriageDecision {
         let drivers = super::super::driver::catalog();

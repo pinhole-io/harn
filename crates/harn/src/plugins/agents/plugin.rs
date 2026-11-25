@@ -252,6 +252,10 @@ impl Tool for AgentsTool {
             },
             "status" => {
                 let id = call_id(&arguments)?;
+                // An unknown id is an error. The finished-snapshot guard must not hide it.
+                if let Err(error) = self.coordinator.status(&self.parent_id, id).await {
+                    return Err(invalid(error));
+                }
                 if self.snapshot().await?.is_none() {
                     return Ok(finished_agents());
                 }
@@ -264,10 +268,8 @@ impl Tool for AgentsTool {
                 Ok(public_record(&record))
             }
             "wait" => {
+                // `wait` looks up one id. A second id is not a repeat of the first reply.
                 let ids = agent_ids(&arguments)?;
-                if self.snapshot().await?.is_none() {
-                    return Ok(finished_agents());
-                }
                 let mut records = Vec::with_capacity(ids.len());
                 for id in &ids {
                     records.push(
@@ -630,7 +632,7 @@ fn finished_agents() -> Value {
     json!({
         "finished": true,
         "close_tools": true,
-        "message": "The child agents have replied. Use the previous result. Do not call list, status, log, or wait again."
+        "message": "The child agents have replied. Use the previous result. Do not call list, status, or log again."
     })
 }
 

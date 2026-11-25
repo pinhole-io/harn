@@ -253,6 +253,24 @@ impl CoordinationMode {
     }
 }
 
+impl From<jig::CoordinationMode> for CoordinationMode {
+    fn from(mode: jig::CoordinationMode) -> Self {
+        match mode {
+            jig::CoordinationMode::Single => Self::Single,
+            jig::CoordinationMode::Orchestrate => Self::Orchestrate,
+        }
+    }
+}
+
+impl From<CoordinationMode> for jig::CoordinationMode {
+    fn from(mode: CoordinationMode) -> Self {
+        match mode {
+            CoordinationMode::Single => Self::Single,
+            CoordinationMode::Orchestrate => Self::Orchestrate,
+        }
+    }
+}
+
 /// One numeric swarm cap stored in the config file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwarmLimitField {

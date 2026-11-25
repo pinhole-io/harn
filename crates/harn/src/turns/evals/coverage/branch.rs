@@ -195,6 +195,7 @@ fn worktree_has(root: &Path, needle: &str) -> bool {
 }
 
 fn init_repo(root: &Path) {
+    std::fs::create_dir_all(root.join("notes")).expect("notes");
     std::fs::write(root.join("README.md"), "# Workspace\n").expect("readme");
     git(root, &["init", "-q"]);
     git(root, &["add", "README.md"]);

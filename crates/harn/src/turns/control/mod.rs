@@ -30,10 +30,7 @@ pub(crate) use state::{MAX_STEP_RETRIES, PLAN_STEP_CAP, StepStatus};
 #[cfg(test)]
 pub(crate) use triage::is_chooser_prompt;
 pub(crate) use triage::triage;
-pub(crate) use triage::{
-    CHOOSER_MIN_CONFIDENCE, ChooserPick, TRIAGE_MODEL, chooser_prompt, chooser_questions,
-    chooser_state, parse_chooser_reply, pick_from_answers,
-};
+pub(crate) use triage::{ChooserPick, TRIAGE_MODEL, chooser_prompt, parse_chooser_reply};
 pub(crate) use verify::VerifierRegistry;
 pub(crate) use verify::{CODE_ID, CONFIG_ID, Verifier, VerifyResult};
 #[cfg(test)]

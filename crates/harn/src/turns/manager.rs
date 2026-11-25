@@ -814,6 +814,18 @@ impl ConversationManager {
         Ok(())
     }
 
+    /// Register a runtime that was built outside this manager.
+    ///
+    /// Eval sessions do this so `runtime` can find the parent the tools use.
+    #[cfg(test)]
+    pub(crate) async fn adopt_runtime(&self, runtime: Arc<TurnHub>) {
+        let id = runtime.conversation_id();
+        if !valid_conversation_id(&id) {
+            return;
+        }
+        self.runtimes.lock().await.insert(id, runtime);
+    }
+
     async fn publish_runtime(&self, id: String, runtime: Arc<TurnHub>) {
         let mut runtimes = self.runtimes.lock().await;
         self.reserved.lock().await.remove(&id);
@@ -917,7 +929,7 @@ impl ConversationManager {
                 }
             }
         }
-        let single = spec.single(self.coordination);
+        let single = spec.single(self.coordination.into());
         let policy = self
             .agent_coordinator
             .as_ref()
@@ -1015,7 +1027,7 @@ impl ConversationManager {
             workflows,
             skip_approvals: self.approval_policy.skips_approvals(),
             context_windows: self.context_windows.clone(),
-            coordination: spec.coordination_mode(self.coordination),
+            coordination: spec.coordination_mode(self.coordination.into()).into(),
             agents: self.agent_coordinator.clone(),
             agent: spec,
             client_prompt: offer.system_prompt.clone(),

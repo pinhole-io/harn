@@ -353,6 +353,9 @@ pub(super) async fn open(
         client_prompt: String::new(),
         bind_plugin_session: true,
     }));
+    if let Some(manager) = &manager {
+        manager.adopt_runtime(Arc::clone(&hub)).await;
+    }
     EvalSession {
         hub,
         live,
@@ -376,7 +379,7 @@ fn plugin_list(
         Arc::new(Fetch::new()),
         Arc::new(UserInput::new(input)),
         Arc::new(Skills),
-        Arc::new(Sessions::memory("test")),
+        Arc::new(Sessions::memory(&root.to_string_lossy())),
     ];
     if let Some(coordinator) = agents {
         let agents = Agents::new(coordinator);

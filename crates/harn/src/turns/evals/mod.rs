@@ -29,7 +29,8 @@ use crate::server::log::{CommandOutcome, LiveEvent};
 
 const HUB_CAP: u32 = 50;
 const WORKFLOW_ROUNDS: u32 = 4;
-const PARENT: &str = "eval";
+/// Parent conversation id. `ConversationManager::runtime` accepts only hex ids.
+const PARENT: &str = "a11ce0de";
 
 const ANSWER: &str = "A lifetime names the scope of a borrow.";
 const READ_PATH: &str = "projects/harn/crates/harn/src/turns/hub.rs";

@@ -1,5 +1,6 @@
-use super::limits::DELTA_CHARS;
 use super::plugin::ToolPoint;
+
+pub(super) use jig::stream::DeltaBuf;
 
 pub(crate) enum StreamPiece {
     /// Visible reply text.
@@ -78,69 +79,5 @@ impl PieceLane {
 
     pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
-    }
-}
-
-#[derive(Default)]
-pub(super) struct DeltaBuf {
-    pub(super) pending: String,
-}
-
-impl DeltaBuf {
-    pub(super) fn push(&mut self, chunk: &str) -> Vec<String> {
-        self.pending.push_str(chunk);
-        let mut chars = 0usize;
-        let mut end = 0usize;
-        for (idx, ch) in self.pending.char_indices() {
-            chars += 1;
-            if chars.is_multiple_of(DELTA_CHARS) {
-                end = idx + ch.len_utf8();
-            }
-        }
-        if end == 0 {
-            return Vec::new();
-        }
-        let taken = self.pending.drain(..end).collect::<String>();
-        let mut out = Vec::new();
-        let mut start = 0usize;
-        let mut seen = 0usize;
-        for (idx, _) in taken.char_indices() {
-            if seen == DELTA_CHARS {
-                out.push(taken[start..idx].to_string());
-                start = idx;
-                seen = 0;
-            }
-            seen += 1;
-        }
-        if seen == DELTA_CHARS {
-            out.push(taken[start..].to_string());
-        }
-        out
-    }
-
-    pub(super) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(super) fn flush(&mut self) -> Option<String> {
-        if self.pending.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.pending))
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn buffer_keeps_a_chunk_past_the_old_reply_limit() {
-        let mut buf = DeltaBuf::default();
-        let chunk = "a".repeat(64 * 1024 + 8);
-        let pieces = buf.push(&chunk);
-        let kept = pieces.iter().map(String::len).sum::<usize>() + buf.pending.len();
-        assert_eq!(kept, chunk.len());
     }
 }

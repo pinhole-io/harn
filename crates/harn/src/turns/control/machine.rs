@@ -16,47 +16,8 @@ use crate::turns::hub::{Finished, Job, TurnHub, TurnStop};
 use crate::turns::limits::TURN_CANCELLED;
 use crate::turns::plugin::{TurnMessage, TurnPrep, TurnRole};
 
-/// Tracks repeated tool failures inside one Act call.
-#[derive(Default)]
-pub(crate) struct FailureTracker {
-    pub(crate) signatures: Vec<String>,
-    pub(crate) stuck: bool,
-}
-
-impl FailureTracker {
-    /// Record a failed tool. Returns true when the same failure repeats.
-    pub(crate) fn note(&mut self, name: &str, error: &str, arguments: &str) -> bool {
-        if error.is_empty() {
-            return false;
-        }
-        let signature = format!("{name}:{error}:{:016x}", args_fingerprint(arguments));
-        if self.signatures.iter().any(|seen| seen == &signature) {
-            self.stuck = true;
-            return true;
-        }
-        self.signatures.push(signature);
-        false
-    }
-}
-
-fn args_fingerprint(arguments: &str) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    arguments.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Tool-loop settings for one lane.
-pub(crate) struct LoopLane {
-    pub(crate) prompt: &'static str,
-    /// Tool names to keep. Empty keeps the workflow tool set.
-    pub(crate) allowlist: &'static [&'static str],
-}
-
-pub(crate) const TOOL_LOOP: LoopLane = LoopLane {
-    prompt: "",
-    allowlist: &[],
+pub(crate) use jig::control::{
+    FailureTracker, LoopLane, TOOL_LOOP, intersect_tools, with_workflow_prompt,
 };
 
 pub(crate) const CODE_LANE_PROMPT: &str = "Change the code the request needs. Run this project's tests before you say the work \
@@ -623,20 +584,6 @@ fn chooser_reason(error: &CompleterError) -> String {
     }
 }
 
-pub(crate) fn with_workflow_prompt(prompt: &PromptBlocks, workflow: &WorkflowSpec) -> PromptBlocks {
-    let mut volatile = prompt.volatile.clone();
-    if !workflow.prompt.is_empty() {
-        volatile.push(workflow.prompt.clone());
-    }
-    if !workflow.criteria.is_empty() {
-        volatile.push(format!("Success criteria: {}", workflow.criteria));
-    }
-    PromptBlocks {
-        cached: prompt.cached.clone(),
-        volatile,
-    }
-}
-
 pub(crate) fn step_prompt(
     prompt: &PromptBlocks,
     workflow: &WorkflowSpec,
@@ -842,26 +789,6 @@ async fn without_spawn_tools(
     let dest = superglue::tools::ToolRegistry::new();
     for spec in source.list_specs().await {
         if spec.name == "agents" || spec.name == "manage_worktrees" {
-            continue;
-        }
-        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
-            let _ = dest.register_with_policy(tool, policy).await;
-        }
-    }
-    dest
-}
-
-pub(crate) async fn intersect_tools<N>(
-    source: &superglue::tools::ToolRegistry,
-    names: &[N],
-) -> superglue::tools::ToolRegistry
-where
-    N: AsRef<str> + Sync,
-{
-    let dest = superglue::tools::ToolRegistry::new();
-    let specs = source.list_specs().await;
-    for spec in specs {
-        if !names.is_empty() && !names.iter().any(|name| name.as_ref() == spec.name) {
             continue;
         }
         if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {

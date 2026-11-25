@@ -204,6 +204,7 @@ async fn draft_then_copy_waits_for_the_first_worker() {
         return;
     }
     let root = scratch();
+    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
     let note = Note::new();
     let mut session = open(
         Arc::new(CrewModel {
@@ -231,6 +232,7 @@ async fn wait_accepts_the_label_and_the_task_id() {
         return;
     }
     let root = scratch();
+    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
     let note = Note::new();
     let mut session = open(
         Arc::new(CrewModel {

@@ -487,6 +487,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "htmd",
+ "jig",
  "playwright-rs",
  "regex",
  "reqwest",
@@ -1713,6 +1714,7 @@ dependencies = [
  "http-body-util",
  "imagesize",
  "jiff",
+ "jig",
  "lockbox",
  "notepad",
  "porque",
@@ -2298,6 +2300,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
 dependencies = [
  "jiff-tzdb",
+]
+
+[[package]]
+name = "jig"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "jiff",
+ "secrecy 0.10.3",
+ "serde",
+ "serde_json",
+ "superglue",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
