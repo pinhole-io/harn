@@ -98,8 +98,7 @@ impl Completer for SuperGlueCompleter {
                 steering,
                 answer_after_tool_cap,
             } = request;
-            let messages: Vec<jig::TurnMessage> =
-                messages.iter().map(engine_message).collect();
+            let messages: Vec<jig::TurnMessage> = messages.iter().map(engine_message).collect();
             let engine_lane = Arc::new(jig::PieceLane::new());
             let steering = Some(steer_boundary(steering));
             let run = EngineCompleter::complete(
