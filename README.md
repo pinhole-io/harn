@@ -348,6 +348,25 @@ Harn canonicalizes each path. A symlink package is rejected.
 User files load first. Package files load after them.
 A package cannot turn a user deny into an allow.
 
+`harn.role`, `harn.prompt`, and `harn.check` record policy when the file loads.
+They do not spawn a process or call a tool.
+`harn.role` accepts `generic`, `explorer`, `implementer`, `tester`, or `reviewer`.
+The tool list can only narrow the Rust ceiling for that role.
+Explorer stays inside `read`, `ls`, and `grep`.
+A tool outside the ceiling is dropped.
+A list that keeps no tools fails the load.
+`harn.prompt` replaces the primary identity.
+`harn.check` sets the `code` command or the `config` path.
+A `verify:` note or a `config_path:` note still overrides one run.
+The approval gate still runs for `shell` and `read`.
+Tool lists intersect across the two layers.
+A package cannot restore a tool the user removed.
+Instruction text, identity text, and check strings use the user value when the user set one.
+Otherwise they use the package value.
+Otherwise they use the Rust default.
+Examples live in `examples/lua/`.
+Harn does not load that directory.
+
 A Lua permission rule sits beside `[[capabilities.rules]]`.
 A deny from either source denies the tool.
 `skip_approvals` still overrides a deny in `config.toml`.

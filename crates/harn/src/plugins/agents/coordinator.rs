@@ -190,10 +190,21 @@ pub(crate) struct AgentCoordinator {
     /// Width for the tool schema. `spec` cannot wait on the settings lock.
     cap_flag: AtomicU32,
     runs: Mutex<()>,
+    lua_policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
 }
 
 impl AgentCoordinator {
     pub(crate) fn new(root: PathBuf) -> Arc<Self> {
+        Self::with_policy(
+            root,
+            Arc::new(std::sync::RwLock::new(harn_lua::PolicySpec::default())),
+        )
+    }
+
+    pub(crate) fn with_policy(
+        root: PathBuf,
+        lua_policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
+    ) -> Arc<Self> {
         let limits = SwarmLimits::default();
         let cap = limits.max_parallel_agents;
         Arc::new(Self {
@@ -211,7 +222,23 @@ impl AgentCoordinator {
             mode_flag: AtomicU8::new(SINGLE_MODE),
             cap_flag: AtomicU32::new(cap),
             runs: Mutex::new(()),
+            lua_policy,
         })
+    }
+
+    pub(crate) fn policy_slot(&self) -> Arc<std::sync::RwLock<harn_lua::PolicySpec>> {
+        Arc::clone(&self.lua_policy)
+    }
+
+    pub(crate) fn lua_policy(&self) -> harn_lua::PolicySpec {
+        match self.lua_policy.read() {
+            Ok(policy) => policy.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> Option<String> {
+        self.lua_policy().identity
     }
 
     /// Mark agents left running by a dead server as interrupted.
@@ -812,7 +839,7 @@ Review them before using them:\n",
                     role: task.brief.role,
                     label: task.brief.label.clone(),
                     retries: task.retries,
-                    prompt: child_prompt(task),
+                    prompt: child_prompt(task, &self.lua_policy()),
                     spec,
                     repo: workspace.clone(),
                     worktree: placed.worktree,

@@ -10,6 +10,7 @@ use crate::automations::AutomationSpec;
 use crate::error::LuaError;
 use crate::overlay::{ConfigOverlay, SettingValue};
 use crate::permissions::{Outcome, PermissionSpec, Preset, RuleSpec, parse_outcome, parse_place};
+use crate::policy::{self, PolicySpec};
 
 use super::jobs;
 use super::tools::{self, LuaToolSpec};
@@ -33,6 +34,7 @@ pub(super) struct HostSlots {
     pub(super) permissions: Arc<Mutex<PermissionSpec>>,
     pub(super) automations: Arc<Mutex<Vec<AutomationSpec>>>,
     pub(super) tools: Arc<Mutex<Vec<LuaToolSpec>>>,
+    pub(super) policy: Arc<Mutex<PolicySpec>>,
 }
 
 pub(super) fn install_host(
@@ -122,6 +124,27 @@ pub(super) fn install_host(
             tools::store_tool(lua, &spec, func, &tool_slot)
         })
         .map_err(lua_message)?,
+    )
+    .map_err(lua_message)?;
+    let role_slot = Arc::clone(&slots.policy);
+    harn.set(
+        "role",
+        lua.create_function(move |_lua, spec: Table| policy::store_role(&spec, &role_slot))
+            .map_err(lua_message)?,
+    )
+    .map_err(lua_message)?;
+    let prompt_slot = Arc::clone(&slots.policy);
+    harn.set(
+        "prompt",
+        lua.create_function(move |_lua, spec: Table| policy::store_prompt(&spec, &prompt_slot))
+            .map_err(lua_message)?,
+    )
+    .map_err(lua_message)?;
+    let check_slot = slots.policy;
+    harn.set(
+        "check",
+        lua.create_function(move |_lua, spec: Table| policy::store_check(&spec, &check_slot))
+            .map_err(lua_message)?,
     )
     .map_err(lua_message)?;
     harn.set("test", test_function(lua)?).map_err(lua_message)?;

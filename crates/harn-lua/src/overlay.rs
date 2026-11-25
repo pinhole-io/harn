@@ -49,4 +49,8 @@ pub struct Snapshot {
     pub permissions: crate::PermissionSpec,
     /// Rules from `harn.permissions` in opted-in packages.
     pub package_permissions: crate::PermissionSpec,
+    /// Role, prompt, and check values from the user directory.
+    pub policy: crate::PolicySpec,
+    /// Role, prompt, and check values from opted-in packages.
+    pub package_policy: crate::PolicySpec,
 }

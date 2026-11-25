@@ -211,6 +211,27 @@ impl Runtime {
         }
     }
 
+    /// User policy spec. Empty when Lua set no role, prompt, or check.
+    pub fn policy_spec(&self) -> Result<crate::PolicySpec, LuaError> {
+        match self.call(JobKind::Policy)? {
+            JobReply::Policy(spec) => Ok(spec),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    /// Package policy spec.
+    pub fn package_policy_spec(&self) -> Result<crate::PolicySpec, LuaError> {
+        match self.call(JobKind::PackagePolicy)? {
+            JobReply::Policy(spec) => Ok(spec),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    /// User policy merged with the package policy.
+    pub fn policy(&self) -> Result<crate::PolicySpec, LuaError> {
+        crate::PolicySpec::merge(self.policy_spec()?, self.package_policy_spec()?)
+    }
+
     /// Compiled user rules tightened by the package rules.
     pub fn permissions(&self) -> Result<Permissions, LuaError> {
         Ok(Permissions::compile(&self.permission_spec()?)?
@@ -358,6 +379,8 @@ enum JobKind {
     },
     Tools,
     PackagePermissions,
+    Policy,
+    PackagePolicy,
     CallTool {
         name: String,
         arguments: String,
@@ -375,6 +398,7 @@ enum JobReply {
     Update(UpdateEffect),
     Fire(FireReport),
     Tools(Vec<tools::LuaToolSpec>),
+    Policy(crate::PolicySpec),
     Tool(tools::ToolEffect),
     Tests(Vec<LuaTestResult>),
 }
@@ -395,6 +419,8 @@ struct Loaded {
     overlay: ConfigOverlay,
     permissions: PermissionSpec,
     package_permissions: PermissionSpec,
+    policy: crate::PolicySpec,
+    package_policy: crate::PolicySpec,
     automations: Vec<AutomationSpec>,
     tools: Vec<tools::LuaToolSpec>,
     files: Vec<(PathBuf, String)>,
@@ -460,6 +486,8 @@ impl Engine {
             JobKind::PackagePermissions => Ok(JobReply::Permissions(
                 self.loaded.package_permissions.clone(),
             )),
+            JobKind::Policy => Ok(JobReply::Policy(self.loaded.policy.clone())),
+            JobKind::PackagePolicy => Ok(JobReply::Policy(self.loaded.package_policy.clone())),
             JobKind::CallTool { name, arguments } => Ok(JobReply::Tool(tools::call_tool(
                 &self.loaded.lua,
                 &self.loaded.budget,
@@ -507,6 +535,7 @@ impl Loaded {
         let permissions_slot = Arc::new(Mutex::new(PermissionSpec::default()));
         let automations_slot = Arc::new(Mutex::new(Vec::new()));
         let tools_slot = Arc::new(Mutex::new(Vec::new()));
+        let policy_slot = Arc::new(Mutex::new(crate::PolicySpec::default()));
         host::install_host(
             &lua,
             host::HostSlots {
@@ -514,6 +543,7 @@ impl Loaded {
                 permissions: Arc::clone(&permissions_slot),
                 automations: Arc::clone(&automations_slot),
                 tools: Arc::clone(&tools_slot),
+                policy: Arc::clone(&policy_slot),
             },
             Arc::clone(&budget),
         )?;
@@ -522,6 +552,7 @@ impl Loaded {
             .map_err(lua_message)?;
         let mut files = Vec::new();
         let mut user_permissions = PermissionSpec::default();
+        let mut user_policy = crate::PolicySpec::default();
         for (index, dir) in dirs.iter().enumerate() {
             if !dir.is_dir() {
                 continue;
@@ -537,6 +568,13 @@ impl Loaded {
                 *permissions_slot
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()) = PermissionSpec::default();
+                user_policy = policy_slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
+                *policy_slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = crate::PolicySpec::default();
             }
         }
         let package_permissions = if dirs.len() > 1 {
@@ -557,6 +595,23 @@ impl Loaded {
         };
         Permissions::compile(&permissions)?;
         Permissions::compile(&package_permissions)?;
+        let package_policy = if dirs.len() > 1 {
+            policy_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        } else {
+            crate::PolicySpec::default()
+        };
+        let policy = if dirs.len() > 1 {
+            user_policy
+        } else {
+            policy_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        };
+        crate::PolicySpec::merge(policy.clone(), package_policy.clone())?;
         let overlay = overlay_slot
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -575,6 +630,8 @@ impl Loaded {
             overlay,
             permissions,
             package_permissions,
+            policy,
+            package_policy,
             automations,
             tools,
             files,

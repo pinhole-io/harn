@@ -77,6 +77,7 @@ end)
         Some(root.clone()),
         Vec::new(),
         Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+        Arc::new(std::sync::RwLock::new(harn_lua::PolicySpec::default())),
         Arc::clone(&dispatcher),
     );
     let started = match plugin
@@ -175,6 +176,7 @@ end)
         Some(root.clone()),
         Vec::new(),
         Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+        Arc::new(std::sync::RwLock::new(harn_lua::PolicySpec::default())),
         Arc::clone(&dispatcher),
     );
     let started = match plugin
@@ -244,6 +246,7 @@ harn.tool({
         Some(root.clone()),
         Vec::new(),
         Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+        Arc::new(std::sync::RwLock::new(harn_lua::PolicySpec::default())),
         Arc::clone(&dispatcher),
     );
     let started = match plugin

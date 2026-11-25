@@ -176,9 +176,14 @@ pub(crate) struct TurnHubConfig {
     pub(crate) bind_plugin_session: bool,
 }
 
-fn coding_verifiers() -> VerifierRegistry {
+fn coding_verifiers(
+    agents: Option<&Arc<crate::plugins::agents::AgentCoordinator>>,
+) -> VerifierRegistry {
+    let policy = agents
+        .map(|agents| agents.policy_slot())
+        .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(harn_lua::PolicySpec::default())));
     let mut verifiers = VerifierRegistry::with_builtins();
-    crate::plugins::coding::register_verifiers(&mut verifiers);
+    crate::plugins::coding::register_verifiers(&mut verifiers, policy);
     verifiers
 }
 
@@ -254,7 +259,7 @@ impl TurnHub {
             conversation_id: std::sync::Mutex::new(conversation_id),
             max_tool_rounds,
             workflows,
-            verifiers: coding_verifiers(),
+            verifiers: coding_verifiers(agents.as_ref()),
             run_state: Mutex::new(None),
             skip_approvals,
             context_windows,

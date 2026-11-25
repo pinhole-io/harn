@@ -527,3 +527,130 @@ fn a_package_allow_does_not_replace_the_user_layer() {
     let _ = fs::remove_dir_all(&user);
     let _ = fs::remove_dir_all(&package);
 }
+
+#[test]
+fn an_explorer_overlay_keeps_only_tools_inside_the_ceiling() {
+    let root = dir("explorer-ceiling");
+    write(
+        &root.join("config.lua"),
+        r#"
+harn.role({
+  name = "explorer",
+  tools = { "shell", "read", "ls", "grep" },
+  instructions = "Look only.",
+})
+"#,
+    );
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
+    assert_eq!(role.tools, vec!["read", "ls", "grep"]);
+    assert_eq!(role.instructions.as_deref(), Some("Look only."));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_explorer_read_list_drops_ls_and_grep() {
+    let root = dir("explorer-read");
+    write(
+        &root.join("config.lua"),
+        "harn.role({ name = \"explorer\", tools = { \"read\" } })\n",
+    );
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
+    assert_eq!(role.tools, vec!["read"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_explorer_shell_list_fails_the_load() {
+    let root = dir("explorer-shell");
+    write(
+        &root.join("config.lua"),
+        "harn.role({ name = \"explorer\", tools = { \"shell\" } })\n",
+    );
+    match Runtime::open(root.clone()) {
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("role tools are outside the ceiling"),
+            "{error}"
+        ),
+        Ok(_) => panic!("shell was accepted for explorer"),
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_package_cannot_restore_a_tool_the_user_removed() {
+    let user = dir("policy-user");
+    let package = dir("policy-package");
+    write(
+        &user.join("config.lua"),
+        "harn.role({ name = \"explorer\", tools = { \"read\", \"grep\" } })\n",
+    );
+    write(
+        &package.join("config.lua"),
+        "harn.role({ name = \"explorer\", tools = { \"shell\", \"read\", \"ls\", \"grep\" } })\n",
+    );
+    let runtime = Runtime::open_dirs(vec![user.clone(), package.clone()])
+        .unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
+    assert_eq!(role.tools, vec!["read", "grep"]);
+    let _ = fs::remove_dir_all(&user);
+    let _ = fs::remove_dir_all(&package);
+}
+
+#[test]
+fn an_empty_policy_keeps_the_rust_defaults() {
+    let root = dir("policy-empty");
+    write(&root.join("config.lua"), "-- no policy\n");
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    assert!(policy.identity.is_none());
+    assert!(policy.roles.is_empty());
+    assert!(policy.code_command().is_none());
+    assert!(policy.config_path().is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_lua_identity_and_code_command_are_recorded() {
+    let root = dir("policy-text");
+    write(
+        &root.join("config.lua"),
+        r#"
+harn.prompt({ identity = "Lua identity." })
+harn.check({ id = "code", command = "cargo test -p harn" })
+harn.check({ id = "config", path = "harn.toml" })
+"#,
+    );
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(policy.identity.as_deref(), Some("Lua identity."));
+    assert_eq!(policy.code_command(), Some("cargo test -p harn"));
+    assert_eq!(policy.config_path(), Some("harn.toml"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_check_that_asks_for_a_process_fails_closed() {
+    let root = dir("policy-sealed");
+    write(
+        &root.join("config.lua"),
+        "harn.check({ id = \"code\", command = os.execute(\"true\") })\n",
+    );
+    match Runtime::open(root.clone()) {
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("os") || message.contains("nil"),
+                "{message}"
+            );
+        }
+        Ok(_) => panic!("os.execute was accepted"),
+    }
+    let _ = fs::remove_dir_all(&root);
+}

@@ -100,6 +100,8 @@ pub struct Config {
     pub(crate) lua_permissions: harn_lua::PermissionSpec,
     /// Rules from `harn.permissions` in opted-in packages.
     pub(crate) lua_package_permissions: harn_lua::PermissionSpec,
+    /// Merged role, prompt, and check values. Empty keeps the Rust defaults.
+    pub(crate) lua_policy: harn_lua::PolicySpec,
 }
 
 /// ACP settings. Editor tools are available. A conversation uses them only when an editor offers them.
@@ -443,6 +445,7 @@ impl Default for Config {
             lua_packages: Vec::new(),
             lua_permissions: harn_lua::PermissionSpec::default(),
             lua_package_permissions: harn_lua::PermissionSpec::default(),
+            lua_policy: harn_lua::PolicySpec::default(),
         }
     }
 }
@@ -528,6 +531,8 @@ impl Config {
         if let Some(shot) = snapshot {
             config.lua_permissions = shot.permissions;
             config.lua_package_permissions = shot.package_permissions;
+            config.lua_policy = harn_lua::PolicySpec::merge(shot.policy, shot.package_policy)
+                .map_err(|error| ConfigError::Lua(crate::fault::sanitize(&error.to_string())))?;
         }
         Ok(config)
     }

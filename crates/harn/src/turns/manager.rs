@@ -918,38 +918,71 @@ impl ConversationManager {
             }
         }
         let single = spec.single(self.coordination);
-        let selection = tool_selection(spec.tools.select(single, false));
-        let tools = match registry_from_selected(
-            &plugins,
-            Arc::clone(&bus),
-            Arc::new(self.approval_policy.gate_with_mode(
-                Arc::clone(&input),
-                true,
-                Arc::clone(&trusted),
-            )),
-            selection,
-        )
-        .await
-        {
+        let policy = self
+            .agent_coordinator
+            .as_ref()
+            .map(|agents| agents.lua_policy())
+            .unwrap_or_default();
+        let attended = narrowed_tools(spec, single, false, &policy);
+        let tools = match if let Some(names) = &attended {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            registry_from_selected(
+                &plugins,
+                Arc::clone(&bus),
+                Arc::new(self.approval_policy.gate_with_mode(
+                    Arc::clone(&input),
+                    true,
+                    Arc::clone(&trusted),
+                )),
+                ToolSelection::Only(&refs),
+            )
+            .await
+        } else {
+            registry_from_selected(
+                &plugins,
+                Arc::clone(&bus),
+                Arc::new(self.approval_policy.gate_with_mode(
+                    Arc::clone(&input),
+                    true,
+                    Arc::clone(&trusted),
+                )),
+                tool_selection(spec.tools.select(single, false)),
+            )
+            .await
+        } {
             Ok(tools) => tools,
             Err(_) => {
                 shutdown_plugins(&plugins).await;
                 return Err(ConversationManagerError::Build);
             }
         };
-        let unattended_selection = tool_selection(spec.tools.select(single, true));
-        let unattended_tools = match registry_from_selected(
-            &plugins,
-            Arc::clone(&bus),
-            Arc::new(self.approval_policy.gate_with_mode(
-                Arc::clone(&input),
-                false,
-                Arc::clone(&trusted),
-            )),
-            unattended_selection,
-        )
-        .await
-        {
+        let unattended = narrowed_tools(spec, single, true, &policy);
+        let unattended_tools = match if let Some(names) = &unattended {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            registry_from_selected(
+                &plugins,
+                Arc::clone(&bus),
+                Arc::new(self.approval_policy.gate_with_mode(
+                    Arc::clone(&input),
+                    false,
+                    Arc::clone(&trusted),
+                )),
+                ToolSelection::Only(&refs),
+            )
+            .await
+        } else {
+            registry_from_selected(
+                &plugins,
+                Arc::clone(&bus),
+                Arc::new(self.approval_policy.gate_with_mode(
+                    Arc::clone(&input),
+                    false,
+                    Arc::clone(&trusted),
+                )),
+                tool_selection(spec.tools.select(single, true)),
+            )
+            .await
+        } {
             Ok(tools) => tools,
             Err(_) => {
                 shutdown_plugins(&plugins).await;
@@ -1011,6 +1044,24 @@ impl ConversationManager {
             Err(ConversationManagerError::Disabled)
         }
     }
+}
+
+fn narrowed_tools(
+    spec: &AgentSpec,
+    single: bool,
+    unattended: bool,
+    policy: &harn_lua::PolicySpec,
+) -> Option<Vec<String>> {
+    let role = spec.id.strip_prefix("harn/")?;
+    let overlay = policy.role(role)?;
+    let set = spec.tools.select(single, unattended);
+    let names: Vec<String> = overlay
+        .tools
+        .iter()
+        .filter(|name| set.allows(name))
+        .cloned()
+        .collect();
+    if names.is_empty() { None } else { Some(names) }
 }
 
 fn tool_selection(set: ToolSet) -> ToolSelection<'static> {
@@ -1158,5 +1209,29 @@ fn summary_to_proto(summary: &ConversationSummary) -> v1::ConversationSummary {
             ConversationOrigin::User => v1::ConversationOrigin::User as i32,
             ConversationOrigin::Dispatcher => v1::ConversationOrigin::Dispatcher as i32,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::narrowed_tools;
+
+    #[test]
+    fn an_explorer_overlay_keeps_read_and_drops_shell() {
+        let spec = crate::plugins::coding::EXPLORER;
+        let mut policy = harn_lua::PolicySpec::default();
+        policy.roles.insert(
+            "explorer".to_string(),
+            harn_lua::RoleOverlay {
+                tools: vec!["shell".to_string(), "read".to_string()],
+                instructions: None,
+            },
+        );
+        let names = match narrowed_tools(&spec, true, false, &policy) {
+            Some(names) => names,
+            None => panic!("the overlay removed every tool"),
+        };
+        assert_eq!(names, vec!["read".to_string()]);
+        assert!(narrowed_tools(&spec, true, false, &harn_lua::PolicySpec::default()).is_none());
     }
 }

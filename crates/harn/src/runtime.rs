@@ -198,6 +198,7 @@ impl Session {
             lua_packages: Vec::new(),
             lua_permissions: harn_lua::PermissionSpec::default(),
             lua_package_permissions: harn_lua::PermissionSpec::default(),
+            lua_policy: harn_lua::PolicySpec::default(),
         })
         .await
         .map_err(|error| RuntimeError::message(crate::fault::safe_error(&error)))?;

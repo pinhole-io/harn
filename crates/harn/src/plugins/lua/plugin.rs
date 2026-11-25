@@ -30,6 +30,7 @@ struct Inner {
     dir: Option<PathBuf>,
     packages: Vec<PathBuf>,
     permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+    policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
     dispatcher: Arc<DispatcherCoordinator>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     started: AtomicBool,
@@ -49,6 +50,7 @@ impl LuaPlugin {
         dir: Option<PathBuf>,
         packages: Vec<PathBuf>,
         permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+        policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
         dispatcher: Arc<DispatcherCoordinator>,
     ) -> Self {
         Self {
@@ -56,6 +58,7 @@ impl LuaPlugin {
                 dir,
                 packages,
                 permissions,
+                policy,
                 dispatcher,
                 runtime: Mutex::new(None),
                 started: AtomicBool::new(false),
@@ -109,6 +112,12 @@ impl Inner {
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner()) = permissions;
         }
+        if let Ok(policy) = runtime.policy() {
+            *self
+                .policy
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()) = policy;
+        }
         let runtime = Arc::new(runtime);
         *self
             .runtime
@@ -141,11 +150,14 @@ impl Inner {
             return;
         };
         let permissions = Arc::clone(&self.permissions);
+        let policy = Arc::clone(&self.policy);
         let reloaded = tokio::task::spawn_blocking(move || {
             let outcome = runtime.reload_if_changed()?;
             let next = match outcome {
                 harn_lua::Reload::Failed(_) => None,
-                harn_lua::Reload::Same | harn_lua::Reload::Applied => Some(runtime.permissions()?),
+                harn_lua::Reload::Same | harn_lua::Reload::Applied => {
+                    Some((runtime.permissions()?, runtime.policy()?))
+                }
             };
             Ok::<_, harn_lua::LuaError>((outcome, next))
         })
@@ -161,10 +173,11 @@ impl Inner {
             );
             return;
         }
-        if let Some(next) = next {
+        if let Some((next_permissions, next_policy)) = next {
             *permissions
                 .write()
-                .unwrap_or_else(|poison| poison.into_inner()) = next;
+                .unwrap_or_else(|poison| poison.into_inner()) = next_permissions;
+            *policy.write().unwrap_or_else(|poison| poison.into_inner()) = next_policy;
         }
     }
 

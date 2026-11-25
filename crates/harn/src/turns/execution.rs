@@ -4,6 +4,7 @@ use harn_protocol::{assistant_with_usage, delta_event, error_event_for_command, 
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
+use super::agent::AgentSpec;
 use super::completion::{CompleterError, CompletionRequest, PromptBlocks};
 use super::control::FailureTracker;
 use super::hub::{Finished, Job, TurnHub, TurnStop};
@@ -16,6 +17,18 @@ use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
 use crate::plugins::sessions::{AssistantDraft, ToolDraft};
 use crate::prompting::{PromptBuilder, PromptContext, PromptSlot, PromptSlots};
 use crate::server::log::SOURCE_SERVER;
+
+pub(crate) fn identity_text(
+    agent: &AgentSpec,
+    agents: Option<&Arc<crate::plugins::agents::AgentCoordinator>>,
+) -> String {
+    if agent.primary
+        && let Some(identity) = agents.and_then(|agents| agents.identity())
+    {
+        return identity;
+    }
+    agent.prompt.to_string()
+}
 
 struct CancelPrime(Vec<Arc<dyn super::plugin::TurnPlugin>>);
 
@@ -95,7 +108,8 @@ impl TurnHub {
             system_note: &projection.system_note,
             current_time: jiff::Timestamp::now(),
         };
-        let mut prompt_slots = PromptSlots::with_identity(self.agent.prompt);
+        let identity = identity_text(self.agent, self.agents.as_ref());
+        let mut prompt_slots = PromptSlots::with_identity(&identity);
         if let Err(reason) = prompt_slots.add(PromptSlot::StablePlugin, &self.client_prompt) {
             self.store_error(&job.command_id, reason).await;
             return;
@@ -548,5 +562,25 @@ impl TurnHub {
         )
         .map_err(|_| ENCODE_FAILED)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, RwLock};
+
+    use super::identity_text;
+    use crate::plugins::agents::AgentCoordinator;
+    use crate::plugins::coding::{EXPLORER, HARN};
+
+    #[test]
+    fn a_lua_identity_replaces_the_primary_prompt() {
+        let policy = Arc::new(RwLock::new(harn_lua::PolicySpec {
+            identity: Some("Lua identity.".to_string()),
+            ..harn_lua::PolicySpec::default()
+        }));
+        let agents = AgentCoordinator::with_policy(std::path::PathBuf::from("."), policy);
+        assert_eq!(identity_text(&HARN, Some(&agents)), "Lua identity.");
+        assert_eq!(identity_text(&EXPLORER, Some(&agents)), EXPLORER.prompt);
     }
 }

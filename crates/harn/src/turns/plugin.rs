@@ -192,6 +192,8 @@ pub(crate) struct PluginContext {
     pub(crate) lua_packages: Vec<PathBuf>,
     /// Shared Lua permission rules. Reloads replace the value inside the lock.
     pub(crate) lua_permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+    /// Shared Lua role, prompt, and check values. Reloads replace the value.
+    pub(crate) lua_policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
 }
 
 /// Build the plugin list for one runtime.
@@ -222,13 +224,15 @@ pub(crate) async fn start_plugins_for_runtime(
 impl PluginContext {
     pub(crate) fn from_environment() -> Self {
         let session_root = crate::plugins::sessions::session_root();
+        let agents = crate::plugins::agents::AgentCoordinator::new(session_root.clone());
+        let lua_policy = agents.policy_slot();
         Self {
             workspace: crate::prompting::workspace_root()
                 .to_string_lossy()
                 .into_owned(),
             session_root: session_root.clone(),
             input: Arc::new(InputBroker::new()),
-            agents: crate::plugins::agents::AgentCoordinator::new(session_root.clone()),
+            agents,
             dispatcher: crate::plugins::dispatcher::DispatcherCoordinator::new(
                 session_root.clone(),
             ),
@@ -241,6 +245,7 @@ impl PluginContext {
             lua_dir: None,
             lua_packages: Vec::new(),
             lua_permissions: Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+            lua_policy,
         }
     }
 }
@@ -747,6 +752,7 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
             context.lua_dir.clone(),
             context.lua_packages.clone(),
             Arc::clone(&context.lua_permissions),
+            Arc::clone(&context.lua_policy),
             Arc::clone(&context.dispatcher),
         )) as Arc<dyn TurnPlugin>,
     ]);

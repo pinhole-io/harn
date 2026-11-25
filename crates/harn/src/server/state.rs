@@ -90,6 +90,7 @@ pub(crate) struct ModelBoot<'a> {
     pub(crate) lua_packages: Vec<std::path::PathBuf>,
     pub(crate) lua_permissions: harn_lua::PermissionSpec,
     pub(crate) lua_package_permissions: harn_lua::PermissionSpec,
+    pub(crate) lua_policy: harn_lua::PolicySpec,
 }
 
 fn compile_lua(
@@ -139,6 +140,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         lua_packages,
         lua_permissions,
         lua_package_permissions,
+        lua_policy,
     } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -157,6 +159,10 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         &lua_permissions,
         &lua_package_permissions,
     )));
+    *context
+        .lua_policy
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner()) = lua_policy;
     if shell_host {
         tracing::warn!("shell runs as the server user");
     }

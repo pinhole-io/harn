@@ -205,7 +205,15 @@ pub(crate) enum GateEffect {
     Stopped { reason: String },
 }
 
+#[cfg(test)]
 pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static str> {
+    parse_brief_with(value, &harn_lua::PolicySpec::default())
+}
+
+pub(crate) fn parse_brief_with(
+    value: &serde_json::Value,
+    policy: &harn_lua::PolicySpec,
+) -> Result<Brief, &'static str> {
     let label = required_text(value, "label")?;
     let role = match value.get("role").or_else(|| value.get("profile")) {
         None => Role::Generic,
@@ -243,21 +251,41 @@ pub(crate) fn parse_brief(value: &serde_json::Value) -> Result<Brief, &'static s
     let depends_on = string_list(value, "depends_on").unwrap_or_default();
     let launch = role.launch();
     let spec = role.spec();
+    let lua_tools = policy.role(role.as_str()).map(|overlay| &overlay.tools);
+    let in_ceiling = |name: &str| {
+        if launch.tools.is_empty() {
+            spec.tools.single_attended.allows(name)
+        } else {
+            launch.tools.contains(&name)
+        }
+    };
     let allowed_tools: Vec<String> = if supplied.is_empty() {
-        launch
-            .tools
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect()
+        match lua_tools {
+            Some(tools) => {
+                let kept: Vec<String> = tools
+                    .iter()
+                    .filter(|name| in_ceiling(name))
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    return Err(role_tools_error(role));
+                }
+                kept
+            }
+            None => launch
+                .tools
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+        }
     } else {
         let kept: Vec<String> = supplied
             .into_iter()
             .filter(|name| {
-                if launch.tools.is_empty() {
-                    spec.tools.single_attended.allows(name)
-                } else {
-                    launch.tools.contains(&name.as_str())
-                }
+                let in_lua = lua_tools
+                    .map(|tools| tools.iter().any(|tool| tool == name))
+                    .unwrap_or(true);
+                in_ceiling(name) && in_lua
             })
             .collect();
         if kept.is_empty() {
@@ -385,8 +413,12 @@ pub(crate) fn child_place(
     }
 }
 
-pub(crate) fn child_prompt(task: &SwarmTask) -> String {
+pub(crate) fn child_prompt(task: &SwarmTask, policy: &harn_lua::PolicySpec) -> String {
     let launch = task.brief.role.launch();
+    let instructions = policy
+        .role(task.brief.role.as_str())
+        .and_then(|overlay| overlay.instructions.as_deref())
+        .unwrap_or(launch.instructions);
     let tools = if !task.brief.allowed_tools.is_empty() {
         task.brief.allowed_tools.join(", ")
     } else if launch.tools.is_empty() {
@@ -397,7 +429,7 @@ pub(crate) fn child_prompt(task: &SwarmTask) -> String {
     };
     let mut text = format!(
         "{}\nObjective: {}\nScope: {}\nAllowed tools: {}\nOutput format: {}\nDefinition of done: {}\n",
-        launch.instructions,
+        instructions,
         task.brief.objective,
         task.brief.scope.join(", "),
         tools,
@@ -1528,6 +1560,83 @@ mod tests {
                 "generic tools are workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules"
             )
         );
+    }
+
+    #[test]
+    fn a_lua_overlay_narrows_the_catalog_and_replaces_the_role_text() {
+        let brief = serde_json::json!({
+            "label": "Look",
+            "role": "explorer",
+            "objective": "Read the crate.",
+            "scope": ["src/lib.rs"],
+            "output_format": "paths",
+            "definition_of_done": "the path is cited"
+        });
+        let mut policy = harn_lua::PolicySpec::default();
+        policy.roles.insert(
+            "explorer".to_string(),
+            harn_lua::RoleOverlay {
+                tools: vec![
+                    "shell".to_string(),
+                    "read".to_string(),
+                    "ls".to_string(),
+                    "grep".to_string(),
+                ],
+                instructions: Some("Look only.".to_string()),
+            },
+        );
+        let parsed = match parse_brief_with(&brief, &policy) {
+            Ok(brief) => brief,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(
+            parsed.allowed_tools,
+            vec!["read".to_string(), "ls".to_string(), "grep".to_string()]
+        );
+        let prompt = child_prompt(&new_task("look".to_string(), parsed.clone()), &policy);
+        assert!(prompt.contains("Look only."));
+        policy.roles.insert(
+            "explorer".to_string(),
+            harn_lua::RoleOverlay {
+                tools: vec!["read".to_string()],
+                instructions: None,
+            },
+        );
+        let parsed = match parse_brief_with(&brief, &policy) {
+            Ok(brief) => brief,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(parsed.allowed_tools, vec!["read".to_string()]);
+    }
+
+    #[test]
+    fn the_lua_tool_ceiling_matches_the_catalog() {
+        let probes = [
+            "read",
+            "ls",
+            "grep",
+            "write",
+            "apply_patch",
+            "delete",
+            "shell",
+            "agents",
+            "manage_worktrees",
+            "ask_user",
+            "dispatch",
+            "schedules",
+            "fetch",
+        ];
+        for role in ["generic", "explorer", "implementer", "tester", "reviewer"] {
+            let spec = crate::plugins::coding::spec_for_disk_role(role)
+                .unwrap_or_else(|| panic!("missing {role}"));
+            for tool in probes {
+                assert_eq!(
+                    spec.tools.single_attended.allows(tool),
+                    harn_lua::ceiling_allows(role, tool),
+                    "{role} {tool}"
+                );
+            }
+        }
     }
 
     #[test]

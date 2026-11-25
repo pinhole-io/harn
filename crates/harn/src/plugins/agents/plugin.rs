@@ -211,7 +211,7 @@ impl Tool for AgentsTool {
             "spawn" => {
                 let cap = self.coordinator.parallel_cap().await;
                 if self.coordinator.orchestrates().await {
-                    let briefs = swarm_briefs(&arguments, cap)?;
+                    let briefs = swarm_briefs(&arguments, cap, &self.coordinator.lua_policy())?;
                     let agents = match self.coordinator.enqueue(&self.parent_id, briefs).await {
                         Ok(agents) => agents,
                         Err("workspace is not a git root") => {
@@ -339,14 +339,17 @@ fn bounded_tasks(raw: &Value, cap: usize) -> Result<Vec<Value>, ToolInvokeError>
 fn swarm_briefs(
     arguments: &Value,
     cap: usize,
+    policy: &harn_lua::PolicySpec,
 ) -> Result<Vec<super::swarm::Brief>, ToolInvokeError> {
     let Some(tasks) = arguments.get("tasks") else {
-        return Ok(vec![super::swarm::parse_brief(arguments).map_err(invalid)?]);
+        return Ok(vec![
+            super::swarm::parse_brief_with(arguments, policy).map_err(invalid)?,
+        ]);
     };
     let tasks = bounded_tasks(tasks, cap)?;
     tasks
         .iter()
-        .map(|task| super::swarm::parse_brief(task).map_err(invalid))
+        .map(|task| super::swarm::parse_brief_with(task, policy).map_err(invalid))
         .collect()
 }
 
@@ -863,13 +866,21 @@ mod tests {
     #[test]
     fn spawn_accepts_tasks_as_a_json_string() {
         let tasks = r#"[{"label":"project-survey","role":"explorer","objective":"Identify the project.","scope":["README"],"output_format":"Markdown","definition_of_done":"The report names the project.","dependency":"independent","depends_on":[]}]"#;
-        let briefs = swarm_briefs(&json!({"action": "spawn", "tasks": tasks}), 16)
-            .expect("stringified tasks");
+        let briefs = swarm_briefs(
+            &json!({"action": "spawn", "tasks": tasks}),
+            16,
+            &harn_lua::PolicySpec::default(),
+        )
+        .expect("stringified tasks");
         assert_eq!(briefs.len(), 1);
         assert_eq!(briefs[0].label, "project-survey");
         assert_eq!(briefs[0].scope, vec!["README".to_string()]);
-        let err = swarm_briefs(&json!({"action": "spawn", "tasks": "not-json"}), 16)
-            .expect_err("prose tasks");
+        let err = swarm_briefs(
+            &json!({"action": "spawn", "tasks": "not-json"}),
+            16,
+            &harn_lua::PolicySpec::default(),
+        )
+        .expect_err("prose tasks");
         assert!(err.to_string().contains("tasks must be an array"));
     }
 }

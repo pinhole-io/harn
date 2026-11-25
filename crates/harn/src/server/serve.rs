@@ -88,6 +88,7 @@ pub async fn serve(
         lua_packages: Vec::new(),
         lua_permissions: &harn_lua::PermissionSpec::default(),
         lua_package_permissions: &harn_lua::PermissionSpec::default(),
+        lua_policy: &harn_lua::PolicySpec::default(),
     })
     .await
 }
@@ -122,6 +123,7 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         lua_packages: config.lua_packages.clone(),
         lua_permissions: &config.lua_permissions,
         lua_package_permissions: &config.lua_package_permissions,
+        lua_policy: &config.lua_policy,
     })
     .await
 }
@@ -145,6 +147,7 @@ struct ServeConfig<'a> {
     lua_packages: Vec<std::path::PathBuf>,
     lua_permissions: &'a harn_lua::PermissionSpec,
     lua_package_permissions: &'a harn_lua::PermissionSpec,
+    lua_policy: &'a harn_lua::PolicySpec,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -167,6 +170,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         lua_packages,
         lua_permissions,
         lua_package_permissions,
+        lua_policy,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
@@ -190,6 +194,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         lua_packages,
         lua_permissions: lua_permissions.clone(),
         lua_package_permissions: lua_package_permissions.clone(),
+        lua_policy: lua_policy.clone(),
     })
     .await?;
     if let Err(error) = state.token.persist() {

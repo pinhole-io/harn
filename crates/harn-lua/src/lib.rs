@@ -8,6 +8,7 @@ mod automations;
 mod error;
 mod overlay;
 mod permissions;
+mod policy;
 mod runtime;
 
 #[cfg(test)]
@@ -20,6 +21,7 @@ pub use permissions::{
     Outcome, PROMPT_BUDGET, PermissionSpec, Permissions, Place, Preset, Query, RuleSpec,
     TOOL_BUDGET, TURN_BUDGET, Verdict,
 };
+pub use policy::{CheckSpec, PolicySpec, RoleOverlay, ceiling_allows};
 pub use runtime::{
     HookNote, LuaTestResult, LuaToolSpec, PromptEffect, Reload, Runtime, ToolEffect, UpdateEffect,
     has_sources,
@@ -37,6 +39,8 @@ pub fn load_snapshot(dir: &Path) -> Result<Option<Snapshot>, LuaError> {
         overlay: runtime.config()?,
         permissions: runtime.permission_spec()?,
         package_permissions: PermissionSpec::default(),
+        policy: runtime.policy_spec()?,
+        package_policy: PolicySpec::default(),
     }))
 }
 
@@ -59,5 +63,7 @@ pub fn load_tree(dirs: &[PathBuf]) -> Result<Option<Snapshot>, LuaError> {
         overlay: runtime.config()?,
         permissions: runtime.permission_spec()?,
         package_permissions: runtime.package_permission_spec()?,
+        policy: runtime.policy_spec()?,
+        package_policy: runtime.package_policy_spec()?,
     }))
 }
