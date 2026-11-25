@@ -33,3 +33,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 [workspace.lints.clippy]
 expect_used = "warn"
 unwrap_used = "warn"
+
+[patch."https://github.com/pinhole-io/superglue"]
+superglue = { path = "../superglue" }
