@@ -125,10 +125,10 @@ impl Choices {
             Some(choice) => choice,
             None => server_choice(&self.base_url).await,
         };
-        let Ok(list) = crate::client::fetch_model_list(&self.base_url).await else {
-            return Vec::new();
+        let advertised = match crate::client::fetch_model_list(&self.base_url).await {
+            Ok(list) => advertise(&list, &preferred),
+            Err(_) => held_model(&preferred),
         };
-        let advertised = advertise(&list, &preferred);
         let mut choice = advertised.choice;
         if let Some(current) = self.remembered(session) {
             choice.mode = current.mode;
@@ -225,6 +225,30 @@ struct Advertised {
     choice: Choice,
 }
 
+/// The catalog request failed. Keep the model from `/v1/info` so the picker is not blank.
+fn held_model(preferred: &Choice) -> Advertised {
+    if preferred.model.is_empty() {
+        return Advertised {
+            options: Vec::new(),
+            choice: preferred.clone(),
+        };
+    }
+    let mut levels = Vec::new();
+    if !preferred.thinking.is_empty() {
+        levels.push(preferred.thinking.clone());
+    }
+    let list = harn_protocol::v1::ModelList {
+        models: vec![preferred.model.clone()],
+        details: vec![harn_protocol::v1::ModelInfo {
+            id: preferred.model.clone(),
+            context_tokens: 0,
+            reasoning_levels: levels,
+            embedding: false,
+        }],
+    };
+    advertise(&list, preferred)
+}
+
 fn advertise(list: &harn_protocol::v1::ModelList, preferred: &Choice) -> Advertised {
     let models: Vec<&harn_protocol::v1::ModelInfo> = list
         .details
@@ -297,7 +321,7 @@ fn select_values(values: &[String]) -> Vec<SessionConfigSelectOption> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Choice, advertise};
+    use super::{Choice, advertise, held_model};
 
     fn info(id: &str, embedding: bool) -> harn_protocol::v1::ModelInfo {
         harn_protocol::v1::ModelInfo {
@@ -342,6 +366,25 @@ mod tests {
             selected.choice.mode,
             harn_protocol::v1::SessionMode::Trusted as i32
         );
+    }
+
+    #[test]
+    fn a_missing_catalog_keeps_the_current_model() {
+        let held = held_model(&Choice {
+            model: "openai:gpt-6-luna".to_string(),
+            thinking: "low".to_string(),
+            mode: harn_protocol::v1::SessionMode::Ask as i32,
+        });
+        assert_eq!(held.choice.model, "openai:gpt-6-luna");
+        assert_eq!(held.choice.thinking, "low");
+        assert_eq!(held.options.len(), 2);
+        let empty = held_model(&Choice {
+            model: String::new(),
+            thinking: String::new(),
+            mode: harn_protocol::v1::SessionMode::Ask as i32,
+        });
+        assert!(empty.options.is_empty());
+        assert!(empty.choice.model.is_empty());
     }
 
     #[test]
