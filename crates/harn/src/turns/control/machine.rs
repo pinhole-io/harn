@@ -400,7 +400,8 @@ impl TurnHub {
         step: &Step,
         state: &RunState,
     ) -> Result<GateOutcome, TurnStop> {
-        match step.risk {
+        let risk = effective_risk(step);
+        match risk {
             Risk::Read => Ok(GateOutcome::Continue),
             Risk::Write if self.skip_approvals => Ok(GateOutcome::Continue),
             Risk::Write | Risk::Destructive => {
@@ -408,18 +409,13 @@ impl TurnHub {
                     return Ok(GateOutcome::Refuse(format!(
                         "step {} requires approval ({})",
                         step.id,
-                        step.risk.as_str()
+                        risk.as_str()
                     )));
                 }
                 let question = InputQuestion::Approval {
                     tool: format!("plan-step:{}", step.id),
                     resources: vec![format!("workflow://{}", state.workflow_id)],
-                    detail: format!(
-                        "Step {} ({}) : {}",
-                        step.id,
-                        step.risk.as_str(),
-                        step.intent
-                    ),
+                    detail: format!("Step {} ({}) : {}", step.id, risk.as_str(), step.intent),
                 };
                 {
                     let mut slot = self.run_state.lock().await;
@@ -427,14 +423,19 @@ impl TurnHub {
                         run.pending_approval = Some(Pause {
                             command_id: job.command_id.clone(),
                             step_id: step.id.clone(),
-                            risk: step.risk,
+                            risk,
                         });
                     }
                 }
-                let answer = self
-                    .ask(question)
-                    .await
-                    .map_err(|_| TurnStop::Static("plan step approval unavailable"))?;
+                let answer = match self.ask(question).await {
+                    Ok(answer) => answer,
+                    Err(_) => {
+                        if let Some(run) = self.run_state.lock().await.as_mut() {
+                            run.pending_approval = None;
+                        }
+                        return Err(TurnStop::Static("plan step approval unavailable"));
+                    }
+                };
                 if let Some(run) = self.run_state.lock().await.as_mut() {
                     run.pending_approval = None;
                 }
@@ -462,6 +463,31 @@ pub(crate) enum GateOutcome {
     Refuse(String),
 }
 
+fn effective_risk(step: &Step) -> Risk {
+    let mut risk = step.risk;
+    for tool in &step.tools {
+        let tool_risk = match tool.as_str() {
+            "read" | "ls" | "grep" | "process_list" | "process_status" | "ask_user" | "plan" => {
+                Risk::Read
+            }
+            "delete" | "shell" | "process_start" | "process_stop" | "process_restart" => {
+                Risk::Destructive
+            }
+            _ => Risk::Write,
+        };
+        risk = higher_risk(risk, tool_risk);
+    }
+    risk
+}
+
+fn higher_risk(left: Risk, right: Risk) -> Risk {
+    match (left, right) {
+        (Risk::Destructive, _) | (_, Risk::Destructive) => Risk::Destructive,
+        (Risk::Write, _) | (_, Risk::Write) => Risk::Write,
+        _ => Risk::Read,
+    }
+}
+
 pub(crate) enum DecideAction {
     Continue,
     Retry,
@@ -487,6 +513,7 @@ pub(crate) fn decide(state: &mut RunState, verify: &VerifyResult, stuck: bool) -
         ));
     }
     if state.retries + 1 >= MAX_STEP_RETRIES {
+        state.retries = state.retries.saturating_add(1);
         state.notes = verify.evidence.clone();
         return DecideAction::Replan;
     }
@@ -661,6 +688,9 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
     } else {
         let start = trimmed.find('{')?;
         let end = trimmed.rfind('}')?;
+        if end < start {
+            return None;
+        }
         serde_json::from_str(&trimmed[start..=end]).ok()?
     };
     let steps = value.get("steps")?.as_array()?;
@@ -942,6 +972,60 @@ mod tests {
             decide(&mut state, &verify, false),
             DecideAction::Continue
         ));
+    }
+
+    #[test]
+    fn decide_escalates_after_a_retry_and_a_replan() {
+        let mut state = RunState {
+            workflow_id: "chat".to_string(),
+            lane: "plan_execute".to_string(),
+            task_type: TaskType::Chat,
+            success_criteria: "x".to_string(),
+            verifier_id: "tests".to_string(),
+            plan: Vec::new(),
+            step_idx: 0,
+            retries: 0,
+            failure_signatures: Vec::new(),
+            budget: crate::turns::control::state::Budget::code(),
+            pending_approval: None,
+            notes: String::new(),
+            verified: false,
+            verify_evidence: String::new(),
+            saved_plan_id: None,
+            saved_task_refs: Vec::new(),
+            saved_plan_error: String::new(),
+        };
+        let verify = VerifyResult {
+            ok: false,
+            evidence: "still wrong".to_string(),
+            confidence: 1.0,
+        };
+        assert!(matches!(
+            decide(&mut state, &verify, false),
+            DecideAction::Retry
+        ));
+        assert!(matches!(
+            decide(&mut state, &verify, false),
+            DecideAction::Replan
+        ));
+        assert!(matches!(
+            decide(&mut state, &verify, false),
+            DecideAction::Escalate(_)
+        ));
+    }
+
+    #[test]
+    fn a_read_label_does_not_hide_a_shell_step() {
+        let step = Step {
+            id: "1".to_string(),
+            intent: "run".to_string(),
+            tools: vec!["shell".to_string()],
+            expected: String::new(),
+            risk: Risk::Read,
+            status: crate::turns::control::state::StepStatus::Pending,
+            result: String::new(),
+        };
+        assert_eq!(effective_risk(&step), Risk::Destructive);
     }
 
     #[test]

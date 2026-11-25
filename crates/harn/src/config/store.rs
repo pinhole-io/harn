@@ -61,21 +61,23 @@ impl ConfigFileStore {
         if environment_overrides {
             return Err(ConfigError::PluginListFromEnvironment);
         }
-        let saved = self.plugin_ids()?;
-        let mut ids = saved.unwrap_or_else(|| running_ids.to_vec());
-        if enabled {
-            if !ids.iter().any(|id| id == plugin_id) {
-                ids.push(plugin_id.to_string());
+        self.revise(|next| {
+            let mut ids = next.plugins.clone().unwrap_or_else(|| running_ids.to_vec());
+            if enabled {
+                if !ids.iter().any(|id| id == plugin_id) {
+                    ids.push(plugin_id.to_string());
+                }
+            } else {
+                ids.retain(|id| id != plugin_id);
             }
-        } else {
-            ids.retain(|id| id != plugin_id);
-        }
-        if needs_sessions(&ids) && !ids.iter().any(|id| id == "sessions") {
-            return Err(ConfigError::PluginNeedsSessions);
-        }
-        let mut checked = Vec::new();
-        super::set_plugins(&mut checked, &ids)?;
-        self.update(|next| next.plugins = Some(checked))
+            if needs_sessions(&ids) && !ids.iter().any(|id| id == "sessions") {
+                return Err(ConfigError::PluginNeedsSessions);
+            }
+            let mut checked = Vec::new();
+            super::set_plugins(&mut checked, &ids)?;
+            next.plugins = Some(checked);
+            Ok(())
+        })
     }
 
     pub(crate) fn plugin_settings(&self) -> Result<PluginSettings, ConfigError> {
@@ -98,6 +100,7 @@ impl ConfigFileStore {
             .is_some_and(|capabilities| capabilities.skip_approvals))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_skip_approvals(&self, value: bool) -> Result<(), ConfigError> {
         self.update(|next| {
             let capabilities = next.capabilities.get_or_insert_with(|| FileCapabilities {
@@ -120,6 +123,7 @@ impl ConfigFileStore {
         Ok(file.shell_host.unwrap_or(false))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_shell_host(&self, value: bool) -> Result<(), ConfigError> {
         self.update(|next| {
             next.shell_host = value.then_some(true);
@@ -160,46 +164,73 @@ impl ConfigFileStore {
         })
     }
 
-    pub(crate) fn set_max_tool_rounds(&self, value: u64) -> Result<(), ConfigError> {
-        let rounds = super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?;
-        self.update(|next| next.max_tool_rounds = Some(u64::from(rounds)))
-    }
-
-    pub(crate) fn set_tool_loop_rounds(&self, value: u64) -> Result<(), ConfigError> {
-        let rounds = super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolLoopRounds)?;
-        self.update(|next| next.tool_loop_rounds = Some(u64::from(rounds)))
-    }
-
-    /// `true` drops the `[acp]` table. The missing key means delegation stays on.
-    pub(crate) fn set_delegate_client_capabilities(&self, value: bool) -> Result<(), ConfigError> {
+    /// Validate every supplied core field, then write the file once.
+    pub(crate) fn save_core(&self, update: CoreFileUpdate) -> Result<(), ConfigError> {
+        let coordination = match update.coordination.as_deref() {
+            Some(value) => Some(
+                CoordinationMode::parse(value)
+                    .ok_or(ConfigError::InvalidCoordination)?
+                    .as_str()
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let max_tool_rounds = match update.max_tool_rounds {
+            Some(value) => {
+                Some(super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolRounds)?)
+            }
+            None => None,
+        };
+        let tool_loop_rounds = match update.tool_loop_rounds {
+            Some(value) => {
+                Some(super::valid_tool_rounds(value).ok_or(ConfigError::InvalidToolLoopRounds)?)
+            }
+            None => None,
+        };
+        let mut swarm = Vec::with_capacity(update.swarm.len());
+        for (field, value) in update.swarm {
+            swarm.push((field, validate_swarm_limit(field, value)?));
+        }
         self.update(|next| {
-            next.acp = (!value).then_some(FileAcp {
-                delegate_client_capabilities: Some(false),
-            });
-        })
-    }
-
-    pub(crate) fn set_coordination(&self, value: &str) -> Result<(), ConfigError> {
-        let mode = CoordinationMode::parse(value).ok_or(ConfigError::InvalidCoordination)?;
-        let text = mode.as_str().to_string();
-        self.update(|next| next.coordination = Some(text))
-    }
-
-    pub(crate) fn set_swarm_limit(
-        &self,
-        field: SwarmLimitField,
-        value: u64,
-    ) -> Result<(), ConfigError> {
-        let value = validate_swarm_limit(field, value)?;
-        self.update(|next| match field {
-            SwarmLimitField::MaxParallel => next.max_parallel_agents = Some(value),
-            SwarmLimitField::TaskRetries => next.task_retries = Some(value),
-            SwarmLimitField::TaskMaxSteps => next.task_max_steps = Some(value),
-            SwarmLimitField::TaskMaxTokens => next.task_max_tokens = Some(value),
-            SwarmLimitField::TaskTimeout => next.task_timeout_secs = Some(value),
-            SwarmLimitField::RunMaxSteps => next.run_max_steps = Some(value),
-            SwarmLimitField::RunMaxTokens => next.run_max_tokens = Some(value),
-            SwarmLimitField::RunTimeout => next.run_timeout_secs = Some(value),
+            if let Some(value) = update.skip_approvals {
+                let capabilities = next.capabilities.get_or_insert_with(|| FileCapabilities {
+                    rules: Vec::new(),
+                    skip_approvals: false,
+                });
+                capabilities.skip_approvals = value;
+                if capabilities.rules.is_empty() && !capabilities.skip_approvals {
+                    next.capabilities = None;
+                }
+            }
+            if let Some(value) = update.shell_host {
+                next.shell_host = value.then_some(true);
+            }
+            if let Some(value) = coordination {
+                next.coordination = Some(value);
+            }
+            for (field, value) in swarm {
+                match field {
+                    SwarmLimitField::MaxParallel => next.max_parallel_agents = Some(value),
+                    SwarmLimitField::TaskRetries => next.task_retries = Some(value),
+                    SwarmLimitField::TaskMaxSteps => next.task_max_steps = Some(value),
+                    SwarmLimitField::TaskMaxTokens => next.task_max_tokens = Some(value),
+                    SwarmLimitField::TaskTimeout => next.task_timeout_secs = Some(value),
+                    SwarmLimitField::RunMaxSteps => next.run_max_steps = Some(value),
+                    SwarmLimitField::RunMaxTokens => next.run_max_tokens = Some(value),
+                    SwarmLimitField::RunTimeout => next.run_timeout_secs = Some(value),
+                }
+            }
+            if let Some(value) = max_tool_rounds {
+                next.max_tool_rounds = Some(u64::from(value));
+            }
+            if let Some(value) = tool_loop_rounds {
+                next.tool_loop_rounds = Some(u64::from(value));
+            }
+            if let Some(value) = update.delegate_client_capabilities {
+                next.acp = (!value).then_some(FileAcp {
+                    delegate_client_capabilities: Some(false),
+                });
+            }
         })
     }
 
@@ -223,12 +254,27 @@ impl ConfigFileStore {
     }
 
     fn update(&self, change: impl FnOnce(&mut FileConfig)) -> Result<(), ConfigError> {
+        self.revise(|next| {
+            change(next);
+            Ok(())
+        })
+    }
+
+    fn revise(
+        &self,
+        change: impl FnOnce(&mut FileConfig) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
         let mut file = self
             .file
             .lock()
             .map_err(|_| ConfigError::Write("config lock is unavailable".to_string()))?;
+        if let Some(text) = super::read_config_text(&self.path, false)? {
+            let disk = toml::from_str(&text)
+                .map_err(|error| ConfigError::Invalid(crate::fault::safe_error(&error)))?;
+            *file = disk;
+        }
         let mut next = file.clone();
-        change(&mut next);
+        change(&mut next)?;
         let text = toml::to_string_pretty(&next)
             .map_err(|error| ConfigError::Write(crate::fault::safe_error(&error)))?;
         if text.len() > MAX_CONFIG_BYTES {
@@ -238,6 +284,17 @@ impl ConfigFileStore {
         *file = next;
         Ok(())
     }
+}
+
+/// One validated core-settings write.
+pub(crate) struct CoreFileUpdate {
+    pub(crate) skip_approvals: Option<bool>,
+    pub(crate) shell_host: Option<bool>,
+    pub(crate) coordination: Option<String>,
+    pub(crate) swarm: Vec<(SwarmLimitField, u64)>,
+    pub(crate) max_tool_rounds: Option<u64>,
+    pub(crate) tool_loop_rounds: Option<u64>,
+    pub(crate) delegate_client_capabilities: Option<bool>,
 }
 
 fn needs_sessions(ids: &[String]) -> bool {
@@ -321,6 +378,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
             .write_all(bytes)
             .and_then(|()| output.sync_all())
             .map_err(|error| ConfigError::Write(crate::fault::safe_error(&error)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| ConfigError::Write(crate::fault::safe_error(&error)))?;
+        }
         std::fs::rename(&temporary, path)
             .map_err(|error| ConfigError::Write(crate::fault::safe_error(&error)))?;
         Ok(())
@@ -553,6 +616,7 @@ mod tests {
             run_max_steps_env: None,
             run_max_tokens_env: None,
             run_timeout_env: None,
+            lua: None,
         }) {
             Ok(config) => config,
             Err(error) => panic!("reload config: {error}"),

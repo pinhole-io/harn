@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,11 +72,54 @@ impl JobStore {
         if body.len() as u64 > MAX_STORE_BYTES {
             return Err(DispatchError::Store);
         }
-        let temp = self.path.with_extension("tmp");
-        fs::write(&temp, body).map_err(|_| DispatchError::Store)?;
-        set_file_permissions(&temp)?;
-        fs::rename(temp, &self.path).map_err(|_| DispatchError::Store)
+        let temp = unique_temp_path(&self.path);
+        if let Err(error) = write_private(&temp, &body) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        fs::rename(&temp, &self.path).map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            DispatchError::Store
+        })
     }
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".jobs-{}-{token}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+fn write_private(path: &Path, body: &[u8]) -> Result<(), DispatchError> {
+    let mut file = open_private(path)?;
+    file.write_all(body).map_err(|_| DispatchError::Store)?;
+    file.sync_all().map_err(|_| DispatchError::Store)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_private(path: &Path) -> Result<fs::File, DispatchError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| DispatchError::Store)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path) -> Result<fs::File, DispatchError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| DispatchError::Store)
 }
 
 #[cfg(unix)]
@@ -86,17 +131,5 @@ fn set_directory_permissions(path: &Path) -> Result<(), DispatchError> {
 
 #[cfg(not(unix))]
 fn set_directory_permissions(_path: &Path) -> Result<(), DispatchError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_file_permissions(path: &Path) -> Result<(), DispatchError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| DispatchError::Store)
-}
-
-#[cfg(not(unix))]
-fn set_file_permissions(_path: &Path) -> Result<(), DispatchError> {
     Ok(())
 }

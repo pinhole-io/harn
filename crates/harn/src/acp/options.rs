@@ -2,31 +2,50 @@
 //!
 //! The selected values live for this process. A new process starts from the server default.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
 };
 
+const MAX_TRACKED_SESSIONS: usize = 128;
+
 pub(super) struct Choices {
     base_url: String,
-    sessions: Mutex<HashMap<String, Choice>>,
-    titled: Mutex<HashSet<String>>,
+    sessions: Mutex<Tracked>,
+    titled: Mutex<Titles>,
 }
 
 #[derive(Clone)]
 struct Choice {
     model: String,
     thinking: String,
+    mode: i32,
+}
+
+struct Tracked {
+    order: VecDeque<String>,
+    values: HashMap<String, Choice>,
+}
+
+struct Titles {
+    order: VecDeque<String>,
+    values: HashSet<String>,
 }
 
 impl Choices {
     pub(super) fn new(base_url: String) -> Self {
         Self {
             base_url,
-            sessions: Mutex::new(HashMap::new()),
-            titled: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(Tracked {
+                order: VecDeque::new(),
+                values: HashMap::new(),
+            }),
+            titled: Mutex::new(Titles {
+                order: VecDeque::new(),
+                values: HashSet::new(),
+            }),
         }
     }
 
@@ -34,22 +53,53 @@ impl Choices {
         self.titled
             .lock()
             .ok()
-            .is_some_and(|titles| titles.contains(session))
+            .is_some_and(|titles| titles.values.contains(session))
     }
 
     pub(super) fn mark_titled(&self, session: &str) {
         if let Ok(mut titles) = self.titled.lock() {
-            titles.insert(session.to_string());
+            let Titles { order, values } = &mut *titles;
+            retain(order, values, session);
         }
     }
 
     pub(super) fn forget(&self, session: &str) {
         if let Ok(mut choices) = self.sessions.lock() {
-            choices.remove(session);
+            choices.values.remove(session);
+            choices.order.retain(|id| id != session);
         }
         if let Ok(mut titles) = self.titled.lock() {
-            titles.remove(session);
+            titles.values.remove(session);
+            titles.order.retain(|id| id != session);
         }
+    }
+
+    /// Mode last set on this connection. The server snapshot does not carry one.
+    pub(super) fn mode_name(&self, session: &str) -> &'static str {
+        let mode = self.remembered(session).map(|choice| choice.mode);
+        if mode == Some(harn_protocol::v1::SessionMode::Trusted as i32) {
+            "trusted"
+        } else {
+            "ask"
+        }
+    }
+
+    pub(super) fn store_mode(&self, session: &str, mode: &str) {
+        let mode = match mode {
+            "trusted" => harn_protocol::v1::SessionMode::Trusted as i32,
+            "ask" => harn_protocol::v1::SessionMode::Ask as i32,
+            _ => return,
+        };
+        let mut choice = match self.remembered(session) {
+            Some(choice) => choice,
+            None => Choice {
+                model: String::new(),
+                thinking: String::new(),
+                mode,
+            },
+        };
+        choice.mode = mode;
+        self.remember(session, choice);
     }
 
     pub(super) async fn context_window(&self, session: &str) -> Option<u64> {
@@ -79,7 +129,11 @@ impl Choices {
             return Vec::new();
         };
         let advertised = advertise(&list, &preferred);
-        self.remember(session, advertised.choice);
+        let mut choice = advertised.choice;
+        if let Some(current) = self.remembered(session) {
+            choice.mode = current.mode;
+        }
+        self.remember(session, choice);
         advertised.options
     }
 
@@ -88,6 +142,9 @@ impl Choices {
             Some(choice) => choice,
             None => server_choice(&self.base_url).await,
         };
+        if let Some(current) = self.remembered(session) {
+            choice.mode = current.mode;
+        }
         if config_id == "model" {
             choice.model = value;
         } else {
@@ -100,12 +157,50 @@ impl Choices {
         self.sessions
             .lock()
             .ok()
-            .and_then(|choices| choices.get(session).cloned())
+            .and_then(|choices| choices.values.get(session).cloned())
     }
 
     fn remember(&self, session: &str, choice: Choice) {
         if let Ok(mut choices) = self.sessions.lock() {
-            choices.insert(session.to_string(), choice);
+            let Tracked { order, values } = &mut *choices;
+            retain_map(order, values, session, choice);
+        }
+    }
+}
+
+fn retain(order: &mut VecDeque<String>, values: &mut HashSet<String>, session: &str) {
+    if let Some(index) = order.iter().position(|id| id == session) {
+        order.remove(index);
+    }
+    order.push_back(session.to_string());
+    values.insert(session.to_string());
+    while order.len() > MAX_TRACKED_SESSIONS {
+        let Some(old) = order.pop_front() else {
+            break;
+        };
+        if old != session {
+            values.remove(&old);
+        }
+    }
+}
+
+fn retain_map(
+    order: &mut VecDeque<String>,
+    values: &mut HashMap<String, Choice>,
+    session: &str,
+    choice: Choice,
+) {
+    if let Some(index) = order.iter().position(|id| id == session) {
+        order.remove(index);
+    }
+    order.push_back(session.to_string());
+    values.insert(session.to_string(), choice);
+    while order.len() > MAX_TRACKED_SESSIONS {
+        let Some(old) = order.pop_front() else {
+            break;
+        };
+        if old != session {
+            values.remove(&old);
         }
     }
 }
@@ -115,10 +210,12 @@ async fn server_choice(base_url: &str) -> Choice {
         Ok(info) => Choice {
             model: info.model,
             thinking: info.thinking,
+            mode: harn_protocol::v1::SessionMode::Ask as i32,
         },
         Err(_) => Choice {
             model: String::new(),
             thinking: String::new(),
+            mode: harn_protocol::v1::SessionMode::Ask as i32,
         },
     }
 }
@@ -182,6 +279,7 @@ fn advertise(list: &harn_protocol::v1::ModelList, preferred: &Choice) -> Adverti
         choice: Choice {
             model: current.id.clone(),
             thinking,
+            mode: preferred.mode,
         },
     }
 }
@@ -225,6 +323,7 @@ mod tests {
             &Choice {
                 model: "deepseek:chat".to_string(),
                 thinking: "low".to_string(),
+                mode: harn_protocol::v1::SessionMode::Trusted as i32,
             },
         );
         assert_eq!(selected.choice.model, "deepseek:chat");
@@ -234,9 +333,44 @@ mod tests {
             &Choice {
                 model: String::new(),
                 thinking: String::new(),
+                mode: harn_protocol::v1::SessionMode::Ask as i32,
             },
         );
         assert_eq!(fallback.choice.model, "groq:llama");
         assert_eq!(fallback.choice.thinking, "none");
+        assert_eq!(
+            selected.choice.mode,
+            harn_protocol::v1::SessionMode::Trusted as i32
+        );
+    }
+
+    #[test]
+    fn tracked_sessions_and_titles_stay_bounded() {
+        let choices = super::Choices::new("http://127.0.0.1:9".to_string());
+        let limit = super::MAX_TRACKED_SESSIONS;
+        for index in 0..(limit + 10) {
+            let id = format!("{index:x}");
+            choices.remember(
+                &id,
+                super::Choice {
+                    model: "m".to_string(),
+                    thinking: String::new(),
+                    mode: harn_protocol::v1::SessionMode::Ask as i32,
+                },
+            );
+            choices.mark_titled(&id);
+        }
+        let sessions = match choices.sessions.lock() {
+            Ok(guard) => guard.values.len(),
+            Err(_) => panic!("choices lock"),
+        };
+        let titles = match choices.titled.lock() {
+            Ok(guard) => guard.values.len(),
+            Err(_) => panic!("titles lock"),
+        };
+        assert_eq!(sessions, limit);
+        assert_eq!(titles, limit);
+        assert!(choices.has_title(&format!("{:x}", limit + 9)));
+        assert!(!choices.has_title("0"));
     }
 }

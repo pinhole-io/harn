@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use base64::Engine;
+use secrecy::ExposeSecret;
 
 use super::control::{
     CHOOSER_MIN_CONFIDENCE, ChooserPick, TRIAGE_MODEL, chooser_questions, chooser_state,
@@ -16,12 +17,41 @@ use super::{
 };
 use crate::server::ServeError;
 
-/// Production completer. Credentials come from [`superglue::providers::ProviderCredentials::from_env`].
+/// Load provider credentials, routing all providers through the SuperGlue gateway
+/// when both `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY` are set.
+pub(crate) fn provider_credentials() -> superglue::providers::ProviderCredentials {
+    let base = superglue::providers::ProviderCredentials::from_env();
+    match crate::server::catalog::gateway_route() {
+        Some((url, key)) => {
+            apply_gateway_credentials(base, Some(url.as_str()), Some(key.expose_secret()))
+        }
+        None => base,
+    }
+}
+
+fn apply_gateway_credentials(
+    mut credentials: superglue::providers::ProviderCredentials,
+    gateway_url: Option<&str>,
+    gateway_key: Option<&str>,
+) -> superglue::providers::ProviderCredentials {
+    let Some(url) = gateway_url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return credentials;
+    };
+    let Some(key) = gateway_key.map(str::trim).filter(|value| !value.is_empty()) else {
+        return credentials;
+    };
+    if !crate::server::catalog::allowed_gateway_url(url) {
+        return credentials;
+    }
+    credentials.set_gateway(url, key);
+    credentials
+}
+
+/// Production completer. Credentials come from [`provider_credentials`].
 pub(crate) struct SuperGlueCompleter {
     http: superglue::http::HttpClient,
     #[cfg(test)]
     model: Arc<std::sync::Mutex<String>>,
-    max_tool_rounds: u32,
 }
 
 impl SuperGlueCompleter {
@@ -40,7 +70,6 @@ impl SuperGlueCompleter {
             http,
             #[cfg(test)]
             model,
-            max_tool_rounds,
         })
     }
 
@@ -72,20 +101,14 @@ impl Completer for SuperGlueCompleter {
             let messages = messages.iter().map(chat_message).collect();
             let mut options =
                 superglue::chat::ChatOptions::new("https://api.openai.com", "", model);
-            options.provider_credentials = Some(Arc::new(
-                superglue::providers::ProviderCredentials::from_env(),
-            ));
+            options.provider_credentials = Some(Arc::new(provider_credentials()));
             let prompt = crate::prompting::refresh_clock(prompt);
             apply_prompt_blocks(&mut options, &prompt);
             options.cancel = Some(cancel);
             // SuperGlue drops `reasoning_effort` for models outside its effort table.
             // gpt-6-luna then applies its own effort and rejects function tools.
             // `extra_json` keeps the configured level on the chat body.
-            options.max_tool_rounds = if max_tool_rounds == 0 {
-                self.max_tool_rounds
-            } else {
-                max_tool_rounds
-            };
+            options.max_tool_rounds = max_tool_rounds;
             options.answer_after_tool_cap = answer_after_tool_cap;
             options.reasoning_effort = Some(thinking.to_string());
             options.extra_json = Some(serde_json::json!({
@@ -165,7 +188,7 @@ impl Completer for SuperGlueCompleter {
             let questions = chooser_questions(request.workflows, request.lanes);
             let body = superglue::systemone::SystemOneRequest::new(state, questions)
                 .with_model(TRIAGE_MODEL);
-            let credentials = superglue::providers::ProviderCredentials::from_env();
+            let credentials = provider_credentials();
             let call = superglue::systemone::system_one(&self.http, &credentials, body);
             tokio::pin!(call);
             let response = tokio::select! {
@@ -394,5 +417,65 @@ mod tests {
             Some(superglue::openai::ContentPart::ImageUrl { image_url })
                 if image_url.url.starts_with("data:image/png;base64,aW1hZ2U")
         ));
+    }
+
+    #[test]
+    fn gateway_url_and_key_route_every_provider() {
+        use secrecy::ExposeSecret;
+        use superglue::providers::{ProviderCredentials, ProviderId};
+
+        let creds = super::apply_gateway_credentials(
+            ProviderCredentials::new(),
+            Some("https://gateway.myharn.sh/v1/"),
+            Some("sgw-test"),
+        );
+        assert!(creds.uses_gateway());
+        for provider in ProviderId::ALL {
+            assert_eq!(creds.base_url_for(provider), "https://gateway.myharn.sh");
+            assert_eq!(
+                creds
+                    .key_for(provider)
+                    .expect("gateway key")
+                    .expose_secret(),
+                "sgw-test"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_requires_both_valid_url_and_key() {
+        use superglue::providers::ProviderCredentials;
+
+        let key_only =
+            super::apply_gateway_credentials(ProviderCredentials::new(), None, Some("sgw-test"));
+        assert!(!key_only.uses_gateway());
+
+        let url_only = super::apply_gateway_credentials(
+            ProviderCredentials::new(),
+            Some("https://gateway.myharn.sh"),
+            None,
+        );
+        assert!(!url_only.uses_gateway());
+
+        let plaintext_remote = super::apply_gateway_credentials(
+            ProviderCredentials::new(),
+            Some("http://44.239.208.178"),
+            Some("sgw-test"),
+        );
+        assert!(!plaintext_remote.uses_gateway());
+
+        let embedded_auth = super::apply_gateway_credentials(
+            ProviderCredentials::new(),
+            Some("https://user:pass@gateway.myharn.sh"),
+            Some("sgw-test"),
+        );
+        assert!(!embedded_auth.uses_gateway());
+
+        let loopback = super::apply_gateway_credentials(
+            ProviderCredentials::new(),
+            Some("http://127.0.0.1:8080"),
+            Some("sgw-test"),
+        );
+        assert!(loopback.uses_gateway());
     }
 }

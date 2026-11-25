@@ -143,6 +143,7 @@ impl TurnHub {
                         .await;
                 };
                 session.start_new();
+                let id = session.id().to_string();
                 apply_slots(
                     &self.model,
                     &self.thinking,
@@ -150,6 +151,10 @@ impl TurnHub {
                     &self.boot_thinking,
                     Some(&session),
                 );
+                drop(session);
+                if let Ok(mut slot) = self.conversation_id.lock() {
+                    *slot = id;
+                }
             }
         }
         self.finish_ok(&command.command_id, "new").await
@@ -403,6 +408,22 @@ pub(super) fn empty_projection() -> Projection {
     }
 }
 
+struct DiskFinish {
+    session: SessionHandle,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for DiskFinish {
+    fn drop(&mut self) {
+        if self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = lock_session(&self.session) {
+            guard.finish_disk();
+        }
+    }
+}
+
 pub(super) async fn commit_session(
     session: &SessionHandle,
 ) -> Result<(), crate::plugins::sessions::SessionError> {
@@ -414,15 +435,25 @@ pub(super) async fn commit_session(
         return Ok(());
     };
     let rollback = pending.rollback();
-    let result =
-        tokio::task::spawn_blocking(move || crate::plugins::sessions::apply_pending_disk(pending))
-            .await
-            .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
-    let mut guard = lock_session(session)?;
-    if result.is_err() {
-        guard.rollback_disk(&rollback);
-    }
-    guard.finish_disk();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _guard = DiskFinish {
+        session: std::sync::Arc::clone(session),
+        finished: std::sync::Arc::clone(&finished),
+    };
+    let write_session = std::sync::Arc::clone(session);
+    let result = tokio::task::spawn_blocking(move || {
+        let result = crate::plugins::sessions::apply_pending_disk(pending);
+        if let Ok(mut guard) = lock_session(&write_session) {
+            if result.is_err() {
+                guard.rollback_disk(&rollback);
+            }
+            guard.finish_disk();
+        }
+        finished.store(true, std::sync::atomic::Ordering::Release);
+        result
+    })
+    .await
+    .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
     result
 }
 

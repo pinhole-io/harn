@@ -67,7 +67,9 @@ async function main(): Promise<void> {
       finish()
     })
   }
-  process.on('SIGINT', quit)
+  process.on('SIGINT', () => {
+    quit()
+  })
   createRoot(renderer).render(
     <App
       url={url}

@@ -89,9 +89,31 @@ pub(super) struct DeltaBuf {
 impl DeltaBuf {
     pub(super) fn push(&mut self, chunk: &str) -> Vec<String> {
         self.pending.push_str(chunk);
+        let mut chars = 0usize;
+        let mut end = 0usize;
+        for (idx, ch) in self.pending.char_indices() {
+            chars += 1;
+            if chars.is_multiple_of(DELTA_CHARS) {
+                end = idx + ch.len_utf8();
+            }
+        }
+        if end == 0 {
+            return Vec::new();
+        }
+        let taken = self.pending.drain(..end).collect::<String>();
         let mut out = Vec::new();
-        while self.pending.chars().count() >= DELTA_CHARS {
-            out.push(take_chars(&mut self.pending, DELTA_CHARS));
+        let mut start = 0usize;
+        let mut seen = 0usize;
+        for (idx, _) in taken.char_indices() {
+            if seen == DELTA_CHARS {
+                out.push(taken[start..idx].to_string());
+                start = idx;
+                seen = 0;
+            }
+            seen += 1;
+        }
+        if seen == DELTA_CHARS {
+            out.push(taken[start..].to_string());
         }
         out
     }
@@ -121,15 +143,4 @@ mod tests {
         let kept = pieces.iter().map(String::len).sum::<usize>() + buf.pending.len();
         assert_eq!(kept, chunk.len());
     }
-}
-
-fn take_chars(buf: &mut String, count: usize) -> String {
-    let mut end = buf.len();
-    for (seen, (idx, _)) in buf.char_indices().enumerate() {
-        if seen == count {
-            end = idx;
-            break;
-        }
-    }
-    buf.drain(..end).collect()
 }

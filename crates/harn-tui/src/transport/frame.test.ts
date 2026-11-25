@@ -28,6 +28,18 @@ describe('frames', () => {
     expect(frames.map((frame) => new TextDecoder().decode(frame))).toEqual(['a', 'b'])
   })
 
+  test('a clean end has no partial frame', () => {
+    const decoder = new FrameDecoder()
+    decoder.push(encodeFrame(new TextEncoder().encode('ok')))
+    expect(() => decoder.finish()).not.toThrow()
+  })
+
+  test('a partial frame fails at end of stream', () => {
+    const decoder = new FrameDecoder()
+    decoder.push(encodeFrame(new TextEncoder().encode('ok')).slice(0, 2))
+    expect(() => decoder.finish()).toThrow('truncated frame')
+  })
+
   test('an oversized frame is rejected', () => {
     const prefix = new Uint8Array(4)
     new DataView(prefix.buffer).setUint32(0, MAX_FRAME_LEN + 1, true)

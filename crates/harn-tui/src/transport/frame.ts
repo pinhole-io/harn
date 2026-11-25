@@ -2,25 +2,54 @@ export const MAX_FRAME_LEN = 1024 * 1024
 
 const LEN_PREFIX = 4
 
-/** Reads length-prefixed frames. A frame is 4 little-endian bytes plus the payload. */
+/**
+ * Reads length-prefixed frames.
+ * A frame is 4 little-endian bytes plus the payload.
+ * `push` keeps a cursor so each input byte is copied a constant number of times.
+ */
 export class FrameDecoder {
-  private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
+  private raw = new Uint8Array(0)
+  private start = 0
+  private end = 0
 
   push(chunk: Uint8Array): Uint8Array<ArrayBufferLike>[] {
-    this.buf = concat(this.buf, chunk)
+    this.append(chunk)
     const frames: Uint8Array[] = []
-    while (this.buf.length >= LEN_PREFIX) {
-      const len = readU32LE(this.buf)
+    while (this.end - this.start >= LEN_PREFIX) {
+      const len = readU32LE(this.raw, this.start)
       if (len > MAX_FRAME_LEN) {
-        this.buf = new Uint8Array(0)
+        this.raw = new Uint8Array(0)
+        this.start = 0
+        this.end = 0
         throw new Error('frame too large')
       }
       const frameLen = LEN_PREFIX + len
-      if (this.buf.length < frameLen) break
-      frames.push(this.buf.slice(LEN_PREFIX, frameLen))
-      this.buf = this.buf.slice(frameLen)
+      if (this.end - this.start < frameLen) break
+      const payloadStart = this.start + LEN_PREFIX
+      frames.push(this.raw.slice(payloadStart, payloadStart + len))
+      this.start += frameLen
     }
     return frames
+  }
+
+  /** Reject a stream that ended inside a frame. */
+  finish(): void {
+    if (this.end !== this.start) throw new Error('truncated frame')
+  }
+
+  private append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return
+    const pending = this.end - this.start
+    const need = pending + chunk.byteLength
+    if (this.start !== 0 || need > this.raw.length) {
+      const next = new Uint8Array(need)
+      if (pending > 0) next.set(this.raw.subarray(this.start, this.end), 0)
+      this.raw = next
+      this.start = 0
+      this.end = pending
+    }
+    this.raw.set(chunk, this.end)
+    this.end += chunk.byteLength
   }
 }
 
@@ -32,14 +61,6 @@ export function encodeFrame(payload: Uint8Array): Uint8Array {
   return frame
 }
 
-function concat(left: Uint8Array, right: Uint8Array): Uint8Array {
-  if (right.byteLength === 0) return left
-  const next = new Uint8Array(left.byteLength + right.byteLength)
-  next.set(left)
-  next.set(right, left.byteLength)
-  return next
-}
-
-function readU32LE(buf: Uint8Array): number {
-  return new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(0, true)
+function readU32LE(buf: Uint8Array, offset: number): number {
+  return new DataView(buf.buffer, buf.byteOffset + offset, LEN_PREFIX).getUint32(0, true)
 }

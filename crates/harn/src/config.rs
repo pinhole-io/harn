@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::turns::{PolicyDecision, Rule};
 
 mod store;
-pub(crate) use store::{ConfigFileStore, CoreSettings};
+pub(crate) use store::{ConfigFileStore, CoreFileUpdate, CoreSettings};
 
 /// Default model. A name with no provider prefix uses OpenAI.
 pub(crate) const DEFAULT_MODEL: &str = "openai:gpt-6-luna";
@@ -92,6 +92,14 @@ pub struct Config {
     pub acp: AcpConfig,
     /// File that owns the persistent layer.
     pub(crate) file_path: Option<PathBuf>,
+    /// Directory that holds `config.lua`, middleware, and automations.
+    pub(crate) lua_dir: Option<PathBuf>,
+    /// Opted-in package directories. Canonical paths. A symlink is rejected.
+    pub(crate) lua_packages: Vec<PathBuf>,
+    /// Rules from `harn.permissions` in the user directory.
+    pub(crate) lua_permissions: harn_lua::PermissionSpec,
+    /// Rules from `harn.permissions` in opted-in packages.
+    pub(crate) lua_package_permissions: harn_lua::PermissionSpec,
 }
 
 /// ACP settings. Editor tools are available. A conversation uses them only when an editor offers them.
@@ -203,6 +211,9 @@ pub enum ConfigError {
     /// A config update could not be persisted.
     #[error("failed to write config: {0}")]
     Write(String),
+    /// `config.lua` failed to load.
+    #[error("lua config is invalid: {0}")]
+    Lua(String),
     /// `coordination` is not `single` or `orchestrate`.
     #[error("invalid coordination mode")]
     InvalidCoordination,
@@ -347,6 +358,8 @@ struct FileConfig {
     plugin_settings: Option<crate::turns::PluginSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     acp: Option<FileAcp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lua_packages: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -395,6 +408,7 @@ struct Layers<'a> {
     run_max_steps_env: Option<&'a str>,
     run_max_tokens_env: Option<&'a str>,
     run_timeout_env: Option<&'a str>,
+    lua: Option<&'a harn_lua::ConfigOverlay>,
 }
 
 impl Default for Config {
@@ -412,6 +426,7 @@ impl Default for Config {
                 crate::plugins::processes::ID.to_string(),
                 "agents".to_string(),
                 crate::plugins::dispatcher::ID.to_string(),
+                "lua".to_string(),
             ],
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
@@ -424,6 +439,10 @@ impl Default for Config {
             plugin_settings: crate::turns::PluginSettings::new(),
             acp: AcpConfig::default(),
             file_path: None,
+            lua_dir: None,
+            lua_packages: Vec::new(),
+            lua_permissions: harn_lua::PermissionSpec::default(),
+            lua_package_permissions: harn_lua::PermissionSpec::default(),
         }
     }
 }
@@ -462,6 +481,23 @@ impl Config {
         let run_max_steps_env = env_nonempty("HARN_RUN_MAX_STEPS");
         let run_max_tokens_env = env_nonempty("HARN_RUN_MAX_TOKENS");
         let run_timeout_env = env_nonempty("HARN_RUN_TIMEOUT_SECS");
+        let lua_explicit = env_nonempty("HARN_LUA_DIR");
+        let lua_dir = lua_config_dir(lua_explicit.as_deref(), xdg.as_deref(), home.as_deref());
+        let package_env = env_nonempty("HARN_LUA_PACKAGES");
+        let lua_packages = configured_lua_packages(file.as_deref(), package_env.as_deref())?;
+        let mut lua_dirs = Vec::new();
+        match &lua_dir {
+            Some(dir) => lua_dirs.push(dir.clone()),
+            None if !lua_packages.is_empty() => lua_dirs.push(PathBuf::new()),
+            None => {}
+        }
+        lua_dirs.extend(lua_packages.iter().cloned());
+        let snapshot = if lua_dirs.iter().any(|dir| harn_lua::has_sources(dir)) {
+            harn_lua::load_tree(&lua_dirs)
+                .map_err(|error| ConfigError::Lua(crate::fault::sanitize(&error.to_string())))?
+        } else {
+            None
+        };
         let mut config = from_layers(Layers {
             file: file.as_deref(),
             listen_env: listen_env.as_deref(),
@@ -484,9 +520,30 @@ impl Config {
             run_max_steps_env: run_max_steps_env.as_deref(),
             run_max_tokens_env: run_max_tokens_env.as_deref(),
             run_timeout_env: run_timeout_env.as_deref(),
+            lua: snapshot.as_ref().map(|shot| &shot.overlay),
         })?;
         config.file_path = path;
+        config.lua_dir = lua_dir;
+        config.lua_packages = lua_packages;
+        if let Some(shot) = snapshot {
+            config.lua_permissions = shot.permissions;
+            config.lua_package_permissions = shot.package_permissions;
+        }
         Ok(config)
+    }
+
+    /// User directory first, then each opted-in package.
+    ///
+    /// An empty first path keeps a package from becoming the user layer.
+    pub fn lua_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        match &self.lua_dir {
+            Some(dir) => dirs.push(dir.clone()),
+            None if !self.lua_packages.is_empty() => dirs.push(PathBuf::new()),
+            None => {}
+        }
+        dirs.extend(self.lua_packages.iter().cloned());
+        dirs
     }
 
     /// Load a synchronized writer for the file layer.
@@ -500,6 +557,9 @@ fn from_layers(layers: Layers<'_>) -> Result<Config, ConfigError> {
     let mut config = Config::default();
     if let Some(text) = layers.file {
         apply_file(&mut config, text)?;
+    }
+    if let Some(overlay) = layers.lua {
+        apply_overlay(&mut config, overlay)?;
     }
     if let Some(value) = layers.listen_env {
         apply_listen(&mut config.listen, value, true)?;
@@ -583,6 +643,59 @@ fn apply_file(config: &mut Config, text: &str) -> Result<(), ConfigError> {
         config.acp.delegate_client_capabilities = value;
     }
     Ok(())
+}
+
+fn apply_overlay(
+    config: &mut Config,
+    overlay: &harn_lua::ConfigOverlay,
+) -> Result<(), ConfigError> {
+    if let Some(value) = &overlay.listen {
+        apply_listen(&mut config.listen, value, false)?;
+    }
+    if let Some(value) = &overlay.model {
+        apply_model(&mut config.model, value, false)?;
+    }
+    if let Some(value) = &overlay.plugins {
+        set_plugins(&mut config.plugins, value)?;
+    }
+    if let Some(value) = &overlay.thinking {
+        apply_thinking(&mut config.thinking, value, false)?;
+    }
+    if let Some(value) = overlay.max_tool_rounds {
+        config.max_tool_rounds =
+            valid_tool_rounds(u64::from(value)).ok_or(ConfigError::InvalidToolRounds)?;
+    }
+    if let Some(value) = overlay.tool_loop_rounds {
+        config.tool_loop_rounds =
+            valid_tool_rounds(u64::from(value)).ok_or(ConfigError::InvalidToolLoopRounds)?;
+    }
+    if let Some(names) = &overlay.host_bins {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        set_host_bins(&mut config.host_bins, &refs)?;
+    }
+    if let Some(value) = overlay.shell_host {
+        config.shell_host = value;
+    }
+    if let Some(value) = &overlay.coordination {
+        apply_coordination(&mut config.coordination, value)?;
+    }
+    for (plugin, values) in &overlay.plugin_settings {
+        let slot = config.plugin_settings.entry(plugin.clone()).or_default();
+        for (key, value) in values {
+            slot.insert(key.clone(), plugin_setting(value));
+        }
+    }
+    Ok(())
+}
+
+fn plugin_setting(value: &harn_lua::SettingValue) -> crate::turns::PluginSettingValue {
+    match value {
+        harn_lua::SettingValue::Bool(value) => crate::turns::PluginSettingValue::Boolean(*value),
+        harn_lua::SettingValue::Int(value) => crate::turns::PluginSettingValue::Integer(*value),
+        harn_lua::SettingValue::Text(value) => {
+            crate::turns::PluginSettingValue::Text(value.clone())
+        }
+    }
 }
 
 fn parse_capabilities(value: FileCapabilities) -> Result<CapabilityConfig, ConfigError> {
@@ -966,6 +1079,90 @@ pub(crate) fn valid_model(value: &str) -> bool {
             .all(|ch| !ch.is_whitespace() && !ch.is_control())
 }
 
+pub(crate) fn lua_config_dir(
+    explicit: Option<&str>,
+    xdg: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = nonempty(explicit) {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(xdg) = nonempty(xdg) {
+        return Some(Path::new(xdg).join("harn"));
+    }
+    if let Some(home) = nonempty(home) {
+        return Some(Path::new(home).join(".config").join("harn"));
+    }
+    None
+}
+
+const MAX_LUA_PACKAGES: usize = 8;
+const MAX_LUA_PACKAGE_PATH: usize = 4096;
+
+fn configured_lua_packages(
+    file: Option<&str>,
+    env: Option<&str>,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let raw = match nonempty(env) {
+        Some(value) => split_lua_packages(value),
+        None => lua_packages_in_file(file)?,
+    };
+    accept_lua_packages(&raw)
+}
+
+fn lua_packages_in_file(file: Option<&str>) -> Result<Vec<String>, ConfigError> {
+    let Some(file) = file else {
+        return Ok(Vec::new());
+    };
+    let parsed: FileConfig =
+        toml::from_str(file).map_err(|err| ConfigError::Invalid(crate::fault::safe_error(&err)))?;
+    Ok(parsed.lua_packages.unwrap_or_default())
+}
+
+fn split_lua_packages(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn accept_lua_packages(raw: &[String]) -> Result<Vec<PathBuf>, ConfigError> {
+    if raw.len() > MAX_LUA_PACKAGES {
+        return Err(ConfigError::Invalid("too many lua packages".to_string()));
+    }
+    let mut packages = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item.len() > MAX_LUA_PACKAGE_PATH || item.contains('\0') {
+            return Err(ConfigError::Invalid(
+                "lua package path is invalid".to_string(),
+            ));
+        }
+        let path = PathBuf::from(item);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|_| ConfigError::Invalid("lua package is missing".to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(ConfigError::Invalid("lua package is a symlink".to_string()));
+        }
+        if !meta.is_dir() {
+            return Err(ConfigError::Invalid(
+                "lua package is not a directory".to_string(),
+            ));
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| ConfigError::Invalid("lua package is missing".to_string()))?;
+        if !canonical.is_dir() {
+            return Err(ConfigError::Invalid(
+                "lua package is not a directory".to_string(),
+            ));
+        }
+        packages.push(canonical);
+    }
+    Ok(packages)
+}
+
 pub(crate) fn config_path(
     explicit: Option<&str>,
     xdg: Option<&str>,
@@ -984,7 +1181,7 @@ pub(crate) fn config_path(
 }
 
 fn read_config_text(path: &Path, required: bool) -> Result<Option<String>, ConfigError> {
-    let meta = match std::fs::metadata(path) {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if required {
@@ -994,20 +1191,43 @@ fn read_config_text(path: &Path, required: bool) -> Result<Option<String>, Confi
         }
         Err(err) => return Err(ConfigError::Read(crate::fault::safe_error(&err))),
     };
+    if meta.file_type().is_symlink() {
+        return Err(ConfigError::Invalid("config path is a symlink".to_string()));
+    }
     if meta.len() > MAX_CONFIG_BYTES as u64 {
         return Err(ConfigError::TooLarge);
     }
     if !meta.is_file() {
         return Err(ConfigError::Invalid("not a file".to_string()));
     }
-    let bytes =
-        std::fs::read(path).map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))?;
+    let bytes = read_config_bytes(path)?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|err| ConfigError::Invalid(crate::fault::safe_error(&err)))
+}
+
+fn read_config_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x20000)
+            .open(path)
+            .map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))?;
+        return Ok(bytes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::read(path).map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))
+    }
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -1023,7 +1243,10 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ConfigError, CoordinationMode, Layers, config_path, from_layers};
+    use super::{
+        Config, ConfigError, CoordinationMode, Layers, config_path, configured_lua_packages,
+        from_layers,
+    };
 
     fn layers<'a>(file: Option<&'a str>) -> Layers<'a> {
         Layers {
@@ -1048,6 +1271,7 @@ mod tests {
             run_max_steps_env: None,
             run_max_tokens_env: None,
             run_timeout_env: None,
+            lua: None,
         }
     }
 
@@ -1069,7 +1293,8 @@ mod tests {
                 "user-input",
                 "processes",
                 "agents",
-                "dispatcher"
+                "dispatcher",
+                "lua"
             ]
         );
         assert_eq!(config.thinking, "none");
@@ -1077,6 +1302,53 @@ mod tests {
         assert_eq!(config.tool_loop_rounds, 250);
         assert_eq!(config.url(), "http://127.0.0.1:4097");
         assert!(config.acp.delegate_client_capabilities);
+    }
+
+    #[test]
+    fn lua_overlay_overrides_the_file_and_yields_to_the_environment() {
+        let overlay = harn_lua::ConfigOverlay {
+            model: Some("openai:from-lua".to_string()),
+            shell_host: Some(true),
+            ..harn_lua::ConfigOverlay::default()
+        };
+        let mut file_layers = layers(Some("model = \"openai:from-toml\"\nshell_host = false\n"));
+        file_layers.lua = Some(&overlay);
+        let config = match from_layers(file_layers) {
+            Ok(config) => config,
+            Err(error) => panic!("lua overlay: {error}"),
+        };
+        assert_eq!(config.model, "openai:from-lua");
+        assert!(config.shell_host);
+        let mut env_layers = layers(Some("model = \"openai:from-toml\"\n"));
+        env_layers.lua = Some(&overlay);
+        env_layers.model_env = Some("openai:from-env");
+        let config = match from_layers(env_layers) {
+            Ok(config) => config,
+            Err(error) => panic!("env overlay: {error}"),
+        };
+        assert_eq!(config.model, "openai:from-env");
+        let mut cli = layers(Some("model = \"openai:from-toml\"\n"));
+        cli.lua = Some(&overlay);
+        cli.model = Some("openai:from-cli");
+        let config = match from_layers(cli) {
+            Ok(config) => config,
+            Err(error) => panic!("cli overlay: {error}"),
+        };
+        assert_eq!(config.model, "openai:from-cli");
+    }
+
+    #[test]
+    fn lua_overlay_rejects_a_public_listen_address() {
+        let overlay = harn_lua::ConfigOverlay {
+            listen: Some("10.1.2.3:4097".to_string()),
+            ..harn_lua::ConfigOverlay::default()
+        };
+        let mut layers = layers(None);
+        layers.lua = Some(&overlay);
+        match from_layers(layers) {
+            Err(ConfigError::NotLoopback) => {}
+            other => panic!("listen was {other:?}"),
+        }
     }
 
     #[test]
@@ -1448,5 +1720,47 @@ mod tests {
             Some(std::path::Path::new("/home/user/.config/harn/config.toml"))
         );
         assert_eq!(config_path(None, Some("  "), Some("  ")), None);
+    }
+
+    #[test]
+    fn lua_packages_come_from_the_file_and_a_symlink_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-lua-packages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+        let package = root.join("pkg");
+        std::fs::create_dir(&package).unwrap_or_else(|error| panic!("{error}"));
+        let text = format!("lua_packages = [\"{}\"]\n", package.display());
+        let stored = match configured_lua_packages(Some(&text), None) {
+            Ok(stored) => stored,
+            Err(error) => panic!("{error}"),
+        };
+        let canonical = package
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(stored, vec![canonical]);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&package, &link).unwrap_or_else(|error| panic!("{error}"));
+        let linked = format!("lua_packages = [\"{}\"]\n", link.display());
+        let err = match configured_lua_packages(Some(&linked), None) {
+            Ok(_) => panic!("symlink package was accepted"),
+            Err(error) => error,
+        };
+        match err {
+            ConfigError::Invalid(detail) => assert!(detail.contains("symlink"), "{detail}"),
+            other => panic!("expected invalid config, got {other}"),
+        }
+        let replaced = format!("{}", package.display());
+        let from_env = match configured_lua_packages(Some(&linked), Some(&replaced)) {
+            Ok(stored) => stored,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(from_env.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

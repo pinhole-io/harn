@@ -510,7 +510,9 @@ Review them before using them:\n",
         let manager = self.manager().await?;
         let parent = match manager.runtime(parent_id).await {
             Ok(parent) => parent,
-            Err(crate::turns::ConversationManagerError::NotFound) => return Ok(spec),
+            Err(crate::turns::ConversationManagerError::NotFound) => {
+                return Err("agent runtime unavailable");
+            }
             Err(_) => return Err("agent runtime unavailable"),
         };
         if parent.agent.allows_child(spec.id) {
@@ -952,14 +954,6 @@ Review them before using them:\n",
             );
             let slots = Arc::clone(&*coordinator.server_slots.lock().await);
             let Ok(_permit) = slots.acquire().await else {
-                coordinator
-                    .finish(
-                        &record,
-                        AgentState::Failed,
-                        "",
-                        "agent capacity unavailable",
-                    )
-                    .await;
                 if let Some(task_id) = &task_id {
                     coordinator
                         .note_swarm(
@@ -970,6 +964,14 @@ Review them before using them:\n",
                         )
                         .await;
                 }
+                coordinator
+                    .finish(
+                        &record,
+                        AgentState::Failed,
+                        "",
+                        "agent capacity unavailable",
+                    )
+                    .await;
                 return;
             };
             coordinator
@@ -1006,16 +1008,12 @@ Review them before using them:\n",
                     None,
                 ),
             };
-            coordinator.finish(&record, state, &output, &error).await;
             if let Some(task_id) = task_id {
-                let parent_id = record.parent_id.clone();
-                let follow = Arc::clone(&coordinator);
-                tokio::spawn(async move {
-                    follow
-                        .note_swarm(&parent_id, &task_id, report, &error)
-                        .await;
-                });
+                coordinator
+                    .note_swarm(&record.parent_id, &task_id, report, &error)
+                    .await;
             }
+            coordinator.finish(&record, state, &output, &error).await;
         });
     }
 
@@ -1568,7 +1566,14 @@ fn save_records(root: &Path, parent_id: &str, records: &[AgentRecord]) -> Result
     };
     fs::create_dir_all(parent).map_err(|_| "agent store unavailable")?;
     let text = serde_json::to_string(records).map_err(|_| "agent store unavailable")?;
-    let temp = path.with_extension("tmp");
+    let temp = path.with_file_name(format!(
+        "records.json.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
     fs::write(&temp, text).map_err(|_| "agent store unavailable")?;
     #[cfg(unix)]
     {
@@ -2000,7 +2005,7 @@ mod tests {
             .await
             .expect("conversation");
         let found = coordinator
-            .conversation_workspace(&hub.conversation_id)
+            .conversation_workspace(&hub.conversation_id())
             .await;
         assert_eq!(found.canonicalize().expect("found"), client);
         let _ = fs::remove_dir_all(&server);

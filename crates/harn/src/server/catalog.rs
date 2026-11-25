@@ -9,8 +9,11 @@
 //! `context_length` and return a different model set than the origin.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use harn_protocol::v1::ModelInfo;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
 /// Fallback when no gateway URL is set in the environment.
@@ -97,23 +100,31 @@ pub(crate) fn catalog_from_body(body: &Value) -> Result<ModelCatalog, &'static s
 
 /// Fetch the catalog. The error string is safe to log.
 pub(crate) async fn fetch_model_catalog() -> Result<ModelCatalog, String> {
+    if let Some(catalog) = fresh_catalog() {
+        return Ok(catalog);
+    }
     let key = gateway_key().map_err(str::to_string)?;
     let url = catalog_url();
+    if !allowed_gateway_url(&url) {
+        return Err("model catalog failed".to_string());
+    }
     let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
         .map_err(|err| crate::fault::safe_error(&err))?;
-    let authorization = format!("Bearer {key}");
+    let authorization = format!("Bearer {}", key.expose_secret());
     let bytes = match http
         .get_with_headers(&url, Some(&[("authorization", authorization.as_str())]))
         .await
     {
         Ok(bytes) => bytes,
-        Err(err) => return Err(safe_gateway_error(&err, &key)),
+        Err(err) => return Err(safe_gateway_error(&err, key.expose_secret())),
     };
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(_) => return Err("model catalog failed".to_string()),
     };
-    catalog_from_body(&body).map_err(str::to_string)
+    let catalog = catalog_from_body(&body).map_err(str::to_string)?;
+    store_catalog(&catalog);
+    Ok(catalog)
 }
 
 /// Catalog URL. Origin first, then public gateway, then the default host.
@@ -127,6 +138,18 @@ fn catalog_url() -> String {
     DEFAULT_GATEWAY_MODELS.to_string()
 }
 
+/// Gateway base URL and key when both `SUPERGLUE_GATEWAY_URL` and
+/// `SUPERGLUE_GATEWAY_KEY` are configured and pass URL validation.
+pub(crate) fn gateway_route() -> Option<(String, SecretString)> {
+    let url = env_url(GATEWAY_URL)?;
+    let key = gateway_key().ok()?;
+    if !allowed_gateway_url(&url) {
+        tracing::warn!("ignoring invalid SUPERGLUE_GATEWAY_URL");
+        return None;
+    }
+    Some((url, key))
+}
+
 fn env_url(name: &str) -> Option<String> {
     let value = std::env::var(name).ok()?.trim().to_string();
     if value.is_empty() { None } else { Some(value) }
@@ -136,6 +159,8 @@ fn join_models_path(base: &str) -> String {
     let base = base.trim_end_matches('/');
     if base.ends_with("/v1/models") {
         base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/models")
     } else {
         format!("{base}/v1/models")
     }
@@ -149,17 +174,65 @@ fn context_tokens(entry: &Value) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
-fn gateway_key() -> Result<String, &'static str> {
+fn gateway_key() -> Result<SecretString, &'static str> {
     match std::env::var(GATEWAY_KEY) {
         Ok(key) => {
             let key = key.trim().to_string();
             if key.is_empty() {
                 Err("gateway key is missing")
             } else {
-                Ok(key)
+                Ok(SecretString::from(key))
             }
         }
         Err(_) => Err("gateway key is missing"),
+    }
+}
+
+/// Allow only HTTPS URLs or loopback HTTP URLs, with no embedded credentials or whitespace.
+pub(crate) fn allowed_gateway_url(url: &str) -> bool {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) || url.contains('@') {
+        return false;
+    }
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host == "localhost"
+        || host.starts_with("localhost:")
+        || host == "127.0.0.1"
+        || host.starts_with("127.0.0.1:")
+        || host == "[::1]"
+        || host.starts_with("[::1]:")
+}
+
+struct CachedCatalog {
+    at: Instant,
+    catalog: ModelCatalog,
+}
+
+fn catalog_cache() -> &'static Mutex<Option<CachedCatalog>> {
+    static CACHE: Mutex<Option<CachedCatalog>> = Mutex::new(None);
+    &CACHE
+}
+
+fn fresh_catalog() -> Option<ModelCatalog> {
+    let guard = catalog_cache().lock().ok()?;
+    let cached = guard.as_ref()?;
+    if cached.at.elapsed() > Duration::from_secs(30) {
+        return None;
+    }
+    Some(cached.catalog.clone())
+}
+
+fn store_catalog(catalog: &ModelCatalog) {
+    if let Ok(mut guard) = catalog_cache().lock() {
+        *guard = Some(CachedCatalog {
+            at: Instant::now(),
+            catalog: catalog.clone(),
+        });
     }
 }
 
@@ -171,8 +244,8 @@ fn safe_gateway_error(err: &impl std::fmt::Display, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MODELS, catalog_from_body, join_models_path, model_catalog, model_info,
-        safe_gateway_error,
+        MAX_MODELS, allowed_gateway_url, catalog_from_body, join_models_path, model_catalog,
+        model_info, safe_gateway_error,
     };
     use serde_json::json;
 
@@ -188,6 +261,10 @@ mod tests {
         );
         assert_eq!(
             join_models_path("https://gateway.myharn.sh/"),
+            "https://gateway.myharn.sh/v1/models"
+        );
+        assert_eq!(
+            join_models_path("https://gateway.myharn.sh/v1/"),
             "https://gateway.myharn.sh/v1/models"
         );
     }
@@ -268,6 +345,16 @@ mod tests {
             ["none", "minimal", "low", "medium", "high", "xhigh"]
         );
         assert!(!info.embedding);
+    }
+
+    #[test]
+    fn catalog_urls_allow_https_and_loopback_http_only() {
+        assert!(allowed_gateway_url("https://gateway.myharn.sh/v1/models"));
+        assert!(allowed_gateway_url("http://127.0.0.1:8080/v1/models"));
+        assert!(!allowed_gateway_url("http://44.239.208.178/v1/models"));
+        assert!(!allowed_gateway_url(
+            "https://user:pass@gateway.myharn.sh/v1/models"
+        ));
     }
 
     #[test]

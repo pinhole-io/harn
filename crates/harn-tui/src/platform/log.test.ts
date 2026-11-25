@@ -21,6 +21,15 @@ test('a prompt field is omitted', () => {
   expect(line.includes('prompt=')).toBe(false)
 })
 
+test('a bearer token is redacted', () => {
+  const line = formatLine('warn', 'request failed', {
+    error: 'Authorization: Bearer abcdef secret=hunter2',
+  })
+  expect(line.includes('abcdef')).toBe(false)
+  expect(line.includes('hunter2')).toBe(false)
+  expect(line.includes('[redacted]')).toBe(true)
+})
+
 test('the file lives under the harn home', () => {
   expect(logFilePath({ HARN_HOME: '/tmp/harn-home' })).toBe('/tmp/harn-home/logs/tui.log')
 })

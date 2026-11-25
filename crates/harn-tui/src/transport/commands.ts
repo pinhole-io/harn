@@ -13,9 +13,9 @@ import {
   type CommandAck,
   CommandAckSchema,
   ImageAttachmentSchema,
-  type ImageAttachment as ProtoImageAttachment,
   type InvokeSkill,
   InvokeSkillSchema,
+  type ImageAttachment as ProtoImageAttachment,
   type QueuePrompt,
   QueuePromptSchema,
   type SteerPrompt,
@@ -29,7 +29,7 @@ import {
 import { newCommandId } from './commandId'
 import { PROTOBUF_CONTENT_TYPE, SOURCE } from './constants'
 import { request } from './request'
-import { conversationCommandPath } from './urls'
+import { commandPath } from './urls'
 
 export async function setModel(
   baseUrl: string,
@@ -294,7 +294,7 @@ async function post(
       command,
     }),
   )
-  const bytes = await request(baseUrl, conversationCommandPath(conversationId), {
+  const bytes = await request(baseUrl, commandPath(conversationId), {
     method: 'POST',
     headers: { 'content-type': PROTOBUF_CONTENT_TYPE },
     body,

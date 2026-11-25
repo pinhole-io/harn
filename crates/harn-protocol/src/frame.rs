@@ -12,18 +12,35 @@ const LEN_PREFIX: usize = 4;
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    failed: bool,
 }
 
 impl FrameDecoder {
     /// Create an empty decoder.
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            failed: false,
+        }
+    }
+
+    /// Reject a stream that ended inside a frame.
+    pub fn finish(&mut self) -> Result<(), ProtocolError> {
+        if self.failed || !self.buf.is_empty() {
+            self.failed = true;
+            return Err(ProtocolError::InvalidFrame);
+        }
+        Ok(())
     }
 
     /// Append `chunk` and return every complete payload.
     ///
     /// The returned payloads do not include the length prefix.
+    /// A frame error poisons the decoder. Later calls keep failing.
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        if self.failed {
+            return Err(ProtocolError::InvalidFrame);
+        }
         let mut frames = Vec::new();
         while !chunk.is_empty() || self.buf.len() >= LEN_PREFIX {
             if self.buf.len() < LEN_PREFIX {
@@ -37,7 +54,7 @@ impl FrameDecoder {
             }
             let len = prefix_len(&self.buf)?;
             if len > MAX_FRAME_LEN {
-                self.buf.clear();
+                self.fail();
                 return Err(ProtocolError::FrameTooLarge);
             }
             let frame_len = LEN_PREFIX + len;
@@ -52,14 +69,25 @@ impl FrameDecoder {
             }
             let payload = self.buf[LEN_PREFIX..frame_len].to_vec();
             self.buf.drain(..frame_len);
+            if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+                self.buf.shrink_to(4096);
+            }
             frames.push(payload);
         }
         Ok(frames)
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+        self.buf.clear();
     }
 }
 
 /// Encode `message` as one length-prefixed frame.
 pub fn encode_frame(message: &impl Message) -> Result<Vec<u8>, ProtocolError> {
+    if message.encoded_len() > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge);
+    }
     let payload = message.encode_to_vec();
     if payload.len() > MAX_FRAME_LEN {
         return Err(ProtocolError::FrameTooLarge);
@@ -73,6 +101,9 @@ pub fn encode_frame(message: &impl Message) -> Result<Vec<u8>, ProtocolError> {
 
 /// Decode one protobuf message from a frame payload.
 pub fn decode_message<M: Message + Default>(bytes: &[u8]) -> Result<M, ProtocolError> {
+    if bytes.len() > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge);
+    }
     M::decode(bytes).map_err(ProtocolError::Decode)
 }
 
@@ -87,6 +118,7 @@ fn prefix_len(buf: &[u8]) -> Result<usize, ProtocolError> {
 
 /// Frame codec failure.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProtocolError {
     /// The declared payload is larger than [`MAX_FRAME_LEN`].
     #[error("frame too large")]

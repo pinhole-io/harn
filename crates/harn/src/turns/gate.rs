@@ -104,7 +104,7 @@ impl ToolBus {
             error: &piece.error,
             arguments: &piece.arguments,
             call_id: &piece.call_id,
-            result: &piece.result,
+            result: &crate::fault::redact_secrets(&piece.result),
             owner: "",
         });
         let mut log = self.log.lock().await;
@@ -474,8 +474,16 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
             serde_json::Value::String(redact_fetch_url(raw_url)),
         );
     }
-    // Keep `patch` visible so the TUI can render the apply_patch diff.
-    for key in ["content", "old_string", "new_string", "prompt"] {
+    // Redact file bodies, patches, prompts, and request headers before the log.
+    for key in [
+        "content",
+        "old_string",
+        "new_string",
+        "prompt",
+        "patch",
+        "body",
+        "headers",
+    ] {
         if logged_object.contains_key(key) {
             logged_object.insert(
                 key.to_string(),
@@ -862,14 +870,13 @@ password = "password-ref"
     }
 
     #[test]
-    fn apply_patch_keeps_the_patch_for_the_transcript() {
+    fn apply_patch_redacts_the_patch_in_the_transcript() {
         let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-a\n+b\n*** End Patch\n";
         let arguments = serde_json::json!({"patch": patch});
         let logged = argument_json("apply_patch", &arguments, None);
-        assert!(logged.contains("Update File: note.txt"));
-        assert!(logged.contains("-a"));
-        assert!(logged.contains("+b"));
-        assert!(!logged.contains("[REDACTED]"));
+        assert!(logged.contains("[REDACTED]"));
+        assert!(!logged.contains("Update File: note.txt"));
+        assert!(!logged.contains("-a"));
     }
 
     #[test]

@@ -142,6 +142,14 @@ pub(crate) fn delete_skill(tier: SkillTier, id: &str) -> Result<(), SkillWriteEr
     delete_skill_in_dir(&dir, id)
 }
 
+fn origin_rank(origin: SkillOrigin) -> u8 {
+    match origin {
+        SkillOrigin::Builtin => 0,
+        SkillOrigin::User => 1,
+        SkillOrigin::Project => 2,
+    }
+}
+
 fn load_skills_from(builtins: &[Skill], user_dir: &Path, project_dir: &Path) -> Vec<CatalogSkill> {
     let mut by_id = BTreeMap::new();
     for skill in builtins {
@@ -225,6 +233,12 @@ fn load_skill_dir(by_id: &mut BTreeMap<String, CatalogSkill>, dir: &Path, origin
         let Some(parsed) = parse_skill_file(&id, &text) else {
             continue;
         };
+        if by_id
+            .get(&parsed.id)
+            .is_some_and(|existing| origin_rank(existing.origin) <= origin_rank(origin))
+        {
+            continue;
+        }
         by_id.insert(
             parsed.id.clone(),
             CatalogSkill {
@@ -330,10 +344,10 @@ fn front_field(block: &str, key: &str) -> String {
     let prefix = format!("{key}:");
     for line in block.lines() {
         let trimmed = line.trim();
-        if trimmed.len() < prefix.len() {
+        let Some(head) = trimmed.get(..prefix.len()) else {
             continue;
-        }
-        if !trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        };
+        if !head.eq_ignore_ascii_case(&prefix) {
             continue;
         }
         return trimmed[prefix.len()..].trim().to_string();
@@ -382,7 +396,14 @@ fn upsert_skill_in_dir(
         }
     }
     let dest = skill_dir.join("SKILL.md");
-    let tmp = skill_dir.join(".SKILL.md.tmp");
+    let tmp = skill_dir.join(format!(
+        ".SKILL.md.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
     std::fs::write(&tmp, rendered.as_bytes()).map_err(|_| SkillWriteError::Io)?;
     std::fs::rename(&tmp, &dest).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -485,14 +506,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["debug", "plan"]
         );
-        assert_eq!(skills[0].skill.description, "Local debug");
-        assert_eq!(skills[0].skill.body, "Look here.");
-        assert_eq!(skills[0].origin, SkillOrigin::User);
+        assert_eq!(skills[0].skill.description, "Isolate bugs");
+        assert_eq!(skills[0].skill.body, "Trace the bug.");
+        assert_eq!(skills[0].origin, SkillOrigin::Builtin);
         assert_eq!(skills[1].origin, SkillOrigin::Builtin);
     }
 
     #[test]
-    fn project_skill_replaces_user_skill_and_symlink_is_dropped() {
+    fn project_skill_does_not_replace_user_skill_and_symlink_is_dropped() {
         let root = scratch("project-override");
         let user = root.join("home").join("skills");
         let project = root.join("work").join(".harn").join("skills");
@@ -518,9 +539,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["debug", "plan"]
         );
-        assert_eq!(skills[0].skill.description, "Project debug");
-        assert_eq!(skills[0].skill.body, "Project body.");
-        assert_eq!(skills[0].origin, SkillOrigin::Project);
+        assert_eq!(skills[0].skill.body, "User body.");
+        assert_eq!(skills[0].origin, SkillOrigin::User);
         assert!(
             !skills
                 .iter()
@@ -574,8 +594,8 @@ mod tests {
         upsert_skill_in_dir(&project, "debug", "Project", "Project body.", 1, true)
             .expect("project");
         let skills = load_skills_from(&[], &user, &project);
-        assert_eq!(skills[0].skill.body, "Project body.");
-        assert_eq!(skills[0].origin, SkillOrigin::Project);
+        assert_eq!(skills[0].skill.body, "User body.");
+        assert_eq!(skills[0].origin, SkillOrigin::User);
         delete_skill_in_dir(&project, "debug").expect("delete project");
         let skills = load_skills_from(&[], &user, &project);
         assert_eq!(skills[0].skill.body, "User body.");

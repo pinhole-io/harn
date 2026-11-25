@@ -40,4 +40,5 @@ export {
   EVENT_STREAM_RECONNECT_ATTEMPTS,
   EVENT_STREAM_RECONNECT_DELAY_MS,
   openEventStreamWithRetry,
+  reconnectDelay,
 } from './reconnect'

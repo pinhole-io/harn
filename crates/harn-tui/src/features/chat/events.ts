@@ -1,6 +1,6 @@
-import { type AgentEventEnvelope, type InputRequest, ToolPhase } from '../../gen/harn_pb'
+import { type AgentEventEnvelope, ErrorCode, type InputRequest, ToolPhase } from '../../gen/harn_pb'
 import { sanitizeToolDetail, toolPresentation } from './tools'
-import type { UsageCounts, View } from './types'
+import type { InputQuestion, UsageCounts, View } from './types'
 
 export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View {
   const body = envelope.event?.event
@@ -18,7 +18,10 @@ export function viewEvent(envelope: AgentEventEnvelope, commandId: string): View
       if (body.value.commandId !== commandId) return { kind: 'ignore' }
       return assistantView(body.value.text, readUsage(body.value))
     case 'error':
-      return { kind: 'error', text: body.value.message }
+      if (isStreamGap(body.value.code)) return { kind: 'ignore' }
+      return body.value.commandId === commandId
+        ? { kind: 'error', text: body.value.message }
+        : { kind: 'ignore' }
     case 'tool':
       return body.value.commandId === commandId ? toolView(body.value) : { kind: 'ignore' }
     case 'subAgentUpdate':
@@ -39,11 +42,14 @@ export function toolView(value: {
   ok: boolean
   error: string
   arguments: string
+  callId?: string
+  owner?: string
 }): View {
   const name = value.name.trim() || 'tool'
+  const identity = toolIdentity(value.callId, value.owner)
   if (value.phase === ToolPhase.CALL) {
     const { detail, diff } = toolPresentation(name, value.arguments)
-    return { kind: 'tool', name, detail, state: 'run', diff: diff || undefined }
+    return { kind: 'tool', name, detail, state: 'run', diff: diff || undefined, ...identity }
   }
   const detail = sanitizeToolDetail(value.error)
   if (value.phase === ToolPhase.RESULT && value.ok) {
@@ -54,12 +60,32 @@ export function toolView(value: {
       detail: presented.detail,
       state: 'ok',
       diff: presented.diff || undefined,
+      ...identity,
     }
   }
   if (value.phase === ToolPhase.RESULT || value.phase === ToolPhase.BLOCKED) {
-    return { kind: 'tool', name, detail, state: 'fail' }
+    return { kind: 'tool', name, detail, state: 'fail', ...identity }
   }
   return { kind: 'ignore' }
+}
+
+export function questionFromRequest(value: InputRequest): InputQuestion | null {
+  const view = inputQuestionView(value)
+  return view.kind === 'question' ? view.question : null
+}
+
+function isStreamGap(code: number): boolean {
+  return code === ErrorCode.EVENT_GAP || code === ErrorCode.EVENT_LAGGED
+}
+
+function toolIdentity(
+  callId: string | undefined,
+  owner: string | undefined,
+): { callId?: string; owner?: string } {
+  return {
+    ...(callId ? { callId } : {}),
+    ...(owner ? { owner } : {}),
+  }
 }
 
 function assistantView(text: string, usage: UsageCounts | undefined): View {

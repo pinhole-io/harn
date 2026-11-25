@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use super::error::SessionError;
 use super::format::{
     Body, ConversationOrigin, ConversationVisibility, Entry, JsonLine, MAX_SESSION_BYTES,
-    encode_cwd, entry_from_line, header_from_line, pending_from_line,
+    encode_cwd, entry_from_line, header_from_line, pending_from_line, valid_store_id,
 };
 use super::session::{Persist, Session};
+
+const MAX_LIST_BYTES: u64 = 64 * 1024;
 
 /// Metadata used to list conversations without exposing their entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ pub(crate) struct ConversationSummary {
     pub(crate) active_sub_agent_count: u32,
 }
 
+#[derive(Clone)]
 pub(crate) struct PendingDisk {
     pub(crate) body: DiskBody,
     pub(crate) list_path: Option<PathBuf>,
@@ -59,6 +62,7 @@ pub(crate) struct DiskRollback {
     pub(crate) created_file: bool,
 }
 
+#[derive(Clone)]
 pub(crate) enum DiskBody {
     Append { path: PathBuf, line: String },
     Create { path: PathBuf, body: String },
@@ -129,7 +133,7 @@ impl Session {
 
     /// Load one conversation by its durable id.
     pub(crate) fn load_by_id(root: &Path, cwd: &str, id: &str) -> Option<Self> {
-        if id.is_empty() {
+        if !valid_store_id(id) {
             return None;
         }
         Self::load_in_dir(&root.join(encode_cwd(cwd)), root, id)
@@ -137,7 +141,7 @@ impl Session {
 
     /// Load one conversation when its workspace differs from the server workspace.
     pub(crate) fn load_any(root: &Path, id: &str) -> Option<Self> {
-        if id.is_empty() {
+        if !valid_store_id(id) {
             return None;
         }
         let entries = fs::read_dir(root).ok()?;
@@ -153,6 +157,9 @@ impl Session {
     }
 
     fn load_in_dir(dir: &Path, root: &Path, id: &str) -> Option<Self> {
+        if !valid_store_id(id) {
+            return None;
+        }
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -162,6 +169,9 @@ impl Session {
             let Ok(mut session) = load_file(&path) else {
                 continue;
             };
+            if session.id() != id {
+                continue;
+            }
             session.persist = Persist::Disk {
                 root: root.to_path_buf(),
             };
@@ -172,12 +182,15 @@ impl Session {
 
     /// Delete one durable conversation by id.
     pub(crate) fn delete_by_id(root: &Path, cwd: &str, id: &str) -> Result<bool, SessionError> {
+        if !valid_store_id(id) {
+            return Ok(false);
+        }
         Self::delete_in_dir(&root.join(encode_cwd(cwd)), id)
     }
 
     /// Delete one conversation when its workspace differs from the server workspace.
     pub(crate) fn delete_any(root: &Path, id: &str) -> Result<bool, SessionError> {
-        if id.is_empty() {
+        if !valid_store_id(id) {
             return Ok(false);
         }
         let Ok(entries) = fs::read_dir(root) else {
@@ -193,7 +206,7 @@ impl Session {
     }
 
     fn delete_in_dir(dir: &Path, id: &str) -> Result<bool, SessionError> {
-        if id.is_empty() {
+        if !valid_store_id(id) {
             return Ok(false);
         }
         let Ok(entries) = fs::read_dir(dir) else {
@@ -657,28 +670,64 @@ fn write_list(path: &Path, body: &str) -> Result<(), SessionError> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(store_io)?;
-    file.write_all(body.as_bytes()).map_err(store_io)?;
-    file.write_all(b"\n").map_err(store_io)?;
-    file.flush().map_err(store_io)?;
+    let temp = unique_temp_path(path);
+    let write_result = (|| -> Result<(), std::io::Error> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(body.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(store_io(error));
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(store_io(error));
+    }
     Ok(())
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".list-{}-{token}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+enum ReadCapError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+fn read_capped(path: &Path, max_bytes: u64) -> Result<String, ReadCapError> {
+    let metadata = fs::metadata(path).map_err(ReadCapError::Io)?;
+    if metadata.len() > max_bytes {
+        return Err(ReadCapError::TooLarge);
+    }
+    let file = fs::File::open(path).map_err(ReadCapError::Io)?;
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut buffer = Vec::new();
+    reader.read_to_end(&mut buffer).map_err(ReadCapError::Io)?;
+    if buffer.len() as u64 > max_bytes {
+        return Err(ReadCapError::TooLarge);
+    }
+    String::from_utf8(buffer).map_err(|_| ReadCapError::TooLarge)
 }
 
 fn session_id_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let stem = name.strip_suffix(".jsonl")?;
     let (_, id) = stem.rsplit_once('_')?;
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_string())
-    }
+    valid_store_id(id).then(|| id.to_string())
 }
 
 fn list_record(session: &Session) -> ListRecord {
@@ -711,7 +760,7 @@ fn summary_of(session: &Session) -> ConversationSummary {
 }
 
 fn read_summary(path: &Path) -> Option<ConversationSummary> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_capped(path, MAX_LIST_BYTES).ok()?;
     let record: ListRecord = serde_json::from_str(&text).ok()?;
     Some(ConversationSummary {
         id: record.id,
@@ -733,10 +782,11 @@ enum LoadError {
 }
 
 fn load_file(path: &Path) -> Result<Session, LoadError> {
-    let text = fs::read_to_string(path).map_err(LoadError::Io)?;
-    if text.len() as u64 > MAX_SESSION_BYTES {
-        return Err(LoadError::Header);
-    }
+    let text = match read_capped(path, MAX_SESSION_BYTES) {
+        Ok(text) => text,
+        Err(ReadCapError::TooLarge) => return Err(LoadError::Header),
+        Err(ReadCapError::Io(error)) => return Err(LoadError::Io(error)),
+    };
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
         return Err(LoadError::Header);

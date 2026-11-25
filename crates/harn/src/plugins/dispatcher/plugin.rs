@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -6,8 +8,11 @@ use serde_json::{Value, json};
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
 use super::coordinator::DispatcherCoordinator;
-use super::job::DispatchRequest;
-use crate::turns::{PluginRouter, PluginSpec, TurnPlugin};
+use super::job::{DispatchRequest, valid_id};
+use crate::turns::{
+    PluginRouter, PluginSpec, PluginTool, RuntimePluginContext, StartedRuntime, TurnError,
+    TurnPlugin,
+};
 
 pub(crate) const ID: &str = "dispatcher";
 const SPEC: PluginSpec = PluginSpec::new(
@@ -23,6 +28,23 @@ impl Dispatcher {
     pub(crate) fn new(coordinator: Arc<DispatcherCoordinator>) -> Self {
         Self { coordinator }
     }
+
+    pub(super) fn tools_for(&self, dispatcher_origin: bool) -> Vec<Arc<dyn Tool>> {
+        if dispatcher_origin {
+            vec![Arc::new(SchedulesTool {
+                coordinator: Arc::clone(&self.coordinator),
+            })]
+        } else {
+            vec![
+                Arc::new(DispatchTool {
+                    coordinator: Arc::clone(&self.coordinator),
+                }),
+                Arc::new(SchedulesTool {
+                    coordinator: Arc::clone(&self.coordinator),
+                }),
+            ]
+        }
+    }
 }
 
 impl TurnPlugin for Dispatcher {
@@ -30,32 +52,81 @@ impl TurnPlugin for Dispatcher {
         SPEC
     }
 
-    fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![
-            Arc::new(DispatchTool {
-                coordinator: Arc::clone(&self.coordinator),
-            }),
-            Arc::new(SchedulesTool {
-                coordinator: Arc::clone(&self.coordinator),
-            }),
-        ]
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a RuntimePluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>> {
+        let coordinator = Arc::clone(&self.coordinator);
+        let conversation_id = context.parent_id.clone();
+        Box::pin(async move {
+            let dispatcher_origin = tokio::task::spawn_blocking(move || {
+                coordinator.conversation_is_dispatcher(&conversation_id)
+            })
+            .await
+            .unwrap_or(true);
+            if dispatcher_origin {
+                Ok(StartedRuntime::Replace(Arc::new(SchedulesOnly {
+                    coordinator: Arc::clone(&self.coordinator),
+                })))
+            } else {
+                Ok(StartedRuntime::Keep)
+            }
+        })
     }
 
-    fn tool_registrations(&self) -> Vec<crate::turns::PluginTool> {
-        self.tools()
-            .into_iter()
-            .map(|tool| {
-                let mut registration = crate::turns::PluginTool::new(tool);
-                if registration.tool.spec().name == "dispatch" {
-                    registration.audit_result = Some(Arc::new(|_request, result| result.clone()));
-                }
-                registration
-            })
-            .collect()
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools_for(false)
+    }
+
+    fn tool_registrations(&self) -> Vec<PluginTool> {
+        registrations(self.tools())
     }
 
     fn routes(&self) -> PluginRouter {
         super::route::router(Arc::clone(&self.coordinator))
+    }
+}
+
+struct SchedulesOnly {
+    coordinator: Arc<DispatcherCoordinator>,
+}
+
+impl TurnPlugin for SchedulesOnly {
+    fn spec(&self) -> PluginSpec {
+        SPEC
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(SchedulesTool {
+            coordinator: Arc::clone(&self.coordinator),
+        })]
+    }
+
+    fn tool_registrations(&self) -> Vec<PluginTool> {
+        registrations(self.tools())
+    }
+}
+
+fn registrations(tools: Vec<Arc<dyn Tool>>) -> Vec<PluginTool> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            let name = tool.spec().name;
+            let mut registration = PluginTool::new(tool);
+            registration.approval_resource = Some(Arc::new(approval_resource));
+            registration.skip_approvals_allowed = false;
+            if name == "dispatch" {
+                registration.audit_result = Some(Arc::new(|_request, result| result.clone()));
+            }
+            registration
+        })
+        .collect()
+}
+
+fn approval_resource(arguments: &Value) -> String {
+    match arguments.get("id").and_then(Value::as_str) {
+        Some(id) if valid_id(id) => format!("dispatcher://{id}"),
+        _ => "dispatcher://schedule".to_string(),
     }
 }
 
@@ -72,7 +143,8 @@ impl Tool for DispatchTool {
                 "Start a request in a new conversation now or on a durable schedule. \
 Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
 Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
-timezone is valid only with rrule. wake_at_ms is the start time; omit it to start now."
+An interval requires max_runs or until_ms. timezone is valid only with rrule. \
+wake_at_ms is the start time; omit it to start now."
                     .to_string(),
             ),
             static_tool: false,
@@ -190,7 +262,18 @@ fn dispatch_schema() -> Value {
             "interval_ms": {
                 "type": ["integer", "null"],
                 "minimum": 60000,
-                "description": "Repeat interval. Do not combine with rrule."
+                "description": "Repeat interval. Requires max_runs or until_ms. Do not combine with rrule."
+            },
+            "max_runs": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "maximum": 10000,
+                "description": "Maximum interval runs. Required for an interval when until_ms is omitted."
+            },
+            "until_ms": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "Last interval start time in milliseconds. Required for an interval when max_runs is omitted."
             },
             "rrule": {
                 "type": ["string", "null"],

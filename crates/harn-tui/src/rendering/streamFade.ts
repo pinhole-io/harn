@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { FRAME_MS } from './frameRate'
 import { theme } from './theme'
@@ -167,21 +167,43 @@ function pushText(state: FadeState, content: string, now: number): void {
   state.pieces = settled.live
 }
 
+function evolve(state: FadeState, content: string, now: number): FadeState {
+  const next: FadeState = {
+    settled: state.settled,
+    pieces: state.pieces,
+    previous: state.previous,
+    nextKey: state.nextKey,
+  }
+  if (next.previous !== content) {
+    next.pieces = [...next.pieces]
+    pushText(next, content, Date.now())
+    return next
+  }
+  const settled = settlePieces(next.pieces, now)
+  if (!settled.settled) return next
+  return { ...next, settled: next.settled + settled.settled, pieces: settled.live }
+}
+
+function sameFade(left: FadeState, right: FadeState): boolean {
+  if (
+    left.settled !== right.settled ||
+    left.previous !== right.previous ||
+    left.nextKey !== right.nextKey ||
+    left.pieces.length !== right.pieces.length
+  ) {
+    return false
+  }
+  return left.pieces.every((piece, index) => piece.key === right.pieces[index]?.key)
+}
+
 /** Dim the newest glyphs. Brighten them as they settle. */
 export function useStreamFade(content: string, streaming: boolean, fg: string): StreamFadeView {
   const [now, setNow] = useState(() => Date.now())
-  const stateRef = useRef<FadeState | null>(null)
-  if (stateRef.current === null) stateRef.current = boot(content, streaming)
-  const state = stateRef.current
+  const [state, setState] = useState(() => boot(content, streaming))
+  const viewState = evolve(state, content, now)
+  if (!sameFade(state, viewState)) setState(viewState)
 
-  if (state.previous !== content) pushText(state, content, Date.now())
-  const settled = settlePieces(state.pieces, now)
-  if (settled.settled) {
-    state.settled += settled.settled
-    state.pieces = settled.live
-  }
-
-  const fading = state.pieces.some((piece) => now - piece.bornAt < STREAM_FADE_MS)
+  const fading = viewState.pieces.some((piece) => now - piece.bornAt < STREAM_FADE_MS)
   useEffect(() => {
     if (!fading) return
     const timer = setInterval(() => {
@@ -190,13 +212,13 @@ export function useStreamFade(content: string, streaming: boolean, fg: string): 
     return () => clearInterval(timer)
   }, [fading])
 
-  if (!streaming && state.pieces.length === 0) {
+  if (!streaming && viewState.pieces.length === 0) {
     return { active: false, head: content, chunks: [] }
   }
-  if (state.pieces.length === 0) return { active: false, head: state.settled, chunks: [] }
+  if (viewState.pieces.length === 0) return { active: false, head: viewState.settled, chunks: [] }
   return {
     active: true,
-    head: state.settled,
-    chunks: colorizePieces(state.pieces, now, fg),
+    head: viewState.settled,
+    chunks: colorizePieces(viewState.pieces, now, fg),
   }
 }

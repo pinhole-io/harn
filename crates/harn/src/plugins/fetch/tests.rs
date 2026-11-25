@@ -66,6 +66,12 @@ fn accepts_private_network_urls() {
         Err(error) => panic!("private URL: {error}"),
     };
     assert_eq!(url.host_str(), Some("10.0.0.1"));
+    assert!(super::host_is_blocked(&url));
+    let metadata = match parse_url(&serde_json::json!({"url": "http://169.254.169.254/"})) {
+        Ok(url) => url,
+        Err(error) => panic!("metadata URL: {error}"),
+    };
+    assert!(super::host_is_blocked(&metadata));
 }
 
 #[test]

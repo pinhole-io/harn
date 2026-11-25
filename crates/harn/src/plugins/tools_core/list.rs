@@ -61,6 +61,10 @@ pub(super) async fn list_dir(
 ) -> Result<Value, String> {
     let paths = requested_paths(arguments)?;
     let max_depth = requested_depth(arguments);
+    if sandbox == harn_sandbox::SandboxType::Off {
+        let root = root.to_path_buf();
+        return super::file::blocking_io(move || list_off(&root, &paths, max_depth)).await;
+    }
     let root = root
         .canonicalize()
         .map_err(|_| "invalid path".to_string())?;
@@ -77,26 +81,58 @@ pub(super) async fn list_dir(
     Ok(json!({"ok": true, "results": results}))
 }
 
+fn list_off(root: &Path, paths: &[String], max_depth: usize) -> Result<Value, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "invalid path".to_string())?;
+    if paths.len() == 1 {
+        return list_one_off(&root, &paths[0], max_depth);
+    }
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        results.push(match list_one_off(&root, path, max_depth) {
+            Ok(value) => value,
+            Err(message) => json!({"path": path, "error": message, "entries": []}),
+        });
+    }
+    Ok(json!({"ok": true, "results": results}))
+}
+
+fn list_one_off(root: &Path, raw: &str, max_depth: usize) -> Result<Value, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "invalid path".to_string())?;
+    let dir = super::path::resolve(&root, raw).map_err(ToString::to_string)?;
+    let meta = std::fs::metadata(&dir).map_err(|err| io_message(&err))?;
+    if !meta.is_dir() {
+        return Err("not a directory".to_string());
+    }
+    let mut entries = Vec::new();
+    let truncated = collect(&root, &dir, 0, max_depth, &mut entries);
+    Ok(json!({
+        "ok": true,
+        "path": raw,
+        "entries": entries,
+        "truncated": truncated,
+    }))
+}
+
 async fn list_one(
     root: &Path,
     raw: &str,
     max_depth: usize,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<Value, String> {
-    let dir = super::path::resolve(root, raw).map_err(ToString::to_string)?;
-    let (entries, truncated) = match sandbox {
+    match sandbox {
         harn_sandbox::SandboxType::Off => {
-            let meta = std::fs::metadata(&dir).map_err(|err| io_message(&err))?;
-            if !meta.is_dir() {
-                return Err("not a directory".to_string());
-            }
-            let mut entries = Vec::new();
-            let truncated = collect(root, &dir, 0, max_depth, &mut entries);
-            (entries, truncated)
+            let root = root.to_path_buf();
+            let raw = raw.to_string();
+            super::file::blocking_io(move || list_one_off(&root, &raw, max_depth)).await
         }
         harn_sandbox::SandboxType::Bubblewrap => {
+            let dir = super::path::resolve(root, raw).map_err(ToString::to_string)?;
             let listing = harn_sandbox::list(&dir, max_depth).await?;
-            let entries = listing
+            let entries: Vec<_> = listing
                 .entries
                 .iter()
                 .map(|entry| {
@@ -106,16 +142,18 @@ async fn list_one(
                     })
                 })
                 .collect();
-            (entries, listing.truncated)
+            Ok(json!({
+                "ok": true,
+                "path": raw,
+                "entries": entries,
+                "truncated": listing.truncated,
+            }))
         }
-        harn_sandbox::SandboxType::Host => return Err("sandbox unavailable".to_string()),
-    };
-    Ok(json!({
-        "ok": true,
-        "path": raw,
-        "entries": entries,
-        "truncated": truncated,
-    }))
+        harn_sandbox::SandboxType::Host => {
+            let _ = super::path::resolve(root, raw).map_err(ToString::to_string)?;
+            Err("sandbox unavailable".to_string())
+        }
+    }
 }
 
 fn requested_paths(arguments: &Value) -> Result<Vec<String>, String> {
@@ -210,9 +248,15 @@ fn io_message(err: &std::io::Error) -> String {
 ///
 /// Directories keep a trailing `/`. A walk failure returns an empty list.
 pub(crate) async fn mention_paths() -> Vec<String> {
-    let root = crate::prompting::workspace_root();
-    let Ok(root) = root.canonicalize() else {
-        return Vec::new();
+    mention_paths_under(&crate::prompting::workspace_root()).await
+}
+
+/// Paths under `root` for the mention picker.
+pub(crate) async fn mention_paths_under(root: &std::path::Path) -> Vec<String> {
+    let root_buf = root.to_path_buf();
+    let root = match tokio::task::spawn_blocking(move || root_buf.canonicalize()).await {
+        Ok(Ok(root)) => root,
+        _ => return Vec::new(),
     };
     if harn_sandbox::SandboxType::Bubblewrap.is_available() {
         match harn_sandbox::list_capped(&root, MENTION_MAX_DEPTH, MENTION_MAX_ENTRIES).await {
@@ -224,9 +268,16 @@ pub(crate) async fn mention_paths() -> Vec<String> {
             Err(_) => Vec::new(),
         }
     } else {
-        let mut out = Vec::new();
-        collect_mentions(&root, &root, 0, MENTION_MAX_DEPTH, &mut out);
-        out
+        match tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            collect_mentions(&root, &root, 0, MENTION_MAX_DEPTH, &mut out);
+            out
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(_) => Vec::new(),
+        }
     }
 }
 

@@ -80,6 +80,7 @@ fn error_response(error: DispatchError) -> Response {
         | DispatchError::InvalidTimezone
         | DispatchError::InvalidRRule
         | DispatchError::UnboundedRRule
+        | DispatchError::UnboundedInterval
         | DispatchError::RecurrenceTooFrequent => StatusCode::BAD_REQUEST,
         DispatchError::Conflict | DispatchError::InvalidState => StatusCode::CONFLICT,
         DispatchError::NotFound => StatusCode::NOT_FOUND,

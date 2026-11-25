@@ -1,3 +1,4 @@
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -54,12 +55,9 @@ impl Tool for FetchTool {
             Ok(url) => url,
             Err(error) => return Ok(failure(error)),
         };
-        let client = match reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-            .build()
-        {
+        let client = match client_for(&url).await {
             Ok(client) => client,
-            Err(_) => return Ok(failure(REQUEST_FAILED)),
+            Err(()) => return Ok(failure(REQUEST_FAILED)),
         };
         let response = match client.get(url).timeout(REQUEST_TIMEOUT).send().await {
             Ok(response) => response,
@@ -98,12 +96,14 @@ impl Tool for FetchTool {
             }
             body.extend_from_slice(&chunk);
         }
+        let text = bounded_text(&body);
         Ok(serde_json::json!({
             "ok": true,
             "status": status,
             "url": final_url,
             "content_type": content_type,
-            "text": String::from_utf8_lossy(&body)
+            "text": text.text,
+            "truncated": text.truncated
         }))
     }
 }
@@ -131,7 +131,130 @@ pub(crate) fn parse_url(arguments: &serde_json::Value) -> Result<Url, &'static s
     if !url.username().is_empty() || url.password().is_some() {
         return Err(URL_CREDENTIALS);
     }
+    if !cfg!(test) && host_is_blocked(&url) {
+        return Err(INVALID_URL);
+    }
     Ok(url)
+}
+
+pub(crate) fn host_is_blocked(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    ip_is_blocked(ip)
+}
+
+pub(crate) fn ip_is_blocked(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            a == 10
+                || a == 0
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 169 && b == 254)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            (octets[0] & 0xfe) == 0xfc || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+        }
+    }
+}
+
+const MAX_INLINE_BYTES: usize = 64 * 1024;
+
+struct BoundedText {
+    text: String,
+    truncated: bool,
+}
+
+fn bounded_text(body: &[u8]) -> BoundedText {
+    let text = String::from_utf8_lossy(body);
+    if text.len() <= MAX_INLINE_BYTES {
+        return BoundedText {
+            text: text.into_owned(),
+            truncated: false,
+        };
+    }
+    let mut end = MAX_INLINE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    BoundedText {
+        text: text[..end].to_string(),
+        truncated: true,
+    }
+}
+
+async fn client_for(url: &Url) -> Result<reqwest::Client, ()> {
+    let mut builder =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS || !redirect_allowed(attempt.url()) {
+                attempt.error("redirect refused")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if !cfg!(test) {
+        let host = url.host_str().ok_or(())?;
+        let port = url.port_or_known_default().ok_or(())?;
+        if host.parse::<std::net::IpAddr>().is_err() {
+            let mut pinned = None;
+            let addrs = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| ())?;
+            for addr in addrs {
+                if ip_is_blocked(addr.ip()) {
+                    return Err(());
+                }
+                if pinned.is_none() {
+                    pinned = Some(addr);
+                }
+            }
+            builder = builder.resolve(host, pinned.ok_or(())?);
+        }
+    }
+    builder.build().map_err(|_| ())
+}
+
+fn redirect_allowed(url: &Url) -> bool {
+    if host_is_blocked(url) {
+        return false;
+    }
+    if cfg!(test) {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let mut seen = false;
+    for addr in addrs {
+        seen = true;
+        if ip_is_blocked(addr.ip()) {
+            return false;
+        }
+    }
+    seen
 }
 
 fn failure(error: &'static str) -> serde_json::Value {

@@ -20,7 +20,6 @@ use superglue::chat::ChatOptions;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
-use superglue::providers::ProviderCredentials;
 use superglue::tools::{OnToolError, Tool, ToolInvokeError, ToolRetryPolicy, ToolSpec};
 use tokio::sync::{Mutex, watch};
 
@@ -279,14 +278,11 @@ impl TurnPlugin for Charlotte {
             let tools = specs
                 .into_iter()
                 .map(|spec| {
-                    charlotte_registration(
-                        Arc::new(CharlotteDelegateTool {
-                            name: spec.name.clone(),
-                            spec,
-                            activation: Arc::clone(&activation),
-                        }),
-                        Arc::clone(&activation),
-                    )
+                    charlotte_registration(Arc::new(CharlotteDelegateTool {
+                        name: spec.name.clone(),
+                        spec,
+                        activation: Arc::clone(&activation),
+                    }))
                 })
                 .collect();
             Ok(StartedRuntime::Replace(Arc::new(CharlotteRuntime {
@@ -507,20 +503,39 @@ impl CharlotteActivationBackend for BrowserCharlotteBackend {
     }
 }
 
+const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(30);
+const FAULT_NONE: u8 = 0;
+const FAULT_FAILED: u8 = 1;
+const FAULT_TIMED_OUT: u8 = 2;
+
 struct CharlotteActivation {
     backend: Arc<dyn CharlotteActivationBackend>,
     lifecycle: Mutex<ActivationLifecycle>,
     status: AtomicU8,
+    failure: AtomicU8,
+    timeout: Duration,
     changes: watch::Sender<u64>,
+}
+
+enum ActivationStart {
+    Ready(Arc<dyn ActiveCharlotteTools>),
+    Failed,
+    TimedOut,
 }
 
 impl CharlotteActivation {
     fn new(backend: Arc<dyn CharlotteActivationBackend>) -> Self {
+        Self::with_timeout(backend, INITIALIZATION_TIMEOUT)
+    }
+
+    fn with_timeout(backend: Arc<dyn CharlotteActivationBackend>, timeout: Duration) -> Self {
         let (changes, _) = watch::channel(0);
         Self {
             backend,
             lifecycle: Mutex::new(ActivationLifecycle::Disabled),
             status: AtomicU8::new(ActivationStatus::Disabled as u8),
+            failure: AtomicU8::new(FAULT_NONE),
+            timeout,
             changes,
         }
     }
@@ -558,23 +573,51 @@ impl CharlotteActivation {
         match self.status() {
             ActivationStatus::Ready => Ok(activation_result()),
             ActivationStatus::Closed => Err(activation_closed()),
-            ActivationStatus::Disabled
-            | ActivationStatus::Starting
-            | ActivationStatus::Disabling => Err(activation_failed()),
+            ActivationStatus::Disabled => Err(self.failure_error()),
+            ActivationStatus::Starting | ActivationStatus::Disabling => Err(activation_failed()),
+        }
+    }
+
+    fn failure_error(&self) -> ToolInvokeError {
+        if self.failure.load(Ordering::Acquire) == FAULT_TIMED_OUT {
+            activation_timed_out()
+        } else {
+            activation_failed()
         }
     }
 
     async fn run_activation(self: Arc<Self>) {
-        let initialized = self.backend.initialize().await;
+        let initialized = match tokio::time::timeout(self.timeout, self.backend.initialize()).await
+        {
+            Ok(Ok(ready)) => ActivationStart::Ready(ready),
+            Ok(Err(_)) => ActivationStart::Failed,
+            Err(_) => ActivationStart::TimedOut,
+        };
         let mut lifecycle = self.lifecycle.lock().await;
+        if !matches!(*lifecycle, ActivationLifecycle::Starting) {
+            drop(lifecycle);
+            if let ActivationStart::Ready(ready) = initialized {
+                ready.close().await;
+            }
+            return;
+        }
         match initialized {
-            Ok(ready) => {
+            ActivationStart::Ready(ready) => {
+                self.failure.store(FAULT_NONE, Ordering::Release);
                 *lifecycle = ActivationLifecycle::Ready(ready);
                 self.status
                     .store(ActivationStatus::Ready as u8, Ordering::Release);
                 self.signal_change();
             }
-            Err(_) => {
+            ActivationStart::Failed => {
+                self.failure.store(FAULT_FAILED, Ordering::Release);
+                *lifecycle = ActivationLifecycle::Disabled;
+                self.status
+                    .store(ActivationStatus::Disabled as u8, Ordering::Release);
+                self.signal_change();
+            }
+            ActivationStart::TimedOut => {
+                self.failure.store(FAULT_TIMED_OUT, Ordering::Release);
                 *lifecycle = ActivationLifecycle::Disabled;
                 self.status
                     .store(ActivationStatus::Disabled as u8, Ordering::Release);
@@ -724,7 +767,7 @@ fn charlotte_retry_policy() -> ToolRetryPolicy {
     }
 }
 
-fn charlotte_registration(tool: Arc<dyn Tool>, activation: Arc<CharlotteActivation>) -> PluginTool {
+fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
     let name = tool.spec().name;
     let mut registration = PluginTool::new(tool);
     registration.retry_policy = charlotte_retry_policy();
@@ -746,13 +789,7 @@ fn charlotte_registration(tool: Arc<dyn Tool>, activation: Arc<CharlotteActivati
             registration.audit_arguments = Some(Arc::new(fetch_audit_arguments));
         }
         "agentic_crawl" => {
-            let activation = Arc::clone(&activation);
-            registration.approval_resource = Some(Arc::new(move |arguments| {
-                if activation.status() != ActivationStatus::Ready {
-                    return "browser://headed".to_string();
-                }
-                agentic_approval_resource(arguments)
-            }));
+            registration.approval_resource = Some(Arc::new(agentic_approval_resource));
             registration.approval_detail = Some(
                 "This tool can browse one public web origin and can use the named credential profile. \
 The first call opens one visible browser for this conversation.",
@@ -858,6 +895,13 @@ fn activation_failed() -> ToolInvokeError {
     )
 }
 
+fn activation_timed_out() -> ToolInvokeError {
+    ToolInvokeError::handler(
+        "headed browser activation timed out",
+        Some("browser_activation_timed_out".to_string()),
+    )
+}
+
 fn activation_closed() -> ToolInvokeError {
     ToolInvokeError::handler(
         "headed browser runtime is closed",
@@ -889,7 +933,7 @@ impl ToolRuntimeContext for HarnToolRuntimeContext {
     fn llm_context(&self) -> Result<Option<ToolLlmContext>, ToolInvokeError> {
         let thinking = self.state.thinking();
         let mut options = ChatOptions::new("https://api.openai.com", "", self.state.model());
-        options.provider_credentials = Some(Arc::new(ProviderCredentials::from_env()));
+        options.provider_credentials = Some(Arc::new(crate::turns::provider_credentials()));
         options.reasoning_effort = Some(thinking.clone());
         options.extra_json = Some(serde_json::json!({ "reasoning_effort": thinking }));
         options.cancel = self.state.cancellation();
@@ -1302,6 +1346,43 @@ username = "username-ref"
         assert!(registry.list_specs().await.is_empty());
     }
 
+    struct HangingBackend;
+
+    #[async_trait::async_trait]
+    impl CharlotteActivationBackend for HangingBackend {
+        async fn initialize(&self) -> Result<Arc<dyn ActiveCharlotteTools>, ToolInvokeError> {
+            std::future::pending().await
+        }
+
+        async fn web_search(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+            Err(activation_failed())
+        }
+
+        async fn fetch(&self, _arguments: Value) -> Result<Value, ToolInvokeError> {
+            Err(activation_failed())
+        }
+    }
+
+    #[tokio::test]
+    async fn initialization_timeout_fails_closed() {
+        let activation = Arc::new(CharlotteActivation::with_timeout(
+            Arc::new(HangingBackend),
+            Duration::from_millis(20),
+        ));
+        let error = match activation.activate().await {
+            Ok(_) => panic!("activation succeeded"),
+            Err(error) => error,
+        };
+        match error {
+            ToolInvokeError::HandlerFailed { message, .. } => {
+                assert_eq!(message, "headed browser activation timed out");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(activation.status(), ActivationStatus::Disabled);
+        activation.close().await;
+    }
+
     #[tokio::test]
     async fn failed_activation_rolls_back_and_can_retry() {
         let (activation, attempts, _) = fake_activation(1);
@@ -1381,7 +1462,7 @@ username = "username-ref"
         }
 
         let (activation, _, _) = fake_activation(0);
-        let registration = charlotte_registration(Arc::new(FetchTool), Arc::clone(&activation));
+        let registration = charlotte_registration(Arc::new(FetchTool));
         let Some(resource) = registration.approval_resource.as_ref() else {
             panic!("missing approval resource");
         };
@@ -1399,7 +1480,7 @@ username = "username-ref"
     #[tokio::test]
     async fn web_search_approval_stays_on_public_web() {
         let (activation, _, _) = fake_activation(0);
-        let registration = charlotte_registration(Arc::new(FakeWebTool), Arc::clone(&activation));
+        let registration = charlotte_registration(Arc::new(FakeWebTool));
         assert!(!registration.skip_approvals_allowed);
         assert!(registration.exact_unattended_rule);
         let Some(resource) = registration.approval_resource.as_ref() else {
@@ -1426,13 +1507,24 @@ username = "username-ref"
         }
 
         let (activation, _, _) = fake_activation(0);
-        let pending = charlotte_registration(Arc::new(AgenticTool), Arc::clone(&activation));
+        let pending = charlotte_registration(Arc::new(AgenticTool));
         let Some(pending_resource) = pending.approval_resource.as_ref() else {
             panic!("missing approval resource");
         };
-        assert_eq!(pending_resource(&json!({})), "browser://headed");
+        assert_eq!(activation.status(), ActivationStatus::Disabled);
+        assert_eq!(
+            pending_resource(&json!({
+                "seed_url": "https://example.com/private?token=marker",
+                "credential": "example-login"
+            })),
+            "credential://example-login/https://example.com"
+        );
+        assert_eq!(
+            pending_resource(&json!({"seed_url": "https://example.com/private?token=marker"})),
+            "https://example.com"
+        );
         assert!(activation.activate().await.is_ok());
-        let registration = charlotte_registration(Arc::new(AgenticTool), Arc::clone(&activation));
+        let registration = charlotte_registration(Arc::new(AgenticTool));
         assert!(registration.exact_unattended_rule);
         let arguments = json!({
             "seed_url": "https://example.com/private?token=marker",

@@ -12,9 +12,11 @@ use agent_client_protocol::v1::schema::{
     WaitForTerminalExitRequest, WriteTextFileRequest,
 };
 use harn_protocol::v1;
+use tokio_util::sync::CancellationToken;
 
 use super::command::{self, sid, tid};
 use super::mapping;
+use super::turn::{TURN_CANCELLED, TurnFault};
 
 type Conn = ConnectionTo<Client>;
 
@@ -24,7 +26,28 @@ pub(super) async fn answer_input(
     session_id: &str,
     request: &v1::InputRequest,
     elicitation: bool,
-) -> Result<(), String> {
+    cancel: &CancellationToken,
+) -> Result<(), TurnFault> {
+    let command = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(TurnFault::Detail(TURN_CANCELLED.to_string())),
+        command = command_for_input(cx, session_id, request, elicitation) => {
+            command.map_err(TurnFault::Detail)?
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(TurnFault::Detail(TURN_CANCELLED.to_string())),
+        result = post_answer(base_url, session_id, &command) => result,
+    }
+}
+
+async fn command_for_input(
+    cx: &Conn,
+    session_id: &str,
+    request: &v1::InputRequest,
+    elicitation: bool,
+) -> Result<v1::UiCommand, String> {
     let command = match request.question.as_ref() {
         Some(v1::input_request::Question::Approval(_)) => {
             approval_answer(cx, session_id, request).await?
@@ -52,7 +75,7 @@ pub(super) async fn answer_input(
             }),
         ),
     };
-    post_answer(base_url, session_id, &command).await
+    Ok(command)
 }
 
 async fn approval_answer(
@@ -192,13 +215,22 @@ pub(super) async fn answer_client(
     base_url: &str,
     session_id: &str,
     request: &v1::ClientRequest,
-) -> Result<(), String> {
-    let response = client_response(cx, session_id, request).await;
+    cancel: &CancellationToken,
+) -> Result<(), TurnFault> {
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(TurnFault::Detail(TURN_CANCELLED.to_string())),
+        response = client_response(cx, session_id, request) => response,
+    };
     let command = command::ui(
         &command::next_id(),
         v1::ui_command::Command::ClientResponse(response),
     );
-    post_answer(base_url, session_id, &command).await
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(TurnFault::Detail(TURN_CANCELLED.to_string())),
+        result = post_answer(base_url, session_id, &command) => result,
+    }
 }
 
 async fn client_response(
@@ -357,9 +389,13 @@ async fn post_answer(
     base_url: &str,
     session_id: &str,
     command: &v1::UiCommand,
-) -> Result<(), String> {
-    crate::client::post_conversation_command(base_url, session_id, command)
-        .await
-        .map(|_| ())
-        .map_err(|_| "editor answer was rejected".to_string())
+) -> Result<(), TurnFault> {
+    let ack = crate::client::post_conversation_command(base_url, session_id, command).await?;
+    if ack.accepted {
+        Ok(())
+    } else if ack.error.is_empty() {
+        Err(TurnFault::Detail("editor answer was rejected".to_string()))
+    } else {
+        Err(TurnFault::Detail(crate::fault::sanitize(&ack.error)))
+    }
 }

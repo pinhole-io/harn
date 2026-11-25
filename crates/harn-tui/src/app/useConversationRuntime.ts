@@ -13,6 +13,7 @@ import {
   type InputQuestion,
   localNotice,
   plain,
+  questionFromRequest,
   type Session,
   sessionFromSnapshot,
 } from '../features/chat'
@@ -23,14 +24,18 @@ import {
   clearConversations,
   compactSession,
   createConversation,
+  EVENT_STREAM_RECONNECT_DELAY_MS,
   EventStream,
   fetchConversation,
   focusConversation,
   forkSession,
+  isAbort,
   listConversations,
+  openEventStreamWithRetry,
+  reconnectDelay,
 } from '../transport'
 
-export const MAX_CACHED_CONVERSATIONS = 32
+export const MAX_CACHED_CONVERSATIONS = 256
 
 type ConversationTurnHost = {
   isRunning: (id: string) => boolean
@@ -120,6 +125,7 @@ export function useConversationRuntime({
   const [sessionsEnabled, setSessionsEnabledState] = useState(false)
   const [question, setQuestion] = useState<InputQuestion | null>(null)
   const [pendingCount, setPendingCount] = useState(0)
+  const [watchedId, setWatchedId] = useState('')
   const hostRef = useRef(host)
   hostRef.current = host
   const snapshotRef = useRef<ConversationSnapshot | null>(null)
@@ -127,7 +133,9 @@ export function useConversationRuntime({
   conversationIdRef.current = conversationId
   const sessionsRef = useRef(new Map<string, Session>())
   const snapshotsRef = useRef(new Map<string, ConversationSnapshot>())
-  const questionsRef = useRef(new Map<string, InputQuestion>())
+  const questionsRef = useRef(new Map<string, InputQuestion[]>())
+  const selectGen = useRef(0)
+  const loadAbort = useRef<AbortController | null>(null)
   const sessionsEnabledRef = useRef(false)
   sessionsEnabledRef.current = sessionsEnabled
   const pendingReload = useRef(false)
@@ -141,61 +149,97 @@ export function useConversationRuntime({
   }, [session])
 
   useEffect(() => {
-    if (link !== 'connected' || !sessionsEnabled || !conversationId) return
+    if (link !== 'connected' || !sessionsEnabled || !watchedId) return
+    const conversationId = watchedId
     let alive = true
     const stop = new AbortController()
     let stream: EventStream | null = null
-    void (async () => {
+    let delayMs = EVENT_STREAM_RECONNECT_DELAY_MS
+    const task = (async () => {
       try {
-        const snapshot = snapshotsRef.current.get(conversationId)
-        stream = await EventStream.open(
-          url,
-          conversationId,
-          snapshot?.lastEventSeq ?? 0n,
-          stop.signal,
-        )
-        while (alive) {
-          const batch = await stream.nextBatch()
-          if (batch === null || !alive) break
-          for (const envelope of batch) {
-            const event = envelope.event?.event
-            if (event?.case === 'promptStarted') {
-              const commandId = event.value.commandId
-              if (commandId && !hostRef.current.turns.isRunning(conversationId)) {
-                hostRef.current.turns.resumeTurn(conversationId, commandId)
+        while (alive && !stop.signal.aborted) {
+          try {
+            const after = snapshotsRef.current.get(conversationId)?.lastEventSeq ?? 0n
+            stream = await openEventStreamWithRetry(
+              () => EventStream.open(url, conversationId, after, stop.signal),
+              stop.signal,
+            )
+            delayMs = EVENT_STREAM_RECONNECT_DELAY_MS
+            while (alive && !stop.signal.aborted) {
+              const batch = await stream.nextBatch()
+              if (!alive || stop.signal.aborted) break
+              if (batch === null) break
+              for (const envelope of batch) {
+                const event = envelope.event?.event
+                if (event?.case === 'promptStarted') {
+                  const commandId = event.value.commandId
+                  if (commandId && !hostRef.current.turns.isRunning(conversationId)) {
+                    hostRef.current.turns.resumeTurn(conversationId, commandId)
+                  }
+                  continue
+                }
+                if (event?.case !== 'sessionChanged') continue
+                try {
+                  await loadSnapshot(conversationId)
+                } catch {
+                  // Keep the transcript already on screen.
+                }
               }
-              continue
             }
-            if (event?.case !== 'sessionChanged') continue
-            try {
-              await loadSnapshot(conversationId)
-            } catch {
-              // Keep the transcript already on screen.
-            }
+          } catch (err) {
+            if (!alive || stop.signal.aborted || isAbort(err)) return
+          } finally {
+            const current = stream
+            stream = null
+            await current?.close()
           }
+          if (!alive || stop.signal.aborted) return
+          await reconnectDelay(delayMs, stop.signal)
+          delayMs = Math.min(delayMs * 2, 5_000)
         }
-      } catch {
-        // The connect effect reports an offline server.
+      } finally {
+        const current = stream
+        stream = null
+        await current?.close()
       }
     })()
     return () => {
       alive = false
       stop.abort()
       void stream?.close()
+      void task
     }
-  }, [conversationId, link, sessionsEnabled, url])
+  }, [link, sessionsEnabled, url, watchedId])
+
+  function remember<T>(map: Map<string, T>, id: string, value: T): void {
+    map.delete(id)
+    map.set(id, value)
+  }
+
+  function evictCaches(): void {
+    const evict = (map: Map<string, unknown>): void => {
+      while (map.size > MAX_CACHED_CONVERSATIONS) {
+        const candidate = [...map.keys()].find(
+          (key) => key !== conversationIdRef.current && !hostRef.current.turns.isRunning(key),
+        )
+        if (!candidate) break
+        sessionsRef.current.delete(candidate)
+        snapshotsRef.current.delete(candidate)
+        questionsRef.current.delete(candidate)
+      }
+    }
+    evict(sessionsRef.current)
+    evict(snapshotsRef.current)
+  }
 
   function cacheSession(id: string, value: Session): void {
-    sessionsRef.current.set(id, value)
-    while (sessionsRef.current.size > MAX_CACHED_CONVERSATIONS) {
-      const candidate = [...sessionsRef.current.keys()].find(
-        (key) => key !== conversationIdRef.current && !hostRef.current.turns.isRunning(key),
-      )
-      if (!candidate) break
-      sessionsRef.current.delete(candidate)
-      snapshotsRef.current.delete(candidate)
-      questionsRef.current.delete(candidate)
-    }
+    remember(sessionsRef.current, id, value)
+    evictCaches()
+  }
+
+  function cacheSnapshot(id: string, snapshot: ConversationSnapshot): void {
+    remember(snapshotsRef.current, id, snapshot)
+    evictCaches()
   }
 
   function updateConversation(id: string, update: (current: Session) => Session): void {
@@ -205,14 +249,44 @@ export function useConversationRuntime({
     if (id === conversationIdRef.current) setSession(next)
   }
 
-  async function loadSnapshot(id = conversationIdRef.current): Promise<void> {
+  function restorePendingInputs(id: string, snapshot: ConversationSnapshot): void {
+    if (snapshot.turnState !== ConversationTurnState.WAITING_FOR_INPUT) return
+    const questions: InputQuestion[] = []
+    for (const request of snapshot.pendingInputs) {
+      const question = questionFromRequest(request)
+      if (question) questions.push(question)
+    }
+    if (questions.length === 0) questionsRef.current.delete(id)
+    else questionsRef.current.set(id, questions)
+    if (id === conversationIdRef.current) setQuestion(questions[0] ?? null)
+  }
+
+  async function loadSnapshot(
+    id = conversationIdRef.current,
+    generation = selectGen.current,
+    stop?: AbortController,
+  ): Promise<void> {
     if (!sessionsEnabledRef.current || !id) return
-    const snapshot = await fetchConversation(url, id)
-    snapshotsRef.current.set(id, snapshot)
+    const owned = stop ?? new AbortController()
+    if (!stop && id === conversationIdRef.current) {
+      loadAbort.current?.abort()
+      loadAbort.current = owned
+    }
+    let snapshot: ConversationSnapshot
+    try {
+      snapshot = await fetchConversation(url, id, owned.signal)
+    } catch (err) {
+      if (isAbort(err)) return
+      throw err
+    }
+    if (owned.signal.aborted) return
+    if (id === conversationIdRef.current && generation !== selectGen.current) return
+    cacheSnapshot(id, snapshot)
     if (id === conversationIdRef.current) snapshotRef.current = snapshot
     if (id === conversationIdRef.current) setPendingCount(snapshot.pendingPrompts.length)
+    restorePendingInputs(id, snapshot)
     const cached = sessionsRef.current.get(id)
-    if (cached?.busy) {
+    if (cached?.busy || hostRef.current.turns.isRunning(id)) {
       if (id === conversationIdRef.current) pendingReload.current = true
       return
     }
@@ -271,7 +345,14 @@ export function useConversationRuntime({
       setConversationPicker(false)
       return
     }
-    await focusConversation(url, id)
+    const generation = selectGen.current + 1
+    selectGen.current = generation
+    loadAbort.current?.abort()
+    const stop = new AbortController()
+    loadAbort.current = stop
+    setWatchedId('')
+    await focusConversation(url, id, stop.signal)
+    if (generation !== selectGen.current || stop.signal.aborted) return
     const cached = sessionsRef.current.get(id)
     setConversationId(id)
     conversationIdRef.current = id
@@ -285,25 +366,22 @@ export function useConversationRuntime({
     }
     setConversationPicker(false)
     hostRef.current.branches.resetForConversation()
-    const snapshot = snapshotsRef.current.get(id)
-    if (cached) {
-      setSession(cached)
-    } else if (snapshot) {
-      const loaded = snapshot.transcript
-        ? sessionFromSnapshot(snapshot.transcript, snapshot.subAgents)
-        : emptySession()
-      cacheSession(id, loaded)
-      setSession(loaded)
-    } else {
-      setSession(emptySession())
-      await loadSnapshot(id)
+    if (cached) setSession(cached)
+    else setSession(emptySession())
+    try {
+      await loadSnapshot(id, generation, stop)
+    } catch (err) {
+      if (isAbort(err) || generation !== selectGen.current) return
+      throw err
     }
-    const selectedSnapshot = snapshotsRef.current.get(id)
-    snapshotRef.current = selectedSnapshot ?? null
+    if (generation !== selectGen.current || stop.signal.aborted) return
+    const selectedSnapshot = snapshotsRef.current.get(id) ?? null
+    snapshotRef.current = selectedSnapshot
     setPendingCount(selectedSnapshot?.pendingPrompts.length ?? 0)
-    setQuestion(questionsRef.current.get(id) ?? null)
+    setQuestion(questionsRef.current.get(id)?.[0] ?? null)
     hostRef.current.turns.onConversationSelected(id)
-    hostRef.current.models.onConversationSelected(selectedSnapshot ?? null)
+    hostRef.current.models.onConversationSelected(selectedSnapshot)
+    setWatchedId(id)
     if (
       selectedSnapshot &&
       selectedSnapshot.turnState !== ConversationTurnState.IDLE &&
@@ -343,6 +421,7 @@ export function useConversationRuntime({
       questionsRef.current.clear()
       hostRef.current.turns.resetQuestionTracking()
       snapshotRef.current = null
+      setWatchedId('')
       setConversationId('')
       conversationIdRef.current = ''
       setSession(emptySession())
@@ -398,22 +477,40 @@ export function useConversationRuntime({
   }
 
   function resetWithoutSessions(): void {
+    selectGen.current += 1
+    loadAbort.current?.abort()
+    setWatchedId('')
     snapshotRef.current = null
     setSession(emptySession())
   }
 
+  function showQuestion(id: string, queue: readonly InputQuestion[]): void {
+    if (id === conversationIdRef.current) setQuestion(queue[0] ?? null)
+  }
+
   function storeQuestion(id: string, nextQuestion: InputQuestion): void {
-    questionsRef.current.set(id, nextQuestion)
-    if (id === conversationIdRef.current) setQuestion(nextQuestion)
+    const current = questionsRef.current.get(id) ?? []
+    const index = current.findIndex((item) => item.requestId === nextQuestion.requestId)
+    const queue =
+      index >= 0
+        ? current.map((item, itemIndex) => (itemIndex === index ? nextQuestion : item))
+        : [...current, nextQuestion]
+    questionsRef.current.set(id, queue)
+    showQuestion(id, queue)
   }
 
   function clearStoredQuestion(id: string): void {
     questionsRef.current.delete(id)
+    if (id === conversationIdRef.current) setQuestion(null)
   }
 
   function hideAnsweredQuestion(id: string, requestId: string): void {
-    if (conversationIdRef.current !== id) return
-    setQuestion((visible) => (visible?.requestId === requestId ? null : visible))
+    const queue = (questionsRef.current.get(id) ?? []).filter(
+      (item) => item.requestId !== requestId,
+    )
+    if (queue.length === 0) questionsRef.current.delete(id)
+    else questionsRef.current.set(id, queue)
+    showQuestion(id, queue)
   }
 
   return {
@@ -434,7 +531,12 @@ export function useConversationRuntime({
     bootstrapSessions,
     resetWithoutSessions,
     updateConversation,
-    cachedSnapshot: (id) => snapshotsRef.current.get(id) ?? null,
+    cachedSnapshot: (id) => {
+      const snapshot = snapshotsRef.current.get(id)
+      if (!snapshot) return null
+      remember(snapshotsRef.current, id, snapshot)
+      return snapshot
+    },
     selectedSnapshot: () => snapshotRef.current,
     loadSnapshot,
     reloadAfterTurn,

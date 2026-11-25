@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use super::format::{Body, encode_cwd};
+use super::format::{Body, StoredPending, encode_cwd};
 use super::{
     AssistantDraft, ConversationOrigin, ConversationVisibility, MAX_SESSION_BYTES, SavedRole,
     Session, SessionError,
@@ -150,7 +150,10 @@ fn internal_conversations_are_marked_in_the_snapshot() {
     let root = temp_root("internal");
     let session = Session::disk_with_visibility(&root, "/work", ConversationVisibility::Internal);
     assert_eq!(session.visibility(), ConversationVisibility::Internal);
-    assert_eq!(session.snapshot().visibility, "internal");
+    assert_eq!(
+        session.snapshot().visibility,
+        harn_protocol::v1::ConversationVisibility::Internal as i32
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -220,6 +223,74 @@ fn a_bad_header_starts_a_fresh_session_and_leaves_the_file() {
     assert!(loaded.entries().is_empty());
     assert!(loaded.path().is_none());
     assert!(path.is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn store_rejects_unsafe_conversation_ids() {
+    let root = temp_root("unsafe-id");
+    assert!(Session::load_by_id(&root, "/work", "").is_none());
+    assert!(Session::load_by_id(&root, "/work", "a/../../b").is_none());
+    assert!(Session::load_by_id(&root, "/work", "a\\b").is_none());
+    assert!(Session::load_by_id(&root, "/work", "bad\0id").is_none());
+    assert!(Session::load_by_id(&root, "/work", &"a".repeat(129)).is_none());
+    assert!(matches!(Session::delete_any(&root, "../x"), Ok(false)));
+
+    let dir = root.join(encode_cwd("/work"));
+    must(fs::create_dir_all(&dir), "dir");
+    let path = dir.join("2000-01-01T00-00-00-000Z_ok.jsonl");
+    let mut file = must(File::create(&path), "file");
+    must(
+        writeln!(
+            file,
+            r#"{{"type":"session","version":3,"id":"../evil","timestamp":"2000-01-01T00:00:00.000Z","cwd":"/work"}}"#
+        ),
+        "header",
+    );
+    assert!(Session::load_by_id(&root, "/work", "ok").is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finish_pending_rolls_back_when_a_later_entry_cannot_fit() {
+    let root = temp_root("finish-pending");
+    let mut session = Session::disk(&root, "/work");
+    let pending = StoredPending {
+        command_id: "cmd-1".to_string(),
+        mode: "queue".to_string(),
+        target_command_id: String::new(),
+        text: "later".to_string(),
+        images: Vec::new(),
+    };
+    must(session.append_pending(pending.clone()), "pending one");
+    must(session.append_pending(pending), "pending two");
+    session.testing_set_bytes(MAX_SESSION_BYTES);
+    assert!(matches!(
+        session.finish_pending("cmd-1", false),
+        Err(SessionError::TooLarge)
+    ));
+    assert_eq!(session.pending_records().len(), 2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_file_is_private_and_leaves_no_temp_file() {
+    let root = temp_root("list-atomic");
+    let mut session = Session::disk(&root, "/work");
+    must(session.append_user("hello"), "user");
+    let list = root
+        .join(encode_cwd("/work"))
+        .join(format!("{}.list", session.id()));
+    let mode = must(fs::metadata(&list), "list meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let dir = some(list.parent(), "list dir");
+    let entries = must(fs::read_dir(dir), "dir");
+    for entry in entries.flatten() {
+        assert!(
+            !entry.file_name().to_string_lossy().ends_with(".tmp"),
+            "temp list file remains"
+        );
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

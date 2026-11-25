@@ -170,7 +170,7 @@ fn secret_flag(command: &str, start: usize) -> Option<Hit> {
         let Some(slice) = command.get(start..end) else {
             continue;
         };
-        if slice != *flag {
+        if !slice.eq_ignore_ascii_case(flag) {
             continue;
         }
         if bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
@@ -183,10 +183,31 @@ fn secret_flag(command: &str, start: usize) -> Option<Hit> {
 
 fn short_user_flag(command: &str, start: usize) -> Option<Hit> {
     let bytes = command.as_bytes();
-    if !flag_boundary(bytes, start) || command.get(start..start + 2)? != "-u" {
+    if !flag_boundary(bytes, start) {
         return None;
     }
-    if bytes.get(start + 2).is_some_and(u8::is_ascii_alphanumeric) {
+    let head = command.get(start..start + 2)?;
+    if !head.eq_ignore_ascii_case("-u") {
+        return None;
+    }
+    let next = bytes.get(start + 2).copied();
+    if next.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'=') {
+        let mut end = start + 2;
+        if next == Some(b'=') {
+            end += 1;
+        }
+        while bytes
+            .get(end)
+            .is_some_and(|byte| !byte.is_ascii_whitespace())
+        {
+            end += 1;
+        }
+        let raw = command.get(start + 2..end)?;
+        let value = raw.strip_prefix('=').unwrap_or(raw);
+        if value.contains(':') {
+            let keep = start + 2 + (raw.len() - value.len());
+            return Some(Hit::ReplaceTail { keep, end });
+        }
         return None;
     }
     let hit = flag_value(command, start + 2)?;

@@ -33,6 +33,7 @@ message CommandAck {
   uint64 event_seq = 3;
   string error = 4;
   string conversation_id = 5;
+  ErrorCode code = 6;
 }
 
 message ClientHello {
@@ -50,6 +51,8 @@ message SendEvent {
   map<string, string> meta = 2;
 }
 
+// One image on a prompt. `data` is at most 512 KiB.
+// A prompt holds at most 8 images. The whole frame stays under 1 MiB.
 message ImageAttachment {
   bytes data = 1;
   string media_type = 2;
@@ -322,6 +325,13 @@ message ConfigView {
   CoreConfig core = 2;
 }
 
+// Privileged switches. A caller must send this message on its own route.
+message SecurityConfigUpdate {
+  optional bool skip_approvals = 1;
+  optional bool shell_host = 2;
+  optional bool delegate_client_capabilities = 3;
+}
+
 // Change core settings. An unset field keeps its saved value.
 message CoreConfigUpdate {
   optional bool skip_approvals = 1;
@@ -397,10 +407,22 @@ message UiCommand {
   }
 }
 
+enum SessionMode {
+  SESSION_MODE_UNSPECIFIED = 0;
+  SESSION_MODE_ASK = 1;
+  SESSION_MODE_TRUSTED = 2;
+}
+
 // `ask` uses the normal approval gate. `trusted` allows gated tools for this
 // conversation. `client://`, `mcp://`, and Charlotte stay on the gate.
 message SetSessionMode {
-  string mode = 1;
+  SessionMode mode = 1;
+}
+
+enum McpTransportKind {
+  MCP_TRANSPORT_KIND_UNSPECIFIED = 0;
+  MCP_TRANSPORT_KIND_STDIO = 1;
+  MCP_TRANSPORT_KIND_HTTP = 2;
 }
 
 // Editor filesystem and terminal capabilities offered on one ACP session.
@@ -412,10 +434,9 @@ message AcpClientCapabilities {
 }
 
 // One MCP server the editor asked this conversation to start.
-// `transport` is `stdio` or `http`.
 message AcpMcpServer {
   string name = 1;
-  string transport = 2;
+  McpTransportKind transport = 2;
   string command = 3;
   repeated string args = 4;
   map<string, string> env = 5;
@@ -439,9 +460,20 @@ message Pong {
   string command_id = 2;
 }
 
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_EVENT_GAP = 1;
+  ERROR_CODE_EVENT_LAGGED = 2;
+  ERROR_CODE_TURN_IN_PROGRESS = 3;
+  ERROR_CODE_CAPACITY_EXCEEDED = 4;
+  ERROR_CODE_CANCELLED = 5;
+  ERROR_CODE_INVALID = 6;
+}
+
 message ErrorEvent {
   string message = 1;
   string command_id = 2;
+  ErrorCode code = 3;
 }
 
 message UserEvent {
@@ -612,11 +644,18 @@ message SubAgentUpdate {
   SubAgentSummary summary = 1;
 }
 
+enum SessionChangeReason {
+  SESSION_CHANGE_REASON_UNSPECIFIED = 0;
+  SESSION_CHANGE_REASON_NEW = 1;
+  SESSION_CHANGE_REASON_BRANCH = 2;
+  SESSION_CHANGE_REASON_FORK = 3;
+  SESSION_CHANGE_REASON_COMPACT = 4;
+}
+
 // The active session changed. Clients reload `GET /v1/session`.
 message SessionChanged {
   string session_id = 1;
-  // `new`, `branch`, `fork`, or `compact`.
-  string reason = 2;
+  SessionChangeReason reason = 2;
 }
 
 enum PromptMode {
@@ -717,8 +756,7 @@ message SessionSnapshot {
   string parent_session = 4;
   string leaf_id = 5;
   repeated SessionEntry entries = 6;
-  // `user` or `internal`. Older files are treated as `user`.
-  string visibility = 7;
+  ConversationVisibility visibility = 7;
   string created_at = 8;
   string updated_at = 9;
   string preview = 10;
@@ -787,6 +825,8 @@ message ConversationSnapshot {
   uint64 last_event_seq = 5;
   repeated PendingPrompt pending_prompts = 6;
   repeated SubAgentSummary sub_agents = 7;
+  // Input requests the turn is still waiting on.
+  repeated InputRequest pending_inputs = 8;
 }
 
 enum ConversationTurnState {

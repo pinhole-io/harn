@@ -1,5 +1,5 @@
 import { useKeyboard, useTerminalDimensions } from '@opentui/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   COORDINATION_CHOICES,
   CORE_NUMBERS,
@@ -35,6 +35,7 @@ import {
   type PluginSettingDescriptor,
   PluginSettingType,
 } from '../../gen/harn_pb'
+import { sanitizeTerminalText } from '../../rendering/terminalText'
 import { theme } from '../../rendering/theme'
 import {
   calculateModalLayout,
@@ -114,6 +115,10 @@ export function PluginSettings({
   const coordination = coreCoordination(view)
   const [page, setPage] = useState<Page>({ kind: initialPage })
   const [selected, setSelected] = useState(0)
+  function openPage(next: Page, index = 0): void {
+    setPage(next)
+    setSelected(index)
+  }
   const [draft, setDraft] = useState('')
   const [message, setMessage] = useState('')
   const [saving, setSaving] = useState(false)
@@ -148,17 +153,13 @@ export function PluginSettings({
   })()
   const active = clamp(selected, items.length)
 
-  useEffect(() => {
-    setSelected(0)
-  }, [page])
-
   useKeyboard((key) => {
     if (key.eventType === 'release') return
     if (key.name === 'escape' || key.name === 'esc') {
       key.preventDefault()
       if (page.kind === 'plugins') onClose()
       else if (page.kind === 'core' || page.kind === 'settings' || page.kind === 'schedules') {
-        setPage({ kind: 'plugins' })
+        openPage({ kind: 'plugins' })
       } else if (
         page.kind === 'confirm-skip-approvals' ||
         page.kind === 'confirm-shell-host' ||
@@ -167,13 +168,13 @@ export function PluginSettings({
         page.kind === 'core-choices' ||
         page.kind === 'core-edit'
       ) {
-        setPage({ kind: 'core' })
+        openPage({ kind: 'core' })
       } else if (page.kind === 'schedule') {
-        setPage({ kind: 'schedules', pluginId: page.pluginId })
+        openPage({ kind: 'schedules', pluginId: page.pluginId })
       } else if (page.kind === 'confirm-cancel') {
-        setPage({ kind: 'schedule', pluginId: page.pluginId, scheduleId: page.scheduleId })
+        openPage({ kind: 'schedule', pluginId: page.pluginId, scheduleId: page.scheduleId })
       } else {
-        setPage({ kind: 'settings', pluginId: page.pluginId })
+        openPage({ kind: 'settings', pluginId: page.pluginId })
       }
       setMessage('')
       return
@@ -203,16 +204,16 @@ export function PluginSettings({
       const selectedItem = topItems[active]
       if (selectedItem === CORE) {
         setMessage('')
-        setPage({ kind: 'core' })
+        openPage({ kind: 'core' })
         return
       }
       const selectedPlugin = plugins.find((item) => item === selectedItem)
       if (!selectedPlugin) return
       if (selectedPlugin.id === 'dispatcher') {
         setMessage(selectedPlugin.enabled ? '' : 'Dispatcher is disabled. Enable it and restart.')
-        setPage({ kind: 'schedules', pluginId: selectedPlugin.id })
+        openPage({ kind: 'schedules', pluginId: selectedPlugin.id })
       } else {
-        setPage({ kind: 'settings', pluginId: selectedPlugin.id })
+        openPage({ kind: 'settings', pluginId: selectedPlugin.id })
       }
       return
     }
@@ -223,7 +224,7 @@ export function PluginSettings({
           void saveCore({ skipApprovals: false })
         } else {
           setMessage(SKIP_APPROVALS_WARNING)
-          setPage({ kind: 'confirm-skip-approvals' })
+          openPage({ kind: 'confirm-skip-approvals' })
         }
         return
       }
@@ -232,14 +233,14 @@ export function PluginSettings({
           void saveCore({ shellHost: false })
         } else {
           setMessage(SHELL_HOST_WARNING)
-          setPage({ kind: 'confirm-shell-host' })
+          openPage({ kind: 'confirm-shell-host' })
         }
         return
       }
       if (selectedItem === DELEGATE_CLIENT) {
         if (delegatesClient) {
           setMessage(DELEGATE_OFF_WARNING)
-          setPage({ kind: 'confirm-delegate-off' })
+          openPage({ kind: 'confirm-delegate-off' })
         } else {
           void saveCore({ delegateClientCapabilities: true })
         }
@@ -249,14 +250,13 @@ export function PluginSettings({
         const choiceIndex = COORDINATION_CHOICES.indexOf(
           coordination === 'orchestrate' ? 'orchestrate' : 'single',
         )
-        setSelected(Math.max(0, choiceIndex))
-        setPage({ kind: 'core-choices' })
+        openPage({ kind: 'core-choices' }, Math.max(0, choiceIndex))
         return
       }
       const spec = typeof selectedItem === 'string' ? coreNumberSpec(selectedItem) : undefined
       if (spec) {
         setDraft(String(coreNumber(view, spec)))
-        setPage({ kind: 'core-edit', key: spec.key })
+        openPage({ kind: 'core-edit', key: spec.key })
       }
       return
     }
@@ -283,7 +283,7 @@ export function PluginSettings({
         setMessage(
           'The lead only delegates. It does not read, edit, search, or run commands. Restart Harn after you save.',
         )
-        setPage({ kind: 'confirm-orchestrate' })
+        openPage({ kind: 'confirm-orchestrate' })
         return
       }
       void saveCore({ coordination: choice })
@@ -296,7 +296,7 @@ export function PluginSettings({
       }
       if (typeof selectedItem !== 'string' && selectedItem && 'status' in selectedItem) {
         setMessage('')
-        setPage({
+        openPage({
           kind: 'schedule',
           pluginId: page.pluginId,
           scheduleId: selectedItem.id,
@@ -309,7 +309,7 @@ export function PluginSettings({
       if (!action) return
       if (action === 'cancel') {
         setMessage('Future runs stop. An active conversation continues.')
-        setPage({
+        openPage({
           kind: 'confirm-cancel',
           pluginId: page.pluginId,
           scheduleId: schedule.id,
@@ -345,16 +345,18 @@ export function PluginSettings({
         }
         const current = settingValue(selectedSetting)
         const choiceIndex = current.case === 'text' ? selectedChoices.indexOf(current.value) : -1
-        setSelected(Math.max(0, choiceIndex))
-        setPage({
-          kind: 'choices',
-          pluginId: page.pluginId,
-          settingKey: selectedSetting.key,
-        })
+        openPage(
+          {
+            kind: 'choices',
+            pluginId: page.pluginId,
+            settingKey: selectedSetting.key,
+          },
+          Math.max(0, choiceIndex),
+        )
       } else {
         const current = settingValue(selectedSetting)
         setDraft(current.case === 'integer' || current.case === 'text' ? String(current.value) : '')
-        setPage({ kind: 'edit', pluginId: page.pluginId, settingKey: selectedSetting.key })
+        openPage({ kind: 'edit', pluginId: page.pluginId, settingKey: selectedSetting.key })
       }
       return
     }
@@ -371,10 +373,10 @@ export function PluginSettings({
       await onScheduleAction(id, action)
       if (action === 'cancel') {
         setMessage('Schedule cancelled.')
-        setPage({ kind: 'schedules', pluginId: 'dispatcher' })
+        openPage({ kind: 'schedules', pluginId: 'dispatcher' })
       } else {
         setMessage(action === 'pause' ? 'Schedule paused.' : 'Schedule resumed.')
-        setPage({ kind: 'schedule', pluginId: 'dispatcher', scheduleId: id })
+        openPage({ kind: 'schedule', pluginId: 'dispatcher', scheduleId: id })
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Schedule update failed.')
@@ -402,7 +404,7 @@ export function PluginSettings({
     try {
       await onSaveCore(update)
       setMessage('Saved. Restart Harn to apply this setting.')
-      setPage({ kind: 'core' })
+      openPage({ kind: 'core' })
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Setting save failed.')
     } finally {
@@ -438,7 +440,7 @@ export function PluginSettings({
     try {
       await onSave(plugin?.id ?? '', selectedSetting.key, value)
       setMessage('Saved. Restart Harn to apply this setting.')
-      setPage({ kind: 'settings', pluginId: plugin?.id ?? '' })
+      openPage({ kind: 'settings', pluginId: plugin?.id ?? '' })
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Setting save failed.')
     } finally {
@@ -467,7 +469,7 @@ export function PluginSettings({
 
   return (
     <ModalShell layout={layout}>
-      <ModalHeader title={title} />
+      <ModalHeader title={sanitizeTerminalText(title)} />
       <box
         style={{
           backgroundColor: theme.surface,
@@ -478,7 +480,7 @@ export function PluginSettings({
         }}
       >
         <text bg={theme.surface} fg={theme.textMuted} wrapMode="word">
-          {description}
+          {sanitizeTerminalText(description)}
         </text>
       </box>
       <ModalBody>
@@ -494,9 +496,11 @@ export function PluginSettings({
           >
             <box style={{ flexGrow: 1, minHeight: 0, overflow: 'hidden', width: '100%' }}>
               <text bg={theme.surface} fg={theme.textMuted} wrapMode="word" truncate>
-                {page.kind === 'core-edit'
-                  ? (coreNumberSpec(page.key)?.description ?? '')
-                  : (setting?.description ?? '')}
+                {sanitizeTerminalText(
+                  page.kind === 'core-edit'
+                    ? (coreNumberSpec(page.key)?.description ?? '')
+                    : (setting?.description ?? ''),
+                )}
               </text>
             </box>
             <box
@@ -540,7 +544,7 @@ export function PluginSettings({
           >
             {items.length === 0 ? (
               <text bg={theme.surface} fg={theme.textFaint} wrapMode="none" truncate>
-                {emptyLabel}
+                {sanitizeTerminalText(emptyLabel)}
               </text>
             ) : (
               shown.map((item, index) => {
@@ -577,7 +581,7 @@ export function PluginSettings({
                       truncate
                       style={{ flexGrow: 1, minWidth: 0 }}
                     >
-                      {row.label}
+                      {sanitizeTerminalText(row.label)}
                     </text>
                     <text
                       bg={background}
@@ -585,7 +589,7 @@ export function PluginSettings({
                       wrapMode="none"
                       truncate
                     >
-                      {row.detail}
+                      {sanitizeTerminalText(row.detail)}
                     </text>
                   </box>
                 )
@@ -595,7 +599,9 @@ export function PluginSettings({
         )}
       </ModalBody>
       <ModalFooter error={footerError}>
-        {saving ? 'Saving…' : message || (page.kind === 'plugins' ? 'space toggles' : '')}
+        {saving
+          ? 'Saving…'
+          : sanitizeTerminalText(message) || (page.kind === 'plugins' ? 'space toggles' : '')}
       </ModalFooter>
     </ModalShell>
   )

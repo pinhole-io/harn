@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { validModelName } from '../features/models/models'
 import { parseReasoningEffort } from '../features/models/reasoning'
 import { harnHome } from '../platform/home'
+import { writePrivateFile } from './atomic'
 
 const FILE_NAME = 'model.json'
 const MAX_FILE_BYTES = 64 * 1024
@@ -73,8 +74,5 @@ export function writeSelection(
   }
   const home = harnHome(env)
   const file = path.join(home, FILE_NAME)
-  mkdirSync(home, { recursive: true, mode: 0o700 })
-  chmodSync(home, 0o700)
-  writeFileSync(file, `${JSON.stringify({ model, thinking }, null, 2)}\n`, { mode: 0o600 })
-  chmodSync(file, 0o600)
+  writePrivateFile(home, file, `${JSON.stringify({ model, thinking }, null, 2)}\n`)
 }

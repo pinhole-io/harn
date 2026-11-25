@@ -1,8 +1,27 @@
-import { expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 
 import { CommandAckSchema, UiCommandSchema } from '../gen/harn_pb'
 import { submit } from './commands'
+
+const homes: string[] = []
+const previousHome = process.env.HARN_HOME
+
+beforeEach(() => {
+  const home = mkdtempSync(path.join(tmpdir(), 'harn-token-'))
+  homes.push(home)
+  writeFileSync(path.join(home, 'server.token'), `${'ab'.repeat(32)}\n`, { mode: 0o600 })
+  process.env.HARN_HOME = home
+})
+
+afterEach(() => {
+  if (previousHome === undefined) delete process.env.HARN_HOME
+  else process.env.HARN_HOME = previousHome
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true })
+})
 
 test('command client uses encoded scoped paths and decodes responses', async () => {
   const ack = create(CommandAckSchema, { accepted: true, commandId: 'command' })
@@ -18,6 +37,7 @@ test('command client uses encoded scoped paths and decodes responses', async () 
     expect(requests.map((request) => request.url)).toContain(
       'http://localhost:3000/v1/conversations/abc%3Adef/command',
     )
+    expect(requests[0]?.headers.get('authorization')).toBe(`Bearer ${'ab'.repeat(32)}`)
   } finally {
     globalThis.fetch = previous
   }

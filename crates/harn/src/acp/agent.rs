@@ -1,7 +1,10 @@
 //! ACP method handlers. Long work runs off the dispatch loop.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+use tokio_util::sync::CancellationToken;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -28,18 +31,132 @@ struct Bridge {
     base_url: String,
     client: Mutex<ClientCapabilities>,
     choices: Choices,
+    turns: Turns,
 }
 
-struct AcpError {
-    reason: &'static str,
+struct Turns {
+    active: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl Turns {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn begin(&self, session: &str) -> CancellationToken {
+        let token = CancellationToken::new();
+        let Ok(mut active) = self.active.lock() else {
+            return token;
+        };
+        if active.len() >= 128 && !active.contains_key(session) {
+            if let Some(key) = active.keys().next().cloned() {
+                if let Some(old) = active.remove(&key) {
+                    old.cancel();
+                }
+            }
+        }
+        if let Some(old) = active.insert(session.to_string(), token.clone()) {
+            old.cancel();
+        }
+        token
+    }
+
+    fn end(&self, session: &str, token: &CancellationToken) {
+        let Ok(mut active) = self.active.lock() else {
+            return;
+        };
+        if active.get(session).is_some_and(|current| current == token) {
+            active.remove(session);
+        }
+    }
+
+    fn cancel(&self, session: &str) {
+        let token = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|active| active.get(session).cloned());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
+
+enum AcpError {
+    Message(&'static str),
+    Detail(String),
+    Client(crate::client::ClientError),
+    Protocol(agent_client_protocol::Error),
 }
 
 fn acp_error(reason: &'static str) -> AcpError {
-    AcpError { reason }
+    AcpError::Message(reason)
+}
+
+fn ack_error(fallback: &'static str, error: &str) -> AcpError {
+    if error.is_empty() {
+        AcpError::Message(fallback)
+    } else {
+        AcpError::Detail(crate::fault::sanitize(error))
+    }
 }
 
 fn log_acp(error: &AcpError) {
-    tracing::warn!(reason = error.reason, "acp request failed");
+    match error {
+        AcpError::Message(reason) => tracing::warn!(reason, "acp request failed"),
+        AcpError::Detail(reason) => tracing::warn!(reason, "acp request failed"),
+        AcpError::Client(err) => tracing::warn!(error = %err, "acp request failed"),
+        AcpError::Protocol(err) => tracing::warn!(error = %err, "acp request failed"),
+    }
+}
+
+fn protocol_error(error: AcpError) -> agent_client_protocol::Error {
+    match error {
+        AcpError::Message(reason) => agent_client_protocol::Error::new(
+            agent_client_protocol::ErrorCode::INVALID_PARAMS,
+            reason,
+        ),
+        AcpError::Detail(reason) => agent_client_protocol::Error::new(
+            agent_client_protocol::ErrorCode::INVALID_PARAMS,
+            reason,
+        ),
+        AcpError::Protocol(error) => error,
+        AcpError::Client(error) => client_protocol_error(error),
+    }
+}
+
+fn client_protocol_error(error: crate::client::ClientError) -> agent_client_protocol::Error {
+    use crate::client::ClientError;
+
+    let code = match &error {
+        ClientError::Status {
+            status: 400 | 409 | 422,
+            ..
+        }
+        | ClientError::Url
+        | ClientError::Meta => agent_client_protocol::ErrorCode::INVALID_PARAMS,
+        ClientError::Status {
+            status: 401 | 403, ..
+        } => agent_client_protocol::ErrorCode::AUTH_REQUIRED,
+        ClientError::Status { status: 404, .. } => {
+            agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+        }
+        _ => agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+    };
+    agent_client_protocol::Error::new(code, crate::fault::safe_error(&error))
+}
+
+impl AcpError {
+    fn text(&self) -> String {
+        match self {
+            AcpError::Message(reason) => (*reason).to_string(),
+            AcpError::Detail(reason) => reason.clone(),
+            AcpError::Client(error) => error.to_string(),
+            AcpError::Protocol(error) => error.message.clone(),
+        }
+    }
 }
 
 /// Serve one ACP connection against `base_url`.
@@ -51,6 +168,7 @@ pub async fn serve(
         base_url: base_url.clone(),
         client: Mutex::new(ClientCapabilities::default()),
         choices: Choices::new(base_url),
+        turns: Turns::new(),
     });
     Agent
         .v1()
@@ -92,9 +210,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -117,9 +233,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -135,8 +249,15 @@ pub async fn serve(
                 async move |request: ListSessionsRequest, responder, cx| {
                     let bridge = Arc::clone(&bridge);
                     cx.spawn(async move {
-                        let response = list_sessions(&bridge, request).await;
-                        let _ = responder.respond(response);
+                        match list_sessions(&bridge, request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(protocol_error(error));
+                            }
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -156,21 +277,31 @@ pub async fn serve(
                             .lock()
                             .map(|caps| caps.elicitation.is_some())
                             .unwrap_or(false);
-                        match turn::run_prompt(
+                        let session_id = request.session_id.0.to_string();
+                        let cancel = bridge.turns.begin(&session_id);
+                        let result = turn::run_prompt(
                             &task_cx,
                             &bridge.base_url,
                             &bridge.choices,
-                            request.session_id.0.as_ref(),
+                            &session_id,
                             &request.prompt,
                             elicitation,
+                            &cancel,
                         )
-                        .await
-                        {
+                        .await;
+                        bridge.turns.end(&session_id, &cancel);
+                        match result {
                             Ok(reason) => {
                                 let _ = responder.respond(PromptResponse::new(reason));
                             }
-                            Err(error) => {
-                                let _ = responder.respond_with_error(turn::prompt_failure(&error));
+                            Err(turn::TurnFault::Client(error)) => {
+                                let error = AcpError::Client(error);
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(protocol_error(error));
+                            }
+                            Err(turn::TurnFault::Detail(message)) => {
+                                let _ =
+                                    responder.respond_with_error(turn::prompt_failure(&message));
                             }
                         }
                         Ok(())
@@ -189,25 +320,37 @@ pub async fn serve(
                     cx.spawn(async move {
                         let mode = request.mode_id.0.to_string();
                         let command = command::mode_command(&mode);
-                        let accepted = crate::client::post_conversation_command(
+                        match crate::client::post_conversation_command(
                             &bridge.base_url,
                             request.session_id.0.as_ref(),
                             &command,
                         )
                         .await
-                        .is_ok_and(|ack| ack.accepted);
-                        if accepted {
-                            let _ = task_cx.send_notification(SessionNotification::new(
-                                request.session_id.clone(),
-                                SessionUpdate::CurrentModeUpdate(
-                                    agent_client_protocol::v1::schema::CurrentModeUpdate::new(mode),
-                                ),
-                            ));
-                            let _ = responder.respond(SetSessionModeResponse::new());
-                        } else {
-                            log_acp(&acp_error("session mode was rejected"));
-                            let _ = responder
-                                .respond_with_error(agent_client_protocol::Error::invalid_params());
+                        {
+                            Ok(ack) if ack.accepted => {
+                                bridge
+                                    .choices
+                                    .store_mode(request.session_id.0.as_ref(), &mode);
+                                let _ = task_cx.send_notification(SessionNotification::new(
+                                    request.session_id.clone(),
+                                    SessionUpdate::CurrentModeUpdate(
+                                        agent_client_protocol::v1::schema::CurrentModeUpdate::new(
+                                            mode,
+                                        ),
+                                    ),
+                                ));
+                                let _ = responder.respond(SetSessionModeResponse::new());
+                            }
+                            Ok(ack) => {
+                                let error = ack_error("session mode was rejected", &ack.error);
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(protocol_error(error));
+                            }
+                            Err(error) => {
+                                let error = AcpError::Client(error);
+                                log_acp(&error);
+                                let _ = responder.respond_with_error(protocol_error(error));
+                            }
                         }
                         Ok(())
                     })?;
@@ -229,9 +372,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -254,9 +395,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -278,9 +417,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -302,9 +439,7 @@ pub async fn serve(
                             }
                             Err(error) => {
                                 log_acp(&error);
-                                let _ = responder.respond_with_error(
-                                    agent_client_protocol::Error::invalid_params(),
-                                );
+                                let _ = responder.respond_with_error(protocol_error(error));
                             }
                         }
                         Ok(())
@@ -320,13 +455,17 @@ pub async fn serve(
                 async move |note: CancelNotification, cx| {
                     let bridge = Arc::clone(&bridge);
                     cx.spawn(async move {
+                        bridge.turns.cancel(note.session_id.0.as_ref());
                         let command = command::cancel_command();
-                        let _ = crate::client::post_conversation_command(
+                        if let Err(error) = crate::client::post_conversation_command(
                             &bridge.base_url,
                             note.session_id.0.as_ref(),
                             &command,
                         )
-                        .await;
+                        .await
+                        {
+                            log_acp(&AcpError::Client(error));
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -372,11 +511,12 @@ async fn create_session(
     let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     let id = crate::client::create_conversation_body(&bridge.base_url, &body)
         .await
-        .map_err(|_| acp_error("conversation was not created"))?;
+        .map_err(AcpError::Client)?;
+    bridge.choices.store_mode(&id, "ask");
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     let options = bridge.choices.session_options(&id).await;
-    Ok(NewSessionResponse::new(SessionId::new(id))
-        .modes(modes("ask"))
+    Ok(NewSessionResponse::new(SessionId::new(id.clone()))
+        .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(options))
 }
 
@@ -390,10 +530,10 @@ async fn load_session(
     let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
-        .map_err(|_| acp_error("conversation was not attached"))?;
+        .map_err(AcpError::Client)?;
     let snapshot = crate::client::fetch_conversation(&bridge.base_url, &id)
         .await
-        .map_err(|_| acp_error("conversation was not loaded"))?;
+        .map_err(AcpError::Client)?;
     let entries = snapshot
         .transcript
         .as_ref()
@@ -411,11 +551,11 @@ async fn load_session(
             SessionId::new(id.as_str()),
             update,
         ))
-        .map_err(|_| acp_error("session replay failed"))?;
+        .map_err(AcpError::Protocol)?;
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     Ok(LoadSessionResponse::new()
-        .modes(modes("ask"))
+        .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(bridge.choices.session_options(&id).await))
 }
 
@@ -429,7 +569,7 @@ async fn resume_session(
     let body = create_body(bridge, &request.cwd, &request.mcp_servers, system)?;
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
-        .map_err(|_| acp_error("conversation was not attached"))?;
+        .map_err(AcpError::Client)?;
     if let Ok(snapshot) = crate::client::fetch_conversation(&bridge.base_url, &id).await
         && snapshot
             .summary
@@ -440,7 +580,7 @@ async fn resume_session(
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     Ok(ResumeSessionResponse::new()
-        .modes(modes("ask"))
+        .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(bridge.choices.session_options(&id).await))
 }
 
@@ -451,7 +591,7 @@ async fn delete_session(
     let id = request.session_id.0.to_string();
     crate::client::delete_conversation(&bridge.base_url, &id)
         .await
-        .map_err(|_| acp_error("session was not deleted"))?;
+        .map_err(AcpError::Client)?;
     bridge.choices.forget(&id);
     Ok(DeleteSessionResponse::new())
 }
@@ -464,9 +604,9 @@ async fn close_session(
     let ack =
         crate::client::post_conversation_command(&bridge.base_url, &id, &command::cancel_command())
             .await
-            .map_err(|_| acp_error("session close was rejected"))?;
+            .map_err(AcpError::Client)?;
     if !ack.accepted && ack.error != "no turn" {
-        return Err(acp_error("session close was rejected"));
+        return Err(ack_error("session close was rejected", &ack.error));
     }
     bridge.choices.forget(&id);
     Ok(CloseSessionResponse::new())
@@ -480,10 +620,13 @@ fn client_compacts(bridge: &Bridge) -> bool {
     })
 }
 
-async fn list_sessions(bridge: &Bridge, request: ListSessionsRequest) -> ListSessionsResponse {
-    let Ok(list) = crate::client::list_conversations(&bridge.base_url, false).await else {
-        return ListSessionsResponse::new(Vec::new());
-    };
+async fn list_sessions(
+    bridge: &Bridge,
+    request: ListSessionsRequest,
+) -> Result<ListSessionsResponse, AcpError> {
+    let list = crate::client::list_conversations(&bridge.base_url, false)
+        .await
+        .map_err(AcpError::Client)?;
     let cwd = request.cwd.map(|path| path.to_string_lossy().into_owned());
     let sessions = list
         .conversations
@@ -503,7 +646,7 @@ async fn list_sessions(bridge: &Bridge, request: ListSessionsRequest) -> ListSes
                 })
         })
         .collect();
-    ListSessionsResponse::new(sessions)
+    Ok(ListSessionsResponse::new(sessions))
 }
 
 async fn set_option(
@@ -529,9 +672,9 @@ async fn set_option(
         &command,
     )
     .await
-    .map_err(|_| acp_error("config update was rejected"))?;
+    .map_err(AcpError::Client)?;
     if !ack.accepted {
-        return Err(acp_error("config update was rejected"));
+        return Err(ack_error("config update was rejected", &ack.error));
     }
     let session = request.session_id.0.as_ref();
     bridge.choices.store(session, config_id, value).await;
@@ -594,7 +737,7 @@ fn mcp_server(
         agent_client_protocol::v1::schema::McpServer::Stdio(stdio) => {
             Some(harn_protocol::v1::AcpMcpServer {
                 name: stdio.name.clone(),
-                transport: "stdio".to_string(),
+                transport: harn_protocol::v1::McpTransportKind::Stdio as i32,
                 command: stdio.command.to_string_lossy().into_owned(),
                 args: stdio.args.clone(),
                 env: stdio
@@ -609,7 +752,7 @@ fn mcp_server(
         agent_client_protocol::v1::schema::McpServer::Http(http) => {
             Some(harn_protocol::v1::AcpMcpServer {
                 name: http.name.clone(),
-                transport: "http".to_string(),
+                transport: harn_protocol::v1::McpTransportKind::Http as i32,
                 command: String::new(),
                 args: Vec::new(),
                 env: Default::default(),
@@ -637,7 +780,7 @@ mod tests {
     fn kept(prompt: Option<&SystemPrompt>) -> String {
         match client_system_prompt(prompt) {
             Ok(text) => text,
-            Err(error) => panic!("{}", error.reason),
+            Err(error) => panic!("{}", error.text()),
         }
     }
 
@@ -659,6 +802,21 @@ mod tests {
         assert!(client_system_prompt(Some(&override_mode)).is_err());
         let empty = SystemPrompt::new(Vec::new());
         assert!(client_system_prompt(Some(&empty)).is_err());
+    }
+
+    #[test]
+    fn a_client_error_keeps_its_status_and_message() {
+        let error = super::client_protocol_error(crate::client::ClientError::Status {
+            status: 404,
+            detail: ": missing".to_string(),
+        });
+        assert_eq!(
+            error.code,
+            agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+        );
+        let text = error.to_string();
+        assert!(text.contains("404"));
+        assert!(text.contains("missing"));
     }
 }
 

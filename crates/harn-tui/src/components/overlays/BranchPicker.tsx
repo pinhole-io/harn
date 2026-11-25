@@ -3,6 +3,7 @@ import { useState } from 'react'
 
 import type { BranchChoice } from '../../features/chat'
 import { clampIndex } from '../../features/models/models'
+import { sanitizeTerminalText } from '../../rendering/terminalText'
 import { theme } from '../../rendering/theme'
 import {
   calculateModalLayout,
@@ -62,12 +63,14 @@ export function BranchPicker({
 
   return (
     <ModalShell layout={layout}>
-      <ModalHeader title={title} />
+      <ModalHeader title={sanitizeTerminalText(title)} />
       <ModalBody>
         {shown.map((choice, index) => {
           const row = start + index
           const marked = row === active
-          const label = `${choice.active ? '* ' : '  '}${choice.text || choice.id}`
+          const label = sanitizeTerminalText(
+            `${choice.active ? '* ' : '  '}${choice.text || choice.id}`,
+          )
           const background = marked ? theme.paletteSelection : theme.surface
           return (
             <box

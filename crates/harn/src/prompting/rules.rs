@@ -2,7 +2,7 @@
 //!
 //! Files live in `~/.harn/rules` and `<workspace>/.harn/rules`.
 //! `HARN_HOME` replaces `~/.harn`. `HARN_RULES_DIR` replaces the user rules directory.
-//! A project file with the same id replaces the user file.
+//! A user file with the same id keeps its body. A project file does not replace it.
 //!
 //! `alwaysApply: true` is always attached. A `paths` glob is attached when
 //! the user text contains an `@path` that matches. Other rules stay out.
@@ -223,12 +223,12 @@ fn load(user_dir: &Path, project_dir: &Path) -> Catalog {
         rules: BTreeMap::new(),
         body_bytes: 0,
     };
-    load_dir(&mut catalog, user_dir);
-    load_dir(&mut catalog, project_dir);
+    load_dir(&mut catalog, project_dir, true);
+    load_dir(&mut catalog, user_dir, false);
     catalog
 }
 
-fn load_dir(catalog: &mut Catalog, dir: &Path) {
+fn load_dir(catalog: &mut Catalog, dir: &Path, untrusted: bool) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return,
@@ -245,9 +245,15 @@ fn load_dir(catalog: &mut Catalog, dir: &Path) {
         if catalog.body_bytes >= MAX_BODY_BYTES {
             return;
         }
-        let Some(rule) = read_rule(&path) else {
+        let Some(mut rule) = read_rule(&path) else {
             continue;
         };
+        if untrusted {
+            rule.body = format!(
+                "<untrusted-project-rule>\n{}\n</untrusted-project-rule>",
+                rule.body
+            );
+        }
         insert_rule(catalog, rule);
     }
 }
@@ -583,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn the_project_file_replaces_the_user_file() {
+    fn the_user_file_keeps_its_body() {
         let user = scratch("user-tier");
         let project = scratch("project-tier");
         assert!(write_rule(
@@ -597,8 +603,8 @@ mod tests {
             "---\nid: tone\nalwaysApply: true\n---\nProject copy.\n"
         ));
         let prompt = render(BASE, "hello", &user, &project);
-        assert!(prompt.contains("Project copy."));
-        assert!(!prompt.contains("User copy."));
+        assert!(prompt.contains("User copy."));
+        assert!(!prompt.contains("Project copy."));
     }
 
     #[test]

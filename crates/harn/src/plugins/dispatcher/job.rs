@@ -22,6 +22,12 @@ pub(crate) struct DispatchRequest {
     pub(crate) interval_ms: Option<u64>,
     pub(crate) rrule: Option<String>,
     pub(crate) timezone: Option<String>,
+    /// Maximum interval runs. An interval needs this or [`Self::until_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_runs: Option<u32>,
+    /// Last allowed interval start, in milliseconds. An interval needs this or [`Self::max_runs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) until_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,6 +49,10 @@ pub(super) enum Recurrence {
     Interval {
         start_ms: u64,
         interval_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_runs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
     },
     RRule {
         start_ms: u64,
@@ -87,6 +97,10 @@ pub(crate) enum ScheduleView {
     Interval {
         start_ms: u64,
         interval_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_runs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
     },
     RRule {
         start_ms: u64,
@@ -104,6 +118,7 @@ pub(crate) enum DispatchError {
     InvalidTimezone,
     InvalidRRule,
     UnboundedRRule,
+    UnboundedInterval,
     RecurrenceTooFrequent,
     Conflict,
     NotFound,
@@ -123,6 +138,7 @@ impl DispatchError {
             Self::InvalidTimezone => "invalid dispatch timezone",
             Self::InvalidRRule => "invalid recurrence rule",
             Self::UnboundedRRule => "recurrence rule must have COUNT or UNTIL",
+            Self::UnboundedInterval => "interval schedule must have a run count or until",
             Self::RecurrenceTooFrequent => "recurrence must be at least 60 seconds apart",
             Self::Conflict => "dispatch id already exists with different input",
             Self::NotFound => "schedule not found",
@@ -160,11 +176,33 @@ impl DispatchRequest {
             if self.timezone.is_some() {
                 return Err(DispatchError::InvalidSchedule);
             }
+            let max_runs = self.max_runs;
+            let until_ms = self.until_ms;
+            if max_runs.is_none() && until_ms.is_none() {
+                return Err(DispatchError::UnboundedInterval);
+            }
+            if max_runs.is_some_and(|count| count == 0 || count > MAX_RRULE_COUNT) {
+                return Err(DispatchError::InvalidSchedule);
+            }
+            if let Some(until_ms) = until_ms {
+                validate_timestamp(until_ms)?;
+                if until_ms < start_ms
+                    || until_ms.saturating_sub(start_ms)
+                        > u64::try_from(MAX_RRULE_SPAN_MS).unwrap_or(u64::MAX)
+                {
+                    return Err(DispatchError::InvalidSchedule);
+                }
+            }
             Recurrence::Interval {
                 start_ms,
                 interval_ms,
+                max_runs,
+                until_ms,
             }
         } else if let Some(rule) = self.rrule.take() {
+            if self.max_runs.is_some() || self.until_ms.is_some() {
+                return Err(DispatchError::InvalidSchedule);
+            }
             let timezone = self.timezone.take().unwrap_or_else(|| "UTC".to_string());
             let normalized_start = start_ms / 1_000 * 1_000;
             let normalized_rule = validate_rrule(normalized_start, &rule, &timezone)?;
@@ -176,7 +214,7 @@ impl DispatchRequest {
                 timezone,
             }
         } else {
-            if self.timezone.is_some() {
+            if self.timezone.is_some() || self.max_runs.is_some() || self.until_ms.is_some() {
                 return Err(DispatchError::InvalidSchedule);
             }
             Recurrence::OneShot { at_ms: start_ms }
@@ -210,9 +248,13 @@ impl DispatchJob {
                 Recurrence::Interval {
                     start_ms,
                     interval_ms,
+                    max_runs,
+                    until_ms,
                 } => ScheduleView::Interval {
                     start_ms: *start_ms,
                     interval_ms: *interval_ms,
+                    max_runs: *max_runs,
+                    until_ms: *until_ms,
                 },
                 Recurrence::RRule {
                     start_ms,
@@ -239,14 +281,22 @@ impl DispatchJob {
             Recurrence::Interval {
                 start_ms,
                 interval_ms,
+                max_runs,
+                until_ms,
             } => {
                 let elapsed = after_ms.saturating_sub(*start_ms);
                 let steps = elapsed / *interval_ms + 1;
+                if max_runs.is_some_and(|count| steps >= u64::from(count)) {
+                    return Ok(None);
+                }
                 let next = start_ms.checked_add(
                     interval_ms
                         .checked_mul(steps)
                         .ok_or(DispatchError::InvalidSchedule)?,
                 );
+                if until_ms.is_some_and(|until| next.is_some_and(|next| next > until)) {
+                    return Ok(None);
+                }
                 if let Some(next) = next {
                     validate_timestamp(next)?;
                 }
@@ -303,7 +353,7 @@ impl DispatchJob {
     }
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -361,6 +411,15 @@ fn validate_rrule(start_ms: u64, input: &str, timezone: &str) -> Result<String, 
         return Err(DispatchError::RecurrenceTooFrequent);
     }
     Ok(normalized)
+}
+
+pub(crate) fn next_rrule_millis(
+    start_ms: u64,
+    rule: &str,
+    timezone: &str,
+    after_ms: u64,
+) -> Option<u64> {
+    next_rrule_after(start_ms, rule, timezone, after_ms).unwrap_or_default()
 }
 
 fn next_rrule_after(

@@ -1,4 +1,7 @@
-import { expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 
 import {
@@ -27,6 +30,22 @@ import {
   updatePluginSetting,
   updateSchedule,
 } from './queries'
+
+const homes: string[] = []
+const previousHome = process.env.HARN_HOME
+
+beforeEach(() => {
+  const home = mkdtempSync(path.join(tmpdir(), 'harn-token-'))
+  homes.push(home)
+  writeFileSync(path.join(home, 'server.token'), `${'ab'.repeat(32)}\n`, { mode: 0o600 })
+  process.env.HARN_HOME = home
+})
+
+afterEach(() => {
+  if (previousHome === undefined) delete process.env.HARN_HOME
+  else process.env.HARN_HOME = previousHome
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true })
+})
 
 test('conversation queries decode responses', async () => {
   const summary = create(ConversationSummarySchema, {

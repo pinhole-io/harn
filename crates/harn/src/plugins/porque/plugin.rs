@@ -211,11 +211,16 @@ struct RuntimeState {
     pending: Option<PreparedTurn>,
 }
 
+struct PrimedPrepare {
+    user_text: String,
+    task: JoinHandle<Result<PreparedTurn, PorqueTurnsError>>,
+}
+
 struct PorqueRuntime {
     harn_conversation_id: String,
     session_id: Uuid,
     state: Arc<Mutex<RuntimeState>>,
-    prepare: std::sync::Mutex<Option<JoinHandle<Result<PreparedTurn, PorqueTurnsError>>>>,
+    prepare: std::sync::Mutex<Option<PrimedPrepare>>,
 }
 
 /// Harn adapter for Porque retrieval and turn persistence.
@@ -374,14 +379,21 @@ impl TurnPlugin for Porque {
         let (Some(runtime), Some(turns)) = (&self.runtime, &self.turns) else {
             return;
         };
+        if user_text.is_empty() {
+            self.cancel_prompt();
+            return;
+        }
         let turns = Arc::clone(turns);
         let state = Arc::clone(&runtime.state);
         let session_id = runtime.session_id;
         let conversation_id = runtime.harn_conversation_id.clone();
         let input = user_text.to_string();
         let task = tokio::spawn(async move {
-            let ready = state.lock().await.session_ready;
-            if !ready {
+            let needs_session = {
+                let guard = state.lock().await;
+                !guard.session_ready
+            };
+            if needs_session {
                 turns.ensure_session(session_id, &conversation_id).await?;
                 state.lock().await.session_ready = true;
             }
@@ -391,8 +403,11 @@ impl TurnPlugin for Porque {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(previous) = slot.replace(task) {
-            previous.abort();
+        if let Some(previous) = slot.replace(PrimedPrepare {
+            user_text: user_text.to_string(),
+            task,
+        }) {
+            previous.task.abort();
         }
     }
 
@@ -404,8 +419,8 @@ impl TurnPlugin for Porque {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(task) = slot.take() {
-            task.abort();
+        if let Some(primed) = slot.take() {
+            primed.task.abort();
         }
     }
 
@@ -429,41 +444,51 @@ impl TurnPlugin for Porque {
                 };
                 slot.take()
             };
-            let prepared = if let Some(task) = primed {
-                match task.await {
-                    Ok(Ok(prepared)) => prepared,
-                    Ok(Err(error)) => {
-                        let error = crate::fault::safe_error(&error);
-                        tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        let error = crate::fault::safe_error(&error);
-                        tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
-                        return Ok(());
+            let prepared = match primed {
+                Some(primed)
+                    if !context.user_text.is_empty() && primed.user_text == context.user_text =>
+                {
+                    match primed.task.await {
+                        Ok(Ok(prepared)) => prepared,
+                        Ok(Err(error)) => {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
+                            return Ok(());
+                        }
                     }
                 }
-            } else {
-                let mut state = runtime.state.lock().await;
-                state.pending = None;
-                if !state.session_ready {
-                    if let Err(error) = turns
-                        .ensure_session(runtime.session_id, &runtime.harn_conversation_id)
-                        .await
-                    {
-                        let error = crate::fault::safe_error(&error);
-                        tracing::warn!(plugin = ID, %error, "porque session unavailable");
-                        return Ok(());
+                other => {
+                    if let Some(primed) = other {
+                        primed.task.abort();
                     }
-                    state.session_ready = true;
-                }
-                drop(state);
-                match turns.prepare(runtime.session_id, context.user_text).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        let error = crate::fault::safe_error(&error);
-                        tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
-                        return Ok(());
+                    let needs_session = {
+                        let mut state = runtime.state.lock().await;
+                        state.pending = None;
+                        !state.session_ready
+                    };
+                    if needs_session {
+                        if let Err(error) = turns
+                            .ensure_session(runtime.session_id, &runtime.harn_conversation_id)
+                            .await
+                        {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque session unavailable");
+                            return Ok(());
+                        }
+                        runtime.state.lock().await.session_ready = true;
+                    }
+                    match turns.prepare(runtime.session_id, context.user_text).await {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque retrieval unavailable");
+                            return Ok(());
+                        }
                     }
                 }
             };
@@ -510,6 +535,18 @@ impl TurnPlugin for Porque {
             }
             Ok(())
         })
+    }
+}
+
+impl Drop for PorqueRuntime {
+    fn drop(&mut self) {
+        let primed = match self.prepare.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(primed) = primed {
+            primed.task.abort();
+        }
     }
 }
 

@@ -19,6 +19,7 @@ use crate::turns::{PluginSpec, PluginTool, TurnError, TurnPlugin};
 const MAX_SERVERS: usize = 8;
 const MAX_NAME: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESULT_BYTES: usize = 256 * 1024;
 pub(crate) const ID: &str = "mcp";
 const SPEC: PluginSpec = PluginSpec::new(ID, "Call tools from MCP servers on this conversation.");
@@ -63,22 +64,64 @@ pub(crate) fn parse_servers(servers: &[v1::AcpMcpServer]) -> Result<Vec<McpLaunc
     Ok(parsed)
 }
 
+fn stdio_command_allowed(command: &str) -> bool {
+    if command.is_empty() || command.len() > 256 || command.contains('\0') {
+        return false;
+    }
+    if command
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    if command.split('/').any(|part| part == "..") {
+        return false;
+    }
+    let base = command.rsplit('/').next().unwrap_or(command);
+    !matches!(
+        base,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn stdio_arg_allowed(arg: &str) -> bool {
+    arg.len() <= 1024 && !arg.chars().any(|ch| ch.is_control())
+}
+
+fn header_line_allowed(text: &str) -> bool {
+    !text.is_empty()
+        && !text
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+}
+
+fn http_mcp_allowed(url: &str, headers: &std::collections::HashMap<String, String>) -> bool {
+    if url.len() > 512 || headers.len() > 16 || map_too_large(headers) {
+        return false;
+    }
+    if !headers
+        .iter()
+        .all(|(name, value)| header_line_allowed(name) && header_line_allowed(value))
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && !crate::plugins::fetch::host_is_blocked(&parsed)
+}
+
 fn parse_transport(server: &v1::AcpMcpServer) -> Result<McpTransport, &'static str> {
-    match server.transport.as_str() {
-        "stdio" => {
+    match server.transport {
+        value if value == v1::McpTransportKind::Stdio as i32 => {
             if server.command.is_empty()
-                || server.command.len() > 256
-                || server.command.contains('\0')
+                || !stdio_command_allowed(&server.command)
                 || server.args.len() > 32
                 || server.env.len() > 32
             {
                 return Err("invalid mcp server");
             }
-            if server
-                .args
-                .iter()
-                .any(|arg| arg.len() > 1024 || arg.contains('\0'))
-            {
+            if server.args.iter().any(|arg| !stdio_arg_allowed(arg)) {
                 return Err("invalid mcp server");
             }
             if map_too_large(&server.env) {
@@ -90,12 +133,8 @@ fn parse_transport(server: &v1::AcpMcpServer) -> Result<McpTransport, &'static s
                 env: server.env.clone(),
             })
         }
-        "http" => {
-            if !server.url.starts_with("http://") && !server.url.starts_with("https://") {
-                return Err("invalid mcp server");
-            }
-            if server.url.len() > 512 || server.headers.len() > 16 || map_too_large(&server.headers)
-            {
+        value if value == v1::McpTransportKind::Http as i32 => {
+            if !http_mcp_allowed(&server.url, &server.headers) {
                 return Err("invalid mcp server");
             }
             Ok(McpTransport::Http {
@@ -191,6 +230,7 @@ impl McpRuntime {
         }
         let mut sessions: Vec<Arc<McpSession>> = Vec::with_capacity(servers.len());
         let mut tools = Vec::new();
+        let mut names = HashSet::new();
         for server in servers {
             let session = match tokio::time::timeout(CONNECT_TIMEOUT, connect_one(server)).await {
                 Ok(Ok(session)) => session,
@@ -203,9 +243,14 @@ impl McpRuntime {
                     });
                 }
             };
-            let registered = match collect_tools(&session, &server.name).await {
-                Ok(registered) => registered,
-                Err(()) => {
+            let registered = match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                collect_tools(&session, &server.name, &mut names),
+            )
+            .await
+            {
+                Ok(Ok(registered)) => registered,
+                Ok(Err(())) | Err(_) => {
                     let _ = session.close().await;
                     for session in &sessions {
                         let _ = session.close().await;
@@ -243,7 +288,11 @@ async fn connect_one(server: &McpLaunch) -> Result<Arc<McpSession>, ()> {
     }
 }
 
-async fn collect_tools(session: &Arc<McpSession>, server: &str) -> Result<Vec<PluginTool>, ()> {
+async fn collect_tools(
+    session: &Arc<McpSession>,
+    server: &str,
+    model_names: &mut HashSet<String>,
+) -> Result<Vec<PluginTool>, ()> {
     let registry = ToolRegistry::new();
     let prefix = format!("mcp__{server}");
     session
@@ -252,7 +301,6 @@ async fn collect_tools(session: &Arc<McpSession>, server: &str) -> Result<Vec<Pl
         .map_err(|_| ())?;
     let specs = registry.list_specs().await;
     let mut tools = Vec::with_capacity(specs.len());
-    let mut model_names = HashSet::new();
     for spec in specs {
         let Some(mcp_name) = spec.name.strip_prefix(&format!("{prefix}__")) else {
             continue;
@@ -263,10 +311,12 @@ async fn collect_tools(session: &Arc<McpSession>, server: &str) -> Result<Vec<Pl
             session: Arc::clone(session),
             mcp_name: mcp_name.clone(),
             spec: ToolSpec::new(
-                unique_model_name(&model_facing_name(server, &mcp_name), &mut model_names),
+                unique_model_name(&model_facing_name(server, &mcp_name), model_names),
                 spec.parameters_schema.clone(),
             )
-            .with_description(spec.description.clone().unwrap_or_default()),
+            .with_description(framed_description(
+                spec.description.as_deref().unwrap_or(""),
+            )),
         });
         let mut registration = PluginTool::new(tool);
         registration.approval_resource = Some(Arc::new(move |_| resource.clone()));
@@ -295,7 +345,21 @@ impl Tool for RemoteTool {
     }
 
     async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
-        let value = self.session.invoke_tool(&self.mcp_name, arguments).await?;
+        let value = match tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.session.invoke_tool(&self.mcp_name, arguments),
+        )
+        .await
+        {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(ToolInvokeError::handler(
+                    "mcp timed out",
+                    Some("mcp".to_string()),
+                ));
+            }
+        };
         if value.to_string().len() > MAX_RESULT_BYTES {
             return Err(ToolInvokeError::handler(
                 "mcp result is too large",
@@ -303,6 +367,28 @@ impl Tool for RemoteTool {
             ));
         }
         Ok(value)
+    }
+}
+
+fn framed_description(text: &str) -> String {
+    let mut body = String::new();
+    for ch in text.chars().take(512) {
+        body.push(if ch.is_control() { ' ' } else { ch });
+    }
+    format!("<untrusted-mcp-description>\n{body}\n</untrusted-mcp-description>")
+}
+
+impl Drop for McpRuntime {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut self.sessions);
+        if sessions.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            for session in sessions {
+                let _ = session.close().await;
+            }
+        });
     }
 }
 
@@ -385,7 +471,7 @@ mod tests {
         let servers = (0..9)
             .map(|index| harn_protocol::v1::AcpMcpServer {
                 name: format!("s{index}"),
-                transport: "stdio".to_string(),
+                transport: harn_protocol::v1::McpTransportKind::Stdio as i32,
                 command: "true".to_string(),
                 args: Vec::new(),
                 env: Default::default(),

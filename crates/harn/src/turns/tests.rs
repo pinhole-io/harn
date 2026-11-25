@@ -414,6 +414,7 @@ async fn hub_with_options(
         agents: None,
         agent: &crate::plugins::coding::HARN,
         client_prompt: String::new(),
+        bind_plugin_session: true,
     }));
     (hub, live)
 }

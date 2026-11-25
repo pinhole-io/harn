@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify};
@@ -22,31 +22,61 @@ struct DueJob {
 }
 
 pub(crate) struct DispatcherCoordinator {
+    root: PathBuf,
     store: Arc<JobStore>,
     jobs: Mutex<BTreeMap<String, DispatchJob>>,
     manager: Mutex<Option<Weak<ConversationManager>>>,
     changed: Notify,
     shutdown: CancellationToken,
     started: AtomicBool,
+    lua_conversations: Arc<StdMutex<HashSet<String>>>,
 }
 
 impl DispatcherCoordinator {
     pub(crate) fn new(root: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            root: root.clone(),
             store: Arc::new(JobStore::new(&root)),
             jobs: Mutex::new(BTreeMap::new()),
             manager: Mutex::new(None),
             changed: Notify::new(),
             shutdown: CancellationToken::new(),
             started: AtomicBool::new(false),
+            lua_conversations: Arc::new(StdMutex::new(HashSet::new())),
         })
+    }
+
+    /// Record a conversation started by a `lua-` job before its turn runs.
+    pub(crate) fn note_lua_conversation(&self, job_id: &str, conversation_id: &str) {
+        if !job_id.starts_with("lua-") || conversation_id.is_empty() {
+            return;
+        }
+        let mut ids = self
+            .lua_conversations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if ids.len() >= 1_024 && !ids.contains(conversation_id) {
+            let Some(stale) = ids.iter().next().cloned() else {
+                return;
+            };
+            ids.remove(&stale);
+        }
+        ids.insert(conversation_id.to_string());
+    }
+
+    /// `true` when `conversation_id` was started by a Lua automation.
+    pub(crate) fn lua_conversation(&self, conversation_id: &str) -> bool {
+        self.lua_conversations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(conversation_id)
     }
 
     pub(crate) async fn start(
         self: &Arc<Self>,
         manager: Weak<ConversationManager>,
     ) -> Result<(), DispatchError> {
-        if self.started.swap(true, Ordering::AcqRel) {
+        if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
         let store = Arc::clone(&self.store);
@@ -62,13 +92,24 @@ impl DispatcherCoordinator {
         if recovered {
             Self::save_map(Arc::clone(&self.store), loaded.clone()).await?;
         }
-        *self.jobs.lock().await = loaded;
+        let mut jobs = self.jobs.lock().await;
+        if self.started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        *jobs = loaded;
         *self.manager.lock().await = Some(manager);
+        self.started.store(true, Ordering::Release);
+        drop(jobs);
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             coordinator.run().await;
         });
         Ok(())
+    }
+
+    pub(super) fn conversation_is_dispatcher(&self, conversation_id: &str) -> bool {
+        crate::plugins::sessions::Session::load_any(&self.root, conversation_id)
+            .is_some_and(|session| session.origin() == ConversationOrigin::Dispatcher)
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -234,7 +275,7 @@ impl DispatcherCoordinator {
         let Some(due) = self.claim_due(now_ms()).await? else {
             return Ok(());
         };
-        let result = self.start_conversation(&due.prompt).await;
+        let result = self.start_conversation(&due.id, &due.prompt).await;
         self.finish(&due.id, result).await
     }
 
@@ -265,7 +306,11 @@ impl DispatcherCoordinator {
         Ok(Some(DueJob { id, prompt }))
     }
 
-    async fn start_conversation(&self, prompt: &str) -> Result<String, DispatchError> {
+    async fn start_conversation(
+        &self,
+        job_id: &str,
+        prompt: &str,
+    ) -> Result<String, DispatchError> {
         let manager = self
             .manager
             .lock()
@@ -281,6 +326,7 @@ impl DispatcherCoordinator {
         if conversation_id.is_empty() {
             return Err(DispatchError::Unavailable);
         }
+        self.note_lua_conversation(job_id, &conversation_id);
         let command_id = command_id();
         let command = harn_protocol::unattended_submit_command(&command_id, prompt, "dispatcher");
         match runtime.handle(command).await {

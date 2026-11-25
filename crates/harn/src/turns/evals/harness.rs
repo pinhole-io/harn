@@ -351,6 +351,7 @@ pub(super) async fn open(
         agents,
         agent: &crate::plugins::coding::HARN,
         client_prompt: String::new(),
+        bind_plugin_session: true,
     }));
     EvalSession {
         hub,

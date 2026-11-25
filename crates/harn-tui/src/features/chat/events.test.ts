@@ -29,8 +29,9 @@ describe('view events', () => {
       usage: { prompt: 12400, cached: 8200 },
     })
 
-    const error = envelope('error', { message: 'turn failed' })
+    const error = envelope('error', { message: 'turn failed', commandId: 'c1' })
     expect(viewEvent(error, 'c1')).toEqual({ kind: 'error', text: 'turn failed' })
+    expect(viewEvent(error, 'other')).toEqual({ kind: 'ignore' })
 
     const tool = toolEnvelope(ToolPhase.CALL, true, '', '{}', 'other')
     expect(viewEvent(tool, 'c1')).toEqual({ kind: 'ignore' })

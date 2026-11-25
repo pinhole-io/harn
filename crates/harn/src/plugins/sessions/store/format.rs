@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SESSION_VERSION: u32 = 3;
 pub(crate) const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_STORE_ID_BYTES: usize = 128;
 pub(crate) const KEEP_RECENT_TOKENS: u32 = 20_000;
 const MAX_STORED_IMAGE_COUNT: usize = 4;
 const MAX_STORED_IMAGE_BYTES: usize = 900 * 1024;
@@ -697,7 +698,10 @@ pub(super) fn header_from_line(line: JsonLine) -> Result<Header, ()> {
             parent_session,
             visibility,
             origin,
-        } if (matches!(version, 1 | 2 | SESSION_VERSION)) && !id.is_empty() && !cwd.is_empty() => {
+        } if (matches!(version, 1 | 2 | SESSION_VERSION))
+            && valid_store_id(&id)
+            && !cwd.is_empty() =>
+        {
             Ok(Header {
                 version: SESSION_VERSION,
                 id,
@@ -736,6 +740,15 @@ pub(crate) fn encode_cwd(cwd: &str) -> String {
     }
     safe.push_str("--");
     safe
+}
+
+/// Reject an id that could escape the session directory or exhaust a read.
+pub(super) fn valid_store_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_STORE_ID_BYTES
+        && !id
+            .bytes()
+            .any(|byte| byte == 0 || byte == b'/' || byte == b'\\')
 }
 
 pub(super) fn non_empty(value: &str) -> Option<String> {

@@ -1,4 +1,4 @@
-export { viewEvent } from './events'
+export { questionFromRequest, viewEvent } from './events'
 export { applyView, beginTurn, failTurn, localNotice, noteCommand } from './reducer'
 export { activeEntries, branchChoices, sessionFromSnapshot, treeChoices } from './snapshot'
 export { MAX_PROMPT_BYTES, plain, promptProblem } from './text'

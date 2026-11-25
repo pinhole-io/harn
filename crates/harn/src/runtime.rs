@@ -59,7 +59,7 @@ pub enum RuntimeError {
 
 impl RuntimeError {
     fn message(text: impl AsRef<str>) -> Self {
-        Self::Message(clip(text.as_ref()))
+        Self::Message(clip(&crate::fault::sanitize(text.as_ref())))
     }
 }
 
@@ -152,6 +152,7 @@ pub struct Session {
     state: Mutex<Option<AppState>>,
     next: AtomicU64,
     workspace: PathBuf,
+    switch: Mutex<()>,
 }
 
 impl Session {
@@ -193,10 +194,17 @@ impl Session {
             host_bins,
             shell_host: config.shell_host,
             delegate_client: false,
+            lua_dir: None,
+            lua_packages: Vec::new(),
+            lua_permissions: harn_lua::PermissionSpec::default(),
+            lua_package_permissions: harn_lua::PermissionSpec::default(),
         })
         .await
         .map_err(|error| RuntimeError::message(crate::fault::safe_error(&error)))?;
-        let workspace = crate::turns::validate_workspace(&workspace.to_string_lossy())
+        let raw = workspace.to_string_lossy().into_owned();
+        let workspace = tokio::task::spawn_blocking(move || crate::turns::validate_workspace(&raw))
+            .await
+            .unwrap_or(Err("invalid workspace"))
             .map_err(RuntimeError::message)?;
         let hub = match state
             .conversations
@@ -219,6 +227,7 @@ impl Session {
             state: Mutex::new(Some(state)),
             next: AtomicU64::new(1),
             workspace,
+            switch: Mutex::new(()),
         })
     }
 
@@ -231,6 +240,9 @@ impl Session {
             .map_err(|error| RuntimeError::message(error.message()))?;
         let mut rows = Vec::new();
         for summary in listed.conversations {
+            if !same_workspace(&summary.cwd, &self.workspace) {
+                continue;
+            }
             push_row(
                 &mut rows,
                 summary.id,
@@ -243,6 +255,9 @@ impl Session {
             &crate::plugins::sessions::session_root(),
         );
         for summary in disk {
+            if !same_workspace(&summary.cwd, &self.workspace) {
+                continue;
+            }
             push_row(
                 &mut rows,
                 summary.id,
@@ -262,7 +277,7 @@ impl Session {
 
     /// The open conversation. Creates one when none is open.
     pub async fn ensure_thread(&self) -> Result<String, RuntimeError> {
-        let current = self.hub.lock().await.conversation_id.clone();
+        let current = self.hub.lock().await.conversation_id();
         if !current.is_empty() {
             return Ok(current);
         }
@@ -283,30 +298,35 @@ impl Session {
         id: Option<&str>,
         folder: Option<&Path>,
     ) -> Result<ThreadView, RuntimeError> {
+        let _gate = self.switch.lock().await;
+        self.open_in_locked(id, folder).await
+    }
+
+    async fn open_in_locked(
+        &self,
+        id: Option<&str>,
+        folder: Option<&Path>,
+    ) -> Result<ThreadView, RuntimeError> {
+        if matches!(id, Some("")) {
+            return Err(RuntimeError::message("invalid conversation id"));
+        }
         let conversations = self.conversations().await?;
         let current = self.hub.lock().await.clone();
-        let workspace = if id.is_none_or(|value| value.is_empty()) {
+        let workspace = if id.is_none() {
             match folder {
-                Some(path) => crate::turns::validate_workspace(&path.to_string_lossy())
-                    .map_err(RuntimeError::message)?,
+                Some(path) => {
+                    let raw = path.to_string_lossy().into_owned();
+                    tokio::task::spawn_blocking(move || crate::turns::validate_workspace(&raw))
+                        .await
+                        .unwrap_or(Err("invalid workspace"))
+                        .map_err(RuntimeError::message)?
+                }
                 None => self.workspace.clone(),
             }
         } else {
             self.workspace.clone()
         };
         if !current.is_idle().await {
-            if id.is_none_or(|value| value.is_empty()) {
-                let hub = conversations
-                    .create_with_client(
-                        crate::plugins::sessions::ConversationVisibility::User,
-                        crate::plugins::sessions::ConversationOrigin::User,
-                        Some(workspace),
-                        crate::turns::ClientOffer::default(),
-                    )
-                    .await
-                    .map_err(|error| RuntimeError::message(error.message()))?;
-                return view_of(&hub).await;
-            }
             return self.view_while_busy(&current, id).await;
         }
         let hub = match id {
@@ -325,7 +345,11 @@ impl Session {
                 .map_err(|error| RuntimeError::message(error.message()))?,
         };
         let view = view_of(&hub).await?;
-        *self.hub.lock().await = hub;
+        let mut slot = self.hub.lock().await;
+        if !slot.is_idle().await {
+            return self.view_while_busy(&slot, id).await;
+        }
+        *slot = hub;
         Ok(view)
     }
 
@@ -336,7 +360,7 @@ impl Session {
         id: Option<&str>,
     ) -> Result<ThreadView, RuntimeError> {
         match id {
-            Some(id) if !id.is_empty() && id != current.conversation_id => self.disk_view(id),
+            Some(id) if !id.is_empty() && id != current.conversation_id() => self.disk_view(id),
             _ => view_of(current).await,
         }
     }
@@ -379,7 +403,7 @@ impl Session {
         if !current.is_idle().await {
             return Err(RuntimeError::message("a turn is already running"));
         }
-        let active = current.conversation_id.clone();
+        let active = current.conversation_id();
         conversations
             .delete(id)
             .await
@@ -390,7 +414,10 @@ impl Session {
         let rows = self.threads().await?;
         let next = rows.into_iter().find(|row| row.id != id);
         let view = match next {
-            Some(row) => self.open_thread(Some(&row.id)).await?,
+            Some(row) => match self.open_thread(Some(&row.id)).await {
+                Ok(view) => view,
+                Err(_) => self.open_thread(None).await?,
+            },
             None => self.open_thread(None).await?,
         };
         Ok(Some(view))
@@ -426,7 +453,17 @@ impl Session {
             return Err(RuntimeError::message("a turn is already running"));
         }
         let command = harn_protocol::set_model_command(&self.fresh_id(), model, SOURCE);
-        match hub.handle(command).await {
+        let outcome = match self.conversations().await {
+            Ok(conversations) => {
+                let id = hub.conversation_id();
+                conversations
+                    .handle(&id, command)
+                    .await
+                    .map_err(|error| RuntimeError::message(error.message()))?
+            }
+            Err(_) => hub.handle(command).await,
+        };
+        match outcome {
             CommandOutcome::Ack(ack) if ack.accepted => Ok(()),
             CommandOutcome::Ack(ack) => Err(RuntimeError::message(if ack.error.is_empty() {
                 "invalid model"
@@ -458,7 +495,12 @@ impl Session {
 
     /// At most 20 workspace paths for an `@` query.
     pub async fn paths(&self, query: &str) -> Result<Vec<String>, RuntimeError> {
-        let paths = crate::plugins::tools_core::mention_paths().await;
+        let hub = self.hub.lock().await.clone();
+        let root = hub
+            .workspace_path()
+            .await
+            .unwrap_or_else(|| self.workspace.clone());
+        let paths = crate::plugins::tools_core::mention_paths_under(&root).await;
         Ok(filter_paths(query, &paths))
     }
 
@@ -501,6 +543,9 @@ impl Session {
         let mut streamed = false;
         let mut replay = subscription.replay.into_iter();
         let mut live = subscription.live;
+        let mut cancel_on_drop = CancelReader {
+            hub: Some(Arc::clone(&hub)),
+        };
         loop {
             let frame = if let Some(event) = replay.next() {
                 event.frame
@@ -508,9 +553,11 @@ impl Session {
                 match live.recv().await {
                     Ok(event) => event.frame,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        hub.cancel_active().await;
                         return Err(RuntimeError::message("event stream lagged"));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        hub.cancel_active().await;
                         return Err(RuntimeError::message("the turn ended"));
                     }
                 }
@@ -529,6 +576,7 @@ impl Session {
                 )
                 .await?
             {
+                cancel_on_drop.disarm();
                 return Ok(PromptReply {
                     text: reply,
                     streamed,
@@ -539,11 +587,13 @@ impl Session {
 
     /// Stop the conversation and the plugins.
     pub async fn shutdown(&self) {
-        if let Some(state) = self.state.lock().await.take() {
+        let state = self.state.lock().await.take();
+        if let Some(state) = state {
             state.shutdown_resources().await;
             return;
         }
-        self.hub.lock().await.shutdown().await;
+        let hub = self.hub.lock().await.clone();
+        hub.shutdown().await;
     }
 
     async fn conversations(&self) -> Result<Arc<crate::turns::ConversationManager>, RuntimeError> {
@@ -603,6 +653,7 @@ impl Session {
                 Ok(Some(reply.text.clone()))
             }
             v1::agent_event::Event::Error(error) if error.command_id == command_id => {
+                hub.cancel_active().await;
                 Err(RuntimeError::message(&error.message))
             }
             v1::agent_event::Event::PromptCancelled(cancelled)
@@ -611,7 +662,13 @@ impl Session {
                 Err(RuntimeError::message("the turn was cancelled"))
             }
             v1::agent_event::Event::InputRequest(request) if request.command_id == command_id => {
-                self.answer_input(hub, request, on_ask).await?;
+                let hub = Arc::clone(hub);
+                let request = request.clone();
+                let on_ask = Arc::clone(on_ask);
+                let command_id = self.fresh_id();
+                tokio::spawn(async move {
+                    let _ = Self::answer_input(&hub, &command_id, &request, &on_ask).await;
+                });
                 Ok(None)
             }
             _ => Ok(None),
@@ -619,8 +676,8 @@ impl Session {
     }
 
     async fn answer_input(
-        &self,
         hub: &Arc<TurnHub>,
+        command_id: &str,
         request: &v1::InputRequest,
         on_ask: &Arc<impl Fn(ToolAsk) -> ToolAnswer + Send + Sync + 'static>,
     ) -> Result<(), RuntimeError> {
@@ -631,13 +688,9 @@ impl Session {
                 let answer = tokio::task::spawn_blocking(move || callback(ask))
                     .await
                     .unwrap_or(ToolAnswer::Deny);
-                approval_command(&self.fresh_id(), &request.request_id, answer)
+                approval_command(command_id, &request.request_id, answer)
             }
-            _ => harn_protocol::answer_cancelled_command(
-                &self.fresh_id(),
-                &request.request_id,
-                SOURCE,
-            ),
+            _ => harn_protocol::answer_cancelled_command(command_id, &request.request_id, SOURCE),
         };
         match hub.handle(command).await {
             CommandOutcome::Ack(ack) if ack.accepted => Ok(()),
@@ -689,6 +742,32 @@ fn clip_chars(text: &str, max: usize) -> String {
     out
 }
 
+fn same_workspace(folder: &str, workspace: &std::path::Path) -> bool {
+    let folder = std::path::Path::new(folder);
+    folder == workspace
+}
+
+struct CancelReader {
+    hub: Option<Arc<TurnHub>>,
+}
+
+impl CancelReader {
+    fn disarm(&mut self) {
+        self.hub.take();
+    }
+}
+
+impl Drop for CancelReader {
+    fn drop(&mut self) {
+        let Some(hub) = self.hub.take() else {
+            return;
+        };
+        tokio::spawn(async move {
+            hub.cancel_active().await;
+        });
+    }
+}
+
 fn push_row(
     rows: &mut Vec<ThreadRow>,
     id: String,
@@ -712,10 +791,10 @@ async fn view_of(hub: &TurnHub) -> Result<ThreadView, RuntimeError> {
         .snapshot()
         .await
         .ok_or_else(|| RuntimeError::message("conversation not found"))?;
-    let id = if hub.conversation_id.is_empty() {
+    let id = if hub.conversation_id().is_empty() {
         snapshot.id.clone()
     } else {
-        hub.conversation_id.clone()
+        hub.conversation_id()
     };
     let folder = hub
         .workspace_path()
@@ -839,15 +918,21 @@ fn name_starts(path: &str, needle: &str) -> bool {
 }
 
 fn tool_ask(approval: &v1::ApprovalQuestion) -> ToolAsk {
-    let path = approval
+    let command = approval
         .resources
         .iter()
-        .find(|resource| resource.starts_with('/'))
-        .cloned();
+        .find_map(|resource| resource.strip_prefix("command://").map(str::to_string));
+    let path = approval.resources.iter().find_map(|resource| {
+        if resource.starts_with('/') {
+            Some(resource.clone())
+        } else {
+            resource.strip_prefix("client://").map(str::to_string)
+        }
+    });
     ToolAsk {
         tool: approval.tool.clone(),
         detail: approval.detail.clone(),
-        command: None,
+        command,
         path,
     }
 }
@@ -872,7 +957,7 @@ fn approval_command(command_id: &str, request_id: &str, answer: ToolAnswer) -> v
     }
 }
 
-const NOT_IN_WINDOW: &[&str] = &["agents", "dispatcher"];
+const NOT_IN_WINDOW: &[&str] = &["agents", "dispatcher", "lua"];
 
 fn window_plugins(ids: &[String], known: &[&str]) -> Vec<String> {
     let mut plugins = known_ids(ids, known);
@@ -1050,12 +1135,14 @@ mod tests {
             agents: None,
             agent: &crate::plugins::coding::HARN,
             client_prompt: String::new(),
+            bind_plugin_session: true,
         }));
         Ok(Session {
             hub: Mutex::new(hub),
             state: Mutex::new(None),
             next: AtomicU64::new(1),
             workspace,
+            switch: Mutex::new(()),
         })
     }
 
@@ -1194,9 +1281,17 @@ mod tests {
                 "tools-core".to_string(),
                 "agents".to_string(),
                 "dispatcher".to_string(),
+                "lua".to_string(),
                 "charlotte".to_string(),
             ],
-            &["tools-core", "agents", "dispatcher", "sessions", "porque"],
+            &[
+                "tools-core",
+                "agents",
+                "dispatcher",
+                "lua",
+                "sessions",
+                "porque",
+            ],
         );
         let expected = ["tools-core".to_string(), "sessions".to_string()];
         if plugins != expected {
@@ -1237,6 +1332,7 @@ mod tests {
             state: tokio::sync::Mutex::new(Some(state)),
             next: std::sync::atomic::AtomicU64::new(1),
             workspace: workspace.clone(),
+            switch: tokio::sync::Mutex::new(()),
         };
         let created = session
             .open_thread(None)

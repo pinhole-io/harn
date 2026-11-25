@@ -1,7 +1,8 @@
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 import { harnHome } from '../platform/home'
+import { writePrivateFile } from './atomic'
 
 const FILE_NAME = 'conversation.json'
 const MAX_FILE_BYTES = 16 * 1024
@@ -16,7 +17,9 @@ export function conversationPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Last focused conversation for a workspace. Bad or missing files mean none. */
-export function readConversationFocus(env: NodeJS.ProcessEnv = process.env): ConversationFocus | null {
+export function readConversationFocus(
+  env: NodeJS.ProcessEnv = process.env,
+): ConversationFocus | null {
   const file = conversationPath(env)
   let text: string
   try {
@@ -53,10 +56,5 @@ export function writeConversationFocus(
   }
   const home = harnHome(env)
   const file = path.join(home, FILE_NAME)
-  mkdirSync(home, { recursive: true, mode: 0o700 })
-  chmodSync(home, 0o700)
-  writeFileSync(file, `${JSON.stringify({ workspace, conversationId }, null, 2)}\n`, {
-    mode: 0o600,
-  })
-  chmodSync(file, 0o600)
+  writePrivateFile(home, file, `${JSON.stringify({ workspace, conversationId }, null, 2)}\n`)
 }

@@ -21,7 +21,32 @@ pub(crate) fn validate_workspace(raw: &str) -> Result<PathBuf, &'static str> {
     if canon.parent().is_none() {
         return Err("workspace cannot be the root");
     }
+    if sensitive_workspace(&canon) {
+        return Err("workspace is not allowed");
+    }
     Ok(canon)
+}
+
+fn sensitive_workspace(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    for prefix in ["/etc", "/proc", "/sys", "/dev"] {
+        if text == prefix || text.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home.trim());
+        if path.starts_with(home.join(".harn")) || path.starts_with(home.join(".ssh")) {
+            return true;
+        }
+    }
+    if let Ok(harn_home) = std::env::var("HARN_HOME") {
+        let harn_home = harn_home.trim();
+        if !harn_home.is_empty() && path.starts_with(Path::new(harn_home)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -36,6 +61,11 @@ mod tests {
             Err("workspace must be absolute")
         );
         assert_eq!(validate_workspace(""), Err("invalid workspace"));
+        assert_eq!(validate_workspace("/etc"), Err("workspace is not allowed"));
+        assert_eq!(
+            validate_workspace("/proc/self"),
+            Err("workspace is not allowed")
+        );
     }
 
     #[test]

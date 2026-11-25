@@ -54,6 +54,11 @@ enum Command {
     },
     /// List built-in plugins and whether config enables them.
     Plugins,
+    /// Run Lua behavior commands.
+    Lua {
+        #[command(subcommand)]
+        command: LuaCommand,
+    },
     /// Speak Agent Client Protocol on stdio.
     Acp {
         #[command(flatten)]
@@ -236,6 +241,12 @@ enum EventCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LuaCommand {
+    /// Run `tests/*.lua` in the user directory and in opted-in packages.
+    Test,
+}
+
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error(transparent)]
@@ -256,6 +267,8 @@ enum CliError {
     SkillIdRequired,
     #[error("{0}")]
     Acp(String),
+    #[error("lua tests failed")]
+    LuaTests,
 }
 
 #[tokio::main]
@@ -272,6 +285,35 @@ async fn main() {
     if let Err(err) = dispatch(command, cli.debug).await {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn run_lua_tests() -> Result<(), CliError> {
+    let config = Config::load(CliOverrides::default())?;
+    let dirs = config.lua_dirs();
+    if dirs.iter().all(|dir| !dir.is_dir()) {
+        println!("no lua tests");
+        return Ok(());
+    }
+    let results =
+        harn_lua::run_tests(&dirs).map_err(|error| ConfigError::Lua(error.to_string()))?;
+    if results.is_empty() {
+        println!("no lua tests");
+        return Ok(());
+    }
+    let mut failed = false;
+    for result in results {
+        if result.passed {
+            println!("pass {} {}", result.file, result.name);
+        } else {
+            failed = true;
+            println!("fail {} {}: {}", result.file, result.name, result.message);
+        }
+    }
+    if failed {
+        Err(CliError::LuaTests)
+    } else {
+        Ok(())
     }
 }
 
@@ -336,6 +378,9 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             serve_config(&config).await?;
             Ok(())
         }
+        Command::Lua { command } => match command {
+            LuaCommand::Test => run_lua_tests(),
+        },
         Command::Plugins => {
             let config = Config::load(CliOverrides::default())?;
             let report = plugin_report(&config.plugins);

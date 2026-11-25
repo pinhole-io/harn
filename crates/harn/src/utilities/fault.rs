@@ -7,18 +7,34 @@ const MAX_CHARS: usize = 512;
 
 const MARKERS: &[&str] = &[
     "authorization",
+    "set-cookie",
+    "private_key",
+    "passphrase",
     "api_key",
     "api-key",
     "api key",
     "password",
+    "cookie",
     "secret",
     "token",
     "bearer",
 ];
 
+const SCAN_LIMIT: usize = 4096;
+
 /// Display `err` as one safe line.
 pub(crate) fn safe_error(err: &impl std::fmt::Display) -> String {
     sanitize(&err.to_string())
+}
+
+/// Redact credential-shaped text without the short error cap.
+pub(crate) fn redact_secrets(raw: &str) -> String {
+    let redacted = redact_limited(raw, 64 * 1024);
+    let mut out = String::new();
+    for ch in redacted.chars().take(64 * 1024) {
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
 }
 
 /// Clean `raw` the same way as [`safe_error`].
@@ -37,6 +53,11 @@ pub(crate) fn sanitize(raw: &str) -> String {
 }
 
 fn redact(text: &str) -> String {
+    redact_limited(text, SCAN_LIMIT)
+}
+
+fn redact_limited(text: &str, limit: usize) -> String {
+    let text = scan_prefix(text, limit);
     let lower = text.to_ascii_lowercase();
     let mut out = String::new();
     let mut index = 0;
@@ -49,9 +70,23 @@ fn redact(text: &str) -> String {
             if separator.is_empty() {
                 continue;
             }
-            let value = take_value(text, &mut index);
-            if !value.is_empty() {
-                out.push_str("[REDACTED]");
+            let value = take_secret(text, &mut index, separator);
+            if value.is_empty() {
+                continue;
+            }
+            out.push_str("[REDACTED]");
+            if value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic") {
+                while let Some(ch) = text[index..].chars().next() {
+                    if !ch.is_whitespace() {
+                        break;
+                    }
+                    index += ch.len_utf8();
+                }
+                let token = take_value(text, &mut index);
+                if !token.is_empty() {
+                    out.push(' ');
+                    out.push_str("[REDACTED]");
+                }
             }
             continue;
         }
@@ -83,6 +118,32 @@ fn marker_end(lower: &str, index: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn take_secret<'a>(text: &'a str, index: &mut usize, separator: &str) -> &'a str {
+    let quote = separator.chars().rev().find(|ch| *ch == '"' || *ch == '\'');
+    let Some(quote) = quote else {
+        return take_value(text, index);
+    };
+    let start = *index;
+    while let Some(ch) = text[*index..].chars().next() {
+        if ch == quote {
+            break;
+        }
+        *index += ch.len_utf8();
+    }
+    &text[start..*index]
+}
+
+fn scan_prefix(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn take_separator<'a>(text: &'a str, index: &mut usize) -> &'a str {
@@ -142,6 +203,16 @@ mod tests {
         assert!(!text.contains("abcd1234"));
         assert!(text.contains("[REDACTED]"));
         assert!(!text.contains("secret"));
+        let bearer = sanitize("Authorization: Bearer my-opaque-token");
+        assert!(!bearer.contains("my-opaque-token"));
+        let basic = sanitize("Authorization: Basic dXNlcjpwYXNz");
+        assert!(!basic.contains("dXNlcjpwYXNz"));
+        let cookie = sanitize("Cookie: session=abc secret-value");
+        assert!(!cookie.contains("abc"));
+        let quoted = sanitize("password=\"open secret value\"");
+        assert!(!quoted.contains("open secret value"));
+        let key = sanitize("private_key=line-one");
+        assert!(!key.contains("line-one"));
     }
 
     #[test]

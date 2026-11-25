@@ -202,8 +202,16 @@ fn bounded_resource(value: &str) -> String {
     if value.len() <= 512 {
         value.to_string()
     } else {
-        format!("{}…", &value[..511])
+        format!("{}…", clip_bytes(value, 511))
     }
+}
+
+fn clip_bytes(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn shell_approval_resource(root: Arc<PathBuf>) -> ApprovalResourceProjector {

@@ -168,15 +168,14 @@ export function coreNumberPatch(spec: CoreNumberSpec, value: number): CoreConfig
   }
 }
 
+const UINT32_MAX = 4_294_967_295
+
 export function parseCoreNumber(spec: CoreNumberSpec, draft: string): number | string {
-  const range =
-    spec.max === undefined
-      ? `Enter a whole number of ${spec.min} or more.`
-      : `Enter a whole number from ${spec.min} to ${spec.max}.`
+  const max = spec.max === undefined ? UINT32_MAX : Math.min(spec.max, UINT32_MAX)
+  const range = `Enter a whole number from ${spec.min} to ${max}.`
   if (!/^\d+$/.test(draft.trim())) return range
   const value = Number(draft.trim())
-  const aboveMax = spec.max !== undefined && value > spec.max
-  if (!Number.isSafeInteger(value) || value < spec.min || aboveMax) return range
+  if (!Number.isSafeInteger(value) || value < spec.min || value > max) return range
   return value
 }
 

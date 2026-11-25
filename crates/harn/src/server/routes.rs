@@ -1,9 +1,12 @@
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use futures_util::stream::{self, Stream};
@@ -78,7 +81,29 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .merge(plugin_routes)
         .layer(DefaultBodyLimit::max(MAX_FRAME_LEN))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_server_auth,
+        ))
         .with_state(state)
+}
+
+async fn require_server_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    if request.method() == axum::http::Method::GET && (path == "/health" || path == "/healthz") {
+        return next.run(request).await;
+    }
+    if let Some(status) = super::auth::reject_transport(request.headers()) {
+        return text(status, "request was rejected");
+    }
+    if !state.token.authorize(request.headers()) {
+        return text(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    next.run(request).await
 }
 
 async fn health() -> Response {
@@ -90,7 +115,10 @@ async fn health() -> Response {
 }
 
 async fn info(State(state): State<AppState>) -> Response {
-    let (session_id, leaf_id) = state.hub.session_ids().await;
+    let (session_id, leaf_id) = match state.conversations.bound_session_ids().await {
+        Some(ids) => ids,
+        None => state.hub.session_ids().await,
+    };
     let last_event_seq = state.log.lock().await.last_seq();
     let model = state.conversations.default_model();
     let known = state.context_windows.get(&model);
@@ -104,7 +132,7 @@ async fn info(State(state): State<AppState>) -> Response {
         workspace: crate::prompting::workspace_root().display().to_string(),
         session_id,
         leaf_id,
-        sessions_enabled: state.hub.sessions_enabled().await,
+        sessions_enabled: state.conversations.is_enabled() || state.hub.sessions_enabled().await,
         context_tokens: info.context_tokens,
         reasoning_levels: info.reasoning_levels,
     };
@@ -136,7 +164,11 @@ async fn models(State(state): State<AppState>) -> Response {
 }
 
 async fn skills() -> Response {
-    let skills = crate::prompting::load_skill_catalog()
+    let loaded = match tokio::task::spawn_blocking(crate::prompting::load_skill_catalog).await {
+        Ok(loaded) => loaded,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "skill read failed"),
+    };
+    let skills = loaded
         .into_iter()
         .map(|entry| harn_protocol::v1::SkillInfo {
             id: entry.skill.id,
@@ -148,7 +180,12 @@ async fn skills() -> Response {
 }
 
 async fn skill_view(Path(id): Path<String>) -> Response {
-    let Some((skill, origin)) = crate::prompting::skill_detail(&id) else {
+    let found = match tokio::task::spawn_blocking(move || crate::prompting::skill_detail(&id)).await
+    {
+        Ok(found) => found,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "skill read failed"),
+    };
+    let Some((skill, origin)) = found else {
         return text(StatusCode::NOT_FOUND, "skill not found");
     };
     protobuf(
@@ -173,7 +210,17 @@ async fn upsert_skill(Path(id): Path<String>, headers: HeaderMap, body: Bytes) -
     let Some(tier) = proto_to_skill_tier(request.tier) else {
         return text(StatusCode::BAD_REQUEST, "skill tier is required");
     };
-    match crate::prompting::upsert_skill(tier, &id, &request.description, &request.body) {
+    let description = request.description;
+    let skill_body = request.body;
+    let saved = match tokio::task::spawn_blocking(move || {
+        crate::prompting::upsert_skill(tier, &id, &description, &skill_body)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "skill write failed"),
+    };
+    match saved {
         Ok(()) => protobuf(
             v1::SkillWriteResult {
                 saved: true,
@@ -189,7 +236,15 @@ async fn delete_skill(Path(id): Path<String>, RawQuery(query): RawQuery) -> Resp
     let Some(tier) = parse_skill_tier_query(query.as_deref()) else {
         return text(StatusCode::BAD_REQUEST, "skill tier is required");
     };
-    match crate::prompting::delete_skill(tier, &id) {
+    let deleted = match tokio::task::spawn_blocking(move || {
+        crate::prompting::delete_skill(tier, &id)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "skill write failed"),
+    };
+    match deleted {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => skill_write_error(error),
     }
@@ -235,20 +290,30 @@ fn proto_to_skill_tier(value: i32) -> Option<crate::prompting::SkillTier> {
 
 fn parse_skill_tier_query(query: Option<&str>) -> Option<crate::prompting::SkillTier> {
     let query = query?;
+    if query.len() > 64 {
+        return None;
+    }
+    let mut seen = None;
     for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
+        if pair.is_empty() {
             continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return None;
         };
         if key != "tier" {
             continue;
         }
-        return match value {
-            "user" => Some(crate::prompting::SkillTier::User),
-            "project" => Some(crate::prompting::SkillTier::Project),
-            _ => None,
-        };
+        if seen.is_some() {
+            return None;
+        }
+        seen = Some(match value {
+            "user" => crate::prompting::SkillTier::User,
+            "project" => crate::prompting::SkillTier::Project,
+            _ => return None,
+        });
     }
-    None
+    seen
 }
 
 async fn paths() -> Response {
@@ -334,49 +399,29 @@ async fn update_core_config(
             "config file is unavailable",
         );
     };
-    if let Some(skip_approvals) = request.skip_approvals {
-        if let Err(error) = store.set_skip_approvals(skip_approvals) {
-            return core_write_error(error);
-        }
-        tracing::warn!(skip_approvals, "tool approval setting saved");
-    }
-    if let Some(shell_host) = request.shell_host {
-        if let Err(error) = store.set_shell_host(shell_host) {
-            return core_write_error(error);
-        }
-        if shell_host {
-            tracing::warn!(shell_host, "host shell setting saved");
-        } else {
-            tracing::info!(shell_host, "host shell setting saved");
-        }
-    }
-    if let Some(coordination) = request.coordination.as_deref() {
-        if let Err(error) = store.set_coordination(coordination) {
-            return core_write_error(error);
-        }
-        tracing::info!(coordination, "coordination setting saved");
-    }
-    if let Err(error) = save_swarm_limits(store, &request) {
+    let store = Arc::clone(store);
+    let swarm = core_swarm_fields(&request);
+    let update = crate::config::CoreFileUpdate {
+        skip_approvals: request.skip_approvals,
+        shell_host: request.shell_host,
+        coordination: request.coordination,
+        swarm,
+        max_tool_rounds: request.max_tool_rounds.map(u64::from),
+        tool_loop_rounds: request.tool_loop_rounds.map(u64::from),
+        delegate_client_capabilities: request.delegate_client_capabilities,
+    };
+    let saved = match tokio::task::spawn_blocking(move || store.save_core(update)).await {
+        Ok(result) => result,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+    };
+    if let Err(error) = saved {
         return core_write_error(error);
     }
-    if let Some(max_tool_rounds) = request.max_tool_rounds
-        && let Err(error) = store.set_max_tool_rounds(u64::from(max_tool_rounds))
-    {
-        return core_write_error(error);
+    if request.skip_approvals == Some(true) {
+        tracing::warn!(skip_approvals = true, "tool approval setting saved");
     }
-    if let Some(tool_loop_rounds) = request.tool_loop_rounds
-        && let Err(error) = store.set_tool_loop_rounds(u64::from(tool_loop_rounds))
-    {
-        return core_write_error(error);
-    }
-    if let Some(delegate_client_capabilities) = request.delegate_client_capabilities {
-        if let Err(error) = store.set_delegate_client_capabilities(delegate_client_capabilities) {
-            return core_write_error(error);
-        }
-        tracing::info!(
-            delegate_client_capabilities,
-            "editor delegation setting saved"
-        );
+    if request.shell_host == Some(true) {
+        tracing::warn!(shell_host = true, "host shell setting saved");
     }
     protobuf(
         v1::ConfigUpdateResult {
@@ -422,12 +467,9 @@ fn core_write_error(error: crate::ConfigError) -> Response {
     }
 }
 
-fn save_swarm_limits(
-    store: &crate::config::ConfigFileStore,
-    request: &v1::CoreConfigUpdate,
-) -> Result<(), crate::ConfigError> {
+fn core_swarm_fields(request: &v1::CoreConfigUpdate) -> Vec<(crate::config::SwarmLimitField, u64)> {
     use crate::config::SwarmLimitField;
-    let fields = [
+    [
         (
             request.max_parallel_agents.map(u64::from),
             SwarmLimitField::MaxParallel,
@@ -460,13 +502,10 @@ fn save_swarm_limits(
             request.run_timeout_secs.map(u64::from),
             SwarmLimitField::RunTimeout,
         ),
-    ];
-    for (value, field) in fields {
-        if let Some(value) = value {
-            store.set_swarm_limit(field, value)?;
-        }
-    }
-    Ok(())
+    ]
+    .into_iter()
+    .filter_map(|(value, field)| value.map(|value| (field, value)))
+    .collect()
 }
 
 async fn update_config(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -546,13 +585,25 @@ async fn update_plugin_enabled(
     let environment_overrides = std::env::var("HARN_PLUGINS")
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
-    match store.set_plugin_enabled(
-        state.plugin_registry.as_ref(),
-        &running,
-        &request.plugin_id,
-        request.enabled,
-        environment_overrides,
-    ) {
+    let store = Arc::clone(store);
+    let registry = Arc::clone(&state.plugin_registry);
+    let plugin_id = request.plugin_id;
+    let enabled = request.enabled;
+    let saved = match tokio::task::spawn_blocking(move || {
+        store.set_plugin_enabled(
+            registry.as_ref(),
+            &running,
+            &plugin_id,
+            enabled,
+            environment_overrides,
+        )
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return text(StatusCode::INTERNAL_SERVER_ERROR, "config write failed"),
+    };
+    match saved {
         Ok(()) => protobuf(
             v1::ConfigUpdateResult {
                 saved: true,
@@ -698,6 +749,9 @@ async fn events(
         tracing::warn!("event stream rejected: invalid after");
         return text(StatusCode::BAD_REQUEST, INVALID_AFTER);
     };
+    let Some(permit) = SubscriberPermit::acquire(&state.subscribers) else {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "too many streams");
+    };
     let subscription = state.log.lock().await.subscribe(after);
     tracing::debug!(
         after,
@@ -718,6 +772,8 @@ async fn events(
         gap,
         after,
         state.shutdown.clone(),
+        String::new(),
+        permit,
     ));
     ([(header::CONTENT_TYPE, EVENT_STREAM_CONTENT_TYPE)], body).into_response()
 }
@@ -739,19 +795,17 @@ async fn command(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         Some(v1::ui_command::Command::SetModel(set)) => Some(set.model.clone()),
         _ => None,
     };
-    let outcome = match &command.command {
-        Some(
-            v1::ui_command::Command::Submit(_)
-            | v1::ui_command::Command::Cancel(_)
-            | v1::ui_command::Command::SetModel(_)
-            | v1::ui_command::Command::SetThinking(_)
-            | v1::ui_command::Command::NewSession(_)
-            | v1::ui_command::Command::Branch(_)
-            | v1::ui_command::Command::Fork(_)
-            | v1::ui_command::Command::Compact(_)
-            | v1::ui_command::Command::AnswerInput(_),
-        ) => state.hub.handle(command).await,
-        _ => state.log.lock().await.apply(command),
+    let outcome = if turn_command(&command) {
+        if let Some(id) = state.conversations.command_target().await {
+            match state.conversations.handle(&id, command).await {
+                Ok(outcome) => outcome,
+                Err(err) => CommandOutcome::BadRequest(err.message()),
+            }
+        } else {
+            state.hub.handle(command).await
+        }
+    } else {
+        state.log.lock().await.apply(command)
     };
     match outcome {
         CommandOutcome::Ack(ack) => {
@@ -826,9 +880,11 @@ async fn create_conversation(
     let workspace = if request.workspace.is_empty() {
         None
     } else {
-        match crate::turns::validate_workspace(&request.workspace) {
-            Ok(path) => Some(path),
-            Err(reason) => return text(StatusCode::BAD_REQUEST, reason),
+        let raw = request.workspace.clone();
+        match tokio::task::spawn_blocking(move || crate::turns::validate_workspace(&raw)).await {
+            Ok(Ok(path)) => Some(path),
+            Ok(Err(reason)) => return text(StatusCode::BAD_REQUEST, reason),
+            Err(_) => return text(StatusCode::BAD_REQUEST, "invalid workspace"),
         }
     };
     let mcp = match crate::plugins::mcp::parse_servers(&request.mcp_servers) {
@@ -870,9 +926,10 @@ async fn create_conversation(
     protobuf(
         v1::ConversationRef {
             id: snapshot.id,
-            visibility: match snapshot.visibility.as_str() {
-                "internal" => v1::ConversationVisibility::Internal as i32,
-                _ => v1::ConversationVisibility::User as i32,
+            visibility: if snapshot.visibility == v1::ConversationVisibility::Internal as i32 {
+                v1::ConversationVisibility::Internal as i32
+            } else {
+                v1::ConversationVisibility::User as i32
             },
             origin: v1::ConversationOrigin::User as i32,
         }
@@ -969,6 +1026,9 @@ async fn conversation_events(
     let Ok(after) = parse_after(query.as_deref()) else {
         return text(StatusCode::BAD_REQUEST, INVALID_AFTER);
     };
+    let Some(permit) = SubscriberPermit::acquire(&state.subscribers) else {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "too many streams");
+    };
     let subscription = match state.conversations.subscribe(&conversation_id, after).await {
         Ok(subscription) => subscription,
         Err(err) => return conversation_error(err),
@@ -986,6 +1046,8 @@ async fn conversation_events(
         gap,
         after,
         state.shutdown.clone(),
+        conversation_id,
+        permit,
     ));
     ([(header::CONTENT_TYPE, EVENT_STREAM_CONTENT_TYPE)], body).into_response()
 }
@@ -1049,6 +1111,31 @@ fn conversation_error(error: crate::turns::ConversationManagerError) -> Response
     text(status, error.message())
 }
 
+fn turn_command(command: &UiCommand) -> bool {
+    matches!(
+        &command.command,
+        Some(
+            v1::ui_command::Command::Submit(_)
+                | v1::ui_command::Command::InvokeSkill(_)
+                | v1::ui_command::Command::QueuePrompt(_)
+                | v1::ui_command::Command::SteerPrompt(_)
+                | v1::ui_command::Command::CancelPending(_)
+                | v1::ui_command::Command::Cancel(_)
+                | v1::ui_command::Command::SetModel(_)
+                | v1::ui_command::Command::SetThinking(_)
+                | v1::ui_command::Command::NewSession(_)
+                | v1::ui_command::Command::Branch(_)
+                | v1::ui_command::Command::Fork(_)
+                | v1::ui_command::Command::Compact(_)
+                | v1::ui_command::Command::AnswerInput(_)
+                | v1::ui_command::Command::SetSessionMode(_)
+                | v1::ui_command::Command::ClientResponse(_)
+                | v1::ui_command::Command::SubAgentCancel(_)
+                | v1::ui_command::Command::SubAgentResume(_)
+        )
+    )
+}
+
 fn command_kind(command: &UiCommand) -> &'static str {
     match &command.command {
         Some(v1::ui_command::Command::Hello(_)) => "hello",
@@ -1080,6 +1167,8 @@ fn event_stream(
     gap: Option<Bytes>,
     after: u64,
     shutdown: CancellationToken,
+    conversation_id: String,
+    permit: SubscriberPermit,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send {
     let state = StreamState {
         gap,
@@ -1088,8 +1177,43 @@ fn event_stream(
         last_seq: after,
         stop: false,
         shutdown,
+        conversation_id,
+        permit,
     };
     stream::unfold(state, next_frame)
+}
+
+const MAX_EVENT_SUBSCRIBERS: usize = 32;
+
+struct SubscriberPermit {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl SubscriberPermit {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        loop {
+            let current = counter.load(Ordering::Acquire);
+            if current >= MAX_EVENT_SUBSCRIBERS {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Some(Arc::clone(counter)),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for SubscriberPermit {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 struct StreamState {
@@ -1099,9 +1223,12 @@ struct StreamState {
     last_seq: u64,
     stop: bool,
     shutdown: CancellationToken,
+    conversation_id: String,
+    permit: SubscriberPermit,
 }
 
 async fn next_frame(mut state: StreamState) -> Option<(Result<Bytes, Infallible>, StreamState)> {
+    let _permit = &state.permit;
     if state.stop {
         return None;
     }
@@ -1129,7 +1256,7 @@ async fn next_frame(mut state: StreamState) -> Option<(Result<Bytes, Infallible>
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         state.stop = true;
-                        let frame = match error_frame(EVENT_LAGGED) {
+                        let frame = match error_frame_for(EVENT_LAGGED, &state.conversation_id) {
                             Ok(frame) => frame,
                             Err(()) => return None,
                         };
@@ -1236,7 +1363,7 @@ fn parse_include_internal(query: Option<&str>) -> Result<bool, ()> {
     if query.len() > 64 {
         return Err(());
     }
-    let mut result = false;
+    let mut seen = None;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -1247,16 +1374,16 @@ fn parse_include_internal(query: Option<&str>) -> Result<bool, ()> {
         if key != "include_internal" {
             return Err(());
         }
-        if result {
+        if seen.is_some() {
             return Err(());
         }
-        result = match value {
+        seen = Some(match value {
             "true" => true,
             "false" => false,
             _ => return Err(()),
-        };
+        });
     }
-    Ok(result)
+    Ok(seen.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -1286,6 +1413,8 @@ mod tests {
             last_seq: 0,
             stop: false,
             shutdown,
+            conversation_id: String::new(),
+            permit: super::SubscriberPermit { counter: None },
         };
         assert!(super::next_frame(state).await.is_none());
         drop(tx);

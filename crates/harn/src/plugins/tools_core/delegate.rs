@@ -4,6 +4,7 @@
 //! The path is still checked against the workspace before the request leaves.
 
 use std::path::Path;
+use std::time::Duration;
 
 use harn_protocol::v1;
 use serde_json::Value;
@@ -12,6 +13,9 @@ use super::file::{FileTool, Kind, MAX_FILE_BYTES, required_str};
 use super::path;
 use super::shell;
 use crate::turns::ClientSession;
+
+/// Same limit as the host shell. The editor process is killed at this limit.
+const EDITOR_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run the tool through the editor when this conversation delegates it.
 ///
@@ -96,40 +100,97 @@ async fn shell_in_editor(
 ) -> Result<Value, String> {
     let command = required_str(arguments, "command")?;
     shell::accept_command(root, command)?;
-    let cwd = root
-        .canonicalize()
-        .map_err(|_| "invalid path".to_string())?;
-    let created = client
-        .broker
-        .request(v1::client_request::Request::TerminalCreate(
-            v1::ClientTerminalCreate {
-                command: "sh".to_string(),
-                args: vec!["-c".to_string(), command.to_string()],
-                cwd: cwd.to_string_lossy().into_owned(),
-            },
-        ))
-        .await
-        .map_err(|_| "editor terminal failed".to_string())?;
+    let cwd = super::file::blocking_io({
+        let root = root.to_path_buf();
+        move || root.canonicalize().map_err(|_| "invalid path".to_string())
+    })
+    .await?;
+    let created = match tokio::time::timeout(
+        EDITOR_SHELL_TIMEOUT,
+        client
+            .broker
+            .request(v1::client_request::Request::TerminalCreate(
+                v1::ClientTerminalCreate {
+                    command: "sh".to_string(),
+                    args: vec!["-c".to_string(), command.to_string()],
+                    cwd: cwd.to_string_lossy().into_owned(),
+                },
+            )),
+    )
+    .await
+    {
+        Ok(Ok(created)) => created,
+        Ok(Err(_)) => return Err("editor terminal failed".to_string()),
+        Err(_) => return Err(harn_sandbox::SandboxError::TimedOut.into()),
+    };
     if !created.ok || created.terminal_id.is_empty() {
         return Err(created.error);
     }
     let terminal_id = created.terminal_id;
-    let waited = client
+    let wait = client
         .broker
         .request(v1::client_request::Request::TerminalWait(
             v1::ClientTerminalRef {
                 terminal_id: terminal_id.clone(),
             },
-        ))
-        .await;
-    let output = client
-        .broker
-        .request(v1::client_request::Request::TerminalOutput(
-            v1::ClientTerminalRef {
-                terminal_id: terminal_id.clone(),
-            },
-        ))
-        .await;
+        ));
+    tokio::pin!(wait);
+    let waited = match tokio::time::timeout(EDITOR_SHELL_TIMEOUT, &mut wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            // Kill before release so the editor reaps the child. Drain `wait`
+            // so the broker does not keep the pending request.
+            let _ = client
+                .broker
+                .request(v1::client_request::Request::TerminalKill(
+                    v1::ClientTerminalRef {
+                        terminal_id: terminal_id.clone(),
+                    },
+                ))
+                .await;
+            let _ = client
+                .broker
+                .request(v1::client_request::Request::TerminalRelease(
+                    v1::ClientTerminalRef {
+                        terminal_id: terminal_id.clone(),
+                    },
+                ))
+                .await;
+            let _ = wait.await;
+            return Err(harn_sandbox::SandboxError::TimedOut.into());
+        }
+    };
+    let output = match tokio::time::timeout(
+        EDITOR_SHELL_TIMEOUT,
+        client
+            .broker
+            .request(v1::client_request::Request::TerminalOutput(
+                v1::ClientTerminalRef {
+                    terminal_id: terminal_id.clone(),
+                },
+            )),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = client
+                .broker
+                .request(v1::client_request::Request::TerminalKill(
+                    v1::ClientTerminalRef {
+                        terminal_id: terminal_id.clone(),
+                    },
+                ))
+                .await;
+            let _ = client
+                .broker
+                .request(v1::client_request::Request::TerminalRelease(
+                    v1::ClientTerminalRef { terminal_id },
+                ))
+                .await;
+            return Err(harn_sandbox::SandboxError::TimedOut.into());
+        }
+    };
     let _ = client
         .broker
         .request(v1::client_request::Request::TerminalRelease(

@@ -37,7 +37,11 @@ pub(super) fn mode_command(mode: &str) -> v1::UiCommand {
     ui(
         &next_id(),
         v1::ui_command::Command::SetSessionMode(v1::SetSessionMode {
-            mode: mode.to_string(),
+            mode: match mode {
+                "trusted" => v1::SessionMode::Trusted as i32,
+                "ask" => v1::SessionMode::Ask as i32,
+                _ => v1::SessionMode::Unspecified as i32,
+            },
         }),
     )
 }

@@ -114,17 +114,30 @@ async fn registry_enforces_the_process_limit() {
         Err(error) => panic!("cwd: {error}"),
     };
     let registry = super::registry::ProcessRegistry::new(harn_sandbox::HostBins::docker());
+    let mut ids = Vec::new();
     for _ in 0..super::registry::MAX_PROCESSES {
-        match registry.start(&root, "true").await {
-            Ok(_) => {}
+        match registry.start(&root, "sleep 30").await {
+            Ok((id, _)) => ids.push(id),
             Err(error) if error == "sandbox unavailable" => return,
             Err(error) => panic!("start process: {error}"),
         }
     }
     assert_eq!(
-        registry.start(&root, "true").await,
-        Err("process limit reached".to_string())
+        registry.start(&root, "sleep 30").await.err().as_deref(),
+        Some("process limit reached")
     );
+    assert_stopped(registry.stop(&ids[0]).await, "stop one");
+    match registry.start(&root, "sleep 30").await {
+        Ok((id, _)) => ids.push(id),
+        Err(error) => panic!("start after a stopped process: {error}"),
+    }
+    registry.shutdown().await;
+    for id in &ids {
+        assert_eq!(
+            registry.status(id).await,
+            Err("unknown process".to_string())
+        );
+    }
 }
 
 fn assert_stopped(result: Result<harn_sandbox::ProcessSnapshot, String>, label: &str) {

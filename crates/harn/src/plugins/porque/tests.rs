@@ -27,6 +27,7 @@ struct MockPorqueTurns {
     ensure_count: AtomicUsize,
     prepare_count: AtomicUsize,
     persisted: Mutex<Vec<PersistedTurn>>,
+    prepared_inputs: Mutex<Vec<String>>,
 }
 
 impl MockPorqueTurns {
@@ -50,9 +51,14 @@ impl PorqueTurns for MockPorqueTurns {
         })
     }
 
-    fn prepare<'a>(&'a self, _session_id: Uuid, _input: &'a str) -> PorqueFuture<'a, PreparedTurn> {
+    fn prepare<'a>(&'a self, _session_id: Uuid, input: &'a str) -> PorqueFuture<'a, PreparedTurn> {
+        let input = input.to_string();
         Box::pin(async move {
             self.prepare_count.fetch_add(1, Ordering::Relaxed);
+            match self.prepared_inputs.lock() {
+                Ok(mut inputs) => inputs.push(input),
+                Err(poisoned) => poisoned.into_inner().push(input),
+            }
             if self.prepare_fails.load(Ordering::Relaxed) {
                 return Err(PorqueTurnsError("prepare failed".to_string()));
             }
@@ -260,6 +266,110 @@ async fn primed_prepare_is_reused_by_contribute_prompt() {
     }
     assert_eq!(turns.prepare_count.load(Ordering::Relaxed), 1);
     assert_eq!(turns.ensure_count.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn primed_prepare_rejects_a_stale_or_empty_prompt() {
+    let turns = Arc::new(MockPorqueTurns::default());
+    let plugin = runtime_plugin(&turns);
+    plugin.prime_prompt("stale");
+    plugin.prime_prompt("");
+    let context = PromptContext {
+        user_text: "fresh",
+        system_note: "",
+        current_time: jiff::Timestamp::now(),
+    };
+    let mut slots = PromptSlots::new();
+    assert!(plugin.contribute_prompt(&context, &mut slots).await.is_ok());
+    let inputs = match turns.prepared_inputs.lock() {
+        Ok(inputs) => inputs.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    assert!(inputs.iter().any(|input| input == "fresh"));
+    assert!(inputs.iter().all(|input| !input.is_empty()));
+}
+
+#[tokio::test]
+async fn drop_aborts_a_primed_task() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let turns = Arc::new(WaitingTurns {
+        dropped: Arc::clone(&dropped),
+        started: Arc::clone(&started),
+        finished: Arc::clone(&finished),
+    });
+    let plugin = match Porque::with_turns(turns).for_runtime("conversation-one") {
+        Some(plugin) => plugin,
+        None => panic!("waiting porque runtime"),
+    };
+    let started_wait = started.notified();
+    plugin.prime_prompt("hello");
+    started_wait.await;
+    drop(plugin);
+    let aborted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !dropped.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(aborted.is_ok());
+}
+
+struct FlagOnDrop {
+    dropped: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+struct WaitingTurns {
+    dropped: Arc<AtomicBool>,
+    started: Arc<tokio::sync::Notify>,
+    finished: Arc<tokio::sync::Notify>,
+}
+
+impl PorqueTurns for WaitingTurns {
+    fn ensure_session<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _harn_conversation_id: &'a str,
+    ) -> PorqueFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn prepare<'a>(&'a self, _session_id: Uuid, _input: &'a str) -> PorqueFuture<'a, PreparedTurn> {
+        let dropped = Arc::clone(&self.dropped);
+        let started = Arc::clone(&self.started);
+        let finished = Arc::clone(&self.finished);
+        Box::pin(async move {
+            let _flag = FlagOnDrop {
+                dropped,
+                notify: finished,
+            };
+            started.notify_one();
+            std::future::pending::<()>().await;
+            Ok(PreparedTurn {
+                dynamic_prompt_md: String::new(),
+                context: Arc::new(0_u64),
+            })
+        })
+    }
+
+    fn persist<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _input: &'a str,
+        _response: &'a str,
+        _prepared: &'a PreparedTurn,
+    ) -> PorqueFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[tokio::test]

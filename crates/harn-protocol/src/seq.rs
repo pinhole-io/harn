@@ -9,7 +9,14 @@ pub struct SeqCounter {
 impl SeqCounter {
     /// Create a counter whose first issued value is 1.
     pub fn new() -> Self {
-        Self { next: 1 }
+        Self::starting_at(1)
+    }
+
+    /// Create a counter whose next issued value is `next`.
+    ///
+    /// `0` means the next issue is 1. `u64::MAX` does not issue a duplicate.
+    pub fn starting_at(next: u64) -> Self {
+        Self { next: next.max(1) }
     }
 
     /// Return the next sequence number without consuming it.
@@ -20,7 +27,9 @@ impl SeqCounter {
     /// Consume and return the next sequence number.
     pub fn issue(&mut self) -> u64 {
         let seq = self.next;
-        self.next = self.next.saturating_add(1);
+        if self.next != u64::MAX {
+            self.next = self.next.saturating_add(1);
+        }
         seq
     }
 

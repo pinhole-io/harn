@@ -13,7 +13,7 @@ import {
   viewEvent,
 } from '../features/chat'
 import type { QuestionAnswer } from '../features/questions/types'
-import { ConversationTurnState, SubAgentState } from '../gen/harn_pb'
+import { ConversationTurnState, ErrorCode, SubAgentState } from '../gen/harn_pb'
 import { debug, info, warn } from '../platform/log'
 import {
   answerQuestion,
@@ -88,6 +88,8 @@ const CANCEL_GRACE_MS = 5_000
 /** Retries when submit loses a race with a turn that is still winding down. */
 const SUBMIT_BUSY_RETRIES = 40
 const SUBMIT_BUSY_DELAY_MS = 250
+/** Clean end-of-stream replies before the turn stops reconnecting. */
+const MAX_CLEAN_EOF = 8
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'))
@@ -115,7 +117,6 @@ async function submitWhenIdle(
   let ack = await submit(baseUrl, conversationId, text, images, signal)
   for (let attempt = 0; attempt < SUBMIT_BUSY_RETRIES; attempt += 1) {
     if (ack.accepted || ack.error.trim() !== 'turn in progress') return ack
-    await cancel(baseUrl, conversationId, signal).catch(() => undefined)
     await delay(SUBMIT_BUSY_DELAY_MS, signal)
     ack = await submit(baseUrl, conversationId, text, images, signal)
   }
@@ -148,7 +149,7 @@ export function useTurnRunner({
   clearBranchDraft: () => void
 }): TurnRunnerController {
   const busyRef = useRef(false)
-  const cancellingRef = useRef(false)
+  const cancellingIds = useRef(new Set<string>())
   const cancelHandlers = useRef(new Map<string, () => void>())
   const runnersRef = useRef(new Map<string, AbortController>())
   const answeredQuestionsRef = useRef(new Map<string, Set<string>>())
@@ -186,16 +187,24 @@ export function useTurnRunner({
           return
         }
         runtime.updateConversation(id, (session) =>
-          failTurn(session, plain(ack.error || 'answer rejected')),
+          sideError(session, plain(ack.error || 'answer rejected')),
         )
       })
       .catch((err: unknown) => {
         const message = err instanceof ClientError ? err.message : 'answer rejected'
-        runtime.updateConversation(id, (session) => failTurn(session, message))
+        runtime.updateConversation(id, (session) => sideError(session, message))
       })
       .finally(() => {
         answeringQuestion.current = null
       })
+  }
+
+  function releaseStuckBusy(id: string): void {
+    if (busyRef.current && !runnersRef.current.has(id)) busyRef.current = false
+  }
+
+  function sideError(session: Parameters<typeof failTurn>[0], message: string) {
+    return session.busy ? localNotice(session, message) : failTurn(session, message)
   }
 
   function submitPrompt(
@@ -203,20 +212,21 @@ export function useTurnRunner({
     images: ImageAttachment[],
     mode: 'submit' | 'queue' | 'steer',
   ): void {
+    const id = runtime.conversationIdRef.current
+    releaseStuckBusy(id)
     if (busyRef.current) {
-      if (cancellingRef.current) {
+      if (cancellingIds.current.has(id)) {
         runtime.setSession((current) =>
           localNotice(current, 'wait — the previous turn is still cancelling'),
         )
         return
       }
-      const id = runtime.conversationIdRef.current
       const send = mode === 'steer' ? steerPrompt : queuePrompt
       void send(url, id, text, images)
         .then((ack) => {
           if (!ack.accepted) {
             runtime.setSession((current) =>
-              failTurn(current, plain(ack.error || 'prompt rejected')),
+              sideError(current, plain(ack.error || 'prompt rejected')),
             )
           } else {
             if (mode === 'queue') runtime.setPendingCount((count) => count + 1)
@@ -226,7 +236,7 @@ export function useTurnRunner({
           }
         })
         .catch(() => {
-          runtime.setSession((current) => failTurn(current, 'prompt could not be queued'))
+          runtime.setSession((current) => sideError(current, 'prompt could not be queued'))
         })
       return
     }
@@ -236,20 +246,14 @@ export function useTurnRunner({
       return
     }
     clearBranchDraftRef.current()
-    busyRef.current = true
-    void runTurn(
-      imageDisplayText(text, images),
-      text,
-      runtime.conversationIdRef.current,
-      undefined,
-      images,
-    )
+    void runTurn(imageDisplayText(text, images), text, id, undefined, images)
   }
 
   function startSkillTurn(display: string, skillId: string, args: string): void {
+    const id = runtime.conversationIdRef.current
+    releaseStuckBusy(id)
     if (busyRef.current) return
-    busyRef.current = true
-    void runTurn(display, display, runtime.conversationIdRef.current, undefined, [], {
+    void runTurn(display, display, id, undefined, [], {
       id: skillId,
       args,
     })
@@ -263,7 +267,8 @@ export function useTurnRunner({
     images: readonly ImageAttachment[] = [],
     skill?: { id: string; args: string },
   ): Promise<void> {
-    if (!id || runnersRef.current.has(id)) return
+    if (runnersRef.current.has(id)) return
+    if (!id && runtime.conversationIdRef.current === id) busyRef.current = false
     const stop = new AbortController()
     runnersRef.current.set(id, stop)
     if (!resumeCommand) {
@@ -291,11 +296,11 @@ export function useTurnRunner({
     }
     if (id === runtime.conversationIdRef.current) {
       busyRef.current = true
-      cancellingRef.current = false
+      cancellingIds.current.delete(id)
       runtime.hideSelectedQuestion()
     }
     cancelHandlers.current.set(id, () => {
-      if (id === runtime.conversationIdRef.current) cancellingRef.current = true
+      cancellingIds.current.add(id)
       void cancel(url, id).catch(() => undefined)
       if (forceCancelTimer === null) {
         forceCancelTimer = setTimeout(() => stop.abort(), CANCEL_GRACE_MS)
@@ -356,6 +361,7 @@ export function useTurnRunner({
       }
       if (!commandId) return
       let finished = false
+      let cleanEof = 0
       while (!stop.signal.aborted) {
         let batch: Awaited<ReturnType<EventStream['nextBatch']>>
         try {
@@ -367,11 +373,18 @@ export function useTurnRunner({
           continue
         }
         if (batch === null) {
+          cleanEof += 1
+          if (cleanEof > MAX_CLEAN_EOF) {
+            failOwned('server unavailable')
+            return
+          }
           await stream.close()
           stream = await reconnectEventStream(url, id, after, stop.signal)
           continue
         }
+        cleanEof = 0
         let resync = false
+        let paintChunk = false
         for (const envelope of batch) {
           if (envelope.eventSeq > after) after = envelope.eventSeq
           const event = envelope.event?.event
@@ -379,8 +392,11 @@ export function useTurnRunner({
             runtime.setPendingCount((count) => Math.max(0, count - 1))
           }
           if (event?.case === 'error') {
-            const message = event.value.message
-            if (message === 'event log gap' || message === 'event stream lagged') {
+            const gap =
+              event.value.code === ErrorCode.EVENT_GAP ||
+              event.value.code === ErrorCode.EVENT_LAGGED
+            if (!gap && event.value.commandId !== commandId) continue
+            if (gap) {
               await runtime.loadSnapshot(id)
               after = runtime.cachedSnapshot(id)?.lastEventSeq ?? after
               resync = true
@@ -397,8 +413,11 @@ export function useTurnRunner({
             debug('event', { kind: view.kind, conversationId: id, commandId })
           } else info('event', { kind: view.kind, conversationId: id, commandId })
           if (view.kind === 'question') {
+            const pending = runtime
+              .cachedSnapshot(id)
+              ?.pendingInputs.some((item) => item.requestId === view.question.requestId)
             const answered = answeredQuestionsRef.current.get(id) ?? new Set()
-            if (!answered.has(view.question.requestId)) {
+            if (pending || !answered.has(view.question.requestId)) {
               runtime.storeQuestion(id, view.question)
             }
             continue
@@ -409,10 +428,11 @@ export function useTurnRunner({
             break
           }
           if (view.kind === 'delta' || view.kind === 'reasoning' || view.kind === 'tool') {
-            await paint()
-            if (stop.signal.aborted) break
+            paintChunk = true
           }
         }
+        if (paintChunk) await paint()
+        if (stop.signal.aborted) break
         if (resync) {
           await stream.close()
           setLink('offline')
@@ -439,17 +459,21 @@ export function useTurnRunner({
       const mine = ownsRunner()
       if (mine) runnersRef.current.delete(id)
       cancelHandlers.current.delete(id)
-      runtime.clearStoredQuestion(id)
-      answeredQuestionsRef.current.delete(id)
+      if (mine) cancellingIds.current.delete(id)
       if (mine && id === runtime.conversationIdRef.current) {
         busyRef.current = false
-        cancellingRef.current = false
-        runtime.hideSelectedQuestion()
         answeringQuestion.current = null
         await runtime.reloadAfterTurn(id)
         try {
           await runtime.loadSnapshot(id)
           const snap = runtime.cachedSnapshot(id)
+          const waiting =
+            snap?.turnState === ConversationTurnState.WAITING_FOR_INPUT &&
+            snap.pendingInputs.length > 0
+          if (!waiting) {
+            runtime.clearStoredQuestion(id)
+            answeredQuestionsRef.current.delete(id)
+          }
           if (
             snap &&
             snap.turnState !== ConversationTurnState.IDLE &&
@@ -459,8 +483,11 @@ export function useTurnRunner({
             void runTurn('', '', id, snap.activeCommandId)
           }
         } catch {
-          // Keep the idle UI. The next submit retries when the server is busy.
+          // Keep the question on screen. The next snapshot replaces it.
         }
+      } else if (mine) {
+        runtime.clearStoredQuestion(id)
+        answeredQuestionsRef.current.delete(id)
       }
       await stream?.close()
       await runtime.refreshConversations().catch(() => undefined)

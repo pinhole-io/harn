@@ -2,9 +2,16 @@ import { plain } from './text'
 import { mergeToolView } from './tools'
 import type { Line, Role, Session, UsageCounts, View } from './types'
 
+export const MAX_TRANSCRIPT_LINES = 400
+
+export function capTranscript(lines: Line[]): Line[] {
+  if (lines.length <= MAX_TRANSCRIPT_LINES) return lines
+  return lines.slice(lines.length - MAX_TRANSCRIPT_LINES)
+}
+
 export function beginTurn(session: Session, text: string): Session {
   return {
-    lines: [...session.lines, { role: 'user', text }],
+    lines: capTranscript([...session.lines, { role: 'user', text }]),
     busy: true,
     commandId: null,
     sawDelta: false,
@@ -32,7 +39,7 @@ export function applyView(
     } else {
       lines.push({ role: 'assistant', text: view.text })
     }
-    return { session: { ...session, lines, sawDelta: true }, done: false }
+    return { session: { ...session, lines: capTranscript(lines), sawDelta: true }, done: false }
   }
   if (view.kind === 'reasoning') {
     const lines = [...session.lines]
@@ -43,13 +50,13 @@ export function applyView(
     } else {
       lines.push({ role: 'reasoning', text: view.text })
     }
-    return { session: { ...session, lines }, done: false }
+    return { session: { ...session, lines: capTranscript(lines) }, done: false }
   }
   if (view.kind === 'tool') {
     return {
       session: {
         ...session,
-        lines: mergeToolView(session.lines, view, now),
+        lines: capTranscript(mergeToolView(session.lines, view, now)),
       },
       done: false,
     }
@@ -78,7 +85,7 @@ export function failTurn(session: Session, message: string): Session {
 
 /** A local transcript line. It does not start a model turn. */
 export function localNotice(session: Session, text: string): Session {
-  return { ...session, lines: [...session.lines, { role: 'assistant', text }] }
+  return { ...session, lines: capTranscript([...session.lines, { role: 'assistant', text }]) }
 }
 
 /** The last line when it already has `role`. A tool or another role starts a new line. */
@@ -90,7 +97,7 @@ function openLine(lines: readonly Line[], role: Role): number {
 
 function idle(session: Session, lines: Line[], usage?: UsageCounts): Session {
   return {
-    lines,
+    lines: capTranscript(lines),
     busy: false,
     commandId: null,
     sawDelta: false,

@@ -29,6 +29,7 @@ function nextSequence(): string {
 
 function contextFromEnvironment(env: NodeJS.ProcessEnv): HerdrContext | null {
   if (env.HERDR_ENV !== '1' || !env.HERDR_BIN_PATH || !env.HERDR_PANE_ID) return null
+  if (!safeValue(env.HERDR_BIN_PATH) || !safeValue(env.HERDR_PANE_ID)) return null
   return {
     binary: env.HERDR_BIN_PATH,
     paneId: env.HERDR_PANE_ID,
@@ -36,6 +37,7 @@ function contextFromEnvironment(env: NodeJS.ProcessEnv): HerdrContext | null {
 }
 
 async function runCommand(argv: readonly string[]): Promise<boolean> {
+  if (argv.length === 0 || argv.some((arg) => !safeArg(arg))) return false
   let child: ReturnType<typeof Bun.spawn>
   try {
     child = Bun.spawn([...argv], {
@@ -61,6 +63,34 @@ async function runCommand(argv: readonly string[]): Promise<boolean> {
     return false
   } finally {
     clearTimeout(timeout)
+  }
+}
+
+function safeArg(value: string): boolean {
+  if (value.length === 0 || value.length > 1024) return false
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  return true
+}
+
+/** A value that must not be read as a flag. */
+function safeValue(value: string): boolean {
+  return safeArg(value) && !value.startsWith('-')
+}
+
+function safeState(value: string): value is HerdrAgentState {
+  return value === 'blocked' || value === 'idle' || value === 'working'
+}
+
+function safeUrl(value: string): boolean {
+  if (!safeArg(value) || /\s/.test(value)) return false
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
   }
 }
 
@@ -124,6 +154,9 @@ export class HerdrReporter {
 
   private async send(report: HerdrAgentReport): Promise<void> {
     if (!this.context) return
+    if (!safeState(report.state) || !safeUrl(report.url)) return
+    if (report.message !== undefined && !safeValue(report.message)) return
+    if (report.conversationId !== undefined && !safeValue(report.conversationId)) return
     const base = [
       this.context.binary,
       'pane',

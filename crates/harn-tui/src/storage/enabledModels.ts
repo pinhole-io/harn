@@ -1,7 +1,8 @@
-import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { validModelName } from '../features/models/models'
 import { harnHome } from '../platform/home'
+import { writePrivateFile } from './atomic'
 
 const FILE_NAME = 'enabled-models.json'
 const MAX_FILE_BYTES = 64 * 1024
@@ -57,8 +58,5 @@ export function writeEnabledModels(
     kept.push(model)
   }
   const home = harnHome(env)
-  mkdirSync(home, { recursive: true, mode: 0o700 })
-  chmodSync(home, 0o700)
-  writeFileSync(file, `${JSON.stringify({ models: kept }, null, 2)}\n`, { mode: 0o600 })
-  chmodSync(file, 0o600)
+  writePrivateFile(home, file, `${JSON.stringify({ models: kept }, null, 2)}\n`)
 }

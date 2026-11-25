@@ -22,3 +22,18 @@ pub use seq::SeqCounter;
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/harn.v1.rs"));
 }
+
+impl std::fmt::Debug for v1::AcpMcpServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AcpMcpServer")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("headers", &"[REDACTED]")
+            .finish()
+    }
+}

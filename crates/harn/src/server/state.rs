@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -32,11 +32,14 @@ pub(crate) struct AppState {
     pub(crate) shutdown: CancellationToken,
     /// Published context windows from the model catalog.
     pub(crate) context_windows: ContextWindows,
+    pub(crate) token: Arc<super::auth::ServerAuth>,
+    pub(crate) subscribers: Arc<AtomicUsize>,
 }
 
 impl AppState {
     /// Close conversation runtimes before server-owned plugin resources.
     pub(crate) async fn shutdown_resources(&self) {
+        self.token.clear_file();
         if let Some(agents) = &self.agent_coordinator {
             agents.shutdown().await;
         }
@@ -83,6 +86,37 @@ pub(crate) struct ModelBoot<'a> {
     pub(crate) host_bins: harn_sandbox::HostBins,
     pub(crate) shell_host: bool,
     pub(crate) delegate_client: bool,
+    pub(crate) lua_dir: Option<std::path::PathBuf>,
+    pub(crate) lua_packages: Vec<std::path::PathBuf>,
+    pub(crate) lua_permissions: harn_lua::PermissionSpec,
+    pub(crate) lua_package_permissions: harn_lua::PermissionSpec,
+}
+
+fn compile_lua(
+    user: &harn_lua::PermissionSpec,
+    package: &harn_lua::PermissionSpec,
+) -> harn_lua::Permissions {
+    let user = match harn_lua::Permissions::compile(user) {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            tracing::warn!(
+                error = %crate::fault::sanitize(&error.to_string()),
+                "lua permissions failed"
+            );
+            harn_lua::Permissions::default()
+        }
+    };
+    let package = match harn_lua::Permissions::compile(package) {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            tracing::warn!(
+                error = %crate::fault::sanitize(&error.to_string()),
+                "lua package permissions failed"
+            );
+            harn_lua::Permissions::default()
+        }
+    };
+    user.tighten(package)
 }
 
 /// Boot the production completer with `model` and the enabled plugin ids.
@@ -101,6 +135,10 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         host_bins,
         shell_host,
         delegate_client,
+        lua_dir,
+        lua_packages,
+        lua_permissions,
+        lua_package_permissions,
     } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
@@ -113,6 +151,12 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
     context.agents.recover_interrupted();
     context.host_bins = host_bins;
     context.shell_host = shell_host;
+    context.lua_dir = lua_dir.clone();
+    context.lua_packages = lua_packages;
+    context.lua_permissions = Arc::new(std::sync::RwLock::new(compile_lua(
+        &lua_permissions,
+        &lua_package_permissions,
+    )));
     if shell_host {
         tracing::warn!("shell runs as the server user");
     }
@@ -204,6 +248,8 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             host_bins: context.host_bins.clone(),
             shell_host,
             delegate_client,
+            lua_permissions: Arc::clone(&context.lua_permissions),
+            lua_dir,
         },
     )
     .await
@@ -237,6 +283,8 @@ pub(crate) async fn boot_with(
             host_bins: harn_sandbox::HostBins::docker(),
             shell_host: false,
             delegate_client: false,
+            lua_permissions: Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+            lua_dir: None,
         },
     )
     .await
@@ -263,6 +311,8 @@ async fn boot_with_shared(
         host_bins,
         shell_host,
         delegate_client,
+        lua_permissions,
+        lua_dir,
     } = extras;
     if let Some(agents) = &agent_coordinator {
         agents
@@ -288,7 +338,7 @@ async fn boot_with_shared(
         tracing::warn!("tool approvals are disabled by config");
         approval_policy = approval_policy.skipping_approvals();
     }
-    let approval_policy = Arc::new(approval_policy);
+    let approval_policy = Arc::new(approval_policy.with_lua(lua_permissions, lua_dir));
     let enabled_plugins = plugins.clone();
     let tool_state = Arc::new(RuntimeToolState::new(
         Arc::clone(&model),
@@ -315,6 +365,7 @@ async fn boot_with_shared(
     {
         Ok(plugins) => plugins,
         Err(error) => {
+            shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
             shutdown_plugins(&enabled_plugins).await;
             return Err(ServeError::Plugins(error.message.to_string()));
         }
@@ -329,6 +380,7 @@ async fn boot_with_shared(
     {
         Ok(tools) => tools,
         Err(error) => {
+            shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
             shutdown_plugins(&plugins).await;
             shutdown_plugins(&enabled_plugins).await;
             return Err(ServeError::Plugins(error.message.to_string()));
@@ -344,6 +396,7 @@ async fn boot_with_shared(
     {
         Ok(tools) => tools,
         Err(error) => {
+            shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
             shutdown_plugins(&plugins).await;
             shutdown_plugins(&enabled_plugins).await;
             return Err(ServeError::Plugins(error.message.to_string()));
@@ -375,6 +428,7 @@ async fn boot_with_shared(
     {
         Ok(conversations) => Arc::new(conversations),
         Err(error) => {
+            shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
             shutdown_plugins(&plugins).await;
             shutdown_plugins(&enabled_plugins).await;
             return Err(error);
@@ -385,12 +439,16 @@ async fn boot_with_shared(
             .set_manager(Arc::downgrade(&conversations))
             .await;
     }
-    if let Some(ref dispatcher_coordinator) = dispatcher_coordinator
-        && dispatcher_coordinator
+    let dispatcher_failed = if let Some(dispatcher) = dispatcher_coordinator.as_ref() {
+        dispatcher
             .start(Arc::downgrade(&conversations))
             .await
             .is_err()
-    {
+    } else {
+        false
+    };
+    if dispatcher_failed {
+        shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
         conversations.shutdown().await;
         shutdown_plugins(&plugins).await;
         shutdown_plugins(&enabled_plugins).await;
@@ -402,6 +460,7 @@ async fn boot_with_shared(
     let workflows = match crate::turns::registry_from_plugins(&plugins, tool_loop_rounds) {
         Ok(workflows) => workflows,
         Err(reason) => {
+            shutdown_started(agent_coordinator.as_ref(), dispatcher_coordinator.as_ref()).await;
             conversations.shutdown().await;
             shutdown_plugins(&plugins).await;
             shutdown_plugins(&enabled_plugins).await;
@@ -431,6 +490,7 @@ async fn boot_with_shared(
         agents: agent_coordinator.clone(),
         agent: &crate::plugins::coding::HARN,
         client_prompt: String::new(),
+        bind_plugin_session: false,
     }));
     Ok(AppState {
         server_id,
@@ -445,12 +505,26 @@ async fn boot_with_shared(
         dispatcher_coordinator,
         shutdown: CancellationToken::new(),
         context_windows,
+        token: Arc::new(super::auth::ServerAuth::issue()?),
+        subscribers: Arc::new(AtomicUsize::new(0)),
     })
 }
 
 async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
     for plugin in plugins {
         plugin.shutdown().await;
+    }
+}
+
+async fn shutdown_started(
+    agents: Option<&Arc<crate::plugins::agents::AgentCoordinator>>,
+    dispatcher: Option<&Arc<crate::plugins::dispatcher::DispatcherCoordinator>>,
+) {
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.shutdown().await;
+    }
+    if let Some(agents) = agents {
+        agents.shutdown().await;
     }
 }
 
@@ -467,6 +541,8 @@ struct BootExtras<'a> {
     host_bins: harn_sandbox::HostBins,
     shell_host: bool,
     delegate_client: bool,
+    lua_permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+    lua_dir: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]

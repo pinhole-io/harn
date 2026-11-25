@@ -2,6 +2,7 @@ import { useTerminalDimensions } from '@opentui/react'
 import { useEffect, useState } from 'react'
 import { slashPanelHeight, slashPanelWidth, slideHeight } from '../../features/commands/layout'
 import { paletteRows } from '../../features/models/models'
+import { sanitizeTerminalText } from '../../rendering/terminalText'
 import { theme } from '../../rendering/theme'
 import { centeredListWindow, wrapPickerIndex } from '../overlays/pickerNavigation'
 
@@ -64,7 +65,7 @@ export function SlashPanel({
           width: '100%',
         }}
       >
-        <text fg={theme.paletteSelection}>{title}</text>
+        <text fg={theme.paletteSelection}>{sanitizeTerminalText(title)}</text>
         <text fg={theme.textFaint}>esc</text>
       </box>
       <box style={{ flexDirection: 'column', height: listHeight, width: '100%' }}>
@@ -101,8 +102,8 @@ export function SlashPanel({
                 }}
               >
                 <text fg={marked ? theme.paletteSelectionText : theme.text}>
-                  {row.item.label}
-                  {row.item.description ? `  ${row.item.description}` : ''}
+                  {sanitizeTerminalText(row.item.label)}
+                  {row.item.description ? `  ${sanitizeTerminalText(row.item.description)}` : ''}
                 </text>
               </box>
             )
@@ -116,12 +117,13 @@ export function SlashPanel({
 function useSlide(target: number): number {
   const [height, setHeight] = useState(0)
   useEffect(() => {
+    if (height === target) return
     const timer = setInterval(() => {
       setHeight((current) => slideHeight(current, target))
     }, FRAME_MS)
     return () => {
       clearInterval(timer)
     }
-  }, [target])
+  }, [height, target])
   return height
 }

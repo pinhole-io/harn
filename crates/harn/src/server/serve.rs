@@ -84,6 +84,10 @@ pub async fn serve(
         host_bins: harn_sandbox::HostBins::docker(),
         shell_host: false,
         delegate_client: false,
+        lua_dir: None,
+        lua_packages: Vec::new(),
+        lua_permissions: &harn_lua::PermissionSpec::default(),
+        lua_package_permissions: &harn_lua::PermissionSpec::default(),
     })
     .await
 }
@@ -114,6 +118,10 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         host_bins,
         shell_host: config.shell_host,
         delegate_client: config.acp.delegate_client_capabilities,
+        lua_dir: config.lua_dir.clone(),
+        lua_packages: config.lua_packages.clone(),
+        lua_permissions: &config.lua_permissions,
+        lua_package_permissions: &config.lua_package_permissions,
     })
     .await
 }
@@ -133,6 +141,10 @@ struct ServeConfig<'a> {
     host_bins: harn_sandbox::HostBins,
     shell_host: bool,
     delegate_client: bool,
+    lua_dir: Option<std::path::PathBuf>,
+    lua_packages: Vec<std::path::PathBuf>,
+    lua_permissions: &'a harn_lua::PermissionSpec,
+    lua_package_permissions: &'a harn_lua::PermissionSpec,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -151,6 +163,10 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         host_bins,
         shell_host,
         delegate_client,
+        lua_dir,
+        lua_packages,
+        lua_permissions,
+        lua_package_permissions,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
@@ -170,13 +186,18 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         host_bins,
         shell_host,
         delegate_client,
+        lua_dir,
+        lua_packages,
+        lua_permissions: lua_permissions.clone(),
+        lua_package_permissions: lua_package_permissions.clone(),
     })
     .await?;
+    if let Err(error) = state.token.persist() {
+        state.shutdown_resources().await;
+        return Err(error);
+    }
     let cleanup = state.clone();
-    let hub = Arc::clone(&state.hub);
     let shutdown = state.shutdown.clone();
-    let agents = state.agent_coordinator.clone();
-    let dispatcher = state.dispatcher_coordinator.clone();
     let windows = state.context_windows.clone();
     tokio::spawn(async move {
         match super::catalog::fetch_model_catalog().await {
@@ -212,23 +233,26 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
     let force = shutdown.clone();
     let wait = shutdown.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
-            return;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        loop {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                _ = async {
+                    if let Some(signal) = terminate.as_mut() {
+                        signal.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+            tracing::info!("shutdown requested");
+            force.cancel();
         }
-        tracing::info!("shutdown requested");
-        force.cancel();
-        if let Some(agents) = agents {
-            agents.shutdown().await;
-        }
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.shutdown().await;
-        }
-        hub.cancel_active().await;
-        if tokio::signal::ctrl_c().await.is_err() {
-            return;
-        }
-        tracing::info!("shutdown forced");
-        std::process::exit(0);
     });
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.cancelled().await;

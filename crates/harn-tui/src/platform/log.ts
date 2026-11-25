@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 
 import { harnHome } from './home'
@@ -18,6 +18,9 @@ const ALLOWED = ['url', 'commandId', 'conversationId', 'kind', 'error'] as const
 
 type Fields = Partial<Record<(typeof ALLOWED)[number], string>>
 
+const MAX_LOG_BYTES = 1024 * 1024
+const MAX_LOG_ROTATIONS = 3
+
 let minRank = RANK.info
 let filePath: string | null = null
 let reportedOpenFailure = false
@@ -27,8 +30,14 @@ export function openLog(env: NodeJS.ProcessEnv = process.env): void {
   minRank = RANK[parseLevel(env.HARN_TUI_LOG)]
   const target = logFilePath(env)
   try {
-    mkdirSync(path.dirname(target), { recursive: true })
-    appendFileSync(target, '')
+    const home = harnHome(env)
+    const dir = path.dirname(target)
+    mkdirSync(home, { recursive: true, mode: 0o700 })
+    chmodSync(home, 0o700)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+    appendFileSync(target, '', { mode: 0o600 })
+    chmodSync(target, 0o600)
     filePath = target
   } catch {
     filePath = null
@@ -87,9 +96,39 @@ function write(level: Level, message: string, fields?: Fields): void {
     }
   }
   try {
-    appendFileSync(filePath, formatLine(level, message, record))
+    rotate(filePath)
+    appendFileSync(filePath, formatLine(level, message, record), { mode: 0o600 })
+    chmodSync(filePath, 0o600)
   } catch {
     filePath = null
+  }
+}
+
+function rotate(file: string): void {
+  let size = 0
+  try {
+    size = statSync(file).size
+  } catch {
+    return
+  }
+  if (size < MAX_LOG_BYTES) return
+  const oldest = `${file}.${MAX_LOG_ROTATIONS}`
+  try {
+    unlinkSync(oldest)
+  } catch {
+    // The oldest file is already gone.
+  }
+  for (let index = MAX_LOG_ROTATIONS - 1; index >= 1; index -= 1) {
+    try {
+      renameSync(`${file}.${index}`, `${file}.${index + 1}`)
+    } catch {
+      // That generation does not exist yet.
+    }
+  }
+  try {
+    renameSync(file, `${file}.1`)
+  } catch {
+    // The next append creates a new file.
   }
 }
 
@@ -100,6 +139,18 @@ function parseLevel(raw: string | undefined): Level {
 }
 
 function safe(value: string): string {
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+  const cleaned = redactSecrets(value)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
   return cleaned.length > 160 ? cleaned.slice(0, 160) : cleaned
+}
+
+function redactSecrets(value: string): string {
+  return value
+    .replace(/bearer\s+\S+/gi, 'bearer [redacted]')
+    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b/g, '[redacted]')
+    .replace(
+      /\b(api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*\S+/gi,
+      '$1=[redacted]',
+    )
 }

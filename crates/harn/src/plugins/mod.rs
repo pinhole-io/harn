@@ -6,6 +6,7 @@ pub(crate) mod charlotte;
 pub(crate) mod coding;
 pub(crate) mod dispatcher;
 pub(crate) mod fetch;
+pub(crate) mod lua;
 pub(crate) mod mcp;
 pub(crate) mod plan;
 #[cfg(feature = "porque")]

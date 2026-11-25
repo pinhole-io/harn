@@ -112,6 +112,11 @@ A task branch is `harn/<task>`. \
             }
             "merge" => {
                 let branch = required_string(&arguments, "branch")?.to_string();
+                if task_of(&branch).is_err() {
+                    return Ok(
+                        json!({ "ok": false, "error": "refusing a branch outside a task worktree" }),
+                    );
+                }
                 let approved = self
                     .coordinator
                     .approve_merge_branch(&self.parent_id, &branch)

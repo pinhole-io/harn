@@ -1022,6 +1022,7 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
             "merge",
             "--no-ff",
             "--no-edit",
+            "--",
         ])
         .arg(branch)
         .status()
@@ -1038,12 +1039,24 @@ pub(crate) fn merge_branch(repo: &Path, branch: &str) -> Result<(), String> {
 /// would otherwise run outside the sandbox.
 pub(super) fn host_git(repo: &Path) -> Command {
     let mut command = Command::new("git");
-    command.arg("-C").arg(repo).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-    ]);
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "Harn")
+        .env("GIT_AUTHOR_EMAIL", "harn@localhost")
+        .env("GIT_COMMITTER_NAME", "Harn")
+        .env("GIT_COMMITTER_EMAIL", "harn@localhost")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
     command
 }
 

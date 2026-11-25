@@ -2,6 +2,7 @@ import { useKeyboard, useTerminalDimensions } from '@opentui/react'
 import { useMemo, useState } from 'react'
 import { clampIndex } from '../../features/models/models'
 import { ConversationOrigin, type ConversationSummary } from '../../gen/harn_pb'
+import { sanitizeTerminalText } from '../../rendering/terminalText'
 import { theme } from '../../rendering/theme'
 import {
   calculateModalLayout,
@@ -168,10 +169,12 @@ export function ConversationPicker({
               const marker = `${marked ? '> ' : '  '}${current ? '● ' : '  '}${
                 running ? '▶ ' : '  '
               }`
-              const preview = `${marker}${summary.preview || 'New conversation'}`
-              const activity = `   ${formatActivity(summary.updatedAt)} · ${
-                summary.entryCount
-              } entries · #${summary.id.slice(-8)}`
+              const preview = sanitizeTerminalText(
+                `${marker}${summary.preview || 'New conversation'}`,
+              )
+              const activity = sanitizeTerminalText(
+                `   ${formatActivity(summary.updatedAt)} · ${summary.entryCount} entries · #${summary.id.slice(-8)}`,
+              )
               return (
                 <box
                   key={summary.id}

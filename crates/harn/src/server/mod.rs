@@ -1,5 +1,6 @@
 //! Loopback HTTP server and the event log.
 
+pub(crate) mod auth;
 mod bind;
 pub(crate) mod catalog;
 pub(crate) mod log;

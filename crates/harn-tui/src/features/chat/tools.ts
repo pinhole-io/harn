@@ -68,6 +68,8 @@ export function toolLine(
   started?: number,
   elapsed?: number,
   diff = '',
+  callId = '',
+  owner = '',
 ): Line {
   const text = state === 'fail' && reason ? joinDetail(detail, reason) : detail
   return {
@@ -78,6 +80,8 @@ export function toolLine(
     toolStarted: started,
     toolMs: elapsed,
     toolDiff: diff || undefined,
+    ...(callId ? { toolCallId: callId } : {}),
+    ...(owner ? { toolOwner: owner } : {}),
   }
 }
 
@@ -86,9 +90,11 @@ export type ToolView = {
   detail: string
   state: ToolState
   diff?: string
+  callId?: string
+  owner?: string
 }
 
-/** Fold a tool result into the open call with the same name. */
+/** Fold a tool result into the open call with the same id and owner. */
 export function mergeToolView(lines: Line[], view: ToolView, now = Date.now()): Line[] {
   const next = [...lines]
   if (view.state !== 'run') {
@@ -96,7 +102,7 @@ export function mergeToolView(lines: Line[], view: ToolView, now = Date.now()): 
       const line = next[index]
       if (!line) break
       if (line.role === 'user') break
-      if (line.role === 'tool' && line.toolState === 'run' && line.toolName === view.name) {
+      if (line.role === 'tool' && line.toolState === 'run' && sameTool(line, view)) {
         const elapsed =
           line.toolStarted === undefined ? undefined : Math.max(0, now - line.toolStarted)
         const text = view.state === 'ok' && view.detail ? view.detail : line.text
@@ -108,13 +114,35 @@ export function mergeToolView(lines: Line[], view: ToolView, now = Date.now()): 
           line.toolStarted,
           elapsed,
           view.diff ?? line.toolDiff,
+          line.toolCallId ?? view.callId ?? '',
+          line.toolOwner ?? view.owner ?? '',
         )
         return next
       }
     }
   }
-  next.push(toolLine(view.name, view.detail, view.state, '', now, undefined, view.diff))
+  next.push(
+    toolLine(
+      view.name,
+      view.detail,
+      view.state,
+      '',
+      now,
+      undefined,
+      view.diff,
+      view.callId ?? '',
+      view.owner ?? '',
+    ),
+  )
   return next
+}
+
+function sameTool(line: Line, view: ToolView): boolean {
+  const callId = view.callId ?? ''
+  const owner = view.owner ?? ''
+  if (callId) return line.toolCallId === callId && (line.toolOwner ?? '') === owner
+  if (line.toolCallId) return false
+  return line.toolName === view.name && (line.toolOwner ?? '') === owner
 }
 
 export function sanitizeToolDetail(value: string): string {
@@ -153,7 +181,11 @@ function patchPaths(patch: string): string {
 }
 
 function clipDiff(patch: string): string {
-  const cleaned = patch.replace(/\u0000/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd()
+  const cleaned = patch
+    .replace(/\u0000/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trimEnd()
   const lines = cleaned.split('\n')
   if (lines.length <= MAX_DIFF_LINES && cleaned.length <= MAX_DIFF_CHARS) return cleaned
   const clipped: string[] = []

@@ -11,9 +11,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use harn_sandbox::SandboxError;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 struct Finished {
     exit_code: i32,
@@ -87,20 +91,24 @@ async fn host(cwd: &Path, command: &str) -> Result<Finished, SandboxError> {
     }
 }
 
-fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, SandboxError> {
-    let mut child = Command::new("sh")
+fn host_blocking(cwd: &Path, script: &str) -> Result<Finished, SandboxError> {
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
-        .arg(command)
+        .arg(script)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| SandboxError::ShellFailed)?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|_| SandboxError::ShellFailed)?;
     let stdout = child.stdout.take().ok_or(SandboxError::ShellFailed)?;
     let stderr = child.stderr.take().ok_or(SandboxError::ShellFailed)?;
-    let stdout_thread = std::thread::spawn(move || read_all(stdout));
-    let stderr_thread = std::thread::spawn(move || read_all(stderr));
+    let stdout_thread = std::thread::spawn(move || read_capped(stdout));
+    let stderr_thread = std::thread::spawn(move || read_capped(stderr));
     let status = match wait_timeout(&mut child) {
         Ok(status) => status,
         Err(err) => {
@@ -109,14 +117,14 @@ fn host_blocking(cwd: &Path, command: &str) -> Result<Finished, SandboxError> {
             return Err(err);
         }
     };
-    let stdout = join_output(stdout_thread)?;
-    let stderr = join_output(stderr_thread)?;
+    let (stdout, stdout_truncated) = join_output(stdout_thread)?;
+    let (stderr, stderr_truncated) = join_output(stderr_thread)?;
     let exit_code = status.code().ok_or(SandboxError::ShellFailed)?;
     Ok(Finished {
         exit_code,
         stdout,
         stderr,
-        truncated: false,
+        truncated: stdout_truncated || stderr_truncated,
     })
 }
 
@@ -126,8 +134,7 @@ fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitSta
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if start.elapsed() >= TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(child);
                 return Err(SandboxError::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -136,18 +143,31 @@ fn wait_timeout(child: &mut std::process::Child) -> Result<std::process::ExitSta
     }
 }
 
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn join_output(
-    handle: std::thread::JoinHandle<Result<String, SandboxError>>,
-) -> Result<String, SandboxError> {
+    handle: std::thread::JoinHandle<Result<(String, bool), SandboxError>>,
+) -> Result<(String, bool), SandboxError> {
     match handle.join() {
         Ok(result) => result,
         Err(_) => Err(SandboxError::ShellFailed),
     }
 }
 
-fn read_all(mut reader: impl Read) -> Result<String, SandboxError> {
+fn read_capped(mut reader: impl Read) -> Result<(String, bool), SandboxError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
+    let mut truncated = false;
     loop {
         let n = match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -155,20 +175,23 @@ fn read_all(mut reader: impl Read) -> Result<String, SandboxError> {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(SandboxError::ShellFailed),
         };
-        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() >= MAX_OUTPUT_BYTES {
+            truncated = true;
+            continue;
+        }
+        let room = MAX_OUTPUT_BYTES - buf.len();
+        let take = n.min(room);
+        buf.extend_from_slice(&chunk[..take]);
+        if take < n {
+            truncated = true;
+        }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
-/// True when a shell segment invokes `git push`.
+/// True when the sandbox parser sees `git push`.
 pub(super) fn command_pushes(command: &str) -> bool {
-    command.split(['\n', ';', '|', '&']).any(|segment| {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
-        let git = tokens
-            .iter()
-            .any(|token| *token == "git" || token.ends_with("/git"));
-        git && tokens.contains(&"push")
-    })
+    harn_sandbox::command_pushes(command)
 }
 
 #[cfg(test)]

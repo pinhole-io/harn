@@ -47,6 +47,7 @@ pub fn error_event(message: &str) -> AgentEvent {
         event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
             message: message.to_string(),
             command_id: String::new(),
+            code: v1::ErrorCode::Unspecified as i32,
         })),
     }
 }
@@ -85,6 +86,7 @@ pub fn error_event_for_command(message: &str, command_id: &str) -> AgentEvent {
         event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
             message: message.to_string(),
             command_id: command_id.to_string(),
+            code: v1::ErrorCode::Unspecified as i32,
         })),
     }
 }
@@ -501,11 +503,11 @@ pub fn assistant_with_usage(
 }
 
 /// Tell clients to reload the session snapshot.
-pub fn session_changed_event(session_id: &str, reason: &str) -> AgentEvent {
+pub fn session_changed_event(session_id: &str, reason: v1::SessionChangeReason) -> AgentEvent {
     AgentEvent {
         event: Some(v1::agent_event::Event::SessionChanged(v1::SessionChanged {
             session_id: session_id.to_string(),
-            reason: reason.to_string(),
+            reason: reason as i32,
         })),
     }
 }

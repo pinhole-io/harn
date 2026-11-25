@@ -484,14 +484,9 @@ async fn read_off_stops_at_the_byte_cap() {
         serde_json::json!({"path": "big.txt", "start": 1, "count": 10}),
     )
     .await;
-    let text = value
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    assert!(text.len() <= MAX_FILE_BYTES as usize, "{value}");
     assert_eq!(
-        value.get("next").and_then(serde_json::Value::as_u64),
-        Some(1),
+        value.get("error").and_then(serde_json::Value::as_str),
+        Some("file too large"),
         "{value}"
     );
 }

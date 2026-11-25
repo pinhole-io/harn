@@ -32,7 +32,7 @@ pub(super) async fn apply(
     }
     let ops = parse(document)?;
     let planned = plan(root, &ops, sandbox).await?;
-    commit(planned, sandbox).await?;
+    commit(root, planned, sandbox).await?;
     Ok(serde_json::json!({"ok": true}))
 }
 
@@ -53,8 +53,15 @@ pub(crate) async fn apply_delegated(
         return Err("client filesystem cannot delete".to_string());
     }
     let mut planned = Vec::with_capacity(ops.len());
+    let mut seen = Vec::with_capacity(ops.len());
     for op in &ops {
-        let resolved = path::resolve_mutable(root, op.path()).map_err(ToString::to_string)?;
+        let raw = op.path().to_string();
+        let root_buf = root.to_path_buf();
+        let resolved = super::file::blocking_io(move || {
+            path::resolve_mutable(&root_buf, &raw).map_err(ToString::to_string)
+        })
+        .await?;
+        remember_target(&mut seen, &resolved)?;
         match op {
             Op::Update { hunks, .. } => {
                 let before = read_editor(client, &resolved).await?;
@@ -443,14 +450,29 @@ enum Planned {
     },
 }
 
+fn remember_target(seen: &mut Vec<PathBuf>, path: &Path) -> Result<(), String> {
+    if seen.iter().any(|seen| seen == path) {
+        return Err("duplicate path".to_string());
+    }
+    seen.push(path.to_path_buf());
+    Ok(())
+}
+
 async fn plan(
     root: &Path,
     ops: &[Op],
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<Vec<Planned>, String> {
     let mut planned = Vec::with_capacity(ops.len());
+    let mut seen = Vec::with_capacity(ops.len());
     for op in ops {
-        let resolved = path::resolve_mutable(root, op.path()).map_err(ToString::to_string)?;
+        let raw = op.path().to_string();
+        let root_buf = root.to_path_buf();
+        let resolved = super::file::blocking_io(move || {
+            path::resolve_mutable(&root_buf, &raw).map_err(ToString::to_string)
+        })
+        .await?;
+        remember_target(&mut seen, &resolved)?;
         match op {
             Op::Update { hunks, .. } => {
                 let before = read_existing(&resolved, sandbox).await?;
@@ -492,16 +514,24 @@ async fn plan(
     Ok(planned)
 }
 
-async fn commit(planned: Vec<Planned>, sandbox: harn_sandbox::SandboxType) -> Result<(), String> {
+async fn commit(
+    root: &Path,
+    planned: Vec<Planned>,
+    sandbox: harn_sandbox::SandboxType,
+) -> Result<(), String> {
     let mut done: Vec<Planned> = Vec::new();
     for step in planned {
         let result = match &step {
-            Planned::Update { path, after, .. } => write_path(path, after, false, sandbox).await,
-            Planned::Add { path, content, .. } => write_path(path, content, true, sandbox).await,
+            Planned::Update { path, after, .. } => {
+                write_path(root, path, after, false, sandbox).await
+            }
+            Planned::Add { path, content, .. } => {
+                write_path(root, path, content, true, sandbox).await
+            }
             Planned::Delete { path, .. } => delete_path(path, sandbox).await,
         };
         if let Err(error) = result {
-            rollback(&done, sandbox).await;
+            rollback(root, &done, sandbox).await;
             return Err(error);
         }
         done.push(step);
@@ -509,12 +539,16 @@ async fn commit(planned: Vec<Planned>, sandbox: harn_sandbox::SandboxType) -> Re
     Ok(())
 }
 
-async fn rollback(done: &[Planned], sandbox: harn_sandbox::SandboxType) {
+async fn rollback(root: &Path, done: &[Planned], sandbox: harn_sandbox::SandboxType) {
     for step in done.iter().rev() {
         let _ = match step {
-            Planned::Update { path, before, .. } => write_path(path, before, false, sandbox).await,
+            Planned::Update { path, before, .. } => {
+                write_path(root, path, before, false, sandbox).await
+            }
             Planned::Add { path, .. } => delete_path(path, sandbox).await,
-            Planned::Delete { path, before, .. } => write_path(path, before, true, sandbox).await,
+            Planned::Delete { path, before, .. } => {
+                write_path(root, path, before, true, sandbox).await
+            }
         };
     }
 }
@@ -661,7 +695,10 @@ fn preview(text: &str) -> String {
 
 async fn read_existing(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<String, String> {
     match sandbox {
-        harn_sandbox::SandboxType::Off => read_host(path),
+        harn_sandbox::SandboxType::Off => {
+            let path = path.to_path_buf();
+            super::file::blocking_io(move || read_host(&path)).await
+        }
         harn_sandbox::SandboxType::Bubblewrap => Ok(harn_sandbox::read_all(path).await?),
         harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
     }
@@ -669,7 +706,10 @@ async fn read_existing(path: &Path, sandbox: harn_sandbox::SandboxType) -> Resul
 
 async fn path_exists(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<bool, String> {
     match sandbox {
-        harn_sandbox::SandboxType::Off => Ok(path.exists()),
+        harn_sandbox::SandboxType::Off => {
+            let path = path.to_path_buf();
+            super::file::blocking_io(move || Ok(path.exists())).await
+        }
         harn_sandbox::SandboxType::Host => Err(harn_sandbox::SandboxError::Unavailable.into()),
         harn_sandbox::SandboxType::Bubblewrap => match harn_sandbox::read_all(path).await {
             Ok(_) => Ok(true),
@@ -681,13 +721,19 @@ async fn path_exists(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<
 }
 
 async fn write_path(
+    root: &Path,
     path: &Path,
     content: &str,
     create_only: bool,
     sandbox: harn_sandbox::SandboxType,
 ) -> Result<(), String> {
     match sandbox {
-        harn_sandbox::SandboxType::Off => write_host(path, content, create_only),
+        harn_sandbox::SandboxType::Off => {
+            let root = root.to_path_buf();
+            let path = path.to_path_buf();
+            let content = content.to_string();
+            super::file::blocking_io(move || write_host(&root, &path, &content, create_only)).await
+        }
         harn_sandbox::SandboxType::Bubblewrap if create_only => {
             harn_sandbox::create(path, content).await?;
             Ok(())
@@ -703,11 +749,15 @@ async fn write_path(
 async fn delete_path(path: &Path, sandbox: harn_sandbox::SandboxType) -> Result<(), String> {
     match sandbox {
         harn_sandbox::SandboxType::Off => {
-            let meta = std::fs::metadata(path).map_err(io_message)?;
-            if !meta.is_file() {
-                return Err("not a file".to_string());
-            }
-            std::fs::remove_file(path).map_err(io_message)
+            let path = path.to_path_buf();
+            super::file::blocking_io(move || {
+                let meta = std::fs::metadata(&path).map_err(io_message)?;
+                if !meta.is_file() {
+                    return Err("not a file".to_string());
+                }
+                std::fs::remove_file(&path).map_err(io_message)
+            })
+            .await
         }
         harn_sandbox::SandboxType::Bubblewrap => {
             harn_sandbox::delete(path).await?;
@@ -725,7 +775,20 @@ fn read_host(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(io_message)
 }
 
-fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), String> {
+fn write_host(root: &Path, path: &Path, content: &str, create_only: bool) -> Result<(), String> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| "invalid path".to_string())?;
+    let raw = path.to_str().ok_or_else(|| "invalid path".to_string())?;
+    let path = path::contain(&root, raw).map_err(ToString::to_string)?;
+    if path == root || !inside_workspace(&root, &path) {
+        return Err("path rejected".to_string());
+    }
+    let parent = path.parent().ok_or_else(|| "path rejected".to_string())?;
+    if !inside_workspace(&root, parent) {
+        return Err("path rejected".to_string());
+    }
+    std::fs::create_dir_all(parent).map_err(io_message)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     if create_only {
@@ -733,8 +796,19 @@ fn write_host(path: &Path, content: &str, create_only: bool) -> Result<(), Strin
     } else {
         options.create(true).truncate(true);
     }
-    let mut file = options.open(path).map_err(io_message)?;
+    let mut file = options.open(&path).map_err(io_message)?;
     std::io::Write::write_all(&mut file, content.as_bytes()).map_err(io_message)
+}
+
+/// `true` when `path` is `root` or a path under `root` with no `..` component.
+fn inside_workspace(root: &Path, path: &Path) -> bool {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    path.starts_with(root)
 }
 
 fn io_message(err: std::io::Error) -> String {
@@ -916,5 +990,98 @@ mod tests {
             error.contains("did not match; expected 'missing'"),
             "{error}"
         );
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_a_duplicate_target() {
+        let root = TempDir::new("harn-patch-dup");
+        std::fs::write(root.0.join("note.txt"), "a\n").expect("fixture");
+        let document = "\
+*** Begin Patch
+*** Update File: note.txt
+@@
+-a
++b
+*** Update File: ./note.txt
+@@
+-a
++c
+*** End Patch
+";
+        let error = apply(
+            &root.0,
+            &serde_json::json!({ "patch": document }),
+            harn_sandbox::SandboxType::Off,
+        )
+        .await
+        .expect_err("duplicate");
+        assert_eq!(error, "duplicate path");
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("note.txt")).expect("read"),
+            "a\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_add_creates_missing_parent_directories() {
+        let root = TempDir::new("harn-patch-add");
+        let document = "\
+*** Begin Patch
+*** Add File: nested/dir/note.txt
++hello
+*** End Patch
+";
+        let value = apply(
+            &root.0,
+            &serde_json::json!({ "patch": document }),
+            harn_sandbox::SandboxType::Off,
+        )
+        .await
+        .expect("apply");
+        assert_eq!(value.get("ok").and_then(|ok| ok.as_bool()), Some(true));
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("nested/dir/note.txt")).expect("read"),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn write_host_rejects_a_parent_outside_the_workspace() {
+        let root = TempDir::new("harn-patch-parent");
+        let outside = TempDir::new("harn-patch-outside");
+        let nested = root.0.join("nested/dir/note.txt");
+        write_host(&root.0, &nested, "hello\n", true).expect("create");
+        assert_eq!(std::fs::read_to_string(&nested).expect("read"), "hello\n");
+
+        let secret = outside.0.join("nested/secret.txt");
+        let outside_error = write_host(&root.0, &secret, "nope\n", true).expect_err("outside");
+        assert_eq!(outside_error, "path rejected");
+        assert!(!outside.0.join("nested").exists());
+
+        let name = outside.0.file_name().expect("name").to_os_string();
+        let sneaky = root.0.join("..").join(name).join("made").join("file.txt");
+        let escape_error = write_host(&root.0, &sneaky, "nope\n", true).expect_err("escape");
+        assert_eq!(escape_error, "path rejected");
+        assert!(!outside.0.join("made").exists());
+        assert!(!sneaky.exists());
     }
 }

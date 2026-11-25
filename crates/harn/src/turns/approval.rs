@@ -38,6 +38,8 @@ pub(crate) struct ApprovalPolicy {
     project: Arc<ProjectStore>,
     safe_defaults: bool,
     skip_approvals: bool,
+    lua: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+    lua_dir: Option<PathBuf>,
 }
 
 impl ApprovalPolicy {
@@ -57,7 +59,20 @@ impl ApprovalPolicy {
             rules: Arc::new(rules),
             safe_defaults: true,
             skip_approvals: false,
+            lua: Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
+            lua_dir: None,
         }
+    }
+
+    /// Use Lua rules beside the TOML rules. A later reload replaces the lock contents.
+    pub(crate) fn with_lua(
+        mut self,
+        permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
+        lua_dir: Option<PathBuf>,
+    ) -> Self {
+        self.lua = permissions;
+        self.lua_dir = lua_dir;
+        self
     }
 
     /// Allow every tool call. Rules, saved decisions, and prompts are ignored.
@@ -69,6 +84,32 @@ impl ApprovalPolicy {
     /// Whether the global skip setting is active for tools that allow it.
     pub(crate) fn skips_approvals(&self) -> bool {
         self.skip_approvals
+    }
+
+    fn lua_verdict(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        resource: &str,
+    ) -> harn_lua::Verdict {
+        let permissions = match self.lua.read() {
+            Ok(permissions) => permissions.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if !permissions.active() {
+            return harn_lua::Verdict::None;
+        }
+        let command = command_text(tool, arguments, resource);
+        let paths = lua_paths(tool, resource);
+        let project = PathBuf::from(&self.project.workspace);
+        permissions.verdict(&harn_lua::Query {
+            tool,
+            command: command.as_deref(),
+            paths: &paths,
+            project: &project,
+            config_dir: self.lua_dir.as_deref(),
+            resource,
+        })
     }
 
     #[cfg(test)]
@@ -134,17 +175,30 @@ impl ApprovalGate {
         skip_approvals_allowed: bool,
         exact_unattended_rule: bool,
     ) -> Result<(), &'static str> {
+        let resources = resources_for(tool, arguments, projected_resource)?;
+        if resources.iter().any(|resource| {
+            self.policy.lua_verdict(tool, arguments, resource) == harn_lua::Verdict::Deny
+        }) {
+            return Err("tool denied by policy");
+        }
         if self.policy.skip_approvals && skip_approvals_allowed {
             return Ok(());
         }
-        let resources = resources_for(tool, arguments, projected_resource)?;
         let mut pending = Vec::new();
         for resource in resources {
             let capability = Capability {
                 tool: tool.to_string(),
                 resource,
             };
-            match self.decision_for(&capability, exact_unattended_rule).await {
+            match self
+                .decision_for(
+                    &capability,
+                    exact_unattended_rule,
+                    self.policy
+                        .lua_verdict(tool, arguments, &capability.resource),
+                )
+                .await
+            {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Deny => return Err("tool denied by policy"),
                 PolicyDecision::Ask => pending.push(capability),
@@ -214,6 +268,7 @@ impl ApprovalGate {
         &self,
         capability: &Capability,
         exact_unattended_rule: bool,
+        lua: harn_lua::Verdict,
     ) -> PolicyDecision {
         let configured_rule = self
             .policy
@@ -244,9 +299,31 @@ impl ApprovalGate {
         } else {
             configured
         };
+        if lua == harn_lua::Verdict::Deny {
+            return PolicyDecision::Deny;
+        }
+        let mut configured = if lua == harn_lua::Verdict::Ask && configured == PolicyDecision::Allow
+        {
+            PolicyDecision::Ask
+        } else {
+            configured
+        };
+        let exact_locked = exact_resource
+            && configured_rule.is_none_or(|rule| {
+                rule.tool != capability.tool || rule.resource != capability.resource
+            });
+        if lua == harn_lua::Verdict::Allow
+            && configured == PolicyDecision::Ask
+            && configured_rule.is_none()
+            && !exact_locked
+        {
+            configured = PolicyDecision::Allow;
+        }
+        let unattended_exact = !self.interactive && exact_unattended_rule;
         if self.trusted.load(Ordering::Relaxed)
             && configured == PolicyDecision::Ask
             && !exact_resource
+            && !unattended_exact
         {
             return PolicyDecision::Allow;
         }
@@ -265,6 +342,31 @@ impl ApprovalGate {
         } else {
             configured
         }
+    }
+}
+
+fn command_text(tool: &str, arguments: &serde_json::Value, resource: &str) -> Option<String> {
+    if let Some(command) = resource.strip_prefix("command://") {
+        return Some(command.to_string());
+    }
+    if matches!(tool, "shell" | "process_start" | "process_restart") {
+        return arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+    }
+    None
+}
+
+fn lua_paths(tool: &str, resource: &str) -> Vec<PathBuf> {
+    if matches!(
+        tool,
+        "read" | "ls" | "grep" | "write" | "apply_patch" | "delete"
+    ) && !resource.contains("://")
+    {
+        vec![PathBuf::from(resource)]
+    } else {
+        Vec::new()
     }
 }
 
@@ -297,24 +399,28 @@ fn resources_for(
     arguments: &serde_json::Value,
     projected_resource: Option<&str>,
 ) -> Result<Vec<String>, &'static str> {
+    if tool == "apply_patch" {
+        return patch_resources(arguments);
+    }
     if let Some(resource) = projected_resource {
         return Ok(vec![bounded(resource)]);
     }
-    if tool == "apply_patch" {
-        let patch = arguments
-            .get("patch")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("invalid arguments")?;
-        let paths = crate::plugins::tools_core::header_paths(patch).map_err(|_| "invalid patch")?;
-        if paths.is_empty() {
-            return Err("invalid patch");
-        }
-        return Ok(paths
-            .into_iter()
-            .map(|path| bounded(&normalize_path(&path)))
-            .collect());
-    }
     Ok(vec![resource(tool, arguments)])
+}
+
+fn patch_resources(arguments: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+    let patch = arguments
+        .get("patch")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("invalid patch")?;
+    let paths = crate::plugins::tools_core::header_paths(patch).map_err(|_| "invalid patch")?;
+    if paths.is_empty() {
+        return Err("invalid patch");
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| bounded(&normalize_path(&path)))
+        .collect())
 }
 
 fn resource(tool: &str, arguments: &serde_json::Value) -> String {
@@ -331,8 +437,19 @@ fn resource(tool: &str, arguments: &serde_json::Value) -> String {
         parsed.set_fragment(None);
         return bounded(parsed.as_str());
     }
-    if matches!(tool, "shell" | "process_start") {
-        return "workspace://command".to_string();
+    if matches!(tool, "shell" | "process_start" | "process_restart") {
+        let command = arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        return bounded(&format!("command://{command}"));
+    }
+    if tool == "process_stop" {
+        let id = arguments
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        return bounded(&format!("process://{id}"));
     }
     "tool://default".to_string()
 }
@@ -466,13 +583,25 @@ impl ProjectStore {
         }
         let parent = self.path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(parent)?;
-        let temp = self.path.with_extension("toml.tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let temp = parent.join(format!(
+            ".approvals.toml.tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
         let text = toml::to_string(&ApprovalFile {
             rules: rules.clone(),
         })
         .map_err(|_| std::io::Error::other("invalid approval state"))?;
-        std::fs::write(&temp, text)?;
-        std::fs::rename(temp, &self.path)?;
+        write_private(&temp, text.as_bytes())?;
+        std::fs::rename(&temp, &self.path)?;
         set_private(&self.path);
         Ok(())
     }
@@ -502,6 +631,25 @@ fn load_rules(path: &Path) -> Vec<StoredRule> {
         .ok()
         .map(|file| file.rules.into_iter().take(MAX_PROJECT_RULES).collect())
         .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    std::fs::write(path, bytes)
 }
 
 #[cfg(unix)]
@@ -783,5 +931,78 @@ mod tests {
                 resource: "/other/note.txt".to_string(),
             }
         ));
+    }
+
+    fn trusting() -> harn_lua::Permissions {
+        let spec = match harn_lua::PermissionSpec::preset("trusting") {
+            Ok(spec) => spec,
+            Err(error) => panic!("{error}"),
+        };
+        match harn_lua::Permissions::compile(&spec) {
+            Ok(permissions) => permissions,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lua_trusting_preset_cannot_allow_an_exact_resource() {
+        let policy = ApprovalPolicy::with_rules(Path::new("."), Vec::new())
+            .with_lua(Arc::new(std::sync::RwLock::new(trusting())), None);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        for resource in [
+            "destructive://rm file.txt",
+            "credential://github/https://github.com",
+            "client://fs/read",
+            "mcp://server/tool",
+        ] {
+            assert_eq!(
+                gate.check_with_policy(
+                    "shell",
+                    &serde_json::json!({"command": "true"}),
+                    Some(resource),
+                    None,
+                    true,
+                    false,
+                )
+                .await,
+                Err("tool requires approval"),
+                "{resource}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lua_deny_beats_skip_approvals() {
+        let mut spec = match harn_lua::PermissionSpec::preset("trusting") {
+            Ok(spec) => spec,
+            Err(error) => panic!("{error}"),
+        };
+        spec.rules.push(harn_lua::RuleSpec {
+            tool: "shell".to_string(),
+            command: Some("rm %-rf".to_string()),
+            resource: None,
+            place: None,
+            outcome: harn_lua::Outcome::Deny,
+        });
+        let permissions = match harn_lua::Permissions::compile(&spec) {
+            Ok(permissions) => permissions,
+            Err(error) => panic!("{error}"),
+        };
+        let policy = ApprovalPolicy::with_rules(Path::new("."), Vec::new())
+            .skipping_approvals()
+            .with_lua(Arc::new(std::sync::RwLock::new(permissions)), None);
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        assert_eq!(
+            gate.check_with_policy(
+                "shell",
+                &serde_json::json!({"command": "rm -rf /tmp/x"}),
+                Some("command://rm -rf /tmp/x"),
+                None,
+                true,
+                false,
+            )
+            .await,
+            Err("tool denied by policy")
+        );
     }
 }

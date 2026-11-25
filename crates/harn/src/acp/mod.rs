@@ -30,11 +30,7 @@ pub async fn run(base_url: String, debug: bool) -> Result<(), String> {
 fn init_acp_tracing(debug: bool) -> Result<(), String> {
     let dir = crate::prompting::harn_home().join("logs");
     std::fs::create_dir_all(&dir).map_err(|_| "log directory is unavailable".to_string())?;
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("acp.log"))
-        .map_err(|_| "acp log is unavailable".to_string())?;
+    let file = open_private_log(&dir.join("acp.log"), "acp log is unavailable")?;
     let from_env = std::env::var("RUST_LOG").ok();
     let selected = crate::utilities::observe::log_filter(debug, from_env.as_deref());
     let filter = tracing_subscriber::EnvFilter::try_new(selected)
@@ -46,4 +42,30 @@ fn init_acp_tracing(debug: bool) -> Result<(), String> {
         .with_writer(writer)
         .try_init()
         .map_err(|_| "logging is already active".to_string())
+}
+
+fn open_private_log(
+    path: &std::path::Path,
+    unavailable: &'static str,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(unavailable.to_string());
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| unavailable.to_string())?;
+    let mut permissions = file
+        .metadata()
+        .map_err(|_| unavailable.to_string())?
+        .permissions();
+    permissions.set_mode(0o600);
+    std::fs::set_permissions(path, permissions).map_err(|_| unavailable.to_string())?;
+    Ok(file)
 }

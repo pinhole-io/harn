@@ -558,6 +558,7 @@ mod tests {
             event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
                 message: "turn cancelled".to_string(),
                 command_id: "c".to_string(),
+                code: 0,
             })),
         };
         assert_eq!(stop_reason(&error), Some(StopReason::Cancelled));

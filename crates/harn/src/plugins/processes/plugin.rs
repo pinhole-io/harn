@@ -89,6 +89,12 @@ impl TurnPlugin for Processes {
         })
         .collect()
     }
+
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.registry.shutdown().await;
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

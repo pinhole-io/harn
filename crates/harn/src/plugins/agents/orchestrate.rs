@@ -56,7 +56,7 @@ pub(crate) async fn run_orchestrate(
         return Err(TurnStop::Static("swarm coordinator is unavailable"));
     };
     let summary = match agents
-        .begin_turn(&hub.conversation_id, &job.command_id, &job.prompt)
+        .begin_turn(&hub.conversation_id(), &job.command_id, &job.prompt)
         .await
     {
         Ok(summary) => summary,
@@ -92,7 +92,9 @@ pub(crate) async fn run_orchestrate(
             },
         )
         .await;
-    agents.end_turn(&hub.conversation_id, &job.command_id).await;
+    agents
+        .end_turn(&hub.conversation_id(), &job.command_id)
+        .await;
     result
 }
 

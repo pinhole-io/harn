@@ -1,9 +1,9 @@
 //! Conversation registry and isolated runtime construction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use harn_protocol::v1;
 use tokio::sync::Mutex;
@@ -73,7 +73,8 @@ pub(crate) struct ConversationManager {
     /// Ids reserved while `build_runtime` runs without the map lock.
     reserved: Mutex<HashSet<String>>,
     focused: Mutex<Option<String>>,
-    fork_acks: Mutex<HashMap<String, v1::CommandAck>>,
+    fork_acks: Mutex<ForkAckCache>,
+    primary: Option<String>,
     approval_policy: Arc<ApprovalPolicy>,
     agent_coordinator: Option<Arc<AgentCoordinator>>,
     max_tool_rounds: u32,
@@ -84,6 +85,7 @@ pub(crate) struct ConversationManager {
     coordination: crate::config::CoordinationMode,
     swarm: crate::config::SwarmLimits,
     delegate_client: bool,
+    closed: AtomicBool,
 }
 
 pub(crate) struct ConversationManagerConfig {
@@ -149,6 +151,7 @@ impl ConversationManager {
             delegate_client,
         } = config;
         let boot_thinking = read_slot(&thinking);
+        let primary = initial.as_ref().map(conversation_id);
         let enabled = initial.is_some();
         let durable = initial.as_ref().is_none_or(conversation_is_durable);
         let manager = Self {
@@ -163,7 +166,8 @@ impl ConversationManager {
             runtimes: Mutex::new(HashMap::new()),
             reserved: Mutex::new(HashSet::new()),
             focused: Mutex::new(None),
-            fork_acks: Mutex::new(HashMap::new()),
+            fork_acks: Mutex::new(ForkAckCache::new()),
+            primary,
             approval_policy,
             agent_coordinator,
             max_tool_rounds,
@@ -174,6 +178,7 @@ impl ConversationManager {
             coordination,
             swarm,
             delegate_client,
+            closed: AtomicBool::new(false),
         };
         if let Some(session) = initial {
             let id = conversation_id(&session);
@@ -254,36 +259,40 @@ impl ConversationManager {
         if !offer.mcp.is_empty() && !self.delegate_client {
             return Err(ConversationManagerError::Invalid);
         }
-        let mut runtimes = self.runtimes.lock().await;
+        let runtimes = self.runtimes.lock().await;
         if let Some(runtime) = runtimes.get(id).cloned() {
             if !offer.attaches() {
                 return Ok(runtime);
             }
+            drop(runtimes);
             if !runtime.is_idle().await {
                 return Err(ConversationManagerError::Busy);
             }
-            runtimes.remove(id);
-            drop(runtimes);
+            self.runtimes.lock().await.remove(id);
             runtime.shutdown().await;
         } else {
             drop(runtimes);
         }
-        let mut runtimes = self.runtimes.lock().await;
-        if let Some(runtime) = runtimes.get(id).cloned() {
+        if let Some(runtime) = self.runtimes.lock().await.get(id).cloned() {
             return Ok(runtime);
-        }
-        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
-            return Err(ConversationManagerError::Capacity);
         }
         let session = Conversation::load_any(&self.root, id)
             .or_else(|| Conversation::load_by_id(&self.root, &self.cwd, id))
             .ok_or(ConversationManagerError::NotFound)?;
         let workspace = self.workspace_of(&session)?;
-        let runtime = self
+        self.reserve_runtime(id).await?;
+        let runtime = match self
             .build_runtime(session_handle(session), &HARN, &workspace, &offer)
             .await
-            .map_err(|_| ConversationManagerError::Build)?;
-        runtimes.insert(id.to_string(), Arc::clone(&runtime));
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                self.release_runtime(id).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
+        self.publish_runtime(id.to_string(), Arc::clone(&runtime))
+            .await;
         Ok(runtime)
     }
 
@@ -293,18 +302,15 @@ impl ConversationManager {
         if !valid_conversation_id(id) {
             return Err(ConversationManagerError::NotFound);
         }
-        let mut runtimes = self.runtimes.lock().await;
-        if let Some(runtime) = runtimes.get(id) {
-            return Ok(Arc::clone(runtime));
-        }
-        if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
-            return Err(ConversationManagerError::Capacity);
+        if let Some(runtime) = self.runtimes.lock().await.get(id).cloned() {
+            return Ok(runtime);
         }
         let session = Conversation::load_any(&self.root, id)
             .or_else(|| Conversation::load_by_id(&self.root, &self.cwd, id))
             .ok_or(ConversationManagerError::NotFound)?;
         let workspace = self.workspace_of(&session)?;
-        let runtime = self
+        self.reserve_runtime(id).await?;
+        let runtime = match self
             .build_runtime(
                 session_handle(session),
                 &HARN,
@@ -312,27 +318,37 @@ impl ConversationManager {
                 &ClientOffer::default(),
             )
             .await
-            .map_err(|_| ConversationManagerError::Build)?;
-        runtimes.insert(id.to_string(), Arc::clone(&runtime));
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                self.release_runtime(id).await;
+                return Err(ConversationManagerError::Build);
+            }
+        };
+        self.publish_runtime(id.to_string(), Arc::clone(&runtime))
+            .await;
         Ok(runtime)
     }
 
     /// Select one conversation and release focus-owned resources from the previous runtime.
     pub(crate) async fn focus(&self, id: &str) -> Result<(), ConversationManagerError> {
         let _ = self.runtime(id).await?;
-        let mut focused = self.focused.lock().await;
-        if focused.as_deref() == Some(id) {
-            return Ok(());
-        }
-        let previous = if let Some(previous_id) = focused.as_ref() {
-            self.runtimes.lock().await.get(previous_id).cloned()
-        } else {
-            None
+        let previous = {
+            let mut focused = self.focused.lock().await;
+            if focused.as_deref() == Some(id) {
+                return Ok(());
+            }
+            let previous = if let Some(previous_id) = focused.as_ref() {
+                self.runtimes.lock().await.get(previous_id).cloned()
+            } else {
+                None
+            };
+            *focused = Some(id.to_string());
+            previous
         };
         if let Some(previous) = previous {
             previous.focus_lost().await;
         }
-        *focused = Some(id.to_string());
         Ok(())
     }
 
@@ -396,11 +412,12 @@ impl ConversationManager {
         if session.visibility() != ConversationVisibility::Internal {
             return Err(ConversationManagerError::NotFound);
         }
+        let workspace = self.workspace_of(&session)?;
         let runtime = self
             .build_runtime(
                 session_handle(session),
                 spec,
-                Path::new(&self.cwd),
+                &workspace,
                 &ClientOffer::default(),
             )
             .await
@@ -438,6 +455,7 @@ impl ConversationManager {
                     event_seq,
                     error: error.to_string(),
                     conversation_id: id.to_string(),
+                    code: 0,
                 }));
             }
         }
@@ -451,6 +469,7 @@ impl ConversationManager {
                     event_seq: 0,
                     error: "agent approvals are unavailable".to_string(),
                     conversation_id: id.to_string(),
+                    code: 0,
                 }));
             };
             let result = coordinator
@@ -469,6 +488,7 @@ impl ConversationManager {
                 event_seq,
                 error: error.to_string(),
                 conversation_id: id.to_string(),
+                code: 0,
             }));
         }
         let turn_command = matches!(
@@ -510,6 +530,27 @@ impl ConversationManager {
         Ok(outcome)
     }
 
+    /// Focused conversation, or the boot conversation when nothing is focused.
+    pub(crate) async fn command_target(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let focused = self.focused.lock().await.clone();
+        focused.or_else(|| self.primary.clone())
+    }
+
+    /// True when the sessions plugin is active for this server.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Session ids for the conversation that serves legacy commands.
+    pub(crate) async fn bound_session_ids(&self) -> Option<(String, String)> {
+        let id = self.command_target().await?;
+        let runtime = self.runtime(&id).await.ok()?;
+        Some(runtime.session_ids().await)
+    }
+
     /// Subscribe to one conversation's independent event cursor.
     pub(crate) async fn subscribe(
         &self,
@@ -533,24 +574,22 @@ impl ConversationManager {
             if let Some(ack) = acks.get(&ack_key) {
                 return Ok(ack.clone());
             }
-            if acks.len() >= 1024 {
-                return Err(ConversationManagerError::Capacity);
-            }
         }
         let source = self.runtime(id).await?;
         let session = source
             .fork_copy(entry_id)
             .await
             .map_err(|_| ConversationManagerError::NotFound)?;
+        let workspace = {
+            let guard = session
+                .lock()
+                .map_err(|_| ConversationManagerError::Build)?;
+            self.workspace_of(&guard)?
+        };
         let new_id = conversation_id(&session);
         self.reserve_runtime(&new_id).await?;
         let runtime = match self
-            .build_runtime(
-                session,
-                &HARN,
-                Path::new(&self.cwd),
-                &ClientOffer::default(),
-            )
+            .build_runtime(session, &HARN, &workspace, &ClientOffer::default())
             .await
         {
             Ok(runtime) => runtime,
@@ -567,6 +606,7 @@ impl ConversationManager {
             event_seq: 0,
             error: String::new(),
             conversation_id: new_id,
+            code: 0,
         };
         self.fork_acks.lock().await.insert(ack_key, ack.clone());
         Ok(ack)
@@ -597,6 +637,7 @@ impl ConversationManager {
             last_event_seq,
             pending_prompts,
             sub_agents,
+            pending_inputs: Vec::new(),
         })
     }
 
@@ -607,28 +648,18 @@ impl ConversationManager {
     ) -> Result<v1::ConversationList, ConversationManagerError> {
         self.ensure_enabled()?;
         let mut summaries = Conversation::list_summaries(&self.root, &self.cwd, include_internal);
-        let runtimes = self.runtimes.lock().await;
-        for runtime in runtimes.values() {
+        let runtimes = self
+            .runtimes
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for runtime in runtimes {
             let Some(snapshot) = runtime.snapshot().await else {
                 continue;
             };
-            let mut summary = summary_from_snapshot(&snapshot);
-            if let Some(coordinator) = &self.agent_coordinator {
-                summary.active_sub_agent_count = coordinator
-                    .summaries(&summary.id)
-                    .await
-                    .into_iter()
-                    .filter(|agent| {
-                        !matches!(
-                            agent.state,
-                            value if value != v1::SubAgentState::Completed as i32
-                                && value != v1::SubAgentState::Failed as i32
-                                && value != v1::SubAgentState::Cancelled as i32
-                                && value != v1::SubAgentState::Interrupted as i32
-                        )
-                    })
-                    .count() as u32;
-            }
+            let summary = summary_from_snapshot(&snapshot);
             if include_internal || summary.visibility != v1::ConversationVisibility::Internal as i32
             {
                 summaries.retain(|item| item.id != summary.id);
@@ -712,7 +743,7 @@ impl ConversationManager {
             let Some(snapshot) = runtime.snapshot().await else {
                 continue;
             };
-            if snapshot.visibility != "internal" {
+            if snapshot.visibility != v1::ConversationVisibility::Internal as i32 {
                 ids.insert(id.clone());
             }
         }
@@ -730,10 +761,15 @@ impl ConversationManager {
             if let Some(runtime) = runtimes.remove(&id) {
                 removed.push(runtime);
             }
-            if self.durable
-                && Conversation::delete_by_id(&self.root, &self.cwd, &id)
+            let same_workspace = Conversation::delete_by_id(&self.root, &self.cwd, &id)
+                .map_err(|_| ConversationManagerError::Build)?;
+            let other_workspace = if same_workspace {
+                false
+            } else {
+                Conversation::delete_any(&self.root, &id)
                     .map_err(|_| ConversationManagerError::Build)?
-            {
+            };
+            if self.durable && (same_workspace || other_workspace) {
                 deleted += 1;
             }
         }
@@ -746,6 +782,8 @@ impl ConversationManager {
 
     /// Cancel and close every loaded conversation runtime.
     pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.reserved.lock().await.clear();
         let runtimes = {
             let mut runtimes = self.runtimes.lock().await;
             runtimes
@@ -779,6 +817,11 @@ impl ConversationManager {
     async fn publish_runtime(&self, id: String, runtime: Arc<TurnHub>) {
         let mut runtimes = self.runtimes.lock().await;
         self.reserved.lock().await.remove(&id);
+        if self.closed.load(Ordering::Acquire) {
+            drop(runtimes);
+            runtime.shutdown().await;
+            return;
+        }
         runtimes.insert(id, runtime);
     }
 
@@ -943,6 +986,7 @@ impl ConversationManager {
             agents: self.agent_coordinator.clone(),
             agent: spec,
             client_prompt: offer.system_prompt.clone(),
+            bind_plugin_session: true,
         }));
         runtime.start_pending().await;
         Ok(runtime)
@@ -983,6 +1027,42 @@ async fn shutdown_plugins(plugins: &[Arc<dyn TurnPlugin>]) {
     }
 }
 
+struct ForkAckCache {
+    items: HashMap<String, v1::CommandAck>,
+    order: VecDeque<String>,
+}
+
+impl ForkAckCache {
+    fn new() -> Self {
+        Self {
+            items: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&v1::CommandAck> {
+        self.items.get(key)
+    }
+
+    fn insert(&mut self, key: String, ack: v1::CommandAck) {
+        if !self.items.contains_key(&key) {
+            while self.items.len() >= 1024 {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                self.items.remove(&old);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.items.insert(key, ack);
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.order.clear();
+    }
+}
+
 fn session_handle(mut session: Conversation) -> SessionHandle {
     session.defer_disk();
     Arc::new(std::sync::Mutex::new(session))
@@ -1014,9 +1094,10 @@ fn summary_from_snapshot(snapshot: &v1::SessionSnapshot) -> v1::ConversationSumm
         created_at: snapshot.created_at.clone(),
         leaf_id: snapshot.leaf_id.clone(),
         entry_count: snapshot.entries.len() as u32,
-        visibility: match snapshot.visibility.as_str() {
-            "internal" => v1::ConversationVisibility::Internal as i32,
-            _ => v1::ConversationVisibility::User as i32,
+        visibility: if snapshot.visibility == v1::ConversationVisibility::Internal as i32 {
+            v1::ConversationVisibility::Internal as i32
+        } else {
+            v1::ConversationVisibility::User as i32
         },
         updated_at,
         preview: snapshot.preview.clone(),

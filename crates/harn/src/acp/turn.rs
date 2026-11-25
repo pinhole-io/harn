@@ -1,6 +1,7 @@
 //! One ACP prompt. Editor calls live in `editor`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
@@ -9,6 +10,9 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, StopReason, ToolCall, ToolKind, UsageUpdate,
 };
 use harn_protocol::v1::{self, agent_event::Event};
+use prost::Message;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use super::command::{self, sid};
 use super::editor;
@@ -16,6 +20,27 @@ use super::mapping::{self, ToolUpdate};
 use super::options::Choices;
 
 type Conn = ConnectionTo<Client>;
+
+/// Editor work returns this when `CancelNotification` wins the wait.
+pub(super) const TURN_CANCELLED: &str = "turn cancelled";
+
+/// A prompt failure. `Client` keeps the HTTP status. `Detail` is already safe text.
+pub(super) enum TurnFault {
+    Client(crate::client::ClientError),
+    Detail(String),
+}
+
+impl From<crate::client::ClientError> for TurnFault {
+    fn from(error: crate::client::ClientError) -> Self {
+        Self::Client(error)
+    }
+}
+
+fn detail(message: impl Into<String>) -> TurnFault {
+    TurnFault::Detail(message.into())
+}
+
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Run one prompt until the turn ends.
 pub(crate) async fn run_prompt(
@@ -25,26 +50,32 @@ pub(crate) async fn run_prompt(
     session_id: &str,
     blocks: &[agent_client_protocol::v1::schema::ContentBlock],
     elicitation: bool,
-) -> Result<StopReason, String> {
+    cancel: &CancellationToken,
+) -> Result<StopReason, TurnFault> {
     let (text, images) = mapping::prompt_parts(blocks);
     publish_title(cx, choices, session_id, &text).await;
     let command_id = command::next_id();
-    let command = if images.is_empty()
-        && let Some((name, args)) = mapping::slash_command(text.trim())
+    let slash = if images.is_empty() {
+        mapping::slash_command(text.trim())
+    } else {
+        None
+    };
+    if let Some((name, args)) = slash
+        && let Some(command) = builtin_command(&command_id, name, args)
     {
-        slash_command(&command_id, name, args, base_url).await?
+        return finish_builtin(base_url, session_id, name, &command).await;
+    }
+    let command = if let Some((name, args)) = slash {
+        skill_or_submit(&command_id, name, args, base_url).await?
     } else {
         submit_command(&command_id, &text, images)
     };
-    let ack = crate::client::post_conversation_command(base_url, session_id, &command)
-        .await
-        .map_err(|_| "prompt was rejected".to_string())?;
+    // Subscribe before submit. Live deltas are not stored, so a later cursor misses them.
+    let after = event_cursor(base_url, session_id).await?;
+    let stream = crate::client::EventStream::open_conversation(base_url, session_id, after).await?;
+    let ack = crate::client::post_conversation_command(base_url, session_id, &command).await?;
     if !ack.accepted {
-        return Err(if ack.error.is_empty() {
-            "prompt was rejected".to_string()
-        } else {
-            ack.error
-        });
+        return Err(detail(rejected(&ack.error)));
     }
     follow(
         cx,
@@ -52,38 +83,76 @@ pub(crate) async fn run_prompt(
         choices,
         session_id,
         &command_id,
-        ack.event_seq,
+        stream,
         elicitation,
+        cancel,
     )
     .await
 }
 
-async fn slash_command(
+async fn finish_builtin(
+    base_url: &str,
+    session_id: &str,
+    name: &str,
+    command: &v1::UiCommand,
+) -> Result<StopReason, TurnFault> {
+    // Compact, branch, new, and fork finish inside the ack. Their session
+    // event is already at `ack.event_seq`, so a later subscribe never sees it.
+    let ack = if name == "compact" {
+        post_compact(base_url, session_id, command)
+            .await
+            .map_err(TurnFault::Detail)?
+    } else {
+        crate::client::post_conversation_command(base_url, session_id, command).await?
+    };
+    if !ack.accepted {
+        return Err(detail(rejected(&ack.error)));
+    }
+    Ok(StopReason::EndTurn)
+}
+
+fn fault_is_cancel(error: &TurnFault) -> bool {
+    matches!(error, TurnFault::Detail(text) if text == TURN_CANCELLED)
+}
+
+fn rejected(error: &str) -> String {
+    if error.is_empty() {
+        "prompt was rejected".to_string()
+    } else {
+        crate::fault::sanitize(error)
+    }
+}
+
+async fn event_cursor(base_url: &str, session_id: &str) -> Result<u64, TurnFault> {
+    let snapshot = crate::client::fetch_conversation(base_url, session_id).await?;
+    Ok(snapshot.last_event_seq)
+}
+
+fn builtin_command(command_id: &str, name: &str, args: &str) -> Option<v1::UiCommand> {
+    let command = match name {
+        "compact" => v1::ui_command::Command::Compact(v1::Compact {
+            instructions: args.to_string(),
+        }),
+        "fork" => v1::ui_command::Command::Fork(v1::Fork {
+            entry_id: args.to_string(),
+        }),
+        "branch" => v1::ui_command::Command::Branch(v1::Branch {
+            entry_id: args.to_string(),
+            summarize: false,
+        }),
+        "new" => v1::ui_command::Command::NewSession(v1::NewSession {}),
+        _ => return None,
+    };
+    Some(command::ui(command_id, command))
+}
+
+async fn skill_or_submit(
     command_id: &str,
     name: &str,
     args: &str,
     base_url: &str,
-) -> Result<v1::UiCommand, String> {
-    let built_in = match name {
-        "compact" => Some(v1::ui_command::Command::Compact(v1::Compact {
-            instructions: args.to_string(),
-        })),
-        "fork" => Some(v1::ui_command::Command::Fork(v1::Fork {
-            entry_id: args.to_string(),
-        })),
-        "branch" => Some(v1::ui_command::Command::Branch(v1::Branch {
-            entry_id: args.to_string(),
-            summarize: false,
-        })),
-        "new" => Some(v1::ui_command::Command::NewSession(v1::NewSession {})),
-        _ => None,
-    };
-    if let Some(command) = built_in {
-        return Ok(command::ui(command_id, command));
-    }
-    let skills = crate::client::fetch_skill_list(base_url)
-        .await
-        .map_err(|_| "skills are unavailable".to_string())?;
+) -> Result<v1::UiCommand, TurnFault> {
+    let skills = crate::client::fetch_skill_list(base_url).await?;
     if skills.skills.iter().any(|skill| skill.id == name) {
         return Ok(command::ui(
             command_id,
@@ -106,51 +175,263 @@ async fn follow(
     choices: &Choices,
     session_id: &str,
     command_id: &str,
-    after: u64,
+    mut stream: crate::client::EventStream,
     elicitation: bool,
-) -> Result<StopReason, String> {
-    let mut stream = crate::client::EventStream::open_conversation(base_url, session_id, after)
-        .await
-        .map_err(|_| "event stream failed".to_string())?;
+    cancel: &CancellationToken,
+) -> Result<StopReason, TurnFault> {
     let mut seen_agents = HashSet::new();
+    let mut pending: JoinSet<Result<(), TurnFault>> = JoinSet::new();
     loop {
-        let Some(batch) = stream
-            .next_batch()
-            .await
-            .map_err(|_| "event stream failed".to_string())?
-        else {
-            return Err("event stream ended".to_string());
-        };
-        for envelope in batch {
-            let Some(event) = envelope.event else {
-                continue;
-            };
-            if let Some(reason) = mapping::stop_reason(&event)
-                && event_command(&event).is_none_or(|id| id == command_id)
-            {
-                if let Some(message) = failure_message(&event) {
-                    return Err(message);
-                }
-                emit(cx, choices, session_id, &event, &mut seen_agents).await?;
-                return Ok(reason);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pending.abort_all();
+                return Ok(StopReason::Cancelled);
             }
-            if matches!(event.event, Some(Event::SessionChanged(_))) {
-                return Ok(StopReason::EndTurn);
-            }
-            if event_command(&event).is_some_and(|id| id != command_id) {
-                continue;
-            }
-            match event.event.as_ref() {
-                Some(Event::InputRequest(request)) => {
-                    editor::answer_input(cx, base_url, session_id, request, elicitation).await?;
+            joined = pending.join_next(), if !pending.is_empty() => {
+                match joined {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(err))) if fault_is_cancel(&err) || cancel.is_cancelled() => {
+                        pending.abort_all();
+                        return Ok(StopReason::Cancelled);
+                    }
+                    Some(Ok(Err(err))) => {
+                        pending.abort_all();
+                        return Err(err);
+                    }
+                    Some(Err(err)) if err.is_cancelled() => {}
+                    Some(Err(_)) => {
+                        pending.abort_all();
+                        return Err(detail("editor answer failed"));
+                    }
+                    None => {}
                 }
-                Some(Event::ClientRequest(request)) => {
-                    editor::answer_client(cx, base_url, session_id, request).await?;
+            }
+            batch = stream.next_batch() => {
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        pending.abort_all();
+                        return Err(err.into());
+                    }
+                };
+                let Some(batch) = batch else {
+                    pending.abort_all();
+                    return Err(detail("event stream ended"));
+                };
+                let applied = apply_batch(
+                    cx,
+                    base_url,
+                    choices,
+                    session_id,
+                    command_id,
+                    elicitation,
+                    cancel,
+                    &mut seen_agents,
+                    &mut pending,
+                    batch,
+                )
+                .await;
+                let reason = match applied {
+                    Ok(reason) => reason,
+                    Err(err) => {
+                        pending.abort_all();
+                        return Err(err);
+                    }
+                };
+                if let Some(reason) = reason {
+                    pending.abort_all();
+                    return Ok(reason);
                 }
-                _ => emit(cx, choices, session_id, &event, &mut seen_agents).await?,
             }
         }
     }
+}
+
+async fn apply_batch(
+    cx: &Conn,
+    base_url: &str,
+    choices: &Choices,
+    session_id: &str,
+    command_id: &str,
+    elicitation: bool,
+    cancel: &CancellationToken,
+    seen_agents: &mut HashSet<String>,
+    pending: &mut JoinSet<Result<(), TurnFault>>,
+    batch: Vec<v1::AgentEventEnvelope>,
+) -> Result<Option<StopReason>, TurnFault> {
+    for envelope in batch {
+        let Some(event) = envelope.event else {
+            continue;
+        };
+        if let Some(fault) = stream_fault(&event) {
+            return Err(detail(fault));
+        }
+        if let Some(Event::SessionChanged(changed)) = event.event.as_ref() {
+            if changed_session_ends_turn(&envelope.conversation_id, changed, session_id) {
+                return Ok(Some(StopReason::EndTurn));
+            }
+            continue;
+        }
+        if let Some(reason) = mapping::stop_reason(&event)
+            && event_command(&event).is_none_or(|id| id == command_id)
+        {
+            if let Some(message) = failure_message(&event) {
+                return Err(detail(message));
+            }
+            emit(cx, choices, session_id, &event, seen_agents).await?;
+            return Ok(Some(reason));
+        }
+        if event_command(&event).is_some_and(|id| id != command_id) {
+            continue;
+        }
+        match event.event.as_ref() {
+            Some(Event::InputRequest(request)) => {
+                let request = request.clone();
+                let cx = cx.clone();
+                let base_url = base_url.to_string();
+                let session_id = session_id.to_string();
+                let cancel = cancel.clone();
+                pending.spawn(async move {
+                    editor::answer_input(
+                        &cx,
+                        &base_url,
+                        &session_id,
+                        &request,
+                        elicitation,
+                        &cancel,
+                    )
+                    .await
+                });
+            }
+            Some(Event::ClientRequest(request)) => {
+                let request = request.clone();
+                let cx = cx.clone();
+                let base_url = base_url.to_string();
+                let session_id = session_id.to_string();
+                let cancel = cancel.clone();
+                pending.spawn(async move {
+                    editor::answer_client(&cx, &base_url, &session_id, &request, &cancel).await
+                });
+            }
+            _ => emit(cx, choices, session_id, &event, seen_agents).await?,
+        }
+    }
+    Ok(None)
+}
+
+/// Gap and lag frames use an empty `command_id`. `code` is `ErrorCode`.
+fn stream_fault(event: &v1::AgentEvent) -> Option<&'static str> {
+    let Event::Error(error) = event.event.as_ref()? else {
+        return None;
+    };
+    match v1::ErrorCode::try_from(error.code) {
+        Ok(v1::ErrorCode::EventGap) => return Some("event log gap"),
+        Ok(v1::ErrorCode::EventLagged) => return Some("event stream lagged"),
+        _ => {}
+    }
+    if !error.command_id.is_empty() {
+        return None;
+    }
+    match error.message.as_str() {
+        "event log gap" => Some("event log gap"),
+        "event stream lagged" => Some("event stream lagged"),
+        _ => None,
+    }
+}
+
+/// A session change ends this turn only for the conversation that changed.
+fn changed_session_ends_turn(
+    conversation_id: &str,
+    changed: &v1::SessionChanged,
+    session_id: &str,
+) -> bool {
+    if !conversation_id.is_empty() && conversation_id != session_id {
+        return false;
+    }
+    if conversation_id.is_empty()
+        && !changed.session_id.is_empty()
+        && changed.session_id != session_id
+    {
+        return false;
+    }
+    v1::SessionChangeReason::try_from(changed.reason).is_ok()
+}
+
+async fn post_compact(
+    base_url: &str,
+    conversation_id: &str,
+    command: &v1::UiCommand,
+) -> Result<v1::CommandAck, String> {
+    let url = conversation_command_url(base_url, conversation_id)?;
+    let token = crate::server::auth::read_bearer().map_err(|err| err.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(COMPACT_TIMEOUT)
+        .connect_timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| crate::fault::safe_error(&err))?;
+    let response = client
+        .post(url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            harn_protocol::PROTOBUF_CONTENT_TYPE,
+        )
+        .body(command.encode_to_vec())
+        .send()
+        .await
+        .map_err(|err| crate::fault::safe_error(&err))?;
+    let status = response.status();
+    let bytes = read_capped(response).await?;
+    if !status.is_success() {
+        return Err(rejected(&String::from_utf8_lossy(&bytes)));
+    }
+    harn_protocol::decode_message::<v1::CommandAck>(&bytes)
+        .map_err(|_| "prompt was rejected".to_string())
+}
+
+fn conversation_command_url(base_url: &str, conversation_id: &str) -> Result<String, String> {
+    if conversation_id.is_empty()
+        || conversation_id.len() > 128
+        || !conversation_id.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err("prompt was rejected".to_string());
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://"))
+        || base.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("prompt was rejected".to_string());
+    }
+    let url = reqwest::Url::parse(base).map_err(|_| "prompt was rejected".to_string())?;
+    let host = url.host_str().unwrap_or("");
+    if !super::server::url_host_is_loopback(host) {
+        return Err("prompt was rejected".to_string());
+    }
+    Ok(format!("{base}/v1/conversations/{conversation_id}/command"))
+}
+
+async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+
+    let limit = harn_protocol::MAX_FRAME_LEN;
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err("prompt was rejected".to_string());
+    }
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| crate::fault::safe_error(&err))?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err("prompt was rejected".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// A failed turn keeps its reason. `invalid_params` hides that reason on the desk.
@@ -195,7 +476,7 @@ async fn emit(
     session_id: &str,
     event: &v1::AgentEvent,
     seen_agents: &mut HashSet<String>,
-) -> Result<(), String> {
+) -> Result<(), TurnFault> {
     let updates = match event.event.as_ref() {
         Some(Event::Delta(delta)) => {
             vec![chunk(
@@ -218,7 +499,7 @@ async fn emit(
     };
     for update in updates {
         cx.send_notification(SessionNotification::new(sid(session_id), update))
-            .map_err(|_| "session update failed".to_string())?;
+            .map_err(|_| detail("session update failed"))?;
     }
     Ok(())
 }
@@ -350,6 +631,7 @@ mod tests {
             event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
                 message: "missing API key for provider openai".to_string(),
                 command_id: "c".to_string(),
+                code: 0,
             })),
         };
         let message = failure_message(&failed).expect("model error");
@@ -359,9 +641,56 @@ mod tests {
             event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
                 message: "turn cancelled".to_string(),
                 command_id: "c".to_string(),
+                code: 0,
             })),
         };
         assert!(failure_message(&cancelled).is_none());
+    }
+
+    #[test]
+    fn gap_frames_count_when_the_command_id_is_empty() {
+        let gap = error_event(v1::ErrorCode::EventGap as i32, "", "ignored");
+        assert_eq!(super::stream_fault(&gap), Some("event log gap"));
+        let lagged = error_event(v1::ErrorCode::EventLagged as i32, "", "");
+        assert_eq!(super::stream_fault(&lagged), Some("event stream lagged"));
+        let legacy = error_event(v1::ErrorCode::Unspecified as i32, "", "event stream lagged");
+        assert_eq!(super::stream_fault(&legacy), Some("event stream lagged"));
+        let owned = error_event(v1::ErrorCode::Unspecified as i32, "cmd", "event log gap");
+        assert_eq!(super::stream_fault(&owned), None);
+    }
+
+    #[test]
+    fn session_changed_ends_only_the_conversation_that_changed() {
+        let ours = v1::SessionChanged {
+            session_id: "conv".to_string(),
+            reason: v1::SessionChangeReason::Compact as i32,
+        };
+        assert!(super::changed_session_ends_turn("conv", &ours, "conv"));
+        let other = v1::SessionChanged {
+            session_id: "other".to_string(),
+            reason: v1::SessionChangeReason::New as i32,
+        };
+        assert!(!super::changed_session_ends_turn("other", &other, "conv"));
+        let unnamed = v1::SessionChanged {
+            session_id: String::new(),
+            reason: v1::SessionChangeReason::Branch as i32,
+        };
+        assert!(super::changed_session_ends_turn("", &unnamed, "conv"));
+        let unknown = v1::SessionChanged {
+            session_id: "conv".to_string(),
+            reason: 99,
+        };
+        assert!(!super::changed_session_ends_turn("conv", &unknown, "conv"));
+    }
+
+    fn error_event(code: i32, command_id: &str, message: &str) -> v1::AgentEvent {
+        v1::AgentEvent {
+            event: Some(v1::agent_event::Event::Error(v1::ErrorEvent {
+                message: message.to_string(),
+                command_id: command_id.to_string(),
+                code,
+            })),
+        }
     }
 }
 

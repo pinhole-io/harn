@@ -112,6 +112,12 @@ pub(crate) async fn execute(
     limits: Limits,
 ) -> Result<ShellOutput, SandboxError> {
     let config = ConfigDir::create()?;
+    let _cleanup = ContainerCleanup {
+        program: program.to_path_buf(),
+        cwd: cwd.to_path_buf(),
+        config: config.0.clone(),
+        name: plan.container.clone(),
+    };
     let result = capture(program, cwd, &config.0, &plan.args, &limits).await;
     if let Some(name) = &plan.container {
         let cleanup = Limits {
@@ -182,7 +188,10 @@ fn plan_build(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
         [one] if one == "." => {}
         _ => return Err(SandboxError::DockerRefused),
     }
-    let mut planned = vec!["build".to_string()];
+    if flags.iter().any(|flag| flag.long == "pull") {
+        return Err(SandboxError::DockerRefused);
+    }
+    let mut planned = vec!["build".to_string(), "--network=none".to_string()];
     push_flags(&mut planned, cwd, &flags)?;
     planned.push(cwd_arg(cwd)?);
     Ok(Plan {
@@ -207,10 +216,20 @@ fn plan_run(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
     }
     let source = mount_source(cwd)?;
     let name = container_name();
+    let flags: Vec<Parsed> = flags
+        .into_iter()
+        .filter(|flag| flag.long != "user")
+        .collect();
     let mut planned = vec![
         "run".to_string(),
         "--rm".to_string(),
         "--network=none".to_string(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges".to_string(),
+        "--pids-limit=256".to_string(),
+        "--memory=512m".to_string(),
+        "--user".to_string(),
+        host_user(),
         "--name".to_string(),
         name.clone(),
         "--workdir".to_string(),
@@ -218,6 +237,16 @@ fn plan_run(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
         "--mount".to_string(),
         format!("type=bind,src={source},dst=/workspace"),
     ];
+    for relative in [".git/hooks", ".git/config", ".git/config.worktree"] {
+        let host = cwd.join(relative);
+        if host.is_file() || host.is_dir() {
+            let host = path_text(&host)?;
+            planned.push("--mount".to_string());
+            planned.push(format!(
+                "type=bind,src={host},dst=/workspace/{relative},readonly"
+            ));
+        }
+    }
     push_flags(&mut planned, cwd, &flags)?;
     planned.push(image.to_string());
     planned.extend(command.iter().cloned());
@@ -229,7 +258,15 @@ fn plan_run(cwd: &Path, args: &[String]) -> Result<Plan, SandboxError> {
 
 fn container_wipes(cwd: &Path, flags: &[Parsed], command: &[String]) -> bool {
     let mut words = Vec::new();
-    if let Some(entrypoint) = flags.iter().find(|flag| flag.long == "entrypoint") {
+    if flags
+        .iter()
+        .filter(|flag| flag.long == "entrypoint")
+        .count()
+        > 1
+    {
+        return true;
+    }
+    if let Some(entrypoint) = flags.iter().rfind(|flag| flag.long == "entrypoint") {
         let Some(value) = entrypoint.value.clone() else {
             return true;
         };
@@ -264,7 +301,7 @@ fn accept_value(long: &str, value: &str, cwd: &Path) -> Result<String, SandboxEr
         "label" => valid_assignment(value, false),
         "platform" => valid_platform(value),
         "progress" => matches!(value, "auto" | "plain" | "tty" | "quiet"),
-        "pull" => matches!(value, "always" | "missing" | "never"),
+        "pull" => false,
         "entrypoint" => value.len() <= 256 && !value.contains(','),
         "env" => valid_env(value),
         "user" => valid_user(value),
@@ -670,6 +707,9 @@ fn valid_name(key: &str) -> bool {
 }
 
 fn valid_user(value: &str) -> bool {
+    if value == "0" || value.eq_ignore_ascii_case("root") || value.starts_with("0:") {
+        return false;
+    }
     let numeric = !value.is_empty()
         && value.matches(':').count() <= 1
         && value
@@ -700,6 +740,20 @@ fn path_text(cwd: &Path) -> Result<String, SandboxError> {
     Ok(text.to_string())
 }
 
+fn host_user() -> String {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            rest.split_whitespace().next().map(str::to_string)
+        })
+    };
+    match (field("Uid:"), field("Gid:")) {
+        (Some(uid), Some(gid)) => format!("{uid}:{gid}"),
+        _ => "65534:65534".to_string(),
+    }
+}
+
 fn container_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -710,13 +764,43 @@ fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
+struct ContainerCleanup {
+    program: PathBuf,
+    cwd: PathBuf,
+    config: PathBuf,
+    name: Option<String>,
+}
+
+impl Drop for ContainerCleanup {
+    fn drop(&mut self) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        let _ = std::process::Command::new(&self.program)
+            .args(["rm", "-f", &name])
+            .current_dir(&self.cwd)
+            .env_clear()
+            .env("PATH", child_path())
+            .env("DOCKER_CONFIG", &self.config)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 struct ConfigDir(PathBuf);
 
 impl ConfigDir {
     fn create() -> Result<Self, SandboxError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("harn-docker-{}-{n}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("harn-docker-{}-{nanos}-{n}", std::process::id()));
         let mut builder = std::fs::DirBuilder::new();
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder
@@ -924,14 +1008,18 @@ mod tests {
                 "run".to_string(),
                 "--rm".to_string(),
                 "--network=none".to_string(),
+                "--cap-drop=ALL".to_string(),
+                "--security-opt=no-new-privileges".to_string(),
+                "--pids-limit=256".to_string(),
+                "--memory=512m".to_string(),
+                "--user".to_string(),
+                host_user(),
                 "--name".to_string(),
                 name,
                 "--workdir".to_string(),
                 "/workspace".to_string(),
                 "--mount".to_string(),
                 format!("type=bind,src={},dst=/workspace", cwd.display()),
-                "--user".to_string(),
-                "1000".to_string(),
                 "alpine".to_string(),
                 "echo".to_string(),
                 "hi".to_string(),
@@ -966,6 +1054,7 @@ mod tests {
             plan.args,
             vec![
                 "build".to_string(),
+                "--network=none".to_string(),
                 "--tag".to_string(),
                 "app:latest".to_string(),
                 "--file".to_string(),

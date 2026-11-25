@@ -66,6 +66,8 @@ fn request(id: &str) -> DispatchRequest {
         interval_ms: None,
         rrule: None,
         timezone: None,
+        max_runs: None,
+        until_ms: None,
     }
 }
 
@@ -92,6 +94,7 @@ fn validates_one_shot_and_interval_schedules() {
 
     let mut recurring = request("interval");
     recurring.interval_ms = Some(60_000);
+    recurring.max_runs = Some(3);
     let recurring = match recurring.validate(JANUARY_1_2025_MS) {
         Ok(job) => job,
         Err(error) => panic!("interval: {}", error.message()),
@@ -118,9 +121,17 @@ fn rejects_invalid_or_unbounded_input() {
 
     let mut too_fast = request("fast");
     too_fast.interval_ms = Some(999);
+    too_fast.max_runs = Some(2);
     assert_eq!(
         too_fast.validate(JANUARY_1_2025_MS),
         Err(DispatchError::RecurrenceTooFrequent)
+    );
+
+    let mut unbounded_interval = request("forever-interval");
+    unbounded_interval.interval_ms = Some(60_000);
+    assert_eq!(
+        unbounded_interval.validate(JANUARY_1_2025_MS),
+        Err(DispatchError::UnboundedInterval)
     );
 
     let mut unbounded = request("forever");
@@ -219,6 +230,7 @@ fn recovers_interrupted_jobs_without_repeating_one_shots() {
 
     let mut interval_request = request("interval");
     interval_request.interval_ms = Some(60_000);
+    interval_request.until_ms = Some(JANUARY_2_2025_MS + 60_000);
     let mut interval = match interval_request.validate(JANUARY_1_2025_MS) {
         Ok(job) => job,
         Err(error) => panic!("interval: {}", error.message()),
@@ -487,6 +499,73 @@ async fn model_tools_create_list_and_cancel_a_schedule() {
     }
 
     coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dispatch_tools_require_approval_and_hide_dispatch_for_scheduled_runs() {
+    let root = temp_root("approval");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugin = Dispatcher::new(coordinator);
+    let registrations = plugin.tool_registrations();
+    assert_eq!(registrations.len(), 2);
+    for registration in &registrations {
+        assert!(registration.approval_resource.is_some());
+        assert!(!registration.skip_approvals_allowed);
+    }
+    let Some(resource) = registrations[0].approval_resource.as_ref() else {
+        panic!("approval resource");
+    };
+    assert_eq!(
+        resource(&serde_json::json!({"id": "morning"})),
+        "dispatcher://morning"
+    );
+    let names: Vec<String> = plugin
+        .tools_for(true)
+        .iter()
+        .map(|tool| tool.spec().name)
+        .collect();
+    assert_eq!(names, ["schedules"]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn failed_start_leaves_the_coordinator_unavailable() {
+    let root = temp_root("start-fail");
+    let store = root.join(".dispatcher");
+    if let Err(error) = fs::create_dir_all(&store) {
+        panic!("store directory: {error}");
+    }
+    if let Err(error) = fs::write(store.join("jobs.json"), b"{") {
+        panic!("store file: {error}");
+    }
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    assert!(matches!(
+        coordinator.start(std::sync::Weak::new()).await,
+        Err(DispatchError::Store)
+    ));
+    assert!(matches!(
+        coordinator.dispatch(request("after-fail")).await,
+        Err(DispatchError::Unavailable)
+    ));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn dispatcher_origin_is_detected_from_the_session_store() {
+    let root = temp_root("origin");
+    let mut session = crate::plugins::sessions::Session::disk_with_origin(
+        &root,
+        "/work",
+        crate::plugins::sessions::ConversationVisibility::User,
+        crate::plugins::sessions::ConversationOrigin::Dispatcher,
+    );
+    if let Err(error) = session.persist_header() {
+        panic!("persist header: {error}");
+    }
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    assert!(coordinator.conversation_is_dispatcher(session.id()));
+    assert!(!coordinator.conversation_is_dispatcher("missing"));
     let _ = fs::remove_dir_all(root);
 }
 

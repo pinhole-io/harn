@@ -1,0 +1,18 @@
+[package]
+name = "harn-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Sandboxed Lua config, permissions, middleware, and automations for Harn"
+
+[dependencies]
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+regex = "1"
+serde_json = "1"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

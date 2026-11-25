@@ -10,6 +10,7 @@ import { formatToolTime, type Line, type Role } from '../../features/chat'
 import { prepareMarkdown, splitStream } from '../../rendering/markdown'
 import { reasoningStyle, replyStyle } from '../../rendering/markdownStyle'
 import { useStreamFade } from '../../rendering/streamFade'
+import { sanitizeTerminalText } from '../../rendering/terminalText'
 import { theme } from '../../rendering/theme'
 import { thinkingFrame } from '../../rendering/thinking'
 import { liveStreamIndex } from './liveStream'
@@ -78,7 +79,9 @@ function Message({ line, streaming, dots }: { line: Line; streaming: boolean; do
       <box style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}>
         <text fg={ink} wrapMode="word">
           {'  · '}
-          <span fg={failed ? theme.error : theme.textMuted}>{line.toolName ?? 'tool'}</span>
+          <span fg={failed ? theme.error : theme.textMuted}>
+            {sanitizeTerminalText(line.toolName ?? 'tool')}
+          </span>
           {line.text ? `  ${line.text}` : ''}
           {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
         </text>
@@ -334,7 +337,7 @@ function roleColor(role: Role): string {
 }
 
 function visible(text: string): string {
-  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+  return sanitizeTerminalText(text)
 }
 
 function useThinkingDots(active: boolean): string {

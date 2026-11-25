@@ -186,6 +186,12 @@ pub(crate) struct PluginContext {
     pub(crate) porque: Option<Arc<porque::AppState>>,
     pub(crate) host_bins: harn_sandbox::HostBins,
     pub(crate) shell_host: bool,
+    /// User Lua directory. `None` when the process has no config home.
+    pub(crate) lua_dir: Option<PathBuf>,
+    /// Opted-in Lua package directories. Empty when none are configured.
+    pub(crate) lua_packages: Vec<PathBuf>,
+    /// Shared Lua permission rules. Reloads replace the value inside the lock.
+    pub(crate) lua_permissions: Arc<std::sync::RwLock<harn_lua::Permissions>>,
 }
 
 /// Build the plugin list for one runtime.
@@ -232,6 +238,9 @@ impl PluginContext {
             porque: None,
             host_bins: harn_sandbox::HostBins::docker(),
             shell_host: false,
+            lua_dir: None,
+            lua_packages: Vec::new(),
+            lua_permissions: Arc::new(std::sync::RwLock::new(harn_lua::Permissions::default())),
         }
     }
 }
@@ -734,6 +743,12 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
             &context.dispatcher,
         ))) as Arc<dyn TurnPlugin>,
         Arc::new(crate::plugins::mcp::McpPlugin) as Arc<dyn TurnPlugin>,
+        Arc::new(crate::plugins::lua::LuaPlugin::new(
+            context.lua_dir.clone(),
+            context.lua_packages.clone(),
+            Arc::clone(&context.lua_permissions),
+            Arc::clone(&context.dispatcher),
+        )) as Arc<dyn TurnPlugin>,
     ]);
     plugins
 }
@@ -993,7 +1008,14 @@ mod tests {
         expected.push("porque");
         #[cfg(feature = "charlotte")]
         expected.push("charlotte");
-        expected.extend(["user-input", "processes", "agents", "dispatcher", "mcp"]);
+        expected.extend([
+            "user-input",
+            "processes",
+            "agents",
+            "dispatcher",
+            "mcp",
+            "lua",
+        ]);
 
         assert_eq!(
             report

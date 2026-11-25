@@ -14,7 +14,6 @@ const BROADCAST_CAPACITY: usize = 256;
 
 const UNKNOWN_COMMAND: &str = "unknown command";
 pub(crate) const INVALID_FIELD: &str = "invalid field";
-const TOO_MANY: &str = "too many commands";
 pub(crate) const INVALID_COMMAND_ID: &str = "invalid command_id";
 pub(crate) const ENCODE_FAILED: &str = "failed to encode event";
 pub(crate) const EVENT_GAP: &str = "event log gap";
@@ -60,6 +59,7 @@ pub(crate) struct EventLog {
     seqs: SeqCounter,
     live: broadcast::Sender<LiveEvent>,
     acks: HashMap<String, CommandAck>,
+    ack_order: VecDeque<String>,
     conversation_id: Option<String>,
 }
 
@@ -89,6 +89,7 @@ impl EventLog {
             seqs: SeqCounter::new(),
             live,
             acks: HashMap::new(),
+            ack_order: VecDeque::new(),
             conversation_id: None,
         }
     }
@@ -127,9 +128,6 @@ impl EventLog {
         if let Some(ack) = self.acks.get(&command.command_id).cloned() {
             return CommandOutcome::Ack(ack);
         }
-        if self.acks.len() >= self.ack_capacity {
-            return CommandOutcome::Ack(rejected(&command.command_id, self.last_seq(), TOO_MANY));
-        }
         let event = match event_for(&command) {
             Ok(event) => event,
             Err(reason) => {
@@ -166,6 +164,15 @@ impl EventLog {
     }
 
     fn remember(&mut self, ack: CommandAck) {
+        if !self.acks.contains_key(&ack.command_id) {
+            while self.acks.len() >= self.ack_capacity {
+                let Some(old) = self.ack_order.pop_front() else {
+                    break;
+                };
+                self.acks.remove(&old);
+            }
+            self.ack_order.push_back(ack.command_id.clone());
+        }
         self.acks.insert(ack.command_id.clone(), ack);
     }
 
@@ -176,7 +183,7 @@ impl EventLog {
 
     /// True when another command id can be stored.
     pub(crate) fn has_ack_room(&self) -> bool {
-        self.acks.len() < self.ack_capacity
+        self.ack_capacity > 0
     }
 
     /// Store a rejected ack and return it.
@@ -330,6 +337,7 @@ fn accepted(command_id: &str, event_seq: u64) -> CommandAck {
         event_seq,
         error: String::new(),
         conversation_id: String::new(),
+        code: 0,
     }
 }
 
@@ -340,6 +348,7 @@ fn rejected(command_id: &str, event_seq: u64, error: &str) -> CommandAck {
         event_seq,
         error: error.to_string(),
         conversation_id: String::new(),
+        code: 0,
     }
 }
 
@@ -348,7 +357,7 @@ mod tests {
     use harn_protocol::v1::{AgentEventEnvelope, UiCommand};
     use harn_protocol::{FrameDecoder, decode_message, hello_command, ping_command, send_command};
 
-    use super::{CommandOutcome, EventLog, INVALID_FIELD, TOO_MANY, UNKNOWN_COMMAND};
+    use super::{CommandOutcome, EventLog, INVALID_FIELD, UNKNOWN_COMMAND};
 
     fn ack_of(log: &mut EventLog, command: UiCommand) -> harn_protocol::v1::CommandAck {
         match log.apply(command) {
@@ -475,19 +484,19 @@ mod tests {
     }
 
     #[test]
-    fn full_ack_map_rejects_new_ids_without_dropping_old_acks() {
+    fn full_ack_map_drops_the_oldest_ack() {
         let mut log = EventLog::with_capacity(8, 1);
         let _ = match log.record_ready("srv", "0.1.0") {
             Ok(seq) => seq,
             Err(()) => panic!("ready"),
         };
         let first = ack_of(&mut log, hello_command("c1", "harn", "0.1.0", "cli"));
-        let blocked = ack_of(&mut log, ping_command("c2", "1", "cli"));
-        assert!(!blocked.accepted);
-        assert_eq!(blocked.error, TOO_MANY);
-        assert_eq!(log.last_seq(), first.event_seq);
+        let second = ack_of(&mut log, ping_command("c2", "1", "cli"));
+        assert!(second.accepted);
+        assert!(second.event_seq > first.event_seq);
         let replay = ack_of(&mut log, hello_command("c1", "harn", "0.1.0", "cli"));
-        assert_eq!(first, replay);
+        assert!(replay.accepted);
+        assert!(replay.event_seq > second.event_seq);
     }
 
     #[test]

@@ -90,8 +90,8 @@ pub struct Listing {
 }
 
 pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024;
-/// Sandy requires a byte count. This value does not cut a real read or shell.
-const UNBOUNDED_OUTPUT: usize = usize::MAX;
+/// Shell and Docker stdout plus stderr stop at this size.
+const MAX_SHELL_OUTPUT: usize = 2 * 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
 pub(crate) const MAX_GREP_MATCHES: usize = 200;
 const MAX_DEPTH: usize = 8;
@@ -103,14 +103,18 @@ IFS= read -r HARN_START < ./harn-start || exit 1
 IFS= read -r HARN_COUNT < ./harn-count || exit 1
 if [ ! -e "$HARN_PATH" ]; then echo missing >&2; exit 2; fi
 if [ ! -f "$HARN_PATH" ]; then echo notfile >&2; exit 3; fi
-awk -v start="$HARN_START" -v count="$HARN_COUNT" -v max=262144 '
+LC_ALL=C awk -v start="$HARN_START" -v count="$HARN_COUNT" -v max=262144 '
 BEGIN { n = 0; bytes = 0; nextline = 0 }
 NR < start { next }
 {
   if (count > 0 && n >= count) { nextline = NR; exit }
   line = $0 "\n"
   len = length(line)
-  if (bytes + len > max) { nextline = NR; exit }
+  if (bytes + len > max) {
+    if (n == 0) exit 4
+    nextline = NR
+    exit
+  }
   printf "%s", line
   bytes += len
   n++
@@ -198,6 +202,7 @@ pub async fn read(path: &Path, start: u64, count: u64) -> Result<ReadWindow, San
         Some(0) => Ok(parse_read_window(&result.stdout, &result.stderr, start)),
         Some(2) => Err(SandboxError::NotFound),
         Some(3) => Err(SandboxError::NotAFile),
+        Some(4) => Err(SandboxError::FileTooLarge),
         _ => Err(SandboxError::Failed),
     }
 }
@@ -297,13 +302,14 @@ pub struct ShellOutput {
     pub stdout: String,
     /// Standard error.
     pub stderr: String,
-    /// Kept for callers. Shell output is no longer cut, so this is `false`.
+    /// `true` when stdout or stderr hit [`MAX_SHELL_OUTPUT`].
     pub truncated: bool,
 }
 
 /// Refuse `command` when it would wipe `/`, the workspace, or a path outside
 /// `cwd`. The process does not start.
 pub use command::check_command;
+pub use command::command_pushes;
 
 /// Whether a host-shell command needs a destructive approval ask.
 pub use command::needs_destructive_ask;
@@ -375,26 +381,26 @@ pub async fn start_background(
 /// Host toolchain directory. It is mounted read-only so `cargo` can run.
 /// `~/.cargo` stays outside the sandbox, so credential files stay unmounted.
 fn rustc_sysroot() -> Option<PathBuf> {
-    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let output = std::process::Command::new("rustc")
-                .arg("--print")
-                .arg("sysroot")
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let text = String::from_utf8(output.stdout).ok()?;
-            let path = PathBuf::from(text.trim());
-            if path.is_dir() && path != Path::new("/") {
-                Some(path)
-            } else {
-                None
-            }
-        })
-        .clone()
+    static CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = CACHE.get() {
+        return Some(path.clone());
+    }
+    let output = std::process::Command::new("rustc")
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let path = PathBuf::from(text.trim());
+    if path.is_dir() && path != Path::new("/") {
+        let _ = CACHE.set(path.clone());
+        Some(path)
+    } else {
+        None
+    }
 }
 
 fn toolchain_mount(sysroot: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
@@ -431,7 +437,7 @@ async fn shell_when(
             Path::new("docker"),
             docker::Limits {
                 timeout: TIMEOUT,
-                max_output: UNBOUNDED_OUTPUT,
+                max_output: MAX_SHELL_OUTPUT,
             },
         )
         .await;
@@ -444,11 +450,13 @@ async fn shell_when(
         env: EnvPolicy::Clean {
             allowlist: Vec::new(),
         },
-        max_output_bytes: UNBOUNDED_OUTPUT,
+        max_output_bytes: MAX_SHELL_OUTPUT,
 
         env_overrides: Vec::new(),
     };
-    let sysroot = rustc_sysroot();
+    let sysroot = tokio::task::spawn_blocking(rustc_sysroot)
+        .await
+        .unwrap_or(None);
     if let Some(root) = sysroot.as_deref() {
         let bin = root.join("bin");
         let path = std::env::var("PATH").unwrap_or_default();
@@ -750,8 +758,11 @@ fn normalize_path(path: &Path) -> Result<PathBuf, SandboxError> {
         if prefix == Path::new("/") {
             return Err(SandboxError::InvalidPath);
         }
-        if prefix.exists() {
-            break;
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(SandboxError::InvalidPath),
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(SandboxError::Failed),
         }
         let name = prefix
             .file_name()
@@ -783,13 +794,37 @@ fn path_bytes(path: &Path) -> Result<Vec<u8>, SandboxError> {
 fn fresh_dir() -> Result<PathBuf, SandboxError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path = control_root().join(format!("harn-sandbox-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&path).map_err(|_| SandboxError::Failed)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = control_root().join(format!("harn-sandbox-{}-{nanos}-{n}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&path).map_err(|_| SandboxError::Failed)?;
     Ok(path)
 }
 
 fn control_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/harn-sandbox")
+    let mut candidates = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        candidates.push(PathBuf::from(runtime).join("harn-sandbox"));
+    }
+    candidates.push(std::env::temp_dir().join("harn-sandbox"));
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/harn-sandbox"));
+    for root in candidates {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        if builder.create(&root).is_err() && !root.is_dir() {
+            continue;
+        }
+        let probe = root.join(format!(".probe-{}", std::process::id()));
+        if std::fs::write(&probe, b"ok").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return root;
+        }
+    }
+    std::env::temp_dir().join("harn-sandbox")
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), SandboxError> {
@@ -850,6 +885,9 @@ fn select_line_window<R: std::io::BufRead>(
         let mut chunk = line;
         chunk.push('\n');
         if bytes.saturating_add(chunk.len()) > MAX_FILE_BYTES {
+            if lines == 0 {
+                return Err(SandboxError::FileTooLarge);
+            }
             next = Some(line_number);
             break;
         }

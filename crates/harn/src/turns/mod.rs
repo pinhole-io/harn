@@ -49,12 +49,15 @@ pub(crate) use manager::{
     valid_conversation_id,
 };
 pub(crate) use model::SuperGlueCompleter;
-#[cfg(all(test, feature = "porque"))]
-pub(crate) use plugin::TurnDone;
+#[cfg(feature = "charlotte")]
+pub(crate) use model::provider_credentials;
+#[cfg(test)]
+pub(crate) use plugin::TurnMessage;
 pub(crate) use plugin::{
     ApprovalResourceProjector, Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter,
     PluginSpec, PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, StartedRuntime,
-    TurnError, TurnPlugin, TurnPrep, catalog_with, start_plugins_for_runtime, valid_plugin_id,
+    ToolNotice, ToolPoint, ToolRequest, TurnDone, TurnError, TurnPlugin, TurnPrep, TurnRole,
+    catalog_with, start_plugins_for_runtime, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 #[cfg(any(test, feature = "porque", feature = "charlotte"))]

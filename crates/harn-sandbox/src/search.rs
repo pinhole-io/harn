@@ -41,6 +41,7 @@ pub(crate) fn find(
         .map_err(|_| SandboxError::InvalidPattern)?;
     let mut walker = WalkBuilder::new(&root);
     walker
+        .max_filesize(Some(u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX)))
         .follow_links(false)
         .hidden(true)
         .git_ignore(true)
@@ -91,15 +92,15 @@ pub(crate) fn find(
                 return Ok(false);
             }
             bytes = bytes.saturating_add(entry_bytes);
+            if matches.len() == MAX_GREP_MATCHES {
+                truncated = true;
+                return Ok(false);
+            }
             matches.push(GrepMatch {
                 path: stored.clone(),
                 line,
                 text: text.to_string(),
             });
-            if matches.len() >= MAX_GREP_MATCHES {
-                truncated = true;
-                return Ok(false);
-            }
             Ok(true)
         });
         // A binary or non-UTF-8 file stops that file. The walk continues.

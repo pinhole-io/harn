@@ -10,6 +10,7 @@ use thiserror::Error;
 /// The display text is stable. Callers may show it. They must not parse it
 /// to choose a branch.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SandboxError {
     /// The path is empty, absolute in the wrong way, or leaves the root.
     #[error("invalid path")]

@@ -13,6 +13,53 @@ pub fn check_command(cwd: &Path, command: &str) -> Result<(), SandboxError> {
     check_script(cwd, command, 0)
 }
 
+/// True when a parsed command runs `git push`.
+///
+/// The check uses the same word split as [`check_command`]. A quoted word stays
+/// one argument. An option value such as `-C ../repo` is not the subcommand.
+pub fn command_pushes(command: &str) -> bool {
+    push_script(command, 0)
+}
+
+fn push_script(command: &str, depth: usize) -> bool {
+    if depth > MAX_DEPTH || opaque_shell(command) {
+        return false;
+    }
+    let parsed = parse(command);
+    for words in &parsed.commands {
+        let Some(inv) = invocation(words) else {
+            continue;
+        };
+        if git_subcommand(&inv.args) == Some("push") && base_name(&inv.program) == "git" {
+            return true;
+        }
+    }
+    parsed
+        .nested
+        .iter()
+        .any(|nested| push_script(nested, depth + 1))
+}
+
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if matches!(
+            arg.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 /// Whether a host-shell command needs a destructive approval ask.
 ///
 /// The check is best effort. When the parser cannot see the effect, it asks.
@@ -54,12 +101,38 @@ pub(crate) fn workspace_file(cwd: &Path, raw: &str) -> Option<PathBuf> {
     match std::fs::canonicalize(&located) {
         Ok(canon) if canon.starts_with(cwd) && canon != cwd && canon.is_file() => Some(canon),
         Ok(_) => None,
-        Err(_) => Some(located),
+        Err(_) => None,
     }
+}
+
+fn opaque_shell(command: &str) -> bool {
+    let mut chars = command.chars().peekable();
+    let mut quote = None;
+    while let Some(ch) = chars.next() {
+        if let Some(open) = quote {
+            if ch == '\\' && open == '"' {
+                let _ = chars.next();
+                continue;
+            }
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '$' | '`' | '(' | ')' | '{' | '}' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), SandboxError> {
     if depth > MAX_DEPTH {
+        return refused();
+    }
+    if opaque_shell(command) {
         return refused();
     }
     let parsed = parse(command);
@@ -73,7 +146,7 @@ fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), SandboxEr
 }
 
 fn ask_script(cwd: &Path, command: &str, depth: usize) -> bool {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || opaque_shell(command) {
         return true;
     }
     let parsed = parse(command);
@@ -159,6 +232,11 @@ fn find_asks(inv: &Invocation) -> bool {
 }
 
 fn git_asks(inv: &Invocation) -> bool {
+    if inv.args.iter().any(|arg| {
+        arg == "-C" || arg.starts_with("-C") || arg == "-c" || arg.starts_with("--git-dir")
+    }) {
+        return true;
+    }
     let Some(subcommand) = inv.args.iter().find(|arg| !arg.starts_with('-')) else {
         return false;
     };
@@ -249,6 +327,14 @@ fn check_one(cwd: &Path, words: &[String], depth: usize) -> Result<(), SandboxEr
         return refused();
     }
     let Some(inv) = invocation(words) else {
+        if words.iter().any(|word| {
+            matches!(
+                base_name(word),
+                "timeout" | "xargs" | "setsid" | "ionice" | "taskset" | "stdbuf" | "nice" | "time"
+            )
+        }) {
+            return refused();
+        }
         return Ok(());
     };
     if leaves_workspace(cwd, &inv) || wipes(cwd, &inv) {
@@ -261,6 +347,11 @@ fn nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> Result<(), Sandbo
     match inv.program.as_str() {
         "eval" => refused(),
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            if inv.args.iter().any(|arg| {
+                arg.starts_with('-') && arg != "-c" && arg.contains('c') && !arg.starts_with("--")
+            }) {
+                return refused();
+            }
             let Some(flag) = inv.args.iter().position(|arg| arg == "-c") else {
                 return Ok(());
             };
@@ -303,12 +394,19 @@ fn invocation(words: &[String]) -> Option<Invocation> {
                         index += 1;
                         break;
                     }
+                    if matches!(token.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
+                        index += 2;
+                        continue;
+                    }
                     if token.starts_with('-') || is_assignment(token) {
                         index += 1;
                         continue;
                     }
                     break;
                 }
+            }
+            "timeout" | "xargs" | "setsid" | "ionice" | "taskset" | "stdbuf" | "nice" | "time" => {
+                return None;
             }
             "command" | "exec" | "nohup" | "busybox" => {
                 index += 1;
@@ -318,16 +416,6 @@ fn invocation(words: &[String]) -> Option<Invocation> {
                         break;
                     }
                     index += 1;
-                }
-            }
-            "nice" | "time" | "stdbuf" => {
-                index += 1;
-                while index < words.len() && words[index].starts_with('-') {
-                    let flag = words[index].as_str();
-                    index += 1;
-                    if matches!(flag, "-n" | "--adjustment" | "-o" | "--output") {
-                        index += 1;
-                    }
                 }
             }
             _ => {
@@ -445,6 +533,9 @@ enum Place {
 }
 
 fn classify(cwd: &Path, raw: &str) -> Place {
+    if raw.contains('$') || raw.contains('`') {
+        return Place::Outside;
+    }
     if raw == "/" || raw == "//" {
         return Place::Root;
     }
@@ -488,8 +579,7 @@ fn locate(cwd: &Path, raw: &str) -> PathBuf {
     } else {
         cwd.to_path_buf()
     };
-    for (index, part) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
+    for part in &parts {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -497,7 +587,7 @@ fn locate(cwd: &Path, raw: &str) -> PathBuf {
             }
             Component::Normal(name) => {
                 acc.push(name);
-                if !last && is_symlink(&acc) {
+                if is_symlink(&acc) {
                     match std::fs::canonicalize(&acc) {
                         Ok(canon) => acc = canon,
                         Err(_) => return PathBuf::from("/"),
@@ -680,7 +770,9 @@ impl Parser<'_> {
                     while self.index < self.chars.len() && self.chars[self.index] != '\'' {
                         self.index += 1;
                     }
-                    self.index += 1;
+                    if self.index < self.chars.len() {
+                        self.index += 1;
+                    }
                 }
                 '(' => {
                     depth += 1;
@@ -742,6 +834,14 @@ mod tests {
             Ok(()) => {}
             Err(err) => panic!("refused {command}: {err}"),
         }
+    }
+
+    #[test]
+    fn an_unclosed_quote_inside_a_substitution_does_not_panic() {
+        let dir = temp_dir();
+        let _ = check_command(&dir.0, "$('a");
+        let _ = needs_destructive_ask(&dir.0, "$('a");
+        let _ = single_command("$('a");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { type SessionEntry, type SessionSnapshot, type SubAgentSummary } from '../../gen/harn_pb'
 import { imageDisplayText } from '../attachments'
 import { toolView } from './events'
+import { capTranscript } from './reducer'
 import { mergeToolView } from './tools'
 import type { BranchChoice, Line, Session, UsageCounts } from './types'
 
@@ -52,7 +53,14 @@ export function sessionFromSnapshot(
       lines.push({ role: 'assistant', text: `Branch: ${body.value.summary}` })
     }
   }
-  return { lines, busy: false, commandId: null, sawDelta: false, usage, agents: [...agents] }
+  return {
+    lines: capTranscript(lines),
+    busy: false,
+    commandId: null,
+    sawDelta: false,
+    usage,
+    agents: [...agents],
+  }
 }
 
 /** User messages in the file, including ones off the active path. */

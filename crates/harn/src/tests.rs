@@ -56,15 +56,22 @@ async fn call(app: &axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8
     (status, collected.to_bytes().to_vec())
 }
 
+fn authorize(builder: axum::http::request::Builder) -> axum::http::request::Builder {
+    builder.header(
+        "authorization",
+        format!("Bearer {}", crate::server::auth::TEST_BEARER),
+    )
+}
+
 fn get(path: &str) -> Request<Body> {
-    match Request::builder().uri(path).body(Body::empty()) {
+    match authorize(Request::builder()).uri(path).body(Body::empty()) {
         Ok(request) => request,
         Err(err) => panic!("request: {err}"),
     }
 }
 
 fn delete(path: &str) -> Request<Body> {
-    match Request::builder()
+    match authorize(Request::builder())
         .method("DELETE")
         .uri(path)
         .body(Body::empty())
@@ -75,7 +82,7 @@ fn delete(path: &str) -> Request<Body> {
 }
 
 fn post(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
-    match Request::builder()
+    match authorize(Request::builder())
         .method("POST")
         .uri(path)
         .header("content-type", content_type)
@@ -87,7 +94,7 @@ fn post(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
 }
 
 fn put(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
-    match Request::builder()
+    match authorize(Request::builder())
         .method("PUT")
         .uri(path)
         .header("content-type", content_type)
@@ -99,7 +106,7 @@ fn put(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
 }
 
 fn events(path: &str) -> Request<Body> {
-    match Request::builder()
+    match authorize(Request::builder())
         .uri(path)
         .header("accept", harn_protocol::EVENT_STREAM_CONTENT_TYPE)
         .body(Body::empty())
@@ -1352,4 +1359,31 @@ async fn disabled_sessions_have_no_route_and_reject_commands() {
     let ack = must(CommandAck::decode(body.as_slice()), "ack");
     assert!(!ack.accepted);
     assert_eq!(ack.error, "sessions plugin is disabled");
+}
+
+#[tokio::test]
+async fn info_reports_sessions_enabled_when_sessions_plugin_is_active() {
+    let model = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_MODEL.to_string(),
+    ));
+    let thinking = Arc::new(std::sync::Mutex::new(
+        crate::config::DEFAULT_THINKING.to_string(),
+    ));
+    let state = match boot_with(
+        Arc::new(Echo),
+        vec![Arc::new(Sessions::memory("test"))],
+        model,
+        thinking,
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    let app = router(state);
+    let (status, info_body) = call(&app, get("/v1/info")).await;
+    assert_eq!(status, StatusCode::OK);
+    let info = must(ServerInfo::decode(info_body.as_slice()), "info");
+    assert!(info.sessions_enabled);
+    assert!(!info.session_id.is_empty());
 }

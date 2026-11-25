@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use harn_protocol::v1::{self, UiCommand};
 use tokio::sync::Mutex;
@@ -115,7 +115,7 @@ pub(crate) struct TurnHub {
     /// Thinking level from config. A new session restores this when the path has none.
     pub(crate) boot_thinking: String,
     /// Session id for this runtime. Empty on the legacy hub.
-    pub(crate) conversation_id: String,
+    pub(crate) conversation_id: std::sync::Mutex<String>,
     pub(crate) max_tool_rounds: u32,
     /// Workflows registered for this runtime, including built-in `chat`.
     pub(crate) workflows: WorkflowRegistry,
@@ -137,6 +137,7 @@ pub(crate) struct TurnHub {
     pub(crate) client_prompt: String,
     /// Drivers this agent may run.
     pub(crate) drivers: Vec<Arc<dyn TurnDriver>>,
+    closed: AtomicBool,
 }
 
 /// Live model name and thinking level. The completer reads the same mutexes.
@@ -170,6 +171,9 @@ pub(crate) struct TurnHubConfig {
     pub(crate) agents: Option<Arc<crate::plugins::agents::AgentCoordinator>>,
     pub(crate) agent: &'static AgentSpec,
     pub(crate) client_prompt: String,
+    /// When false, an empty session stays empty. The server hub uses this so it
+    /// does not lock the conversation the manager already owns.
+    pub(crate) bind_plugin_session: bool,
 }
 
 fn coding_verifiers() -> VerifierRegistry {
@@ -204,13 +208,17 @@ impl TurnHub {
             agents,
             agent,
             client_prompt,
+            bind_plugin_session,
         } = config;
         let model = slots.model;
         let thinking = slots.thinking;
         let boot_model = read_slot(&model);
         let boot_thinking = read_slot(&thinking);
-        let session =
-            explicit_session.or_else(|| plugins.iter().find_map(|plugin| plugin.session()));
+        let session = if bind_plugin_session {
+            explicit_session.or_else(|| plugins.iter().find_map(|plugin| plugin.session()))
+        } else {
+            explicit_session
+        };
         if let Some(session) = session.as_ref()
             && let Ok(session) = lock_session(session)
         {
@@ -243,7 +251,7 @@ impl TurnHub {
             thinking,
             boot_model,
             boot_thinking,
-            conversation_id,
+            conversation_id: std::sync::Mutex::new(conversation_id),
             max_tool_rounds,
             workflows,
             verifiers: coding_verifiers(),
@@ -255,6 +263,19 @@ impl TurnHub {
             agent,
             client_prompt,
             drivers: drivers_for(agent.drivers),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Session id for this runtime.
+    pub(crate) fn conversation_id(&self) -> String {
+        match self.conversation_id.lock() {
+            Ok(id) => id.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -277,13 +298,17 @@ impl TurnHub {
 
     /// Cancel the active turn and close every runtime plugin.
     pub(crate) async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         let plugins = {
             let mut inner = self.inner.lock().await;
             if let Some(active) = &inner.active {
                 active.cancel.cancel();
             }
+            inner.pending.clear();
+            inner.active = None;
             std::mem::take(&mut inner.plugins)
         };
+        self.run_state.lock().await.take();
         self.tool_state.end();
         for plugin in plugins {
             plugin.shutdown().await;

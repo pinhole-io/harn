@@ -428,32 +428,104 @@ impl Session {
         command_id: &str,
         cancelled: bool,
     ) -> Result<bool, SessionError> {
-        let Some(index) = self
+        let matched: Vec<(usize, String)> = self
             .pending
             .iter()
-            .position(|(_, pending)| pending.command_id == command_id)
-        else {
+            .enumerate()
+            .filter(|(_, (_, pending))| pending.command_id == command_id)
+            .map(|(index, (id, _))| (index, id.clone()))
+            .collect();
+        if matched.is_empty() {
             return Ok(false);
-        };
-        let (id, _) = self.pending.remove(index);
-        if self.file.is_none() {
-            self.write_all()?;
         }
-        let line = if cancelled {
-            cancelled_line(&id, command_id, &timestamp_now())
-        } else {
-            activated_line(&id, command_id, &timestamp_now())
-        };
-        let encoded = super::persistence::json_line(&line)?;
-        let extra = (encoded.len() as u64).saturating_add(1);
+        let mut encoded = Vec::with_capacity(matched.len());
+        for (_, id) in &matched {
+            let line = if cancelled {
+                cancelled_line(id, command_id, &timestamp_now())
+            } else {
+                activated_line(id, command_id, &timestamp_now())
+            };
+            encoded.push(super::persistence::json_line(&line)?);
+        }
+        let extra = encoded.iter().fold(0u64, |total, line| {
+            total.saturating_add((line.len() as u64).saturating_add(1))
+        });
         if self.bytes.saturating_add(extra) > super::format::MAX_SESSION_BYTES {
             return Err(SessionError::TooLarge);
         }
-        self.sync(true, &encoded)?;
-        self.bytes = self.bytes.saturating_add(extra);
-        self.note_pending_rollback(&id, extra);
+
+        let snapshot = self.pending.clone();
+        let previous_file = self.file.clone();
+        let created_file = self.file.is_none();
+        let staged_before = self.pending_disk.clone();
+        let prior_len = self
+            .file
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len());
+        let prior_bytes = self.bytes;
+        for (offset, (index, _)) in matched.iter().enumerate() {
+            self.pending.remove(index - offset);
+        }
+        if created_file && let Err(error) = self.write_all() {
+            self.rollback_finish(
+                snapshot,
+                prior_bytes,
+                previous_file,
+                created_file,
+                staged_before,
+                prior_len,
+            );
+            return Err(error);
+        }
+        for (index, line) in encoded.iter().enumerate() {
+            if let Err(error) = self.sync(true, line) {
+                self.rollback_finish(
+                    snapshot.clone(),
+                    prior_bytes,
+                    previous_file.clone(),
+                    created_file,
+                    staged_before.clone(),
+                    prior_len,
+                );
+                return Err(error);
+            }
+            let line_bytes = (line.len() as u64).saturating_add(1);
+            self.bytes = self.bytes.saturating_add(line_bytes);
+            self.note_pending_rollback(&matched[index].1, line_bytes);
+        }
         let _ = self.refresh_list();
         Ok(true)
+    }
+
+    fn rollback_finish(
+        &mut self,
+        pending: Vec<(String, StoredPending)>,
+        bytes: u64,
+        previous_file: Option<PathBuf>,
+        created_file: bool,
+        staged_before: Option<super::persistence::PendingDisk>,
+        prior_len: Option<u64>,
+    ) {
+        self.pending = pending;
+        self.bytes = bytes;
+        self.pending_disk = staged_before;
+        if self.defer_disk {
+            self.file = previous_file;
+            return;
+        }
+        if created_file {
+            if let Some(path) = self.file.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            return;
+        }
+        if let (Some(path), Some(len)) = (&self.file, prior_len) {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+                let _ = file.set_len(len);
+                let _ = file.sync_all();
+            }
+        }
     }
 
     /// Append a compaction entry.
@@ -583,7 +655,9 @@ impl Session {
     pub(crate) fn start_new(&mut self) {
         let cwd = self.header.cwd.clone();
         let persist = self.persist.clone();
+        let defer_disk = self.defer_disk;
         *self = Self::fresh(&cwd, persist);
+        self.defer_disk = defer_disk;
     }
 
     #[cfg(test)]

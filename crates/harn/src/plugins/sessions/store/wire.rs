@@ -15,7 +15,14 @@ impl Session {
             parent_session: self.header.parent_session.clone().unwrap_or_default(),
             leaf_id: self.leaf_id.clone().unwrap_or_default(),
             entries: self.entries.iter().map(entry_proto).collect(),
-            visibility: self.visibility().as_str().to_string(),
+            visibility: match self.visibility() {
+                super::format::ConversationVisibility::Internal => {
+                    v1::ConversationVisibility::Internal as i32
+                }
+                super::format::ConversationVisibility::User => {
+                    v1::ConversationVisibility::User as i32
+                }
+            },
             created_at: self.header.timestamp.clone(),
             updated_at: self.updated_at().to_string(),
             preview: self.preview(),

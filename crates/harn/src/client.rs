@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ impl From<ProtocolError> for ClientError {
         match err {
             ProtocolError::FrameTooLarge | ProtocolError::InvalidFrame => Self::Frame,
             ProtocolError::Decode(source) => Self::Decode(crate::fault::safe_error(&source)),
+            _ => Self::Frame,
         }
     }
 }
@@ -81,7 +83,7 @@ async fn fetch_info_inner(base_url: &str) -> Result<String, ClientError> {
 pub(crate) async fn fetch_server_info(base_url: &str) -> Result<ServerInfo, ClientError> {
     let url = endpoint(base_url, "/v1/info")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -102,7 +104,7 @@ pub async fn create_conversation(base_url: &str, internal: bool) -> Result<Strin
     };
     let url = endpoint(base_url, "/v1/conversations")?;
     let response = short_client()?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(
             v1::CreateConversation {
@@ -128,7 +130,7 @@ pub(crate) async fn create_conversation_body(
 ) -> Result<String, ClientError> {
     let url = endpoint(base_url, "/v1/conversations")?;
     let response = short_client()?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(request.encode_to_vec())
         .send()
@@ -149,7 +151,7 @@ pub(crate) async fn attach_conversation_client(
 ) -> Result<(), ClientError> {
     let url = conversation_endpoint(base_url, conversation_id, "/client")?;
     let response = short_client()?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(request.encode_to_vec())
         .send()
@@ -166,7 +168,7 @@ pub(crate) async fn attach_conversation_client(
 pub(crate) async fn fetch_model_list(base_url: &str) -> Result<v1::ModelList, ClientError> {
     let url = endpoint(base_url, "/v1/models")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -182,7 +184,7 @@ pub(crate) async fn fetch_model_list(base_url: &str) -> Result<v1::ModelList, Cl
 pub(crate) async fn fetch_skill_list(base_url: &str) -> Result<v1::SkillList, ClientError> {
     let url = endpoint(base_url, "/v1/skills")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -206,7 +208,7 @@ pub async fn list_conversations(
     };
     let url = endpoint(base_url, suffix)?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -222,7 +224,7 @@ pub async fn list_conversations(
 pub async fn delete_conversation(base_url: &str, conversation_id: &str) -> Result<(), ClientError> {
     let url = conversation_endpoint(base_url, conversation_id, "")?;
     let response = short_client()?
-        .delete(url)
+        .delete(url)?
         .send()
         .await
         .map_err(request_error)?;
@@ -240,7 +242,7 @@ pub async fn fetch_conversation(
 ) -> Result<v1::ConversationSnapshot, ClientError> {
     let url = conversation_endpoint(base_url, conversation_id, "")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -339,14 +341,11 @@ pub(crate) async fn unattended_submit_conversation_ack(
     text: &str,
     source: &str,
 ) -> Result<CommandAck, ClientError> {
-    tracing::debug!(
-        path = "/v1/conversations/{conversation_id}/command",
-        "client request"
-    );
+    tracing::debug!(%conversation_id, "client conversation command");
     let command = unattended_submit_command(new_command_id().as_str(), text, source);
     post_conversation_command(base_url, conversation_id, &command)
         .await
-        .inspect_err(|err| log_client_failure("/v1/conversations/{conversation_id}/command", err))
+        .inspect_err(|err| log_client_failure("/v1/conversations/{id}/command", err))
 }
 
 /// Send hello and return one display line.
@@ -377,7 +376,7 @@ pub async fn fetch_skills(base_url: &str) -> Result<String, ClientError> {
     tracing::debug!(path = "/v1/skills", "client request");
     let url = endpoint(base_url, "/v1/skills")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -415,7 +414,7 @@ pub async fn fetch_skill(base_url: &str, id: &str) -> Result<String, ClientError
     tracing::debug!(path = %path, "client request");
     let url = endpoint(base_url, &path)?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -451,7 +450,7 @@ pub async fn put_skill(
         tier: tier.to_proto() as i32,
     };
     let response = short_client()?
-        .put(url)
+        .put(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .body(request.encode_to_vec())
@@ -484,7 +483,7 @@ pub async fn delete_skill(
     tracing::debug!(path = %path, "client request");
     let url = endpoint(base_url, &path)?;
     let response = short_client()?
-        .delete(url)
+        .delete(url)?
         .send()
         .await
         .map_err(request_error)?;
@@ -585,7 +584,7 @@ pub async fn fetch_session(base_url: &str) -> Result<String, ClientError> {
     tracing::debug!(path = "/v1/session", "client request");
     let url = endpoint(base_url, "/v1/session")?;
     let response = short_client()?
-        .get(url)
+        .get(url)?
         .header("accept", PROTOBUF_CONTENT_TYPE)
         .send()
         .await
@@ -698,10 +697,14 @@ pub async fn consume_conversation_event(
     after: u64,
 ) -> Result<Option<String>, ClientError> {
     let mut live = EventStream::open_conversation(base_url, conversation_id, after).await?;
-    let Some(events) = live.next_batch().await? else {
-        return Ok(None);
-    };
-    Ok(events.first().map(format_envelope))
+    loop {
+        let Some(events) = live.next_batch().await? else {
+            return Ok(None);
+        };
+        if let Some(event) = events.first() {
+            return Ok(Some(format_envelope(event)));
+        }
+    }
 }
 
 /// Print events after `after`, then follow the live stream until Ctrl-C.
@@ -773,7 +776,7 @@ impl EventStream {
 
     async fn open_url(url: String) -> Result<Self, ClientError> {
         let response = stream_client()?
-            .get(url)
+            .get(url)?
             .header("accept", EVENT_STREAM_CONTENT_TYPE)
             .send()
             .await
@@ -793,15 +796,23 @@ impl EventStream {
     pub(crate) async fn next_batch(
         &mut self,
     ) -> Result<Option<Vec<AgentEventEnvelope>>, ClientError> {
-        let Some(chunk) = self.stream.as_mut().next().await else {
-            return Ok(None);
-        };
-        let chunk = chunk.map_err(request_error)?;
-        let mut events = Vec::new();
-        for payload in self.decoder.push(&chunk)? {
-            events.push(decode_message(&payload)?);
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(60), self.stream.as_mut().next())
+                .await
+                .map_err(|_| ClientError::Timeout("idle event stream".to_string()))?;
+            let Some(chunk) = next else {
+                self.decoder.finish()?;
+                return Ok(None);
+            };
+            let chunk = chunk.map_err(request_error)?;
+            let mut events = Vec::new();
+            for payload in self.decoder.push(&chunk)? {
+                events.push(decode_message(&payload)?);
+            }
+            if !events.is_empty() {
+                return Ok(Some(events));
+            }
         }
-        Ok(Some(events))
     }
 }
 
@@ -812,7 +823,7 @@ async fn post_slow(
     tracing::debug!(path = "/v1/command", "client request");
     let url = endpoint(base_url, "/v1/command")?;
     let response = timed_client(Duration::from_secs(120))?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(command.encode_to_vec())
         .send()
@@ -843,7 +854,7 @@ async fn post_ack(
 ) -> Result<CommandAck, ClientError> {
     let url = endpoint(base_url, "/v1/command")?;
     let response = short_client()?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(command.encode_to_vec())
         .send()
@@ -863,7 +874,7 @@ pub(crate) async fn post_conversation_command(
 ) -> Result<CommandAck, ClientError> {
     let url = conversation_endpoint(base_url, conversation_id, "/command")?;
     let response = short_client()?
-        .post(url)
+        .post(url)?
         .header("content-type", PROTOBUF_CONTENT_TYPE)
         .body(command.encode_to_vec())
         .send()
@@ -893,21 +904,80 @@ fn conversation_endpoint(
     )
 }
 
-fn short_client() -> Result<reqwest::Client, ClientError> {
-    timed_client(Duration::from_secs(5))
+struct AuthedClient {
+    inner: reqwest::Client,
 }
 
-fn timed_client(timeout: Duration) -> Result<reqwest::Client, ClientError> {
-    base_builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))
+impl AuthedClient {
+    fn get(&self, url: impl reqwest::IntoUrl) -> Result<reqwest::RequestBuilder, ClientError> {
+        self.authed(self.inner.get(url))
+    }
+
+    fn post(&self, url: impl reqwest::IntoUrl) -> Result<reqwest::RequestBuilder, ClientError> {
+        self.authed(self.inner.post(url))
+    }
+
+    fn put(&self, url: impl reqwest::IntoUrl) -> Result<reqwest::RequestBuilder, ClientError> {
+        self.authed(self.inner.put(url))
+    }
+
+    fn delete(&self, url: impl reqwest::IntoUrl) -> Result<reqwest::RequestBuilder, ClientError> {
+        self.authed(self.inner.delete(url))
+    }
+
+    fn authed(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ClientError> {
+        let token = crate::server::auth::read_bearer()
+            .map_err(|err| ClientError::Setup(err.to_string()))?;
+        Ok(builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")))
+    }
 }
 
-fn stream_client() -> Result<reqwest::Client, ClientError> {
-    base_builder()
+fn short_client() -> Result<AuthedClient, ClientError> {
+    pooled(Duration::from_secs(5))
+}
+
+fn timed_client(timeout: Duration) -> Result<AuthedClient, ClientError> {
+    pooled(timeout)
+}
+
+fn stream_client() -> Result<AuthedClient, ClientError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    Ok(AuthedClient {
+        inner: shared_client(&CLIENT, None)?.clone(),
+    })
+}
+
+fn pooled(timeout: Duration) -> Result<AuthedClient, ClientError> {
+    static SHORT: OnceLock<reqwest::Client> = OnceLock::new();
+    static SLOW: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if timeout == Duration::from_secs(5) {
+        &SHORT
+    } else {
+        &SLOW
+    };
+    Ok(AuthedClient {
+        inner: shared_client(slot, Some(timeout))?.clone(),
+    })
+}
+
+fn shared_client(
+    slot: &'static OnceLock<reqwest::Client>,
+    timeout: Option<Duration>,
+) -> Result<&'static reqwest::Client, ClientError> {
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let mut builder = base_builder();
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    let client = builder
         .build()
-        .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))
+        .map_err(|err| ClientError::Setup(crate::fault::safe_error(&err)))?;
+    Ok(slot.get_or_init(|| client))
 }
 
 fn base_builder() -> reqwest::ClientBuilder {
@@ -1069,7 +1139,7 @@ fn format_envelope(envelope: &AgentEventEnvelope) -> String {
         Some(v1::agent_event::Event::SessionChanged(event)) => format!(
             "session id={} reason={}",
             one_line(&event.session_id),
-            one_line(&event.reason)
+            event.reason
         ),
         Some(v1::agent_event::Event::PromptQueued(event)) => format!(
             "prompt queued command_id={} mode={}",
@@ -1191,6 +1261,7 @@ mod tests {
             event_seq: 1,
             error: "unknown command".to_string(),
             conversation_id: String::new(),
+            code: 0,
         });
         assert_eq!(
             ack,

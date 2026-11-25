@@ -292,8 +292,9 @@ Load order, lowest first:
 
 1. Built-in defaults
 2. `config.toml`
-3. Environment variables
-4. CLI flags (`--host`, `--port`, `--model`)
+3. `config.lua`
+4. Environment variables
+5. CLI flags (`--host`, `--port`, `--model`)
 
 A missing default file is fine. `HARN_CONFIG` must name a file that exists.
 
@@ -308,10 +309,64 @@ The TUI `/config` page writes registered plugin settings to this file.
 Restart Harn after a plugin setting changes.
 Connection values, provider keys, and other sensitive values stay in the environment.
 
+### Lua
+
+Harn has three layers.
+
+- The Rust kernel holds the sandbox, auth, the protocol, the turn loop, and the Lua VM.
+- A Rust engine owns one real effect. `porque`, Charlotte, sessions, and the model client are engines.
+- Lua owns behavior that changes often. That is config, permissions, middleware, automations, small tools, and tests.
+
+Lua can change policy, prompts, tool gates, schedules, and small tools.
+Lua cannot replace an engine.
+Porque stays the `porque` plugin. Its store, embedder, and Graphiti client need network and disk.
+The Lua VM has no `io`, `os`, `require`, or sockets.
+Lua can enable Porque, set `[plugin_settings.porque]`, and edit the prompt in `on_prompt`.
+Lua cannot open Graphiti, choose an embedder, or run consolidation.
+A named host call such as `harn.porque.recall` would be a reviewed Rust change.
+The same split applies to Charlotte, the sandbox, sessions, and the model client.
+
+Harn loads Lua from the user config directory.
+It does not run Lua from the workspace.
+
+Search order for that directory:
+
+1. `HARN_LUA_DIR`
+2. `$XDG_CONFIG_HOME/harn`
+3. `~/.config/harn`
+
+`config.lua` overlays `config.toml`.
+`middleware/*.lua` registers turn hooks.
+`automations/*.lua` registers schedules and event handlers.
+`tools/*.lua` registers small tools with `harn.tool`.
+`tests/*.lua` holds `harn.test` cases. `harn lua test` runs them.
+`/config` still writes `config.toml`.
+
+A project package loads only from `lua_packages` in `config.toml` or from `HARN_LUA_PACKAGES`.
+`HARN_LUA_PACKAGES` is a comma-separated list. It replaces the file list.
+Harn canonicalizes each path. A symlink package is rejected.
+User files load first. Package files load after them.
+A package cannot turn a user deny into an allow.
+
+A Lua permission rule sits beside `[[capabilities.rules]]`.
+A deny from either source denies the tool.
+`skip_approvals` still overrides a deny in `config.toml`.
+A Lua deny still blocks the tool.
+`destructive://`, `credential://`, `client://`, and `mcp://` still need an exact rule.
+A Lua preset cannot allow those resources.
+
+Each `.lua` file is at most 64 KiB.
+A bad reload keeps the last valid files.
+An explicit `plugins` list must include `lua`.
+An embedded Mancer window does not load this plugin.
+A Lua tool still passes the approval gate and `on_tool_before`.
+Its `run` function can call `harn.kv`, `harn.log`, and `ctx:dispatch`.
+It cannot spawn a process or open a socket.
+
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
 thinking = "none"
 max_tool_rounds = 50
 tool_loop_rounds = 250
@@ -323,7 +378,7 @@ shell_host = false
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. An explicit list must include `lua` to keep the Lua loader. `[]` enables none |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `50` | Model calls in one turn, from 1 through 10000 |
 | `tool_loop_rounds` | `250` | Tool rounds in the chat ToolLoop lane, from 1 through 10000 |
@@ -395,9 +450,10 @@ The TUI writes the setting with `PUT /v1/config/core`.
 | `HARN_RULES_DIR` | User rules directory |
 | `OPENAI_API_KEY` | OpenAI key (other providers use the SuperGlue env name) |
 | `OPENAI_BASE_URL` | OpenAI base URL |
-| `SUPERGLUE_GATEWAY_KEY` | Key for `GET /v1/models` |
+| `SUPERGLUE_GATEWAY_URL` | SuperGlue gateway base URL (for example `https://gateway.myharn.sh`) |
+| `SUPERGLUE_GATEWAY_KEY` | SuperGlue gateway key for `GET /v1/models` and gateway-routed turns |
 
-`GET /v1/models` calls `https://gateway.myharn.sh/v1/models`. Chat uses the provider key. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
+`GET /v1/models` calls `SUPERGLUE_GATEWAY_URL` (or `https://gateway.myharn.sh/v1/models` by default) with `SUPERGLUE_GATEWAY_KEY`. When both `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY` are set, Harn routes every provider (including `anthropic:*` and `typesafe:*`) through the gateway. When only `SUPERGLUE_GATEWAY_KEY` is set, chat uses direct provider keys. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
 
 ## Porque memory
 
@@ -410,7 +466,7 @@ cargo run -p harn --features porque -- server
 Add `porque` after `sessions` in the plugin list:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin runs Porque migrations during server startup. Startup fails if the database is unavailable.
@@ -453,7 +509,7 @@ cargo run -p harn --features charlotte -- server
 Enable the plugin:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher", "lua"]
 
 [plugin_settings.charlotte]
 browser_backend = "playwright"
@@ -558,7 +614,7 @@ Server shutdown closes conversation contexts before it closes the browser host.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
@@ -608,7 +664,7 @@ An interrupted one-shot job becomes failed after restart.
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 10 MiB. The tool does not send request headers or URL credentials.

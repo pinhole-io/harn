@@ -46,7 +46,9 @@ impl WorkflowSpec {
 pub(crate) const CHAT_ID: &str = "chat";
 
 /// Workflows available to one conversation runtime.
-#[derive(Clone, Debug, Default)]
+///
+/// An empty registry cannot answer `chat()`. Construct one with [`WorkflowRegistry::with_chat`].
+#[derive(Clone, Debug)]
 pub(crate) struct WorkflowRegistry {
     workflows: Vec<WorkflowSpec>,
 }

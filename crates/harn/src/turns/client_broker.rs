@@ -177,7 +177,11 @@ impl ClientBroker {
             }
         };
         match tokio::time::timeout(self.timeout, wait).await {
-            Ok(result) => result,
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(err)) => {
+                self.drop_pending(&request_id).await;
+                Err(err)
+            }
             Err(_) => {
                 self.drop_pending(&request_id).await;
                 Err(ClientWaitError::Timeout)

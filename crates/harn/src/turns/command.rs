@@ -86,6 +86,11 @@ impl TurnHub {
         if !valid_token(&command.source) {
             return self.reject_stored(&command.command_id, INVALID_FIELD).await;
         }
+        if self.is_closed() {
+            return self
+                .reject_stored(&command.command_id, "server is shutting down")
+                .await;
+        }
         let (text, unattended, raw_images) = match submit.command.as_ref() {
             Some(v1::ui_command::Command::Submit(submit)) => {
                 (submit.text.clone(), submit.unattended, &submit.images)
@@ -100,7 +105,7 @@ impl TurnHub {
             Err(reason) => return self.reject_stored(&command.command_id, reason).await,
         };
         let inner = self.inner.lock().await;
-        let mut log = self.log.lock().await;
+        let log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
             return CommandOutcome::Ack(ack);
         }
@@ -113,13 +118,21 @@ impl TurnHub {
             return self.handle_submit(submit).await;
         }
         if mode == v1::PromptMode::Steer {
-            let event = prompt_queued_event(&command.command_id, mode);
-            let ack = match log.store_acceptance(&command.command_id, &command.source, event) {
-                Ok(ack) => ack,
-                Err(reason) => return CommandOutcome::BadRequest(reason),
-            };
             drop(log);
             drop(inner);
+            if self.steering.lock().await.len() >= Self::MAX_PENDING_PROMPTS {
+                return self
+                    .reject_stored(&command.command_id, "too many commands")
+                    .await;
+            }
+            let event = prompt_queued_event(&command.command_id, mode);
+            let ack = {
+                let mut log = self.log.lock().await;
+                match log.store_acceptance(&command.command_id, &command.source, event) {
+                    Ok(ack) => ack,
+                    Err(reason) => return CommandOutcome::BadRequest(reason),
+                }
+            };
             self.steering
                 .lock()
                 .await
@@ -289,6 +302,7 @@ impl TurnHub {
                 event_seq: log.last_seq(),
                 error: String::new(),
                 conversation_id: String::new(),
+                code: 0,
             },
             Err(err) => harn_protocol::v1::CommandAck {
                 command_id: command.command_id.clone(),
@@ -296,6 +310,7 @@ impl TurnHub {
                 event_seq: log.last_seq(),
                 error: err.message().to_string(),
                 conversation_id: String::new(),
+                code: 0,
             },
         };
         log.remember_ack(ack.clone());
@@ -307,17 +322,17 @@ impl TurnHub {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
         }
         let mode = match &command.command {
-            Some(v1::ui_command::Command::SetSessionMode(set)) => set.mode.as_str(),
+            Some(v1::ui_command::Command::SetSessionMode(set)) => set.mode,
             _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         };
-        let trusted = match mode {
-            "ask" => false,
-            "trusted" => true,
-            _ => {
-                return self
-                    .reject_stored(&command.command_id, "invalid mode")
-                    .await;
-            }
+        let trusted = if mode == v1::SessionMode::Ask as i32 {
+            false
+        } else if mode == v1::SessionMode::Trusted as i32 {
+            true
+        } else {
+            return self
+                .reject_stored(&command.command_id, "invalid mode")
+                .await;
         };
         self.trusted
             .store(trusted, std::sync::atomic::Ordering::Relaxed);
@@ -328,6 +343,7 @@ impl TurnHub {
             event_seq: log.last_seq(),
             error: String::new(),
             conversation_id: String::new(),
+            code: 0,
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -358,6 +374,7 @@ impl TurnHub {
                 event_seq: log.last_seq(),
                 error: String::new(),
                 conversation_id: String::new(),
+                code: 0,
             },
             Err(err) => harn_protocol::v1::CommandAck {
                 command_id: command.command_id.clone(),
@@ -365,6 +382,7 @@ impl TurnHub {
                 event_seq: log.last_seq(),
                 error: err.message().to_string(),
                 conversation_id: String::new(),
+                code: 0,
             },
         };
         log.remember_ack(ack.clone());
@@ -411,6 +429,11 @@ impl TurnHub {
     pub(super) async fn handle_submit(self: &Arc<Self>, command: UiCommand) -> CommandOutcome {
         if !valid_command_id(&command.command_id) {
             return CommandOutcome::BadRequest(INVALID_COMMAND_ID);
+        }
+        if self.is_closed() {
+            return self
+                .reject_stored(&command.command_id, "server is shutting down")
+                .await;
         }
         let (prompt, unattended, raw_images) = match &command.command {
             Some(v1::ui_command::Command::Submit(submit)) => {
@@ -524,7 +547,7 @@ impl TurnHub {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let command_id = job.command_id.clone();
-            let conversation_id = hub.conversation_id.clone();
+            let conversation_id = hub.conversation_id();
             let run = AssertUnwindSafe(hub.run_turn(job));
             let outcome = run.catch_unwind().await;
             if outcome.is_err() {
@@ -630,7 +653,9 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Some(session) = inner.session.clone() {
+        let session = inner.session.clone();
+        drop(inner);
+        if let Some(session) = session {
             if let Err(err) =
                 lock_session(&session).and_then(|mut guard| guard.append_model(&model))
             {
@@ -652,6 +677,7 @@ impl TurnHub {
             event_seq: log.last_seq(),
             error: String::new(),
             conversation_id: String::new(),
+            code: 0,
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -691,7 +717,9 @@ impl TurnHub {
         if inner.active.is_some() {
             return CommandOutcome::Ack(log.rejection(&command.command_id, TURN_IN_PROGRESS));
         }
-        if let Some(session) = inner.session.clone() {
+        let session = inner.session.clone();
+        drop(inner);
+        if let Some(session) = session {
             if let Err(err) =
                 lock_session(&session).and_then(|mut guard| guard.append_thinking(&level))
             {
@@ -713,6 +741,7 @@ impl TurnHub {
             event_seq: log.last_seq(),
             error: String::new(),
             conversation_id: String::new(),
+            code: 0,
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -743,6 +772,7 @@ impl TurnHub {
             event_seq: log.last_seq(),
             error: String::new(),
             conversation_id: String::new(),
+            code: 0,
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -894,8 +924,15 @@ impl TurnHub {
                     .map(|guard| guard.id().to_string())
             })
             .unwrap_or_default();
+        let change = match reason {
+            "new" => v1::SessionChangeReason::New,
+            "branch" => v1::SessionChangeReason::Branch,
+            "fork" => v1::SessionChangeReason::Fork,
+            "compact" => v1::SessionChangeReason::Compact,
+            _ => v1::SessionChangeReason::Unspecified,
+        };
         if log
-            .append_stored(SOURCE_SERVER, session_changed_event(&session_id, reason))
+            .append_stored(SOURCE_SERVER, session_changed_event(&session_id, change))
             .is_err()
         {
             tracing::warn!("failed to encode event");
@@ -913,6 +950,7 @@ impl TurnHub {
             event_seq: log.last_seq(),
             error: String::new(),
             conversation_id: String::new(),
+            code: 0,
         };
         log.remember_ack(ack.clone());
         CommandOutcome::Ack(ack)
@@ -923,20 +961,28 @@ impl TurnHub {
         self.input.end_turn().await;
         self.client.end_turn().await;
         self.steering.lock().await.clear();
-        let mut inner = self.inner.lock().await;
-        if inner
-            .active
-            .as_ref()
-            .is_none_or(|active| active.command_id != command_id)
-        {
-            return None;
-        }
-        inner.active = None;
-        let pending = inner.pending.pop_front()?;
-        if let Some(session) = inner.session.clone() {
-            let _ = lock_session(&session)
+        let (session, pending) = {
+            let mut inner = self.inner.lock().await;
+            if self.is_closed() {
+                inner.pending.clear();
+                inner.active = None;
+                return None;
+            }
+            if inner
+                .active
+                .as_ref()
+                .is_none_or(|active| active.command_id != command_id)
+            {
+                return None;
+            }
+            inner.active = None;
+            let pending = inner.pending.pop_front()?;
+            (inner.session.clone(), pending)
+        };
+        if let Some(session) = session.as_ref() {
+            let _ = lock_session(session)
                 .and_then(|mut guard| guard.finish_pending(&pending.command_id, false));
-            let _ = commit_session(&session).await;
+            let _ = commit_session(session).await;
         }
         let images = pending
             .images
@@ -947,15 +993,15 @@ impl TurnHub {
                 filename: image.filename.clone(),
             })
             .collect::<Vec<_>>();
-        if let Some(session) = inner.session.clone() {
-            let stored = lock_session(&session).and_then(|mut guard| {
+        if let Some(session) = session.as_ref() {
+            let stored = lock_session(session).and_then(|mut guard| {
                 guard.append_user_with_images(
                     &pending.prompt,
                     pending.images.clone(),
                     &pending.command_id,
                 )
             });
-            if stored.is_err() || commit_session(&session).await.is_err() {
+            if stored.is_err() || commit_session(session).await.is_err() {
                 return None;
             }
         }
@@ -968,7 +1014,12 @@ impl TurnHub {
             SOURCE_SERVER,
             user_prompt_event_with_images(&pending.prompt, &pending.command_id, &images),
         );
+        drop(log);
         let cancel = CancellationToken::new();
+        let mut inner = self.inner.lock().await;
+        if self.is_closed() || inner.active.is_some() {
+            return None;
+        }
         inner.active = Some(ActiveTurn {
             command_id: pending.command_id.clone(),
             cancel: cancel.clone(),

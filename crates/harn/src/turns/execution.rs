@@ -43,7 +43,7 @@ impl Drop for ActiveToolState<'_> {
 impl TurnHub {
     pub(crate) async fn run_turn(self: &Arc<Self>, job: Job) {
         let command_id = job.command_id.clone();
-        let conversation_id = self.conversation_id.clone();
+        let conversation_id = self.conversation_id();
         let span = tracing::info_span!(
             "turn",
             conversation_id = conversation_id.as_str(),
@@ -179,26 +179,30 @@ impl TurnHub {
     ) -> Result<crate::plugins::user_input::InputAnswer, &'static str> {
         let lane = Arc::new(PieceLane::new());
         self.input.install_lane(Arc::clone(&lane)).await;
-        let request = self.input.request(question);
-        tokio::pin!(request);
-        let primed = std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
-            std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
-            std::task::Poll::Pending => std::task::Poll::Ready(None),
-        })
-        .await;
-        for piece in lane.take() {
-            if let StreamPiece::Input(piece) = piece {
-                self.store_input(&piece.request)
-                    .await
-                    .map_err(|_| "input unavailable")?;
+        let outcome = async {
+            let request = self.input.request(question);
+            tokio::pin!(request);
+            let primed = std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            for piece in lane.take() {
+                if let StreamPiece::Input(piece) = piece {
+                    self.store_input(&piece.request)
+                        .await
+                        .map_err(|_| "input unavailable")?;
+                }
             }
+            let result = match primed {
+                Some(result) => result,
+                None => request.await,
+            };
+            result.map_err(|_| "input unavailable")
         }
-        let result = match primed {
-            Some(result) => result,
-            None => request.await,
-        };
+        .await;
         self.input.clear_lane().await;
-        result.map_err(|_| "input unavailable")
+        outcome
     }
 
     /// One Act call with an explicit tool-round cap and failure tracker.
@@ -510,7 +514,7 @@ impl TurnHub {
                     arguments: piece.arguments.clone(),
                     command_id,
                     call_id: piece.call_id.clone(),
-                    result: piece.result.clone(),
+                    result: crate::fault::redact_secrets(&piece.result),
                 })
             })
             .map_err(|err| err.client_reason())?;

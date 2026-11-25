@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Composer } from '../components/composer/Composer'
 import { subAgentLabel } from '../components/panels/SubAgents'
 import type { ImageAttachment } from '../features/attachments'
-import { failTurn, localNotice } from '../features/chat'
+import { failTurn, localNotice, type Session } from '../features/chat'
 import { useSlash } from '../features/commands'
 import { useMention } from '../features/mentions'
 import type { HerdrReporter } from '../platform/herdr'
@@ -31,6 +31,10 @@ type AppProps = {
   initialConversation?: string
   onFatal: (message: string) => void
   onQuit: () => void
+}
+
+function sideChannel(session: Session, message: string): Session {
+  return session.busy ? localNotice(session, message) : failTurn(session, message)
 }
 
 export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppProps) {
@@ -66,7 +70,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     busy: conversations.session.busy,
     host: {
       isBusy: () => turnsRef.current?.busyRef.current ?? false,
-      onError: (message) => conversations.setSession((current) => failTurn(current, message)),
+      onError: (message) => conversations.setSession((current) => sideChannel(current, message)),
     },
   })
   const turns = useTurnRunner({
@@ -185,7 +189,7 @@ export function App({ url, herdr, initialConversation, onFatal, onQuit }: AppPro
     onTree: () => {
       void branches.openTree()
     },
-    onError: (message) => conversations.setSession((current) => failTurn(current, message)),
+    onError: (message) => conversations.setSession((current) => sideChannel(current, message)),
     onSkill: turns.startSkillTurn,
   })
   const mention = useMention(
