@@ -48,9 +48,7 @@ pub(crate) use manager::{
     ClientOffer, ConversationManager, ConversationManagerConfig, ConversationManagerError,
     valid_conversation_id,
 };
-pub(crate) use model::SuperGlueCompleter;
-#[cfg(feature = "charlotte")]
-pub(crate) use model::provider_credentials;
+pub(crate) use model::{SuperGlueCompleter, provider_credentials};
 #[cfg(test)]
 pub(crate) use plugin::TurnMessage;
 pub(crate) use plugin::{

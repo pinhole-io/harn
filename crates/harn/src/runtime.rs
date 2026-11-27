@@ -146,6 +146,28 @@ pub fn thinking_levels(model: &str) -> Vec<String> {
     crate::server::catalog::reasoning_levels(model)
 }
 
+/// Non-embedding chat model ids from Harn's configured SuperGlue gateway catalog.
+pub async fn model_catalog() -> Result<Vec<String>, RuntimeError> {
+    let catalog = crate::server::catalog::fetch_model_catalog()
+        .await
+        .map_err(RuntimeError::message)?;
+    Ok(catalog
+        .models
+        .into_iter()
+        .filter(|id| !crate::turns::is_embedding_model(id))
+        .collect())
+}
+
+/// Provider credentials configured with Harn's SuperGlue gateway route when present.
+pub fn provider_credentials() -> superglue::providers::ProviderCredentials {
+    crate::turns::provider_credentials()
+}
+
+/// Configured SuperGlue gateway base URL when both URL and key are valid.
+pub fn gateway_base_url() -> Option<String> {
+    crate::server::catalog::gateway_route().map(|(url, _)| url)
+}
+
 /// One conversation. Drop does not stop plugins. Call [`Session::shutdown`].
 pub struct Session {
     hub: Mutex<Arc<TurnHub>>,
