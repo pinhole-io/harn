@@ -488,6 +488,7 @@ dependencies = [
  "base64 0.22.1",
  "htmd",
  "jig",
+ "lockbox",
  "playwright-rs",
  "regex",
  "reqwest",

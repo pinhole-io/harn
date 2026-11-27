@@ -6,21 +6,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use charlotte::{
-    BrowserBackendKind, BrowserConfig, BrowserHost, BrowserHostConfig, CharlotteTool,
-    CharlotteToolLimits, CharlotteToolSet, RegisteredCharlotteTool, ResolvedCredential,
-    SearchBackendKind, SearchConfig, ToolLlmContext, ToolRuntimeContext, UrlPolicy,
-    charlotte_tool_specs,
+use charlotte::host::{
+    CredentialScope, READY_PROMPT, SELECTED_TOOLS, agentic_approval_resource,
+    agentic_audit_arguments, approval_detail_for_tool, bounded_environment, charlotte_retry_policy,
+    fetch_approval_resource, fetch_audit_arguments, load_lockbox, parse_allowlist, ready_prompt,
+    resolve_lockbox_credential, web_search_approval_resource, web_search_audit_arguments,
 };
-use lockbox::providers::OnePasswordCli;
-use lockbox::{Lockbox, ProviderRegistry};
-use secrecy::ExposeSecret;
+use charlotte::{
+    BrowserBackendKind, BrowserConfig, BrowserHost, BrowserHostConfig, CharlotteToolLimits,
+    CharlotteToolSet, RegisteredCharlotteTool, ResolvedCredential, SearchBackendKind, SearchConfig,
+    ToolLlmContext, ToolRuntimeContext, UrlPolicy, charlotte_tool_specs,
+};
+use lockbox::Lockbox;
 use serde_json::{Value, json};
 use superglue::chat::ChatOptions;
 use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
-use superglue::tools::{OnToolError, Tool, ToolInvokeError, ToolRetryPolicy, ToolSpec};
+use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 use tokio::sync::{Mutex, watch};
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
@@ -32,26 +35,6 @@ use crate::turns::{
 
 pub(crate) const ID: &str = "charlotte";
 const DESCRIPTION: &str = "Search the public web, fetch pages, and open a browser.";
-
-const READY_PROMPT: &str = "\
-## Charlotte web tools
-- Use `web_search` for bounded public-web result snippets.
-- Use the pages `web_search` returns. A page about the same term in another field is a source.
-- Prefer snippets when they answer the ask. Use `fetch` when a page body is needed; it returns Markdown for HTML, or capped plain text.
-- Prefer `fetch` before `agentic_crawl` for a static page body.
-- Write the report from the snippets and fetched text you already have. Do not fetch many full pages when a few snippets are enough.
-- Use `agentic_crawl` for a headed walk, form fill, login, or JS-heavy page on a direct result URL from `web_search`. \
-`agentic_crawl` opens one visible browser window for this conversation.
-- Do not use a search-engine results page as the `agentic_crawl` seed. Search engines commonly block browser automation.
-- Do not spawn agents for public-web search; keep those calls on this turn.
-- Do not put secrets in a search query, URL, goal, or extraction schema.
-- Put non-secret form values in `agentic_crawl.inputs`.
-- Use a listed `credential` profile for passwords or other secrets.";
-const SELECTED_TOOLS: &[CharlotteTool] = &[
-    CharlotteTool::WebSearch,
-    CharlotteTool::Fetch,
-    CharlotteTool::AgenticCrawl,
-];
 
 const SETTINGS: &[PluginSettingSpec] = &[
     PluginSettingSpec {
@@ -214,7 +197,7 @@ impl Charlotte {
         };
         let cdp_endpoint = bounded_environment("OBSCURA_CDP_URL", 4_096)?.map(Into::into);
         let lockbox = load_lockbox()?;
-        let ready_prompt = ready_prompt(lockbox.as_deref());
+        let ready_prompt = ready_prompt(lockbox.as_deref(), &CredentialScope::All);
         let host = BrowserHost::start(BrowserHostConfig {
             backend,
             browser: browser.clone(),
@@ -761,12 +744,6 @@ impl Tool for CharlotteDelegateTool {
     }
 }
 
-fn charlotte_retry_policy() -> ToolRetryPolicy {
-    ToolRetryPolicy {
-        on_error: OnToolError::Skip,
-    }
-}
-
 fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
     let name = tool.spec().name;
     let mut registration = PluginTool::new(tool);
@@ -774,109 +751,23 @@ fn charlotte_registration(tool: Arc<dyn Tool>) -> PluginTool {
     registration.skip_approvals_allowed = false;
     // `agentic_crawl` opens the headed browser. `web_search` and `fetch` do not.
     registration.exact_unattended_rule = true;
+    registration.approval_detail = approval_detail_for_tool(&name);
     match name.as_str() {
         "web_search" => {
-            registration.approval_resource = Some(Arc::new(|_| "search://public-web".to_string()));
-            registration.approval_detail = Some("This tool can search the public web.");
-            registration.audit_arguments = Some(Arc::new(|arguments| {
-                project_keys(arguments, &["max_results"])
-            }));
+            registration.approval_resource = Some(Arc::new(web_search_approval_resource));
+            registration.audit_arguments = Some(Arc::new(web_search_audit_arguments));
         }
         "fetch" => {
-            registration.approval_resource = Some(Arc::new(|_| "search://public-web".to_string()));
-            registration.approval_detail =
-                Some("This tool can fetch a public web page and return Markdown.");
+            registration.approval_resource = Some(Arc::new(fetch_approval_resource));
             registration.audit_arguments = Some(Arc::new(fetch_audit_arguments));
         }
         "agentic_crawl" => {
             registration.approval_resource = Some(Arc::new(agentic_approval_resource));
-            registration.approval_detail = Some(
-                "This tool can browse one public web origin and can use the named credential profile. \
-The first call opens one visible browser for this conversation.",
-            );
             registration.audit_arguments = Some(Arc::new(agentic_audit_arguments));
         }
         _ => {}
     }
     registration
-}
-
-fn fetch_audit_arguments(arguments: &Value) -> Value {
-    let mut projected = serde_json::Map::new();
-    if let Some(raw) = arguments.get("url").and_then(Value::as_str)
-        && let Ok(parsed) = reqwest::Url::parse(raw)
-        && let Some(host) = parsed.host_str()
-    {
-        projected.insert("host".to_string(), Value::String(host.to_string()));
-    }
-    Value::Object(projected)
-}
-
-fn agentic_audit_arguments(arguments: &Value) -> Value {
-    let mut projected = project_keys(
-        arguments,
-        &[
-            "max_pages",
-            "max_steps",
-            "same_origin_only",
-            "respect_robots",
-            "credential",
-        ],
-    );
-    if let Some(origin) = arguments
-        .get("seed_url")
-        .and_then(Value::as_str)
-        .and_then(sanitized_web_origin)
-        && let Some(projected) = projected.as_object_mut()
-    {
-        projected.insert("seed_origin".to_string(), Value::String(origin));
-    }
-    projected
-}
-
-fn agentic_approval_resource(arguments: &Value) -> String {
-    let origin = arguments
-        .get("seed_url")
-        .and_then(Value::as_str)
-        .and_then(sanitized_web_origin)
-        .unwrap_or_else(|| "tool://default".to_string());
-    let Some(raw_alias) = arguments.get("credential") else {
-        return origin;
-    };
-    let Some(alias) = raw_alias.as_str().filter(|alias| {
-        !alias.is_empty()
-            && alias.len() <= 32
-            && alias
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    }) else {
-        return "credential://invalid".to_string();
-    };
-    format!("credential://{alias}/{origin}")
-}
-
-fn project_keys(arguments: &Value, keys: &[&str]) -> Value {
-    let mut projected = serde_json::Map::new();
-    if let Some(arguments) = arguments.as_object() {
-        for key in keys {
-            if let Some(value) = arguments.get(*key) {
-                projected.insert((*key).to_string(), value.clone());
-            }
-        }
-    }
-    Value::Object(projected)
-}
-
-fn sanitized_web_origin(value: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(value).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return None;
-    }
-    parsed.host_str()?;
-    Some(parsed.origin().ascii_serialization())
 }
 
 fn activation_result() -> Value {
@@ -969,36 +860,6 @@ impl ToolRuntimeContext for HarnToolRuntimeContext {
     }
 }
 
-async fn resolve_lockbox_credential(
-    lockbox: Option<&Lockbox>,
-    alias: &str,
-    seed_url: &str,
-) -> Result<ResolvedCredential, ToolInvokeError> {
-    let lockbox = lockbox.ok_or_else(credential_unavailable)?;
-    let requested_origin = sanitized_web_origin(seed_url).ok_or_else(credential_unavailable)?;
-    let resolved = lockbox
-        .resolve(alias, seed_url)
-        .await
-        .map_err(|_| credential_unavailable())?;
-    Ok(ResolvedCredential {
-        origins: vec![requested_origin],
-        inputs: resolved
-            .fields
-            .into_iter()
-            .map(|(name, value)| {
-                charlotte::CrawlInput::new(name.to_string(), value.expose_secret().to_string())
-            })
-            .collect(),
-    })
-}
-
-fn credential_unavailable() -> ToolInvokeError {
-    ToolInvokeError::handler(
-        "credentials are unavailable",
-        Some("credential_unavailable".to_string()),
-    )
-}
-
 fn text_setting<'a>(
     settings: &'a BTreeMap<String, ResolvedPluginSetting>,
     key: &str,
@@ -1029,87 +890,13 @@ fn integer_setting(
     }
 }
 
-fn parse_allowlist(value: &str) -> Result<Vec<String>, &'static str> {
-    let mut hosts = Vec::new();
-    for raw in value.split(',') {
-        let host = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-        if host.is_empty() {
-            continue;
-        }
-        if hosts.len() >= 32
-            || host.len() > 253
-            || host.starts_with('-')
-            || host.ends_with('-')
-            || host.chars().any(|character| {
-                !character.is_ascii_alphanumeric() && character != '.' && character != '-'
-            })
-        {
-            return Err("Charlotte host allow-list is invalid");
-        }
-        if !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    Ok(hosts)
-}
-
-fn load_lockbox() -> Result<Option<Arc<Lockbox>>, &'static str> {
-    let Some(path) = bounded_environment("CHARLOTTE_CREDENTIALS_FILE", 4_096)? else {
-        return Ok(None);
-    };
-    let mut providers = ProviderRegistry::new();
-    providers
-        .register(Arc::new(OnePasswordCli::default()))
-        .map_err(|_| "Charlotte credential provider is unavailable")?;
-    let path = PathBuf::from(path);
-    let lockbox =
-        Lockbox::load(&path, providers).map_err(|_| "Charlotte credential profiles are invalid")?;
-    Ok(Some(Arc::new(lockbox)))
-}
-
-fn ready_prompt(lockbox: Option<&Lockbox>) -> String {
-    let mut prompt = READY_PROMPT.to_string();
-    let Some(lockbox) = lockbox else {
-        return prompt;
-    };
-    let aliases = lockbox.aliases();
-    if aliases.is_empty() {
-        return prompt;
-    }
-    prompt.push_str("\n- Available credential profiles:");
-    for summary in aliases {
-        prompt.push_str("\n  - `");
-        prompt.push_str(summary.alias.as_str());
-        prompt.push_str("`: ");
-        for (index, origin) in summary.origins.iter().enumerate() {
-            if index > 0 {
-                prompt.push_str(", ");
-            }
-            prompt.push_str(origin.as_str());
-        }
-    }
-    prompt
-}
-
-fn bounded_environment(name: &str, max_bytes: usize) -> Result<Option<String>, &'static str> {
-    match std::env::var(name) {
-        Ok(value) if value.trim().is_empty() => Ok(None),
-        Ok(value) if value.len() <= max_bytes && !value.chars().any(char::is_control) => {
-            Ok(Some(value))
-        }
-        Ok(_) => Err("Charlotte environment setting is invalid"),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err("Charlotte environment setting is invalid"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::prompting::PromptBuilder;
-    use lockbox::MemoryProvider;
+    use lockbox::{MemoryProvider, ProviderRegistry};
 
     use super::*;
 
@@ -1606,7 +1393,7 @@ username = "username-ref"
     #[test]
     fn ready_prompt_shows_aliases_without_provider_metadata() {
         let (directory, lockbox, _) = test_lockbox();
-        let prompt = ready_prompt(Some(&lockbox));
+        let prompt = ready_prompt(Some(&lockbox), &CredentialScope::All);
         assert!(prompt.contains("`example-login`:"));
         assert!(prompt.contains("https://example.com"));
         assert!(prompt.contains("https://accounts.example.com"));

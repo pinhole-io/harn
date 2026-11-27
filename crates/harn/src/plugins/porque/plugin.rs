@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use porque::AgentScope;
 use porque::turn::{TurnContextPacket, TurnEngine};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -164,6 +165,7 @@ impl PorqueTurns for LivePorqueTurns {
         Box::pin(async move {
             self.engine
                 .ensure_session(
+                    &AgentScope::Owner,
                     session_id,
                     serde_json::json!({"harn_conversation_id": harn_conversation_id}),
                 )
@@ -176,7 +178,15 @@ impl PorqueTurns for LivePorqueTurns {
         Box::pin(async move {
             let context = self
                 .engine
-                .prepare_turn_context(session_id, input, "text", None, &[], &[])
+                .prepare_turn_context(
+                    &AgentScope::Owner,
+                    session_id,
+                    input,
+                    "text",
+                    None,
+                    &[],
+                    &[],
+                )
                 .await?;
             Ok(PreparedTurn {
                 dynamic_prompt_md: context.dynamic_prompt_md.clone(),
@@ -198,7 +208,15 @@ impl PorqueTurns for LivePorqueTurns {
                 .downcast_ref::<TurnContextPacket>()
                 .ok_or_else(|| PorqueTurnsError("invalid prepared turn".to_string()))?;
             self.engine
-                .persist_external_turn(session_id, input, response, "text", context)
+                .persist_external_turn(
+                    &AgentScope::Owner,
+                    session_id,
+                    "harn",
+                    input,
+                    response,
+                    "text",
+                    context,
+                )
                 .await?;
             Ok(())
         })
