@@ -492,6 +492,7 @@ pub(super) fn flushes(body: &Body) -> bool {
             | Body::Tool { .. }
             | Body::Compaction { .. }
             | Body::Branch { .. }
+            | Body::Failure { .. }
     )
 }
 

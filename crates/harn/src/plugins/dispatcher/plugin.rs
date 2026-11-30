@@ -144,7 +144,8 @@ impl Tool for DispatchTool {
 Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
 Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
 An interval requires max_runs or until_ms. timezone is valid only with rrule. \
-wake_at_ms is the start time; omit it to start now."
+wake_at_ms is the start time; omit it to start now. \
+A one-shot that starts now returns after that conversation finishes."
                     .to_string(),
             ),
             static_tool: false,

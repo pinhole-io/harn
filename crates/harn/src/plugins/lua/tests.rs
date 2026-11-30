@@ -99,11 +99,11 @@ end)
         panic!("{}", error.message);
     }
     assert_eq!(prep.messages[0].text, "note hello");
-    let done = crate::turns::TurnDone {
-        user_text: "hello",
-        assistant_text: "ok",
+    let mut done = crate::turns::TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "ok".to_string(),
     };
-    if let Err(error) = started.on(Hook::AfterModel(&done)).await {
+    if let Err(error) = started.on(Hook::AfterModel(&mut done)).await {
         panic!("{}", error.message);
     }
     let jobs = match dispatcher.list().await {
@@ -122,11 +122,11 @@ end)
         Ok(_) => panic!("lua plugin was not replaced"),
         Err(error) => panic!("{}", error.message),
     };
-    let done = crate::turns::TurnDone {
-        user_text: "hello",
-        assistant_text: "ok",
+    let mut done = crate::turns::TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "ok".to_string(),
     };
-    if let Err(error) = user.on(Hook::AfterModel(&done)).await {
+    if let Err(error) = user.on(Hook::AfterModel(&mut done)).await {
         panic!("{}", error.message);
     }
     let jobs = match dispatcher.list().await {
@@ -203,6 +203,7 @@ end)
         ok: false,
         error: "denied",
         arguments: &arguments,
+        result: None,
     };
     if let Err(error) = started.on(Hook::Tool(&notice)).await {
         panic!("{}", error.message);

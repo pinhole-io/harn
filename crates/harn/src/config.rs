@@ -80,7 +80,7 @@ pub struct Config {
     pub host_bins: Vec<String>,
     /// Run the shell tool as the server user. Destructive commands still ask.
     pub shell_host: bool,
-    /// `single` hides child agents. `orchestrate` spawns on a work lane.
+    /// `single` lets the lead start a sub-agent. `orchestrate` spawns on a work lane.
     pub coordination: CoordinationMode,
     /// Caps for an orchestrate run. A swarm spends many times one chat.
     pub swarm: SwarmLimits,
@@ -230,7 +230,7 @@ pub enum ConfigError {
 /// Who does the work on a user turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoordinationMode {
-    /// The primary agent keeps its tools and cannot spawn children.
+    /// The lead can start a sub-agent. A child agent cannot.
     Single,
     /// The primary agent spawns a child when the lane is work.
     Orchestrate,
@@ -436,18 +436,25 @@ impl Default for Config {
         Self {
             listen: DEFAULT_LISTEN,
             model: DEFAULT_MODEL.to_string(),
-            plugins: vec![
-                crate::plugins::tools_core::ID.to_string(),
-                crate::plugins::fetch::ID.to_string(),
-                crate::plugins::plan::ID.to_string(),
-                crate::plugins::skills::ID.to_string(),
-                "sessions".to_string(),
-                "user-input".to_string(),
-                crate::plugins::processes::ID.to_string(),
-                "agents".to_string(),
-                crate::plugins::dispatcher::ID.to_string(),
-                "lua".to_string(),
-            ],
+            plugins: {
+                let mut plugins = vec![
+                    crate::plugins::tools_core::ID.to_string(),
+                    crate::plugins::fetch::ID.to_string(),
+                    crate::plugins::plan::ID.to_string(),
+                    crate::plugins::skills::ID.to_string(),
+                    "sessions".to_string(),
+                ];
+                #[cfg(feature = "keel")]
+                plugins.push(crate::plugins::keel::ID.to_string());
+                plugins.extend([
+                    "user-input".to_string(),
+                    crate::plugins::processes::ID.to_string(),
+                    "agents".to_string(),
+                    crate::plugins::dispatcher::ID.to_string(),
+                    "lua".to_string(),
+                ]);
+                plugins
+            },
             thinking: DEFAULT_THINKING.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             tool_loop_rounds: DEFAULT_TOOL_LOOP_ROUNDS,
@@ -1305,21 +1312,11 @@ mod tests {
             Err(err) => panic!("defaults: {err}"),
         };
         assert_eq!(config, Config::default());
-        assert_eq!(
-            config.plugins,
-            [
-                "tools-core",
-                "fetch",
-                "plan",
-                "skills",
-                "sessions",
-                "user-input",
-                "processes",
-                "agents",
-                "dispatcher",
-                "lua"
-            ]
-        );
+        let mut plugins = vec!["tools-core", "fetch", "plan", "skills", "sessions"];
+        #[cfg(feature = "keel")]
+        plugins.push("keel");
+        plugins.extend(["user-input", "processes", "agents", "dispatcher", "lua"]);
+        assert_eq!(config.plugins, plugins);
         assert_eq!(config.thinking, "none");
         assert_eq!(config.max_tool_rounds, 50);
         assert_eq!(config.tool_loop_rounds, 250);

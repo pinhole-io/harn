@@ -228,11 +228,11 @@ async fn injects_context_and_persists_the_matching_packet() {
             .any(|part| part == "remembered preference")
     );
 
-    let done = TurnDone {
-        user_text: "hello",
-        assistant_text: "welcome",
+    let mut done = TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "welcome".to_string(),
     };
-    match plugin.on(Hook::AfterModel(&done)).await {
+    match plugin.on(Hook::AfterModel(&mut done)).await {
         Ok(()) => {}
         Err(error) => panic!("after-model hook failed: {}", error.message),
     }
@@ -385,11 +385,11 @@ async fn retrieval_failure_does_not_fail_the_turn() {
     let mut slots = PromptSlots::new();
 
     assert!(plugin.contribute_prompt(&context, &mut slots).await.is_ok());
-    let done = TurnDone {
-        user_text: "hello",
-        assistant_text: "welcome",
+    let mut done = TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "welcome".to_string(),
     };
-    assert!(plugin.on(Hook::AfterModel(&done)).await.is_ok());
+    assert!(plugin.on(Hook::AfterModel(&mut done)).await.is_ok());
     assert!(turns.persisted().is_empty());
 }
 
@@ -406,11 +406,11 @@ async fn persistence_failure_does_not_fail_the_turn() {
     let mut slots = PromptSlots::new();
 
     assert!(plugin.contribute_prompt(&context, &mut slots).await.is_ok());
-    let done = TurnDone {
-        user_text: "hello",
-        assistant_text: "welcome",
+    let mut done = TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "welcome".to_string(),
     };
-    assert!(plugin.on(Hook::AfterModel(&done)).await.is_ok());
+    assert!(plugin.on(Hook::AfterModel(&mut done)).await.is_ok());
 }
 
 #[tokio::test]

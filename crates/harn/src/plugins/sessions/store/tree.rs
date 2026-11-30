@@ -372,6 +372,7 @@ fn entry_text(entry: &Entry) -> Option<String> {
         Body::User { text, images, .. } => Some(display_text(text, images)),
         Body::Assistant { text, .. } => Some(text.clone()),
         Body::Tool { name, phase, .. } => Some(format!("tool {phase} {name}")),
+        Body::Failure { text, .. } => Some(text.clone()),
         Body::Compaction { summary, .. } | Body::Branch { summary, .. } => Some(summary.clone()),
         Body::Model { model } => Some(format!("model {model}")),
         Body::Thinking { level } => Some(format!("thinking {level}")),

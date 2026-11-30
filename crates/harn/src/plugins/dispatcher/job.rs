@@ -86,6 +86,9 @@ pub(crate) struct JobView {
     pub(crate) last_error: Option<String>,
     pub(crate) created_at_ms: u64,
     pub(crate) updated_at_ms: u64,
+    /// Reply from a one-shot that started now. Absent on a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -272,6 +275,7 @@ impl DispatchJob {
             last_error: self.last_error.clone(),
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
+            reply: None,
         }
     }
 

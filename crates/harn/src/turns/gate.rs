@@ -24,6 +24,39 @@ use super::plugin::{
 use super::{PieceLane, StreamPiece, ToolPiece};
 use crate::server::log::{EventLog, SOURCE_SERVER};
 
+/// Parent conversation for the tool call on this task.
+#[derive(Clone)]
+pub(crate) struct ToolParent {
+    pub(crate) conversation_id: String,
+    pub(crate) command_id: String,
+}
+
+tokio::task_local! {
+    static TOOL_PARENT: ToolParent;
+}
+
+/// Parent of the tool call running on this task.
+pub(crate) fn tool_parent() -> Option<ToolParent> {
+    TOOL_PARENT.try_with(Clone::clone).ok()
+}
+
+/// Run `future` as a tool call from `conversation_id`.
+pub(crate) async fn with_tool_parent<T>(
+    conversation_id: impl Into<String>,
+    command_id: impl Into<String>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    TOOL_PARENT
+        .scope(
+            ToolParent {
+                conversation_id: conversation_id.into(),
+                command_id: command_id.into(),
+            },
+            future,
+        )
+        .await
+}
+
 fn next_call_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!("call-{}", NEXT.fetch_add(1, Ordering::Relaxed))
@@ -296,7 +329,14 @@ impl Tool for GatedTool {
                 Some("plugin".to_string()),
             ));
         }
-        match self.inner.call(arguments.clone()).await {
+        let parent = ToolParent {
+            conversation_id: conversation_id.to_string(),
+            command_id: command_id.clone(),
+        };
+        match TOOL_PARENT
+            .scope(parent, self.inner.call(arguments.clone()))
+            .await
+        {
             Ok(value) => {
                 if let Some(reason) = tool_failure(&value) {
                     tracing::warn!(
@@ -367,6 +407,7 @@ impl GatedTool {
             ok,
             error,
             arguments,
+            result: None,
         };
         notify_tool(&self.plugins, &notice).await;
     }
@@ -406,6 +447,7 @@ impl GatedTool {
             ok,
             error,
             arguments: request,
+            result: Some(result),
         };
         notify_tool(&self.plugins, &notice).await;
     }

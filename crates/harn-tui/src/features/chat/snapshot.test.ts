@@ -89,6 +89,32 @@ describe('session snapshot', () => {
       'side',
     ])
   })
+
+  test('a stored failure stays on the transcript', () => {
+    const snapshot = {
+      id: 's',
+      version: 1,
+      cwd: '/work',
+      parentSession: '',
+      leafId: 'e1',
+      entries: [
+        userEntry('u1', '', 'survey'),
+        {
+          id: 'e1',
+          parentId: 'u1',
+          timestamp: '',
+          body: {
+            case: 'failure' as const,
+            value: { text: 'model down', commandId: 'c1' },
+          },
+        },
+      ],
+    } as SessionSnapshot
+    expect(sessionFromSnapshot(snapshot).lines).toEqual([
+      { role: 'user', text: 'survey' },
+      { role: 'error', text: 'model down' },
+    ])
+  })
 })
 
 function userEntry(id: string, parentId: string, text: string) {

@@ -542,8 +542,8 @@ impl TurnPlugin for Porque {
             if let Err(error) = turns
                 .persist(
                     runtime.session_id,
-                    done.user_text,
-                    done.assistant_text,
+                    &done.user_text,
+                    &done.assistant_text,
                     &prepared,
                 )
                 .await

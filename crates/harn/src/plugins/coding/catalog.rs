@@ -78,7 +78,6 @@ const GENERIC_EXCEPT: &[&str] = &[
     "dispatch",
     "schedules",
 ];
-const PRIMARY_SINGLE: &[&str] = &["agents"];
 const PRIMARY_UNATTENDED: &[&str] = &["ask_user"];
 const PRIMARY_SINGLE_UNATTENDED: &[&str] = &["agents", "ask_user"];
 
@@ -112,7 +111,8 @@ pub(crate) const HARN: AgentSpec = AgentSpec {
     prompt: HARN_PROMPT,
     instructions: "",
     tools: ToolPolicy {
-        single_attended: ToolSet::Except(PRIMARY_SINGLE),
+        // The lead starts a sub-agent. A child spec and an unattended turn do not.
+        single_attended: ToolSet::All,
         single_unattended: ToolSet::Except(PRIMARY_SINGLE_UNATTENDED),
         orchestrate_attended: ToolSet::All,
         orchestrate_unattended: ToolSet::Except(PRIMARY_UNATTENDED),

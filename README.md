@@ -385,7 +385,7 @@ It cannot spawn a process or open a socket.
 ```toml
 listen = "127.0.0.1:4097"
 model = "openai:gpt-6-luna"
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 thinking = "none"
 max_tool_rounds = 50
 tool_loop_rounds = 250
@@ -397,7 +397,7 @@ shell_host = false
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4097` | Loopback socket only |
 | `model` | `openai:gpt-6-luna` | A name with no provider prefix uses OpenAI |
-| `plugins` | `["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. An explicit list must include `lua` to keep the Lua loader. `[]` enables none |
+| `plugins` | `["tools-core", "fetch", "plan", "skills", "sessions", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]` | Ids in call order. `agents`, `dispatcher`, and `porque` require `sessions`. An explicit list must include `lua` to keep the Lua loader. `[]` enables none. `keel` is idle until `KEEL_DB` is set |
 | `thinking` | `none` | Sent as `reasoning_effort` |
 | `max_tool_rounds` | `50` | Model calls in one turn, from 1 through 10000 |
 | `tool_loop_rounds` | `250` | Tool rounds in the chat ToolLoop lane, from 1 through 10000 |
@@ -474,6 +474,20 @@ The TUI writes the setting with `PUT /v1/config/core`.
 
 `GET /v1/models` calls `SUPERGLUE_GATEWAY_URL` (or `https://gateway.myharn.sh/v1/models` by default) with `SUPERGLUE_GATEWAY_KEY`. When both `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY` are set, Harn routes every provider (including `anthropic:*` and `typesafe:*`) through the gateway. When only `SUPERGLUE_GATEWAY_KEY` is set, chat uses direct provider keys. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
 
+## Keel
+
+The `keel` plugin is in the default list. The `keel` feature is on by default. `--no-default-features` removes the plugin.
+
+Leave `KEEL_DB` unset to keep the plugin idle. The server still starts.
+
+Set all three variables to open the store:
+
+- `KEEL_DB` is the SQLite file. This process is the only writer.
+- `KEEL_POLICY` is a signed policy file.
+- `KEEL_VERIFYING_KEY` is the 32-byte public key, as hex.
+
+`KEEL_MODEL` must be unset or `scripted`. A set `KEEL_DB` with a missing policy, a bad key, or another model id fails startup with `keel is not configured`.
+
 ## Porque memory
 
 The `porque` plugin is optional. Build Harn with the feature before you enable the plugin:
@@ -485,7 +499,7 @@ cargo run -p harn --features porque -- server
 Add `porque` after `sessions` in the plugin list:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "user-input", "processes", "agents", "dispatcher", "lua"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 Set `PORQUE_DATABASE_URL` to a dedicated Porque Postgres database. The plugin runs Porque migrations during server startup. Startup fails if the database is unavailable.
@@ -528,7 +542,7 @@ cargo run -p harn --features charlotte -- server
 Enable the plugin:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "charlotte", "user-input", "processes", "agents", "dispatcher", "lua"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "charlotte", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 
 [plugin_settings.charlotte]
 browser_backend = "playwright"
@@ -633,7 +647,7 @@ Server shutdown closes conversation contexts before it closes the browser host.
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 The tool can ask for text, a boolean choice, or one value from a bounded dropdown. The server keeps pending questions in memory for the active turn. A server restart drops those questions.
@@ -683,7 +697,7 @@ An interrupted one-shot job becomes failed after restart.
 The default configuration enables the `fetch` plugin for HTTP and HTTPS GET requests.
 
 ```toml
-plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "user-input", "processes", "agents", "dispatcher", "lua"]
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
 The tool can reach loopback and private-network addresses. Disable it if the model must not access those services. The request timeout is 15 seconds, redirects are limited to 5, and the response body is limited to 10 MiB. The tool does not send request headers or URL credentials.

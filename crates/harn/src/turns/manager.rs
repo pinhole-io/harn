@@ -30,6 +30,9 @@ use crate::server::log::{CommandOutcome, EventLog, Subscription};
 
 const MAX_LOADED_CONVERSATIONS: usize = 64;
 
+/// A dispatcher conversation must not start another agent.
+const DISPATCHER_OMIT: &[&str] = &["agents", "dispatch", "manage_worktrees"];
+
 /// Failure while resolving or creating a conversation runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConversationManagerError {
@@ -861,10 +864,11 @@ impl ConversationManager {
         let log = Arc::new(Mutex::new(EventLog::new_for(&id)));
         let bus = Arc::new(ToolBus::new(Arc::clone(&log), id.clone()));
         let input = Arc::new(InputBroker::new());
-        let pending = {
+        let (pending, dispatcher) = {
             let session_guard =
                 lock_session(&session).map_err(|_| ConversationManagerError::Build)?;
-            session_guard
+            let dispatcher = session_guard.origin() == ConversationOrigin::Dispatcher;
+            let pending = session_guard
                 .pending_records()
                 .into_iter()
                 .map(|pending| PendingJob {
@@ -878,7 +882,8 @@ impl ConversationManager {
                     },
                     target_command_id: pending.target_command_id,
                 })
-                .collect()
+                .collect();
+            (pending, dispatcher)
         };
         let model = Arc::new(std::sync::Mutex::new(self.default_model()));
         let thinking = Arc::new(std::sync::Mutex::new(self.boot_thinking.clone()));
@@ -1008,6 +1013,14 @@ impl ConversationManager {
                 return Err(ConversationManagerError::Build);
             }
         };
+        let (tools, unattended_tools) = if dispatcher {
+            (
+                omit_tools(tools, DISPATCHER_OMIT).await,
+                omit_tools(unattended_tools, DISPATCHER_OMIT).await,
+            )
+        } else {
+            (tools, unattended_tools)
+        };
         let runtime = Arc::new(TurnHub::new_with_session(TurnHubConfig {
             log,
             completer: Arc::clone(&self.completer),
@@ -1074,6 +1087,22 @@ fn narrowed_tools(
         .cloned()
         .collect();
     if names.is_empty() { None } else { Some(names) }
+}
+
+async fn omit_tools(
+    source: superglue::tools::ToolRegistry,
+    banned: &[&str],
+) -> superglue::tools::ToolRegistry {
+    let dest = superglue::tools::ToolRegistry::new();
+    for spec in source.list_specs().await {
+        if banned.iter().any(|name| *name == spec.name) {
+            continue;
+        }
+        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
+            let _ = dest.register_with_policy(tool, policy).await;
+        }
+    }
+    dest
 }
 
 fn tool_selection(set: ToolSet) -> ToolSelection<'static> {
@@ -1245,5 +1274,18 @@ mod tests {
         };
         assert_eq!(names, vec!["read".to_string()]);
         assert!(narrowed_tools(&spec, true, false, &harn_lua::PolicySpec::default()).is_none());
+    }
+
+    #[test]
+    fn the_lead_can_start_an_agent_and_a_child_cannot() {
+        let lead = crate::plugins::coding::HARN.tools;
+        assert!(lead.single_attended.allows("agents"));
+        assert!(lead.single_attended.allows("dispatch"));
+        assert!(!lead.single_unattended.allows("agents"));
+        assert!(lead.single_unattended.allows("dispatch"));
+        let child = crate::plugins::coding::GENERIC.tools;
+        assert!(!child.single_attended.allows("agents"));
+        assert!(!child.single_attended.allows("dispatch"));
+        assert!(!child.single_attended.allows("schedules"));
     }
 }

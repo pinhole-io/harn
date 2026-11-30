@@ -7,6 +7,9 @@ use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+use harn_protocol::v1;
+use harn_protocol::{FrameDecoder, decode_message};
+
 use super::job::{
     DispatchError, DispatchJob, DispatchRequest, JobStatus, JobView, MAX_JOBS, Recurrence, now_ms,
     valid_id,
@@ -19,6 +22,17 @@ use crate::turns::ConversationManager;
 struct DueJob {
     id: String,
     prompt: String,
+}
+
+enum ShotEnd {
+    Reply {
+        conversation_id: String,
+        text: String,
+    },
+    Failed {
+        conversation_id: Option<String>,
+        message: String,
+    },
 }
 
 pub(crate) struct DispatcherCoordinator {
@@ -123,7 +137,21 @@ impl DispatcherCoordinator {
         if !self.started.load(Ordering::Acquire) {
             return Err(DispatchError::Unavailable);
         }
-        let job = request.validate(now_ms())?;
+        let now = now_ms();
+        let mut job = request.validate(now)?;
+        let immediate = matches!(job.recurrence, Recurrence::OneShot { .. })
+            && job.next_run_at_ms.is_some_and(|due| due <= now);
+        if immediate {
+            job.status = JobStatus::Running;
+            job.last_started_at_ms = Some(now);
+            job.next_run_at_ms = None;
+        }
+        let prompt = job.request.prompt.clone();
+        let label = job
+            .request
+            .name
+            .clone()
+            .unwrap_or_else(|| job.request.id.clone());
         let mut jobs = self.jobs.lock().await;
         if let Some(existing) = jobs.get(&job.request.id) {
             return if existing.request == job.request {
@@ -142,6 +170,179 @@ impl DispatcherCoordinator {
             return Err(error);
         }
         let view = jobs.get(&id).ok_or(DispatchError::Store)?.view();
+        drop(jobs);
+        if !immediate {
+            self.changed.notify_one();
+            return Ok(view);
+        }
+        let end = self.drive_one_shot(&id, &prompt, &label).await;
+        self.finish_one_shot(&id, end).await
+    }
+
+    async fn drive_one_shot(&self, job_id: &str, prompt: &str, label: &str) -> ShotEnd {
+        let parent = crate::turns::tool_parent();
+        let manager = match self
+            .manager
+            .lock()
+            .await
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Some(manager) => manager,
+            None => {
+                return ShotEnd::Failed {
+                    conversation_id: None,
+                    message: DispatchError::Unavailable.message().to_string(),
+                };
+            }
+        };
+        let runtime = match manager
+            .create_with_origin(ConversationVisibility::User, ConversationOrigin::Dispatcher)
+            .await
+        {
+            Ok(runtime) => runtime,
+            Err(_) => {
+                return ShotEnd::Failed {
+                    conversation_id: None,
+                    message: DispatchError::Unavailable.message().to_string(),
+                };
+            }
+        };
+        let (conversation_id, _) = runtime.session_ids().await;
+        if conversation_id.is_empty() {
+            return ShotEnd::Failed {
+                conversation_id: None,
+                message: DispatchError::Unavailable.message().to_string(),
+            };
+        }
+        self.note_lua_conversation(job_id, &conversation_id);
+        let mut subscription = runtime.subscribe(0).await;
+        let command_id = command_id();
+        let command = harn_protocol::unattended_submit_command(&command_id, prompt, "dispatcher");
+        match runtime.handle(command).await {
+            CommandOutcome::Ack(ack) if ack.accepted => {}
+            CommandOutcome::Ack(_) | CommandOutcome::BadRequest(_) => {
+                let message = DispatchError::Unavailable.message().to_string();
+                runtime.store_error(&command_id, &message).await;
+                return ShotEnd::Failed {
+                    conversation_id: Some(conversation_id),
+                    message,
+                };
+            }
+        }
+        let replay = std::mem::take(&mut subscription.replay);
+        let mut index = 0;
+        loop {
+            let event = if index < replay.len() {
+                let event = replay[index].clone();
+                index += 1;
+                event
+            } else {
+                tokio::select! {
+                    () = self.shutdown.cancelled() => {
+                        runtime.cancel_active().await;
+                        return ShotEnd::Failed {
+                            conversation_id: Some(conversation_id),
+                            message: "dispatch interrupted by shutdown".to_string(),
+                        };
+                    }
+                    event = subscription.live.recv() => match event {
+                        Ok(event) => event,
+                        Err(_) => {
+                            let message = "child event stream ended".to_string();
+                            runtime.store_error(&command_id, &message).await;
+                            return ShotEnd::Failed {
+                                conversation_id: Some(conversation_id),
+                                message,
+                            };
+                        }
+                    }
+                }
+            };
+            let Some(body) = event_body(&event.frame) else {
+                continue;
+            };
+            match body {
+                v1::agent_event::Event::Assistant(reply) if reply.command_id == command_id => {
+                    return ShotEnd::Reply {
+                        conversation_id,
+                        text: reply.text,
+                    };
+                }
+                v1::agent_event::Event::Error(error) if error.command_id == command_id => {
+                    return ShotEnd::Failed {
+                        conversation_id: Some(conversation_id),
+                        message: error.message,
+                    };
+                }
+                v1::agent_event::Event::Tool(tool) if tool.command_id == command_id => {
+                    self.mirror_tool(&manager, parent.as_ref(), job_id, label, &tool)
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn mirror_tool(
+        &self,
+        manager: &ConversationManager,
+        parent: Option<&crate::turns::ToolParent>,
+        job_id: &str,
+        label: &str,
+        tool: &v1::ToolEvent,
+    ) {
+        let Some(parent) = parent else {
+            return;
+        };
+        let Ok(runtime) = manager.runtime(&parent.conversation_id).await else {
+            return;
+        };
+        let Some(event) = mirrored_tool(&parent.command_id, job_id, label, tool) else {
+            return;
+        };
+        runtime.publish_tool(event).await;
+    }
+
+    async fn finish_one_shot(&self, id: &str, end: ShotEnd) -> Result<JobView, DispatchError> {
+        let mut jobs = self.jobs.lock().await;
+        let Some(previous) = jobs.get(id).cloned() else {
+            return Err(DispatchError::NotFound);
+        };
+        if previous.status != JobStatus::Running {
+            return Ok(previous.view());
+        }
+        let job = jobs.get_mut(id).ok_or(DispatchError::NotFound)?;
+        job.updated_at_ms = now_ms();
+        let reply = match end {
+            ShotEnd::Reply {
+                conversation_id,
+                text,
+            } => {
+                job.last_conversation_id = Some(conversation_id);
+                job.last_error = None;
+                job.status = JobStatus::Completed;
+                Some(text)
+            }
+            ShotEnd::Failed {
+                conversation_id,
+                message,
+                ..
+            } => {
+                if conversation_id.is_some() {
+                    job.last_conversation_id = conversation_id;
+                }
+                job.last_error = Some(crate::fault::sanitize(&message));
+                job.status = JobStatus::Failed;
+                None
+            }
+        };
+        if let Err(error) = self.save(&jobs).await {
+            jobs.insert(id.to_string(), previous);
+            return Err(error);
+        }
+        let mut view = jobs.get(id).ok_or(DispatchError::Store)?.view();
+        view.reply = reply;
         drop(jobs);
         self.changed.notify_one();
         Ok(view)
@@ -391,6 +592,36 @@ impl DispatcherCoordinator {
             .await
             .map_err(|_| DispatchError::Store)?
     }
+}
+
+fn event_body(frame: &[u8]) -> Option<v1::agent_event::Event> {
+    let mut decoder = FrameDecoder::new();
+    let payloads = decoder.push(frame).ok()?;
+    let payload = payloads.first()?;
+    let envelope = decode_message::<v1::AgentEventEnvelope>(payload).ok()?;
+    envelope.event.and_then(|event| event.event)
+}
+
+fn mirrored_tool(
+    command_id: &str,
+    job_id: &str,
+    label: &str,
+    tool: &v1::ToolEvent,
+) -> Option<v1::ToolEvent> {
+    if command_id.is_empty() || tool.call_id.is_empty() || label.is_empty() {
+        return None;
+    }
+    Some(v1::ToolEvent {
+        command_id: command_id.to_string(),
+        name: tool.name.clone(),
+        phase: tool.phase,
+        ok: tool.ok,
+        error: tool.error.clone(),
+        arguments: tool.arguments.clone(),
+        call_id: format!("dispatch-{job_id}-{}", tool.call_id),
+        result: tool.result.clone(),
+        owner: label.to_string(),
+    })
 }
 
 fn command_id() -> String {

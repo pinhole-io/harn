@@ -180,8 +180,8 @@ pub struct Session {
 impl Session {
     /// Open one conversation in `workspace`.
     ///
-    /// Settings come from Harn's config. Child agents, the scheduler, and
-    /// Porque stay off. Mancer supplies memory for this session.
+    /// Settings come from Harn's config. Child agents, the scheduler, Porque,
+    /// and Keel stay off. Mancer supplies memory for this session.
     pub async fn open(workspace: &Path) -> Result<Self, RuntimeError> {
         let config = crate::Config::load(crate::CliOverrides::default())
             .map_err(|error| RuntimeError::message(crate::fault::safe_error(&error)))?;
@@ -985,7 +985,7 @@ const NOT_IN_WINDOW: &[&str] = &["agents", "dispatcher", "lua"];
 fn window_plugins(ids: &[String], known: &[&str]) -> Vec<String> {
     let mut plugins = known_ids(ids, known);
     plugins.retain(|id| !NOT_IN_WINDOW.contains(&id.as_str()));
-    plugins.retain(|id| id != "porque");
+    plugins.retain(|id| id != "porque" && id != "keel");
     ensure_plugin(&mut plugins, "sessions");
     plugins
 }
@@ -1306,6 +1306,7 @@ mod tests {
                 "dispatcher".to_string(),
                 "lua".to_string(),
                 "charlotte".to_string(),
+                "keel".to_string(),
             ],
             &[
                 "tools-core",
@@ -1314,6 +1315,7 @@ mod tests {
                 "lua",
                 "sessions",
                 "porque",
+                "keel",
             ],
         );
         let expected = ["tools-core".to_string(), "sessions".to_string()];

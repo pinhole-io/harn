@@ -106,6 +106,12 @@ fn body_proto(body: &Body) -> v1::session_entry::Body {
                 summary: summary.clone(),
             })
         }
+        Body::Failure { text, command_id } => {
+            v1::session_entry::Body::Failure(v1::SessionFailure {
+                text: text.clone(),
+                command_id: command_id.clone(),
+            })
+        }
     }
 }
 

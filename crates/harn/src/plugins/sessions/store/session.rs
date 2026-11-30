@@ -377,6 +377,18 @@ impl Session {
         })
     }
 
+    /// Store a turn that stopped before a reply.
+    pub(crate) fn append_failure(
+        &mut self,
+        text: &str,
+        command_id: &str,
+    ) -> Result<String, SessionError> {
+        self.push(Body::Failure {
+            text: text.to_string(),
+            command_id: command_id.to_string(),
+        })
+    }
+
     pub(crate) fn append_tool(&mut self, draft: ToolDraft) -> Result<String, SessionError> {
         self.push(Body::Tool {
             name: draft.name,

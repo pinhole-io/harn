@@ -51,6 +51,8 @@ export function sessionFromSnapshot(
       lines.push({ role: 'assistant', text: `Summary: ${body.value.summary}` })
     } else if (body.case === 'branchSummary' && body.value.summary) {
       lines.push({ role: 'assistant', text: `Branch: ${body.value.summary}` })
+    } else if (body.case === 'failure') {
+      lines.push({ role: 'error', text: body.value.text })
     }
   }
   return {

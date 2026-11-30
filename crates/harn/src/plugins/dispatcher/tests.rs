@@ -17,7 +17,8 @@ use super::store::JobStore;
 use super::{Dispatcher, DispatcherCoordinator};
 use crate::plugins::sessions::Sessions;
 use crate::turns::{
-    Completer, CompleterError, CompletionRequest, ModelReply, StreamPiece, TurnPlugin,
+    Completer, CompleterError, CompletionRequest, ModelReply, StreamPiece, ToolPiece, ToolPoint,
+    TurnPlugin,
 };
 
 const JANUARY_1_2025_MS: u64 = 1_735_689_600_000;
@@ -276,10 +277,14 @@ async fn immediate_dispatch_creates_a_visible_conversation() {
 
     let mut immediate = request("immediate");
     immediate.wake_at_ms = None;
-    if let Err(error) = coordinator.dispatch(immediate).await {
-        panic!("dispatch: {}", error.message());
-    }
-    let conversation_id = wait_for_completion(&coordinator, "immediate").await;
+    let view = match coordinator.dispatch(immediate).await {
+        Ok(view) => view,
+        Err(error) => panic!("dispatch: {}", error.message()),
+    };
+    assert_eq!(view.status, JobStatus::Completed);
+    assert_eq!(view.reply.as_deref(), Some("done"));
+    let conversation_id = view.last_conversation_id.clone().unwrap_or_default();
+    assert!(!conversation_id.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let conversations = match state.conversations.list(false).await {
         Ok(conversations) => conversations,
@@ -567,6 +572,194 @@ fn dispatcher_origin_is_detected_from_the_session_store() {
     assert!(coordinator.conversation_is_dispatcher(session.id()));
     assert!(!coordinator.conversation_is_dispatcher("missing"));
     let _ = fs::remove_dir_all(root);
+}
+
+struct FailReply;
+
+impl Completer for FailReply {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if request
+            .messages
+            .iter()
+            .any(|message| crate::turns::is_chooser_prompt(&message.text))
+        {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"answer"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
+        Box::pin(async { Err(CompleterError::Failed("model down".to_string())) })
+    }
+}
+
+struct ToolReply;
+
+impl Completer for ToolReply {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        if request
+            .messages
+            .iter()
+            .any(|message| crate::turns::is_chooser_prompt(&message.text))
+        {
+            return Box::pin(async {
+                Ok(ModelReply {
+                    text: r#"{"workflow_id":"chat","lane":"answer"}"#.to_string(),
+                    usage: None,
+                })
+            });
+        }
+        let lane = request.lane;
+        Box::pin(async move {
+            lane.push(StreamPiece::Tool(ToolPiece {
+                name: "read".to_string(),
+                point: ToolPoint::Result,
+                ok: true,
+                error: String::new(),
+                arguments: "{}".to_string(),
+                call_id: "call-child".to_string(),
+                result: String::new(),
+            }));
+            lane.push(StreamPiece::Text("done".to_string()));
+            Ok(ModelReply {
+                text: "done".to_string(),
+                usage: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_one_shot_is_stored_on_the_child_session() {
+    let root = temp_root("failed-shot");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let state = match crate::server::state::boot_with(
+        Arc::new(FailReply),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+    let mut immediate = request("failed-shot");
+    immediate.wake_at_ms = None;
+    let view = match coordinator.dispatch(immediate).await {
+        Ok(view) => view,
+        Err(error) => panic!("dispatch: {}", error.message()),
+    };
+    assert_eq!(view.status, JobStatus::Failed);
+    assert_eq!(view.last_error.as_deref(), Some("model down"));
+    let conversation_id = view.last_conversation_id.clone().unwrap_or_default();
+    let runtime = match state.conversations.runtime(&conversation_id).await {
+        Ok(runtime) => runtime,
+        Err(_) => panic!("child runtime"),
+    };
+    let snapshot = runtime.snapshot().await.unwrap_or_default();
+    let stored = snapshot.entries.iter().any(|entry| {
+        matches!(
+            &entry.body,
+            Some(harn_protocol::v1::session_entry::Body::Failure(failure))
+                if failure.text == "model down"
+        )
+    });
+    assert!(stored);
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_child_tool_is_copied_onto_the_parent_command() {
+    let root = temp_root("mirror-shot");
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    let plugins: Vec<Arc<dyn TurnPlugin>> = vec![
+        Arc::new(Sessions::memory("/work")),
+        Arc::new(Dispatcher::new(Arc::clone(&coordinator))),
+    ];
+    let state = match crate::server::state::boot_with(
+        Arc::new(ToolReply),
+        plugins,
+        Arc::new(std::sync::Mutex::new("openai:test".to_string())),
+        Arc::new(std::sync::Mutex::new("none".to_string())),
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(error) => panic!("boot: {error}"),
+    };
+    if let Err(error) = coordinator
+        .start(Arc::downgrade(&state.conversations))
+        .await
+    {
+        panic!("start: {}", error.message());
+    }
+    let parent = match state
+        .conversations
+        .create_with_origin(
+            crate::plugins::sessions::ConversationVisibility::User,
+            crate::plugins::sessions::ConversationOrigin::User,
+        )
+        .await
+    {
+        Ok(parent) => parent,
+        Err(_) => panic!("parent conversation"),
+    };
+    let (parent_id, _) = parent.session_ids().await;
+    let mut immediate = request("mirror-shot");
+    immediate.wake_at_ms = None;
+    let view = match crate::turns::with_tool_parent(&parent_id, "parent-cmd", {
+        let coordinator = Arc::clone(&coordinator);
+        async move { coordinator.dispatch(immediate).await }
+    })
+    .await
+    {
+        Ok(view) => view,
+        Err(error) => panic!("dispatch: {}", error.message()),
+    };
+    assert_eq!(view.status, JobStatus::Completed);
+    let subscription = parent.subscribe(0).await;
+    let mirrored = subscription.replay.iter().any(|event| {
+        let Some(body) = decode_tool(&event.frame) else {
+            return false;
+        };
+        body.owner == "Morning review" && body.name == "read" && body.command_id == "parent-cmd"
+    });
+    assert!(mirrored);
+
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+fn decode_tool(frame: &[u8]) -> Option<harn_protocol::v1::ToolEvent> {
+    let mut decoder = harn_protocol::FrameDecoder::new();
+    let payloads = decoder.push(frame).ok()?;
+    let payload = payloads.first()?;
+    let envelope =
+        harn_protocol::decode_message::<harn_protocol::v1::AgentEventEnvelope>(payload).ok()?;
+    match envelope.event.and_then(|event| event.event) {
+        Some(harn_protocol::v1::agent_event::Event::Tool(tool)) => Some(tool),
+        _ => None,
+    }
 }
 
 async fn wait_for_completion(coordinator: &DispatcherCoordinator, id: &str) -> String {

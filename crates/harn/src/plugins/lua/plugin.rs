@@ -502,6 +502,7 @@ impl TurnPlugin for LuaPlugin {
                 Hook::BeforeTool(request) => before_tool(&inner, &session, request).await,
                 Hook::Tool(notice) => observe_tool(&inner, &session, notice).await,
                 Hook::AfterModel(done) => after_model(&inner, &session, done).await,
+                Hook::BeforeSubagentReturn(_) => Ok(()),
             }
         })
     }
@@ -627,7 +628,7 @@ async fn observe_tool(
 async fn after_model(
     inner: &Inner,
     session: &str,
-    done: &crate::turns::TurnDone<'_>,
+    done: &crate::turns::TurnDone,
 ) -> Result<(), TurnError> {
     let Some(runtime) = inner.runtime() else {
         return Ok(());

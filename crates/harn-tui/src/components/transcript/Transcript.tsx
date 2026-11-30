@@ -80,7 +80,7 @@ function Message({ line, streaming, dots }: { line: Line; streaming: boolean; do
         <text fg={ink} wrapMode="word">
           {'  · '}
           <span fg={failed ? theme.error : theme.textMuted}>
-            {sanitizeTerminalText(line.toolName ?? 'tool')}
+            {toolLineName(line.toolName, line.toolOwner)}
           </span>
           {line.text ? `  ${line.text}` : ''}
           {line.toolMs === undefined ? '' : `  ${formatToolTime(line.toolMs)}`}
@@ -320,6 +320,13 @@ function Indent({ children }: { children: ReactNode }) {
       <box style={{ flexGrow: 1, minWidth: 0 }}>{children}</box>
     </box>
   )
+}
+
+/** Child tools carry an owner. A main-thread tool does not. */
+export function toolLineName(name: string | undefined, owner: string | undefined): string {
+  const tool = sanitizeTerminalText(name?.trim() || 'tool')
+  const label = sanitizeTerminalText(owner?.trim() ?? '')
+  return label ? `${label} · ${tool}` : tool
 }
 
 function roleName(role: Role): string {

@@ -166,11 +166,25 @@ impl TurnHub {
         let names = answer_tools.list_specs().await;
         let has_plan = names.iter().any(|spec| spec.name == "plan");
         let has_skill = names.iter().any(|spec| spec.name == "skill");
-        prompt
-            .volatile
-            .push(answer_lane_note(has_plan, has_skill, &mcp_names));
+        let has_agents = names.iter().any(|spec| spec.name == "agents");
+        let has_dispatch = names.iter().any(|spec| spec.name == "dispatch");
+        let has_schedules = names.iter().any(|spec| spec.name == "schedules");
+        prompt.volatile.push(answer_lane_note(
+            has_plan,
+            has_skill,
+            has_agents,
+            has_dispatch,
+            has_schedules,
+            &mcp_names,
+        ));
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
-        let rounds = if has_plan || has_skill || !mcp_names.is_empty() {
+        let rounds = if has_plan
+            || has_skill
+            || has_agents
+            || has_dispatch
+            || has_schedules
+            || !mcp_names.is_empty()
+        {
             2
         } else {
             0
@@ -683,14 +697,20 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
 
 /// Tools the answer lane may call.
 ///
-/// `plan` and `skill` stay. Client MCP tools stay too. They are not workspace
-/// file tools. A chat turn still has to call the server the client attached.
+/// `plan`, `skill`, and the lead sub-agent tools stay. Client MCP tools stay
+/// too. They are not workspace file tools. A child registry never contains
+/// `agents` or `dispatch`, so this filter cannot give those tools to a child.
 fn client_tool(name: &str) -> bool {
     name.starts_with("mcp__") || name.starts_with("mancer_")
 }
 
 fn answer_keeps(name: &str) -> bool {
-    name == "plan" || name == "skill" || client_tool(name)
+    name == "plan"
+        || name == "skill"
+        || name == "agents"
+        || name == "dispatch"
+        || name == "schedules"
+        || client_tool(name)
 }
 
 async fn answer_registry(
@@ -713,8 +733,15 @@ async fn answer_registry(
     (dest, mcp)
 }
 
-fn answer_lane_note(has_plan: bool, has_skill: bool, mcp: &[String]) -> String {
-    if mcp.is_empty() {
+fn answer_lane_note(
+    has_plan: bool,
+    has_skill: bool,
+    has_agents: bool,
+    has_dispatch: bool,
+    has_schedules: bool,
+    mcp: &[String],
+) -> String {
+    if mcp.is_empty() && !has_agents && !has_dispatch && !has_schedules {
         return answer_lane_base(has_plan, has_skill);
     }
     let mut names = Vec::new();
@@ -723,6 +750,15 @@ fn answer_lane_note(has_plan: bool, has_skill: bool, mcp: &[String]) -> String {
     }
     if has_skill {
         names.push("skill".to_string());
+    }
+    if has_agents {
+        names.push("agents".to_string());
+    }
+    if has_dispatch {
+        names.push("dispatch".to_string());
+    }
+    if has_schedules {
+        names.push("schedules".to_string());
     }
     names.extend(mcp.iter().cloned());
     let listed = names
@@ -734,6 +770,9 @@ fn answer_lane_note(has_plan: bool, has_skill: bool, mcp: &[String]) -> String {
         "This turn can answer with these tools: {listed}. \
 Do not claim you opened a file, listed a directory, or ran a command."
     );
+    if has_agents || has_dispatch {
+        note.push_str(" `agents` or `dispatch` starts work in another conversation.");
+    }
     if has_plan {
         note.push_str(" A plan id is real only when `plan` returns it. Do not invent one.");
     }
@@ -1006,13 +1045,25 @@ mod tests {
 
     #[test]
     fn answer_lane_names_mcp_tools() {
-        let note = answer_lane_note(true, true, &["mancer_services".to_string()]);
+        let note = answer_lane_note(
+            true,
+            true,
+            false,
+            false,
+            false,
+            &["mancer_services".to_string()],
+        );
         assert!(note.contains("`plan`"));
         assert!(note.contains("`skill`"));
         assert!(note.contains("`mancer_services`"));
         assert!(!note.contains("The tools are `plan` and `skill`."));
-        let plain = answer_lane_note(true, true, &[]);
+        let plain = answer_lane_note(true, true, false, false, false, &[]);
         assert!(plain.contains("The tools are `plan` and `skill`."));
+        let spawn = answer_lane_note(true, true, true, true, true, &[]);
+        assert!(spawn.contains("`agents`"));
+        assert!(spawn.contains("`dispatch`"));
+        assert!(spawn.contains("`schedules`"));
+        assert!(!spawn.contains("The tools are `plan` and `skill`."));
     }
 
     struct NamedTool(&'static str);
@@ -1037,6 +1088,9 @@ mod tests {
         for name in [
             "plan",
             "skill",
+            "agents",
+            "dispatch",
+            "schedules",
             "shell",
             "mancer_services",
             "mcp__other__ping",
@@ -1057,9 +1111,12 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "agents".to_string(),
+                "dispatch".to_string(),
                 "mancer_services".to_string(),
                 "mcp__other__ping".to_string(),
                 "plan".to_string(),
+                "schedules".to_string(),
                 "skill".to_string(),
             ]
         );

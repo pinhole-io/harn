@@ -8,9 +8,10 @@ publish.workspace = true
 description = "Harn server and command-line client"
 
 [features]
-default = []
+default = ["keel"]
 porque = ["dep:porque", "dep:uuid"]
 charlotte = ["dep:charlotte", "dep:lockbox"]
+keel = ["dep:keel"]
 
 [lints]
 workspace = true
@@ -33,6 +34,7 @@ porque = { path = "../../../porque", default-features = false, features = ["qdra
 superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 notepad = { path = "../../../notepad", default-features = false, features = ["superglue"] }
 charlotte = { path = "../../../charlotte", default-features = false, features = ["harn"], optional = true }
+keel = { path = "../../../keel/crates/keel", optional = true }
 lockbox = { path = "../../../lockbox", optional = true }
 reqwest = { workspace = true }
 rrule = { workspace = true }

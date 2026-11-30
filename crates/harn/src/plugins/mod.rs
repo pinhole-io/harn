@@ -6,6 +6,8 @@ pub(crate) mod charlotte;
 pub(crate) mod coding;
 pub(crate) mod dispatcher;
 pub(crate) mod fetch;
+#[cfg(feature = "keel")]
+pub(crate) mod keel;
 pub(crate) mod lua;
 pub(crate) mod mcp;
 pub(crate) mod plan;

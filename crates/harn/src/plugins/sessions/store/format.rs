@@ -129,6 +129,8 @@ pub(crate) enum Body {
     },
     /// A branch navigation marker, optionally carrying a summary.
     Branch { from_id: String, summary: String },
+    /// A turn that stopped before a reply. The model projection skips this body.
+    Failure { text: String, command_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +296,15 @@ pub(super) enum JsonMessage {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         result: String,
     },
+    Error {
+        text: String,
+        #[serde(
+            default,
+            rename = "commandId",
+            skip_serializing_if = "String::is_empty"
+        )]
+        command_id: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -453,6 +464,15 @@ impl Entry {
                 timestamp,
                 from_id: from_id.clone(),
                 summary: summary.clone(),
+            },
+            Body::Failure { text, command_id } => JsonLine::Message {
+                id,
+                parent_id,
+                timestamp,
+                message: JsonMessage::Error {
+                    text: text.clone(),
+                    command_id: command_id.clone(),
+                },
             },
         }
     }
@@ -622,6 +642,7 @@ fn body_from_message(message: JsonMessage) -> Result<Body, ()> {
             call_id,
             result,
         }),
+        JsonMessage::Error { text, command_id } => Ok(Body::Failure { text, command_id }),
     }
 }
 

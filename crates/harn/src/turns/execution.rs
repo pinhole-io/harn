@@ -10,7 +10,8 @@ use super::control::FailureTracker;
 use super::hub::{Finished, Job, TurnHub, TurnStop};
 use super::limits::{DELTA_IDLE_MS, ENCODE_FAILED, TURN_CANCELLED};
 use super::plugin::{
-    Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, cancel_prompt, run_hook, run_prompt,
+    ChildReturnNotice, Hook, TurnDone, TurnMessage, TurnPrep, TurnRole, cancel_prompt, run_hook,
+    run_prompt,
 };
 use super::session::{commit_session, empty_projection, lock_session, phase_name, to_turn};
 use super::stream::{DeltaBuf, PieceLane, StreamPiece, ToolPiece};
@@ -114,6 +115,19 @@ impl TurnHub {
             self.store_error(&job.command_id, reason).await;
             return;
         }
+        let parent = self.conversation_id();
+        if let Some(agents) = &self.agents
+            && let Some(text) = agents.pending_result_prompt(&parent)
+        {
+            let child = ChildReturnNotice {
+                parent_id: &parent,
+                child_text: &text,
+            };
+            if let Err(err) = run_hook(&plugins, Hook::BeforeSubagentReturn(&child)).await {
+                self.store_error(&job.command_id, err.message).await;
+                return;
+            }
+        }
         if let Err(err) = run_prompt(&plugins, &context, &mut prompt_slots).await {
             self.store_error(&job.command_id, err.message).await;
             return;
@@ -167,11 +181,11 @@ impl TurnHub {
                 tracing::warn!("failed to publish reply correction");
             }
         }
-        let done = TurnDone {
-            user_text: &job.prompt,
-            assistant_text: &finished.reply.text,
+        let mut done = TurnDone {
+            user_text: job.prompt.clone(),
+            assistant_text: std::mem::take(&mut finished.reply.text),
         };
-        if let Err(err) = run_hook(&plugins, Hook::AfterModel(&done)).await {
+        if let Err(err) = run_hook(&plugins, Hook::AfterModel(&mut done)).await {
             self.store_error(&job.command_id, err.message).await;
             return;
         }
@@ -180,6 +194,7 @@ impl TurnHub {
             assistant_bytes = done.assistant_text.len(),
             "turn reply"
         );
+        finished.reply.text = done.assistant_text;
         self.commit(&job.command_id, &finished).await;
     }
 
@@ -502,10 +517,21 @@ impl TurnHub {
     }
 
     pub(crate) async fn store_error(&self, command_id: &str, reason: &str) {
+        let reason = crate::fault::sanitize(reason);
         tracing::warn!(reason, "turn failed");
+        {
+            let inner = self.inner.lock().await;
+            if let Some(session) = inner.session.clone()
+                && lock_session(&session)
+                    .and_then(|mut guard| guard.append_failure(&reason, command_id))
+                    .is_ok()
+            {
+                let _ = commit_session(&session).await;
+            }
+        }
         let mut log = self.log.lock().await;
         if log
-            .append_stored(SOURCE_SERVER, error_event_for_command(reason, command_id))
+            .append_stored(SOURCE_SERVER, error_event_for_command(&reason, command_id))
             .is_err()
         {
             tracing::warn!("failed to encode event");

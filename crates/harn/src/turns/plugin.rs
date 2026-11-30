@@ -286,12 +286,12 @@ pub(crate) struct TurnPrep {
     pub(crate) messages: Vec<TurnMessage>,
 }
 
-/// Read-only view of a finished reply.
-pub(crate) struct TurnDone<'a> {
+/// Finished reply. A plugin may append to the assistant text.
+pub(crate) struct TurnDone {
     /// User text for this turn.
-    pub(crate) user_text: &'a str,
-    /// Final assistant text.
-    pub(crate) assistant_text: &'a str,
+    pub(crate) user_text: String,
+    /// Assistant text. A plugin may append a notice.
+    pub(crate) assistant_text: String,
 }
 
 /// Failure from a plugin. `message` is safe to store on the event bus.
@@ -333,6 +333,16 @@ pub(crate) struct ToolNotice<'a> {
     pub(crate) error: &'a str,
     /// Arguments the model passed.
     pub(crate) arguments: &'a serde_json::Value,
+    /// Tool result body. Empty until the call finishes.
+    pub(crate) result: Option<&'a serde_json::Value>,
+}
+
+/// A child agent result that is about to enter the parent prompt.
+pub(crate) struct ChildReturnNotice<'a> {
+    /// Parent conversation id.
+    pub(crate) parent_id: &'a str,
+    /// Untrusted child text.
+    pub(crate) child_text: &'a str,
 }
 
 /// One point where the turn calls plugins.
@@ -341,12 +351,16 @@ pub(crate) struct ToolNotice<'a> {
 pub(crate) enum Hook<'a> {
     /// Edit the next model call.
     BeforeModel(&'a mut TurnPrep),
-    /// Read the finished reply. History commits only after every plugin returns `Ok`.
-    AfterModel(&'a TurnDone<'a>),
+    /// Read the finished reply. A plugin may append a notice.
+    ///
+    /// History commits only after every plugin returns `Ok`.
+    AfterModel(&'a mut TurnDone),
     /// Accept or reject one tool call. The default allows the call.
     BeforeTool(&'a ToolRequest<'a>),
     /// Read one tool call, result, or block. The default ignores it.
     Tool(&'a ToolNotice<'a>),
+    /// Accept or reject a child result before it enters the parent prompt.
+    BeforeSubagentReturn(&'a ChildReturnNotice<'a>),
 }
 
 /// Metadata the host reads. A plugin keeps its tools and startup on the trait.
@@ -733,6 +747,10 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     )));
     #[cfg(feature = "charlotte")]
     plugins.push(Arc::clone(&context.charlotte) as Arc<dyn TurnPlugin>);
+    #[cfg(feature = "keel")]
+    plugins.push(Arc::new(
+        crate::plugins::keel::KeelPlugin::from_environment(),
+    ));
     plugins.extend([
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,
@@ -805,6 +823,7 @@ pub(crate) async fn run_hook(
             Hook::AfterModel(done) => plugin.on(Hook::AfterModel(done)).await,
             Hook::BeforeTool(request) => plugin.on(Hook::BeforeTool(request)).await,
             Hook::Tool(notice) => plugin.on(Hook::Tool(notice)).await,
+            Hook::BeforeSubagentReturn(child) => plugin.on(Hook::BeforeSubagentReturn(child)).await,
         };
         if let Err(err) = step {
             tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
@@ -1014,6 +1033,8 @@ mod tests {
         expected.push("porque");
         #[cfg(feature = "charlotte")]
         expected.push("charlotte");
+        #[cfg(feature = "keel")]
+        expected.push("keel");
         expected.extend([
             "user-input",
             "processes",
@@ -1088,15 +1109,15 @@ mod tests {
             Ok(()) => {}
             Err(err) => panic!("before: {}", err.message),
         }
-        let done = TurnDone {
-            user_text: "hi",
-            assistant_text: "ok",
+        let mut done = TurnDone {
+            user_text: "hi".to_string(),
+            assistant_text: "ok".to_string(),
         };
-        match plugin.on(Hook::AfterModel(&done)).await {
+        match plugin.on(Hook::AfterModel(&mut done)).await {
             Ok(()) => {}
             Err(err) => panic!("after: {}", err.message),
         }
-        match run_hook(&[Arc::new(Named("one"))], Hook::AfterModel(&done)).await {
+        match run_hook(&[Arc::new(Named("one"))], Hook::AfterModel(&mut done)).await {
             Ok(()) => {}
             Err(err) => panic!("run: {}", err.message),
         }

@@ -733,6 +733,11 @@ message SessionBranchSummary {
   string summary = 2;
 }
 
+message SessionFailure {
+  string text = 1;
+  string command_id = 2;
+}
+
 message SessionEntry {
   string id = 1;
   // Empty when this entry is a root.
@@ -746,6 +751,7 @@ message SessionEntry {
     SessionThinkingChange thinking_change = 8;
     SessionCompaction compaction = 9;
     SessionBranchSummary branch_summary = 10;
+    SessionFailure failure = 11;
   }
 }
 
