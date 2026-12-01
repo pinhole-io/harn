@@ -499,7 +499,7 @@ dependencies = [
  "regex",
  "reqwest",
  "scraper",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "superglue",
@@ -1823,7 +1823,7 @@ dependencies = [
  "prost",
  "reqwest",
  "rrule",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "superglue",
@@ -2485,7 +2485,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "jiff",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "superglue",
@@ -2638,7 +2638,6 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2646,7 +2645,6 @@ name = "keel-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "thiserror",
 ]
 
@@ -2726,13 +2724,12 @@ name = "lockbox"
 version = "1.0.0"
 dependencies = [
  "async-trait",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
  "url",
 ]
 
@@ -3482,7 +3479,6 @@ dependencies = [
  "qdrant-client",
  "redis",
  "reqwest",
- "secrecy 0.8.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4309,7 +4305,6 @@ dependencies = [
 name = "sandy"
 version = "1.0.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "clap",
@@ -4391,16 +4386,6 @@ dependencies = [
  "precomputed-hash",
  "selectors",
  "tendril 0.4.3",
-]
-
-[[package]]
-name = "secrecy"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
-dependencies = [
- "serde",
- "zeroize",
 ]
 
 [[package]]
@@ -5090,7 +5075,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",
