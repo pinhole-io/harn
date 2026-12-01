@@ -416,12 +416,12 @@ async fn orchestrate_lead_records_the_hub_cap() {
     assert_eq!(text, LEAD_REPLY);
     let tools = model.tools.lock().await.clone();
     assert!(
-        tools.iter().any(|name| name == "read"),
-        "the lead keeps workspace tools: {tools:?}"
+        !tools.iter().any(|name| name == "read"),
+        "the lead has no workspace tools: {tools:?}"
     );
     assert!(
         tools.iter().any(|name| name == "agents"),
-        "the lead can still spawn a chunk: {tools:?}"
+        "the lead can spawn a child: {tools:?}"
     );
 }
 
@@ -437,8 +437,12 @@ async fn orchestrate_answer_lane_does_not_spawn() {
     assert_eq!(text, "Hi! How can I help?");
     let tools = model.tools.lock().await.clone();
     assert!(
-        !tools.iter().any(|name| name == "agents"),
-        "an answer lane has no spawn tool: {tools:?}"
+        tools.iter().any(|name| name == "agents"),
+        "the lead can spawn when the reply needs work: {tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|name| name == "read"),
+        "the lead has no workspace tools: {tools:?}"
     );
 }
 

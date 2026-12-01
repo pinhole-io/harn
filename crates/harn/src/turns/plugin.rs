@@ -180,6 +180,8 @@ pub(crate) struct PluginContext {
     pub(crate) input: Arc<InputBroker>,
     pub(crate) agents: Arc<crate::plugins::agents::AgentCoordinator>,
     pub(crate) dispatcher: Arc<crate::plugins::dispatcher::DispatcherCoordinator>,
+    #[cfg(feature = "keel")]
+    pub(crate) keel: Arc<crate::plugins::keel::KeelPlugin>,
     #[cfg(feature = "charlotte")]
     pub(crate) charlotte: Arc<crate::plugins::charlotte::Charlotte>,
     #[cfg(feature = "porque")]
@@ -236,6 +238,8 @@ impl PluginContext {
             dispatcher: crate::plugins::dispatcher::DispatcherCoordinator::new(
                 session_root.clone(),
             ),
+            #[cfg(feature = "keel")]
+            keel: Arc::new(crate::plugins::keel::KeelPlugin::idle()),
             #[cfg(feature = "charlotte")]
             charlotte: Arc::new(crate::plugins::charlotte::Charlotte::metadata()),
             #[cfg(feature = "porque")]
@@ -343,6 +347,8 @@ pub(crate) struct ChildReturnNotice<'a> {
     pub(crate) parent_id: &'a str,
     /// Untrusted child text.
     pub(crate) child_text: &'a str,
+    /// Child conversation ids whose results are entering the parent.
+    pub(crate) child_ids: Vec<String>,
 }
 
 /// One point where the turn calls plugins.
@@ -748,9 +754,7 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     #[cfg(feature = "charlotte")]
     plugins.push(Arc::clone(&context.charlotte) as Arc<dyn TurnPlugin>);
     #[cfg(feature = "keel")]
-    plugins.push(Arc::new(
-        crate::plugins::keel::KeelPlugin::from_environment(),
-    ));
+    plugins.push(Arc::clone(&context.keel) as Arc<dyn TurnPlugin>);
     plugins.extend([
         Arc::new(crate::plugins::user_input::UserInput::new(Arc::clone(
             &context.input,

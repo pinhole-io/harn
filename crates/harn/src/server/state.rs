@@ -144,11 +144,11 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
     } = boot;
     let model_slot = Arc::new(std::sync::Mutex::new(model.to_string()));
     let thinking_slot = Arc::new(std::sync::Mutex::new(thinking.to_string()));
-    let completer = SuperGlueCompleter::new(
+    let completer = Arc::new(SuperGlueCompleter::new(
         Arc::clone(&model_slot),
         Arc::clone(&thinking_slot),
         max_tool_rounds,
-    )?;
+    )?);
     let mut context = crate::turns::PluginContext::from_environment();
     context.agents.recover_interrupted();
     context.host_bins = host_bins;
@@ -224,6 +224,16 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             })?;
         context.charlotte = Arc::new(charlotte);
     }
+    #[cfg(feature = "keel")]
+    if plugin_ids
+        .iter()
+        .any(|plugin| plugin == crate::plugins::keel::ID)
+    {
+        context.keel = Arc::new(crate::plugins::keel::KeelPlugin::from_environment_with(
+            Arc::clone(&completer) as Arc<dyn crate::turns::Completer>,
+            Some(Arc::clone(&context.agents)),
+        ));
+    }
     let plugin_registry = Arc::new(
         crate::turns::catalog_with(&context)
             .map_err(|err| ServeError::Plugins(err.message.to_string()))?,
@@ -236,7 +246,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         .any(|plugin| plugin.id() == crate::plugins::dispatcher::ID)
         .then(|| Arc::clone(&context.dispatcher));
     boot_with_shared(
-        Arc::new(completer),
+        completer,
         plugins,
         model_slot,
         thinking_slot,

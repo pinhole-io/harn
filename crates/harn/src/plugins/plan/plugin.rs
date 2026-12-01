@@ -257,6 +257,11 @@ fn cited_plan_ids(text: &str) -> Vec<CitedPlanId> {
         if index - start != notepad::PUBLIC_ID_LENGTH {
             continue;
         }
+        let bounded = start == 0 || !chars[start - 1].1.is_ascii_alphanumeric();
+        let bounded_end = index == chars.len() || !chars[index].1.is_ascii_alphanumeric();
+        if !bounded || !bounded_end {
+            continue;
+        }
         let byte_start = chars[start].0;
         let byte_end = chars
             .get(index)

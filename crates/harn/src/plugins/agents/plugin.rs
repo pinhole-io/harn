@@ -32,10 +32,17 @@ After a coding run, use `manage_worktrees` to diff, merge, or remove a task work
 `status`, `wait`, `cancel`, and `resume` accept the spawn `id` or the `task_id`. \
 Child agents cannot spawn agents or ask the user directly.";
 
-fn agents_description(cap: usize) -> String {
-    format!(
+fn agents_description(cap: usize, orchestrate: bool) -> String {
+    let lead = if orchestrate {
         "Manage durable background sub-agents. \
-Spawn a child only for a chunk of work. Do the rest of the turn yourself. \
+You coordinate. You do not read, edit, search, run commands, or look up the web. \
+Spawn a child for that work. "
+    } else {
+        "Manage durable background sub-agents. \
+Spawn a child only for a chunk of work. Do the rest of the turn yourself. "
+    };
+    format!(
+        "{lead}\
 Spawn with `tasks` (one to {cap} briefs) or with singular `label`, `profile`, and `prompt`. \
 {AGENTS_DESCRIPTION_REST}"
     )
@@ -194,7 +201,7 @@ impl Tool for AgentsTool {
         let cap = self.coordinator.parallel_cap_now();
         ToolSpec {
             name: "agents".to_string(),
-            description: Some(agents_description(cap)),
+            description: Some(agents_description(cap, self.coordinator.orchestrates_now())),
             static_tool: false,
             parameters_schema: agents_parameters(self.coordinator.orchestrates_now(), cap),
         }
@@ -482,6 +489,11 @@ fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
 
 fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
     let brief = brief_fields();
+    let action = if orchestrate {
+        "spawn starts a child for workspace, shell, or web work."
+    } else {
+        "spawn starts one chunk of work. Do the rest of this turn yourself."
+    };
     let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
@@ -489,7 +501,7 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
             "action": {
                 "type": "string",
                 "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log"],
-                "description": "spawn starts one chunk of work. Do the rest of this turn yourself."
+                "description": action
             },
             "id": {
                 "type": "string",
@@ -586,7 +598,7 @@ fn brief_fields() -> Value {
             "type": "array",
             "minItems": 1,
             "maxItems": 32,
-            "description": "Existing file or directory inside the workspace. A new file uses its parent directory. A sentence and the workspace root are not a scope. Answer this turn yourself when the work has no such path.",
+            "description": "Existing file or directory in the workspace. `.` is the workspace. A new file uses its parent directory. A sentence is not a scope.",
             "items": {"type": "string", "minLength": 1, "maxLength": 2048}
         },
         "allowed_tools": {
@@ -710,7 +722,7 @@ mod tests {
     #[test]
     fn description_keeps_public_web_search_on_the_parent() {
         let cap = crate::config::DEFAULT_MAX_PARALLEL_AGENTS as usize;
-        let text = agents_description(cap);
+        let text = agents_description(cap, false);
         assert!(text.contains("`read`, `ls`, and `grep`"));
         assert!(text.contains("headed browser"));
         assert!(text.contains("web_search"));
@@ -719,7 +731,15 @@ mod tests {
         assert!(text.contains("tasks"));
         assert!(text.contains("singular"));
         assert!(text.contains("Spawn a child only for a chunk of work."));
+        assert!(text.contains("Do the rest of the turn yourself."));
         assert!(text.contains(&format!("one to {cap}")));
+        let orchestrate = agents_description(cap, true);
+        assert!(orchestrate.contains("Spawn a child for that work."));
+        assert!(
+            orchestrate
+                .contains("You do not read, edit, search, run commands, or look up the web.")
+        );
+        assert!(!orchestrate.contains("Do the rest of the turn yourself."));
     }
 
     #[test]

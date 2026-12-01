@@ -119,9 +119,11 @@ impl TurnHub {
         if let Some(agents) = &self.agents
             && let Some(text) = agents.pending_result_prompt(&parent)
         {
+            let child_ids = agents.pending_result_child_ids(&parent);
             let child = ChildReturnNotice {
                 parent_id: &parent,
                 child_text: &text,
+                child_ids,
             };
             if let Err(err) = run_hook(&plugins, Hook::BeforeSubagentReturn(&child)).await {
                 self.store_error(&job.command_id, err.message).await;

@@ -455,6 +455,26 @@ impl AgentCoordinator {
             .collect()
     }
 
+    /// Conversation id of one child record owned by `parent_id`.
+    pub(crate) fn child_conversation_id(&self, parent_id: &str, record_id: &str) -> Option<String> {
+        let record_id = self.resolve_record_id(parent_id, record_id)?;
+        load_records(&self.root, parent_id)
+            .into_iter()
+            .find(|record| record.id == record_id && !record.child_id.is_empty())
+            .map(|record| record.child_id)
+    }
+
+    /// Conversation ids for terminal child results that the parent has not seen.
+    pub(crate) fn pending_result_child_ids(&self, parent_id: &str) -> Vec<String> {
+        load_records(&self.root, parent_id)
+            .into_iter()
+            .filter(|record| {
+                record.state.terminal() && !record.delivered && !record.child_id.is_empty()
+            })
+            .map(|record| record.child_id)
+            .collect()
+    }
+
     pub(crate) fn pending_result_prompt(&self, parent_id: &str) -> Option<String> {
         let records = load_records(&self.root, parent_id);
         let mut text = String::from(

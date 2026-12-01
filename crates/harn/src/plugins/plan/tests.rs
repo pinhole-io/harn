@@ -222,6 +222,11 @@ fn unknown_plan_claim_is_reported() {
         &known,
     );
     assert!(denied.is_empty(), "{denied:?}");
+    let word = super::plugin::unknown_plan_claims(
+        "`coding` (code graph, plan graph, merge, verify), `dispatcher`, `plan`",
+        &known,
+    );
+    assert!(word.is_empty(), "{word:?}");
 }
 
 #[test]
