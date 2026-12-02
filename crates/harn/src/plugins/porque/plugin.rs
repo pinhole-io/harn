@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use porque::AgentScope;
-use porque::turn::{TurnContextPacket, TurnEngine};
+use porque::turn::{FeedbackHandler, TurnContextPacket, TurnEngine};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -149,11 +149,19 @@ pub(super) trait PorqueTurns: Send + Sync {
         input: &'a str,
         response: &'a str,
         prepared: &'a PreparedTurn,
+    ) -> PorqueFuture<'a, Uuid>;
+
+    fn record_signal<'a>(
+        &'a self,
+        session_id: Uuid,
+        turn_id: Option<Uuid>,
+        event: &'a crate::turns::InteractionEvent,
     ) -> PorqueFuture<'a, ()>;
 }
 
 struct LivePorqueTurns {
     engine: Arc<TurnEngine>,
+    feedback: Arc<FeedbackHandler>,
 }
 
 impl PorqueTurns for LivePorqueTurns {
@@ -201,13 +209,14 @@ impl PorqueTurns for LivePorqueTurns {
         input: &'a str,
         response: &'a str,
         prepared: &'a PreparedTurn,
-    ) -> PorqueFuture<'a, ()> {
+    ) -> PorqueFuture<'a, Uuid> {
         Box::pin(async move {
             let context = prepared
                 .context
                 .downcast_ref::<TurnContextPacket>()
                 .ok_or_else(|| PorqueTurnsError("invalid prepared turn".to_string()))?;
-            self.engine
+            let turn = self
+                .engine
                 .persist_external_turn(
                     &AgentScope::Owner,
                     session_id,
@@ -217,8 +226,30 @@ impl PorqueTurns for LivePorqueTurns {
                     "text",
                     context,
                 )
+                .await
+                .map_err(PorqueTurnsError::from)?;
+            Ok(turn.id)
+        })
+    }
+
+    fn record_signal<'a>(
+        &'a self,
+        session_id: Uuid,
+        turn_id: Option<Uuid>,
+        event: &'a crate::turns::InteractionEvent,
+    ) -> PorqueFuture<'a, ()> {
+        Box::pin(async move {
+            self.engine
+                .ensure_session(&AgentScope::Owner, session_id, serde_json::json!({}))
                 .await?;
-            Ok(())
+            let Some(request) = signal_request(session_id, turn_id, event) else {
+                return Ok(());
+            };
+            self.feedback
+                .record_signal(&AgentScope::Owner, request)
+                .await
+                .map(|_| ())
+                .map_err(|error| PorqueTurnsError(error.to_string()))
         })
     }
 }
@@ -227,6 +258,7 @@ impl PorqueTurns for LivePorqueTurns {
 struct RuntimeState {
     session_ready: bool,
     pending: Option<PreparedTurn>,
+    last_turn_id: Option<Uuid>,
 }
 
 struct PrimedPrepare {
@@ -252,6 +284,7 @@ impl Porque {
         Self {
             turns: state.map(|state| {
                 Arc::new(LivePorqueTurns {
+                    feedback: Arc::clone(&state.feedback_handler),
                     engine: Arc::clone(&state.turn_engine),
                 }) as Arc<dyn PorqueTurns>
             }),
@@ -528,31 +561,56 @@ impl TurnPlugin for Porque {
         &'a self,
         hook: Hook<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<(), TurnError>> + Send + 'a>> {
-        let (Some(runtime), Hook::AfterModel(done)) = (&self.runtime, hook) else {
+        let Some(runtime) = &self.runtime else {
             return Box::pin(async { Ok(()) });
         };
         let Some(turns) = &self.turns else {
             return Box::pin(async { Ok(()) });
         };
-
-        Box::pin(async move {
-            let Some(prepared) = runtime.state.lock().await.pending.take() else {
-                return Ok(());
-            };
-            if let Err(error) = turns
-                .persist(
-                    runtime.session_id,
-                    &done.user_text,
-                    &done.assistant_text,
-                    &prepared,
-                )
-                .await
-            {
-                let error = crate::fault::safe_error(&error);
-                tracing::warn!(plugin = ID, %error, "porque persistence unavailable");
+        match hook {
+            Hook::AfterModel(done) => {
+                let turns = Arc::clone(turns);
+                let state = Arc::clone(&runtime.state);
+                let session_id = runtime.session_id;
+                let user_text = done.user_text.clone();
+                let assistant_text = done.assistant_text.clone();
+                Box::pin(async move {
+                    let Some(prepared) = state.lock().await.pending.take() else {
+                        return Ok(());
+                    };
+                    match turns
+                        .persist(session_id, &user_text, &assistant_text, &prepared)
+                        .await
+                    {
+                        Ok(turn_id) => {
+                            state.lock().await.last_turn_id = Some(turn_id);
+                        }
+                        Err(error) => {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque persistence unavailable");
+                        }
+                    }
+                    Ok(())
+                })
             }
-            Ok(())
-        })
+            Hook::Interaction(event) => {
+                let turns = Arc::clone(turns);
+                let state = Arc::clone(&runtime.state);
+                let session_id = runtime.session_id;
+                let event = event.clone();
+                Box::pin(async move {
+                    let turn_id = state.lock().await.last_turn_id;
+                    tokio::spawn(async move {
+                        if let Err(error) = turns.record_signal(session_id, turn_id, &event).await {
+                            let error = crate::fault::safe_error(&error);
+                            tracing::warn!(plugin = ID, %error, "porque signal skipped");
+                        }
+                    });
+                    Ok(())
+                })
+            }
+            _ => Box::pin(async { Ok(()) }),
+        }
     }
 }
 
@@ -565,6 +623,84 @@ impl Drop for PorqueRuntime {
         if let Some(primed) = primed {
             primed.task.abort();
         }
+    }
+}
+
+fn signal_request(
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+    event: &crate::turns::InteractionEvent,
+) -> Option<porque::turn::RecordSignalRequest> {
+    use crate::plugins::user_input::ApprovalScope;
+    use crate::turns::InteractionEvent;
+    use porque::turn::{CommandScope, InteractionSignalKind, RecordSignalRequest, SignalDetector};
+
+    let kind = match event {
+        InteractionEvent::ToolApproval {
+            tool,
+            resources,
+            decision,
+            scope,
+        } => command_kind(
+            tool,
+            resources.first().cloned(),
+            *decision,
+            match scope {
+                ApprovalScope::Once => CommandScope::Once,
+                ApprovalScope::Session => CommandScope::Session,
+                ApprovalScope::Project => CommandScope::Project,
+            },
+        ),
+        InteractionEvent::PlanStepApproval {
+            step_id,
+            risk,
+            decision,
+        } => command_kind(
+            "plan-step",
+            Some(format!("{step_id}:{risk}")),
+            *decision,
+            CommandScope::Once,
+        ),
+        InteractionEvent::TurnCancelled { stage } => InteractionSignalKind::TurnCancelled {
+            stage: Some(stage.clone()),
+        },
+        InteractionEvent::QuestionUnanswered { kind } => InteractionSignalKind::MessageIgnored {
+            note: Some(kind.clone()),
+        },
+    };
+    Some(RecordSignalRequest {
+        session_id,
+        turn_id,
+        kind,
+        detector: SignalDetector::Runtime,
+        source: "harn".into(),
+        target: "runtime".into(),
+        confidence: 1.0,
+        severity: 0.8,
+        domain: None,
+    })
+}
+
+fn command_kind(
+    tool: &str,
+    resource: Option<String>,
+    decision: crate::plugins::user_input::ApprovalDecision,
+    scope: porque::turn::CommandScope,
+) -> porque::turn::InteractionSignalKind {
+    use crate::plugins::user_input::ApprovalDecision;
+    use porque::turn::InteractionSignalKind;
+    match decision {
+        ApprovalDecision::Allow => InteractionSignalKind::CommandApproved {
+            tool: tool.to_string(),
+            resource,
+            scope,
+        },
+        ApprovalDecision::Deny => InteractionSignalKind::CommandDenied {
+            tool: tool.to_string(),
+            resource,
+            scope,
+            reason: None,
+        },
     }
 }
 

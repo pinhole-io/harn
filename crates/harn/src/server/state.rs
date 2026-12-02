@@ -389,7 +389,11 @@ async fn boot_with_shared(
     let tools = match registry_from_selected(
         &plugins,
         Arc::clone(&bus),
-        Arc::new(approval_policy.gate(Arc::clone(&input), true)),
+        Arc::new(
+            approval_policy
+                .gate(Arc::clone(&input), true)
+                .observing(plugins.clone()),
+        ),
         ToolSelection::All,
     )
     .await
@@ -405,7 +409,11 @@ async fn boot_with_shared(
     let unattended_tools = match registry_from_selected(
         &plugins,
         Arc::clone(&bus),
-        Arc::new(approval_policy.gate(Arc::clone(&input), false)),
+        Arc::new(
+            approval_policy
+                .gate(Arc::clone(&input), false)
+                .observing(plugins.clone()),
+        ),
         ToolSelection::AllExcept(&["ask_user"]),
     )
     .await

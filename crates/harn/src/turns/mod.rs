@@ -54,10 +54,10 @@ pub(crate) use model::{SuperGlueCompleter, provider_credentials};
 #[cfg(feature = "keel")]
 pub(crate) use plugin::ChildReturnNotice;
 pub(crate) use plugin::{
-    ApprovalResourceProjector, Hook, MAX_PLUGINS, PluginContext, PluginRegistry, PluginRouter,
-    PluginSpec, PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle, StartedRuntime,
-    ToolNotice, ToolPoint, ToolRequest, TurnDone, TurnError, TurnMessage, TurnPlugin, TurnPrep,
-    TurnRole, catalog_with, start_plugins_for_runtime, valid_plugin_id,
+    ApprovalResourceProjector, Hook, InteractionEvent, MAX_PLUGINS, PluginContext, PluginRegistry,
+    PluginRouter, PluginSpec, PluginTool, RuntimePluginContext, RuntimeToolState, SessionHandle,
+    StartedRuntime, ToolNotice, ToolPoint, ToolRequest, TurnDone, TurnError, TurnMessage,
+    TurnPlugin, TurnPrep, TurnRole, catalog_with, start_plugins_for_runtime, valid_plugin_id,
 };
 pub use plugin::{PluginReport, PluginStatus, plugin_report};
 #[cfg(any(test, feature = "porque", feature = "charlotte"))]

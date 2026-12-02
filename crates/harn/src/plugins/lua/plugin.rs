@@ -502,7 +502,7 @@ impl TurnPlugin for LuaPlugin {
                 Hook::BeforeTool(request) => before_tool(&inner, &session, request).await,
                 Hook::Tool(notice) => observe_tool(&inner, &session, notice).await,
                 Hook::AfterModel(done) => after_model(&inner, &session, done).await,
-                Hook::BeforeSubagentReturn(_) => Ok(()),
+                Hook::BeforeSubagentReturn(_) | Hook::Interaction(_) => Ok(()),
             }
         })
     }

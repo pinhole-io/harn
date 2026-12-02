@@ -351,6 +351,30 @@ pub(crate) struct ChildReturnNotice<'a> {
     pub(crate) child_ids: Vec<String>,
 }
 
+/// A user interaction the runtime observed. Resource strings are capability labels.
+///
+/// Shell command text is replaced with `command://redacted` before this value is built.
+#[derive(Clone, Debug)]
+pub(crate) enum InteractionEvent {
+    ToolApproval {
+        tool: String,
+        resources: Vec<String>,
+        decision: crate::plugins::user_input::ApprovalDecision,
+        scope: crate::plugins::user_input::ApprovalScope,
+    },
+    PlanStepApproval {
+        step_id: String,
+        risk: String,
+        decision: crate::plugins::user_input::ApprovalDecision,
+    },
+    TurnCancelled {
+        stage: String,
+    },
+    QuestionUnanswered {
+        kind: String,
+    },
+}
+
 /// One point where the turn calls plugins.
 ///
 /// Add a variant here, then pass it to [`run_hook`] from the turn.
@@ -367,6 +391,8 @@ pub(crate) enum Hook<'a> {
     Tool(&'a ToolNotice<'a>),
     /// Accept or reject a child result before it enters the parent prompt.
     BeforeSubagentReturn(&'a ChildReturnNotice<'a>),
+    /// Read one user interaction. The default ignores it.
+    Interaction(&'a InteractionEvent),
 }
 
 /// Metadata the host reads. A plugin keeps its tools and startup on the trait.
@@ -828,6 +854,7 @@ pub(crate) async fn run_hook(
             Hook::BeforeTool(request) => plugin.on(Hook::BeforeTool(request)).await,
             Hook::Tool(notice) => plugin.on(Hook::Tool(notice)).await,
             Hook::BeforeSubagentReturn(child) => plugin.on(Hook::BeforeSubagentReturn(child)).await,
+            Hook::Interaction(event) => plugin.on(Hook::Interaction(event)).await,
         };
         if let Err(err) = step {
             tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
@@ -861,6 +888,15 @@ pub(crate) async fn run_prompt(
         }
     }
     Ok(())
+}
+
+/// Tell every plugin about one user interaction. One plugin error does not stop the rest.
+pub(crate) async fn notify_interaction(plugins: &[Arc<dyn TurnPlugin>], event: &InteractionEvent) {
+    for plugin in plugins {
+        if let Err(err) = plugin.on(Hook::Interaction(event)).await {
+            tracing::warn!(plugin = plugin.id(), error = err.message, "plugin failed");
+        }
+    }
 }
 
 /// Tell every plugin about one tool notice. One plugin error does not stop the rest.

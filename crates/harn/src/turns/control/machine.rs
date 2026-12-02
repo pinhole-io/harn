@@ -390,12 +390,30 @@ impl TurnHub {
                         if let Some(run) = self.run_state.lock().await.as_mut() {
                             run.pending_approval = None;
                         }
+                        self.publish_interaction(
+                            &crate::turns::plugin::InteractionEvent::QuestionUnanswered {
+                                kind: "plan_step".into(),
+                            },
+                        )
+                        .await;
                         return Err(TurnStop::Static("plan step approval unavailable"));
                     }
                 };
                 if let Some(run) = self.run_state.lock().await.as_mut() {
                     run.pending_approval = None;
                 }
+                let decision = match &answer {
+                    InputAnswer::Approval { decision, .. } => *decision,
+                    _ => return Err(TurnStop::Static("invalid plan step approval")),
+                };
+                self.publish_interaction(
+                    &crate::turns::plugin::InteractionEvent::PlanStepApproval {
+                        step_id: step.id.clone(),
+                        risk: risk.as_str().to_string(),
+                        decision,
+                    },
+                )
+                .await;
                 match answer {
                     InputAnswer::Approval {
                         decision: ApprovalDecision::Allow,
@@ -412,6 +430,11 @@ impl TurnHub {
                 }
             }
         }
+    }
+
+    pub(crate) async fn publish_interaction(&self, event: &crate::turns::plugin::InteractionEvent) {
+        let plugins = self.inner.lock().await.plugins.clone();
+        crate::turns::plugin::notify_interaction(&plugins, event).await;
     }
 }
 

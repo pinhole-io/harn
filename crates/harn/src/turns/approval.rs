@@ -136,6 +136,7 @@ impl ApprovalPolicy {
             interactive,
             session: Arc::new(Mutex::new(HashMap::new())),
             trusted,
+            observers: Vec::new(),
         }
     }
 }
@@ -147,6 +148,7 @@ pub(crate) struct ApprovalGate {
     session: Arc<Mutex<HashMap<Capability, PolicyDecision>>>,
     /// `trusted` session mode. `client://`, `mcp://`, credentials, and destructive commands stay asked.
     trusted: Arc<AtomicBool>,
+    observers: Vec<Arc<dyn crate::turns::TurnPlugin>>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -156,6 +158,42 @@ struct Capability {
 }
 
 impl ApprovalGate {
+    /// Plugins that receive approval, denial, and unanswered notices.
+    #[must_use]
+    pub(crate) fn observing(mut self, plugins: Vec<Arc<dyn crate::turns::TurnPlugin>>) -> Self {
+        self.observers = plugins;
+        self
+    }
+
+    async fn emit_tool_approval(
+        &self,
+        tool: &str,
+        resources: &[String],
+        decision: ApprovalDecision,
+        scope: ApprovalScope,
+    ) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let event = crate::turns::plugin::InteractionEvent::ToolApproval {
+            tool: tool.to_string(),
+            resources: resources.to_vec(),
+            decision,
+            scope,
+        };
+        crate::turns::plugin::notify_interaction(&self.observers, &event).await;
+    }
+
+    async fn emit_unanswered(&self, kind: &str) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let event = crate::turns::plugin::InteractionEvent::QuestionUnanswered {
+            kind: kind.to_string(),
+        };
+        crate::turns::plugin::notify_interaction(&self.observers, &event).await;
+    }
+
     #[cfg(test)]
     pub(crate) async fn check(
         &self,
@@ -228,14 +266,22 @@ impl ApprovalGate {
                 .collect(),
             detail,
         };
-        let answer = self
-            .input
-            .request(question)
-            .await
-            .map_err(|_| "tool approval unavailable")?;
+        let answer = match self.input.request(question).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.emit_unanswered("tool").await;
+                return Err("tool approval unavailable");
+            }
+        };
         let InputAnswer::Approval { decision, scope } = answer else {
             return Err("invalid tool approval");
         };
+        let resources: Vec<String> = pending
+            .iter()
+            .map(|capability| safe_resource(tool, &capability.resource))
+            .collect();
+        self.emit_tool_approval(tool, &resources, decision, scope)
+            .await;
         let selected = match decision {
             ApprovalDecision::Allow => PolicyDecision::Allow,
             ApprovalDecision::Deny => PolicyDecision::Deny,
@@ -377,6 +423,15 @@ fn default_decision(tool: &str) -> PolicyDecision {
         }
         _ => PolicyDecision::Ask,
     }
+}
+
+fn safe_resource(tool: &str, resource: &str) -> String {
+    if matches!(tool, "shell" | "process_start" | "process_restart")
+        || resource.starts_with("command://")
+    {
+        return "command://redacted".to_string();
+    }
+    bounded(resource)
 }
 
 fn approval_detail(tool: &str) -> String {

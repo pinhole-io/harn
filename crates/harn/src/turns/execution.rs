@@ -156,6 +156,10 @@ impl TurnHub {
             return;
         }
         if job.cancel.is_cancelled() {
+            self.publish_interaction(&crate::turns::plugin::InteractionEvent::TurnCancelled {
+                stage: "before_model".into(),
+            })
+            .await;
             self.store_error(&job.command_id, TURN_CANCELLED).await;
             return;
         }
@@ -365,6 +369,10 @@ impl TurnHub {
         match value {
             Ok(reply) => Ok(Finished { reply, reasoning }),
             Err(CompleterError::Cancelled) if job.cancel.is_cancelled() => {
+                self.publish_interaction(&crate::turns::plugin::InteractionEvent::TurnCancelled {
+                    stage: "model".into(),
+                })
+                .await;
                 Err(TurnStop::Static(TURN_CANCELLED))
             }
             Err(CompleterError::Cancelled) => {

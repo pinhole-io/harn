@@ -24,10 +24,13 @@ struct PersistedTurn {
 struct MockPorqueTurns {
     prepare_fails: AtomicBool,
     persist_fails: AtomicBool,
+    signal_fails: AtomicBool,
     ensure_count: AtomicUsize,
     prepare_count: AtomicUsize,
     persisted: Mutex<Vec<PersistedTurn>>,
     prepared_inputs: Mutex<Vec<String>>,
+    signals: Mutex<Vec<(Uuid, Option<Uuid>, String)>>,
+    signal_ready: tokio::sync::Notify,
 }
 
 impl MockPorqueTurns {
@@ -75,7 +78,7 @@ impl PorqueTurns for MockPorqueTurns {
         input: &'a str,
         response: &'a str,
         prepared: &'a PreparedTurn,
-    ) -> PorqueFuture<'a, ()> {
+    ) -> PorqueFuture<'a, Uuid> {
         Box::pin(async move {
             if self.persist_fails.load(Ordering::Relaxed) {
                 return Err(PorqueTurnsError("persist failed".to_string()));
@@ -93,6 +96,27 @@ impl PorqueTurns for MockPorqueTurns {
                 Ok(mut turns) => turns.push(persisted),
                 Err(poisoned) => poisoned.into_inner().push(persisted),
             }
+            Ok(Uuid::from_u128(42))
+        })
+    }
+
+    fn record_signal<'a>(
+        &'a self,
+        session_id: Uuid,
+        turn_id: Option<Uuid>,
+        event: &'a crate::turns::InteractionEvent,
+    ) -> PorqueFuture<'a, ()> {
+        Box::pin(async move {
+            if self.signal_fails.load(Ordering::Relaxed) {
+                return Err(PorqueTurnsError("signal failed".to_string()));
+            }
+            let label = format!("{event:?}");
+            let row = (session_id, turn_id, label);
+            match self.signals.lock() {
+                Ok(mut signals) => signals.push(row),
+                Err(poisoned) => poisoned.into_inner().push(row),
+            }
+            self.signal_ready.notify_waiters();
             Ok(())
         })
     }
@@ -367,6 +391,15 @@ impl PorqueTurns for WaitingTurns {
         _input: &'a str,
         _response: &'a str,
         _prepared: &'a PreparedTurn,
+    ) -> PorqueFuture<'a, Uuid> {
+        Box::pin(async { Ok(Uuid::nil()) })
+    }
+
+    fn record_signal<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _turn_id: Option<Uuid>,
+        _event: &'a crate::turns::InteractionEvent,
     ) -> PorqueFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -445,4 +478,57 @@ fn session_mapping_is_stable_and_conversation_specific() {
 #[test]
 fn prompt_bound_removes_nuls_without_splitting_utf8() {
     assert_eq!(bounded_prompt("a\0éz", 3), "aé");
+}
+
+#[tokio::test]
+async fn interaction_hook_records_the_last_turn_without_failing_the_turn() {
+    use crate::plugins::user_input::{ApprovalDecision, ApprovalScope};
+    use crate::turns::InteractionEvent;
+
+    let turns = Arc::new(MockPorqueTurns::default());
+    let plugin = runtime_plugin(&turns);
+    let context = PromptContext {
+        user_text: "hello",
+        system_note: "",
+        current_time: jiff::Timestamp::now(),
+    };
+    let mut slots = PromptSlots::new();
+    assert!(plugin.contribute_prompt(&context, &mut slots).await.is_ok());
+    let mut done = TurnDone {
+        user_text: "hello".to_string(),
+        assistant_text: "welcome".to_string(),
+    };
+    assert!(plugin.on(Hook::AfterModel(&mut done)).await.is_ok());
+
+    let event = InteractionEvent::ToolApproval {
+        tool: "shell".into(),
+        resources: vec!["command://redacted".into()],
+        decision: ApprovalDecision::Deny,
+        scope: ApprovalScope::Project,
+    };
+    assert!(plugin.on(Hook::Interaction(&event)).await.is_ok());
+    let recorded = wait_for_signal(&turns).await;
+    assert_eq!(recorded.0, porque_session_id("conversation-one"));
+    assert_eq!(recorded.1, Some(Uuid::from_u128(42)));
+    assert!(recorded.2.contains("command://redacted"));
+    assert!(recorded.2.contains("shell"));
+
+    turns.signal_fails.store(true, Ordering::Relaxed);
+    assert!(plugin.on(Hook::Interaction(&event)).await.is_ok());
+}
+
+async fn wait_for_signal(turns: &MockPorqueTurns) -> (Uuid, Option<Uuid>, String) {
+    for _ in 0..50 {
+        if let Some(row) = turns
+            .signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .first()
+            .cloned()
+        {
+            return row;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("porque signal was not recorded");
 }

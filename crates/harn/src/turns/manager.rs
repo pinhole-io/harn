@@ -946,11 +946,11 @@ impl ConversationManager {
             registry_from_selected(
                 &plugins,
                 Arc::clone(&bus),
-                Arc::new(self.approval_policy.gate_with_mode(
-                    Arc::clone(&input),
-                    true,
-                    Arc::clone(&trusted),
-                )),
+                Arc::new(
+                    self.approval_policy
+                        .gate_with_mode(Arc::clone(&input), true, Arc::clone(&trusted))
+                        .observing(plugins.clone()),
+                ),
                 ToolSelection::Only(&refs),
             )
             .await
@@ -958,11 +958,11 @@ impl ConversationManager {
             registry_from_selected(
                 &plugins,
                 Arc::clone(&bus),
-                Arc::new(self.approval_policy.gate_with_mode(
-                    Arc::clone(&input),
-                    true,
-                    Arc::clone(&trusted),
-                )),
+                Arc::new(
+                    self.approval_policy
+                        .gate_with_mode(Arc::clone(&input), true, Arc::clone(&trusted))
+                        .observing(plugins.clone()),
+                ),
                 tool_selection(spec.tools.select(single, false)),
             )
             .await
@@ -979,11 +979,11 @@ impl ConversationManager {
             registry_from_selected(
                 &plugins,
                 Arc::clone(&bus),
-                Arc::new(self.approval_policy.gate_with_mode(
-                    Arc::clone(&input),
-                    false,
-                    Arc::clone(&trusted),
-                )),
+                Arc::new(
+                    self.approval_policy
+                        .gate_with_mode(Arc::clone(&input), false, Arc::clone(&trusted))
+                        .observing(plugins.clone()),
+                ),
                 ToolSelection::Only(&refs),
             )
             .await
@@ -991,11 +991,11 @@ impl ConversationManager {
             registry_from_selected(
                 &plugins,
                 Arc::clone(&bus),
-                Arc::new(self.approval_policy.gate_with_mode(
-                    Arc::clone(&input),
-                    false,
-                    Arc::clone(&trusted),
-                )),
+                Arc::new(
+                    self.approval_policy
+                        .gate_with_mode(Arc::clone(&input), false, Arc::clone(&trusted))
+                        .observing(plugins.clone()),
+                ),
                 tool_selection(spec.tools.select(single, true)),
             )
             .await

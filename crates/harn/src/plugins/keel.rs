@@ -296,7 +296,7 @@ impl TurnPlugin for KeelPlugin {
                 Hook::BeforeSubagentReturn(child) => {
                     before_return(verifier.as_ref(), &self.sources, &self.receipts, child).await
                 }
-                Hook::BeforeModel(_) => Ok(()),
+                Hook::BeforeModel(_) | Hook::Interaction(_) => Ok(()),
             }
         })
     }
