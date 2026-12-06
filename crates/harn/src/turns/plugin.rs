@@ -683,9 +683,9 @@ impl PluginRegistry {
     ) -> Result<ResolvedPluginSettings, PluginSettingError> {
         for (plugin_id, values) in file {
             let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id() == plugin_id) else {
-                return Err(PluginSettingError {
-                    message: "unknown plugin settings",
-                });
+                // The file can name a plugin this binary did not compile.
+                tracing::warn!(plugin = plugin_id.as_str(), "plugin settings skipped");
+                continue;
             };
             for (key, value) in values {
                 let Some(spec) = plugin.settings().iter().find(|spec| spec.key == key) else {
@@ -1033,6 +1033,19 @@ mod tests {
         };
         let ids: Vec<&str> = enabled.iter().map(|plugin| plugin.id()).collect();
         assert_eq!(ids, ["charlotte", "sessions"]);
+    }
+
+    #[test]
+    fn settings_for_an_unregistered_plugin_are_skipped() {
+        let registry = registry(&["one"]);
+        let mut file = crate::turns::PluginSettings::new();
+        file.insert("missing".to_string(), Default::default());
+        let resolved = match registry.resolve_settings(&file) {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("resolve: {}", err.message),
+        };
+        assert!(resolved.contains_key("one"));
+        assert!(!resolved.contains_key("missing"));
     }
 
     #[test]

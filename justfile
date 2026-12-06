@@ -1,17 +1,52 @@
-# Compile optional plugin modules when the environment selects plugins.
-plugin-feature-args := `if [ -n "${HARN_PLUGINS:-}" ]; then printf '%s' '--all-features'; fi`
+# Compile every optional plugin. The config list can name porque and charlotte.
+plugin-feature-args := "--all-features"
 
+export PORQUE_DATABASE_URL := env_var_or_default("PORQUE_DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/porque")
 export REDIS_URL := env_var_or_default("REDIS_URL", "redis://127.0.0.1:6379/")
 export QDRANT_URL := env_var_or_default("QDRANT_URL", "http://127.0.0.1:6334")
 export QDRANT_COLLECTION := env_var_or_default("QDRANT_COLLECTION", "porque_mem")
 export QDRANT_DIMS := env_var_or_default("QDRANT_DIMS", "1536")
 export PORQUE_GRAPHITI_URL := env_var_or_default("PORQUE_GRAPHITI_URL", "http://127.0.0.1:18000")
 
+# Operator file first. Project env files override it.
+# This recipe uses the local gateway on 127.0.0.1:8080.
+load-env := '''
+set -a
+if [[ -f "${HOME}/.superglue/gateway.env" ]]; then
+  # shellcheck source=/dev/null
+  source "${HOME}/.superglue/gateway.env"
+fi
+if [[ -f ../../.env ]]; then
+  # shellcheck source=/dev/null
+  source ../../.env
+fi
+if [[ -f .env ]]; then
+  # shellcheck source=/dev/null
+  source .env
+fi
+set +a
+if [[ -z "${SUPERGLUE_GATEWAY_KEY:-}" && -n "${GATEWAY_MASTER_KEY:-}" ]]; then
+  export SUPERGLUE_GATEWAY_KEY="${GATEWAY_MASTER_KEY}"
+fi
+case "${SUPERGLUE_GATEWAY_URL:-}" in
+  ""|https://gateway.myharn.sh|https://gateway.myharn.sh/*)
+    export SUPERGLUE_GATEWAY_URL="http://127.0.0.1:8080"
+    ;;
+esac
+'''
+
 # Start the server, wait until it is listening, then open the TUI
 default: porque-infra tui-setup
 	#!/usr/bin/env bash
 	set -euo pipefail
 	umask 077
+	{{load-env}}
+	if [[ -f "${HOME}/.harn/keel.env" ]]; then
+		set -a
+		# shellcheck source=/dev/null
+		source "${HOME}/.harn/keel.env"
+		set +a
+	fi
 	harn_home="${HARN_HOME:-${HOME:-.}/.harn}"
 	log_dir="$harn_home/logs"
 	server_log="$log_dir/server.log"
@@ -32,12 +67,7 @@ default: porque-infra tui-setup
 
 [private]
 porque-infra:
-	#!/usr/bin/env bash
-	set -euo pipefail
-	plugins="${HARN_PLUGINS//[[:space:]]/}"
-	if [[ ",$plugins," == *",porque,"* ]]; then
-		make --directory ../porque wait-infra
-	fi
+	make --directory ../porque wait-infra
 
 # Install TUI packages and generate protobuf
 [private]
@@ -52,4 +82,13 @@ tui *args: tui-setup
 
 # Listen on the configured loopback address
 server *args: porque-infra
+	#!/usr/bin/env bash
+	set -euo pipefail
+	{{load-env}}
+	if [[ -f "${HOME}/.harn/keel.env" ]]; then
+		set -a
+		# shellcheck source=/dev/null
+		source "${HOME}/.harn/keel.env"
+		set +a
+	fi
 	cargo run -p harn {{plugin-feature-args}} -- --debug server {{args}}

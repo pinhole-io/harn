@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use keel::{
-    AgentId, ChildReturn, ChoiceCall, DecideError, Decider, Keel, ProposedCall, ReasonCode,
-    SessionId, SourceId, ToolResult, TurnClose, VerificationId, Verifier,
+    AgentId, ChildReturn, ChoiceCall, DecideError, Decider, Keel, PinnedContext, ProposedCall,
+    ReasonCode, SessionId, SourceId, ToolResult, TurnClose, VerificationId, Verifier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -319,6 +319,7 @@ async fn before_tool(
             session_id,
             agent_id,
             draft,
+            pinned: PinnedContext::default(),
         })
         .await
         .map_err(|_| TurnError {
@@ -506,6 +507,7 @@ async fn carry_receipt(
             parent_agent_id,
             child_agent_id,
             receipt_id: Some(receipt_id),
+            handoff: None,
             notes: None,
         })
         .await
@@ -744,6 +746,37 @@ mod tests {
         async fn submit_draft(&self, _draft: keel::Draft) -> Result<Receipt, KeelError> {
             Err(KeelError::Signature)
         }
+        async fn submit_draft_with_context(
+            &self,
+            _draft: keel::Draft,
+            _pinned: keel::PinnedContext,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn get_signed_receipt(
+            &self,
+            _id: &VerificationId,
+        ) -> Result<Option<keel::SignedEnvelope<Receipt>>, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn submit_approval(
+            &self,
+            _attestation: keel::SignedEnvelope<keel::ApprovalAttestation>,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn reconcile_action(
+            &self,
+            _report: keel::ExecutionReport,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn admit_envelope(
+            &self,
+            _envelope: keel::SignedEnvelope<keel::HandoffEnvelope>,
+        ) -> Result<StoredSource, KeelError> {
+            Err(KeelError::Signature)
+        }
         async fn get_receipt(&self, _id: &VerificationId) -> Result<Option<Receipt>, KeelError> {
             Err(KeelError::Signature)
         }
@@ -860,6 +893,37 @@ mod tests {
             Err(KeelError::Signature)
         }
         async fn submit_draft(&self, _draft: keel::Draft) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn submit_draft_with_context(
+            &self,
+            _draft: keel::Draft,
+            _pinned: keel::PinnedContext,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn get_signed_receipt(
+            &self,
+            _id: &VerificationId,
+        ) -> Result<Option<keel::SignedEnvelope<Receipt>>, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn submit_approval(
+            &self,
+            _attestation: keel::SignedEnvelope<keel::ApprovalAttestation>,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn reconcile_action(
+            &self,
+            _report: keel::ExecutionReport,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn admit_envelope(
+            &self,
+            _envelope: keel::SignedEnvelope<keel::HandoffEnvelope>,
+        ) -> Result<StoredSource, KeelError> {
             Err(KeelError::Signature)
         }
         async fn get_receipt(&self, _id: &VerificationId) -> Result<Option<Receipt>, KeelError> {
@@ -994,6 +1058,37 @@ mod tests {
             Err(KeelError::Signature)
         }
         async fn submit_draft(&self, _draft: keel::Draft) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn submit_draft_with_context(
+            &self,
+            _draft: keel::Draft,
+            _pinned: keel::PinnedContext,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn get_signed_receipt(
+            &self,
+            _id: &VerificationId,
+        ) -> Result<Option<keel::SignedEnvelope<Receipt>>, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn submit_approval(
+            &self,
+            _attestation: keel::SignedEnvelope<keel::ApprovalAttestation>,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn reconcile_action(
+            &self,
+            _report: keel::ExecutionReport,
+        ) -> Result<Receipt, KeelError> {
+            Err(KeelError::Signature)
+        }
+        async fn admit_envelope(
+            &self,
+            _envelope: keel::SignedEnvelope<keel::HandoffEnvelope>,
+        ) -> Result<StoredSource, KeelError> {
             Err(KeelError::Signature)
         }
         async fn get_receipt(&self, _id: &VerificationId) -> Result<Option<Receipt>, KeelError> {
