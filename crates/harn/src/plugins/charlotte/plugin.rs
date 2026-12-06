@@ -79,7 +79,7 @@ const SETTINGS: &[PluginSettingSpec] = &[
     PluginSettingSpec {
         key: "headless",
         label: "Headless browser",
-        description: "Compatibility setting. Charlotte requires a visible browser window.",
+        description: "Run the browser without a visible window.",
         kind: PluginSettingKind::Boolean,
         default: PluginSettingDefault::Boolean(false),
         environment: &[],
@@ -152,23 +152,26 @@ impl Charlotte {
 
     pub(crate) async fn start(
         settings: &BTreeMap<String, ResolvedPluginSetting>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, String> {
         let backend = match text_setting(settings, "browser_backend")? {
             "playwright" => BrowserBackendKind::Playwright,
             "obscura-cdp" => BrowserBackendKind::ObscuraCdp,
-            _ => return Err("Charlotte browser backend is invalid"),
+            other => {
+                return Err(format!("Charlotte browser backend {other} is invalid"));
+            }
         };
         let search_backend = match text_setting(settings, "search_backend")? {
             "searxng" => SearchBackendKind::Searxng,
             "browser" => SearchBackendKind::Browser,
-            _ => return Err("Charlotte search backend is invalid"),
+            other => {
+                return Err(format!("Charlotte search backend {other} is invalid"));
+            }
         };
-        let allow_host_suffixes = parse_allowlist(text_setting(settings, "host_allowlist")?)?;
-        if bool_setting(settings, "headless")? {
-            return Err("Charlotte headed activation does not support headless mode");
-        }
+        let allow_host_suffixes =
+            parse_allowlist(&text_setting(settings, "host_allowlist")?).map_err(str::to_string)?;
+        let headless = bool_setting(settings, "headless")?;
         let mut browser = BrowserConfig {
-            headless: false,
+            headless,
             navigation_timeout: Duration::from_secs(integer_setting(
                 settings,
                 "navigation_timeout_seconds",
@@ -179,11 +182,11 @@ impl Charlotte {
             },
             ..BrowserConfig::default()
         };
-        if let Some(path) = bounded_environment("CHARLOTTE_STORAGE_STATE_PATH", 4_096)? {
+        if let Some(path) = env_setting("CHARLOTTE_STORAGE_STATE_PATH", 4_096)? {
             browser.storage_state_path = Some(PathBuf::from(path));
         }
 
-        let search_url = bounded_environment("CHARLOTTE_SEARXNG_URL", 4_096)?
+        let search_url = env_setting("CHARLOTTE_SEARXNG_URL", 4_096)?
             .unwrap_or_else(|| charlotte::search::DEFAULT_SEARXNG_URL.to_string());
         let search = SearchConfig::new(search_backend, search_url, Duration::from_secs(1));
         let limits = CharlotteToolLimits {
@@ -195,8 +198,8 @@ impl Charlotte {
             ),
             respect_robots: bool_setting(settings, "respect_robots")?,
         };
-        let cdp_endpoint = bounded_environment("OBSCURA_CDP_URL", 4_096)?.map(Into::into);
-        let lockbox = load_lockbox()?;
+        let cdp_endpoint = env_setting("OBSCURA_CDP_URL", 4_096)?.map(Into::into);
+        let lockbox = load_lockbox().map_err(str::to_string)?;
         let ready_prompt = ready_prompt(lockbox.as_deref(), &CredentialScope::All);
         let host = BrowserHost::start(BrowserHostConfig {
             backend,
@@ -204,9 +207,10 @@ impl Charlotte {
             cdp_endpoint,
         })
         .await
-        .map_err(|_| "Charlotte browser host is unavailable")?;
-        let http = HttpClient::new(ClientConfig::default())
-            .map_err(|_| "Charlotte HTTP client is unavailable")?;
+        .map_err(|err| format!("browser host failed: {}", crate::fault::safe_error(&err)))?;
+        let http = HttpClient::new(ClientConfig::default()).map_err(|err| {
+            format!("HTTP client failed: {}", crate::fault::safe_error(&err))
+        })?;
         Ok(Self {
             host: Some(host),
             browser,
@@ -863,30 +867,35 @@ impl ToolRuntimeContext for HarnToolRuntimeContext {
 fn text_setting<'a>(
     settings: &'a BTreeMap<String, ResolvedPluginSetting>,
     key: &str,
-) -> Result<&'a str, &'static str> {
+) -> Result<&'a str, String> {
     match settings.get(key).map(|setting| &setting.value) {
         Some(PluginSettingValue::Text(value)) => Ok(value),
-        _ => Err("Charlotte setting is invalid"),
+        _ => Err(format!("Charlotte setting {key} is invalid")),
     }
+}
+
+fn env_setting(name: &str, max_bytes: usize) -> Result<Option<String>, String> {
+    bounded_environment(name, max_bytes)
+        .map_err(|_| format!("Charlotte environment setting {name} is invalid"))
 }
 
 fn bool_setting(
     settings: &BTreeMap<String, ResolvedPluginSetting>,
     key: &str,
-) -> Result<bool, &'static str> {
+) -> Result<bool, String> {
     match settings.get(key).map(|setting| &setting.value) {
         Some(PluginSettingValue::Boolean(value)) => Ok(*value),
-        _ => Err("Charlotte setting is invalid"),
+        _ => Err(format!("Charlotte setting {key} is invalid")),
     }
 }
 
 fn integer_setting(
     settings: &BTreeMap<String, ResolvedPluginSetting>,
     key: &str,
-) -> Result<i64, &'static str> {
+) -> Result<i64, String> {
     match settings.get(key).map(|setting| &setting.value) {
         Some(PluginSettingValue::Integer(value)) => Ok(*value),
-        _ => Err("Charlotte setting is invalid"),
+        _ => Err(format!("Charlotte setting {key} is invalid")),
     }
 }
 

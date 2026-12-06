@@ -40,7 +40,7 @@ pub enum ServeError {
         /// Stable plugin id.
         plugin: &'static str,
         /// Safe reason that does not expose backend credentials.
-        reason: &'static str,
+        reason: String,
     },
     /// The accept loop stopped.
     #[error("server stopped: {source}")]

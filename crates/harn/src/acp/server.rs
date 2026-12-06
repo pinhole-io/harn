@@ -72,17 +72,26 @@ pub(crate) async fn ensure_server(base_url: &str) -> Result<Option<StartedServer
         .stderr(log)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| "harn server did not start".to_string())?;
-    let started = StartedServer { child };
+        .map_err(|err| format!("harn server did not start: {}", crate::fault::safe_error(&err)))?;
+    let mut started = StartedServer { child };
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     while tokio::time::Instant::now() < deadline {
         if health(base_url).await {
             return Ok(Some(started));
         }
+        if started
+            .child
+            .try_wait()
+            .ok()
+            .and_then(|status| status)
+            .is_some()
+        {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(started);
-    Err("harn server did not become ready".to_string())
+    Err(ready_failure_from_log(&log_path))
 }
 
 async fn health(base_url: &str) -> bool {
@@ -139,8 +148,71 @@ pub(super) fn url_host_is_loopback(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn ready_failure_from_log(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    ready_failure(&text)
+}
+
+fn ready_failure(log: &str) -> String {
+    let reason = log.lines().rev().find_map(|line| {
+        let clean = strip_ansi(line);
+        let clean = clean.trim();
+        clean
+            .strip_prefix("error:")
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    });
+    match reason {
+        Some(reason) => format!(
+            "harn server did not become ready: {}",
+            crate::fault::safe_error(&reason)
+        ),
+        None => "harn server did not become ready".to_string(),
+    }
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn server_log_path() -> Result<PathBuf, String> {
     let dir = crate::prompting::harn_home().join("logs");
     std::fs::create_dir_all(&dir).map_err(|_| "log directory is unavailable".to_string())?;
     Ok(dir.join("server.log"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ready_failure;
+
+    #[test]
+    fn ready_failure_keeps_the_server_error() {
+        let log = "\u{1b}[2m2026\u{1b}[0m info listening\nerror: failed to start plugin charlotte: browser host failed: browser missing\n";
+        assert_eq!(
+            ready_failure(log),
+            "harn server did not become ready: failed to start plugin charlotte: browser host failed: browser missing"
+        );
+    }
+
+    #[test]
+    fn ready_failure_without_an_error_line_stays_short() {
+        assert_eq!(
+            ready_failure("listening\n"),
+            "harn server did not become ready"
+        );
+    }
 }

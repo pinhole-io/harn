@@ -191,7 +191,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
                 );
                 ServeError::PluginStart {
                     plugin: crate::plugins::porque::ID,
-                    reason: "configuration is invalid",
+                    reason: error,
                 }
             })?;
         let porque = porque::AppState::build(config).await.map_err(|error| {
@@ -203,7 +203,7 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             );
             ServeError::PluginStart {
                 plugin: crate::plugins::porque::ID,
-                reason: "backend is unavailable",
+                reason: error,
             }
         })?;
         context.porque = Some(Arc::new(porque));
@@ -478,7 +478,7 @@ async fn boot_with_shared(
         shutdown_plugins(&enabled_plugins).await;
         return Err(ServeError::PluginStart {
             plugin: crate::plugins::dispatcher::ID,
-            reason: "schedule store is unavailable",
+            reason: "schedule store is unavailable".to_string(),
         });
     }
     let workflows = match crate::turns::registry_from_plugins(&plugins, tool_loop_rounds) {
