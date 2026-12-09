@@ -120,6 +120,19 @@ fn compile_lua(
     user.tighten(package)
 }
 
+#[cfg(feature = "porque")]
+fn warn_local_stack(stack: &porque::local_stack::StackReport) {
+    for (name, state) in [
+        ("redis", &stack.redis),
+        ("qdrant", &stack.qdrant),
+        ("graphiti", &stack.graphiti),
+    ] {
+        if let porque::local_stack::ServiceState::Unavailable { detail } = state {
+            tracing::warn!(service = name, %detail, "local service unavailable");
+        }
+    }
+}
+
 /// Boot the production completer with `model` and the enabled plugin ids.
 pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, ServeError> {
     let ModelBoot {
@@ -179,6 +192,14 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
         .iter()
         .any(|plugin| plugin == crate::plugins::porque::ID)
     {
+        let stack = porque::local_stack::ensure().await;
+        warn_local_stack(&stack);
+        if let porque::local_stack::ServiceState::Unavailable { detail } = &stack.postgres {
+            return Err(ServeError::PluginStart {
+                plugin: crate::plugins::porque::ID,
+                reason: detail.clone(),
+            });
+        }
         let overrides = crate::plugins::porque::external_agent_overrides(&resolved_settings)
             .map_err(|reason| ServeError::Plugins(reason.to_string()))?;
         let config = porque::config::PorqueConfig::from_env_for_external_agent_with(overrides)

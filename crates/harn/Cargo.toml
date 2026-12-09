@@ -30,7 +30,7 @@ harn-sandbox = { path = "../harn-sandbox" }
 imagesize = "0.14"
 jiff = { workspace = true }
 prost = { workspace = true }
-porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"], optional = true }
+porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server", "local-docker"], optional = true }
 superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 notepad = { path = "../../../notepad", default-features = false, features = ["superglue"] }
 charlotte = { path = "../../../charlotte", default-features = false, features = ["harn"], optional = true }
