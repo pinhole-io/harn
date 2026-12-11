@@ -1,11 +1,12 @@
-//! Model list from the Harn gateway.
+//! Model list for loopback `GET /v1/models`.
 //!
-//! Loopback clients can call `GET /v1/models`, the same as the other routes.
-//! Harn reads `SUPERGLUE_GATEWAY_KEY` and calls the gateway. The key is not logged.
-//! A huge catalog is cut at [`MAX_MODELS`]. The body is model ids and known windows.
+//! A `SUPERGLUE_GATEWAY_KEY` sends the call to the gateway. The key is not logged.
+//! With no gateway key, `OPENAI_API_KEY` or `OPENAI_BASE_URL` sends the call to
+//! OpenAI. Bare OpenAI ids gain an `openai:` prefix. A huge catalog is cut at
+//! [`MAX_MODELS`]. The body is model ids and known windows.
 //!
-//! Prefer [`SUPERGLUE_GATEWAY_ORIGIN_URL`] so the catalog skips Cloudflare. The
-//! public `https://gateway.myharn.sh/v1/models` path has been observed to drop
+//! Prefer [`SUPERGLUE_GATEWAY_ORIGIN_URL`] so the gateway catalog skips Cloudflare.
+//! The public `https://gateway.myharn.sh/v1/models` path has been observed to drop
 //! `context_length` and return a different model set than the origin.
 
 use std::collections::HashMap;
@@ -18,11 +19,15 @@ use serde_json::Value;
 
 /// Fallback when no gateway URL is set in the environment.
 const DEFAULT_GATEWAY_MODELS: &str = "https://gateway.myharn.sh/v1/models";
+/// OpenAI list used when no gateway key is set.
+const DEFAULT_OPENAI_MODELS: &str = "https://api.openai.com/v1/models";
 
 const GATEWAY_KEY: &str = "SUPERGLUE_GATEWAY_KEY";
 const GATEWAY_MODELS_URL: &str = "SUPERGLUE_GATEWAY_MODELS_URL";
 const GATEWAY_ORIGIN_URL: &str = "SUPERGLUE_GATEWAY_ORIGIN_URL";
 const GATEWAY_URL: &str = "SUPERGLUE_GATEWAY_URL";
+const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
+const OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
 
 /// Most ids returned by one catalog call.
 pub(crate) const MAX_MODELS: usize = 512;
@@ -90,52 +95,161 @@ pub(crate) fn reasoning_levels(model: &str) -> Vec<String> {
     }
 }
 
+/// Where one catalog id came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogKind {
+    /// Gateway ids already use `provider:model`.
+    Gateway,
+    /// OpenAI returns the bare model id.
+    OpenAi,
+}
+
+/// Resolved list URL and bearer token.
+struct ResolvedCatalog {
+    url: String,
+    key: Option<SecretString>,
+    kind: CatalogKind,
+}
+
+/// Inputs for [`resolve_catalog_parts`]. Empty strings count as unset.
+struct CatalogEnv<'a> {
+    gateway_key: Option<&'a str>,
+    models_url: Option<&'a str>,
+    origin_url: Option<&'a str>,
+    gateway_url: Option<&'a str>,
+    openai_key: Option<&'a str>,
+    openai_base: Option<&'a str>,
+}
+
 /// Ids and windows from a gateway `{"data":[...]}` body.
 pub(crate) fn catalog_from_body(body: &Value) -> Result<ModelCatalog, &'static str> {
+    catalog_from_kind(body, CatalogKind::Gateway)
+}
+
+fn catalog_from_kind(body: &Value, kind: CatalogKind) -> Result<ModelCatalog, &'static str> {
     let Some(entries) = body.get("data").and_then(Value::as_array) else {
         return Err("model catalog failed");
     };
-    Ok(model_catalog(entries))
+    match kind {
+        CatalogKind::Gateway => Ok(model_catalog(entries)),
+        CatalogKind::OpenAi => {
+            let qualified: Vec<Value> = entries.iter().map(qualify_openai_entry).collect();
+            Ok(model_catalog(&qualified))
+        }
+    }
+}
+
+/// OpenAI list entries are `gpt-6-luna`. The desk stores `openai:gpt-6-luna`.
+fn qualify_openai_entry(entry: &Value) -> Value {
+    let Some(id) = entry.get("id").and_then(Value::as_str) else {
+        return entry.clone();
+    };
+    if id.contains(':') {
+        return entry.clone();
+    }
+    let mut copy = entry.clone();
+    if let Some(object) = copy.as_object_mut() {
+        object.insert("id".to_string(), Value::String(format!("openai:{id}")));
+    }
+    copy
 }
 
 /// Fetch the catalog. The error string is safe to log.
 pub(crate) async fn fetch_model_catalog() -> Result<ModelCatalog, String> {
-    if let Some(catalog) = fresh_catalog() {
-        return Ok(catalog);
-    }
-    let key = gateway_key().map_err(str::to_string)?;
-    let url = catalog_url();
-    if !allowed_gateway_url(&url) {
+    let endpoint = resolve_catalog_endpoint().map_err(str::to_string)?;
+    if !allowed_gateway_url(&endpoint.url) {
         return Err("model catalog failed".to_string());
+    }
+    if let Some(catalog) = fresh_catalog(&endpoint.url) {
+        return Ok(catalog);
     }
     let http = superglue::http::HttpClient::new(superglue::http::ClientConfig::default())
         .map_err(|err| crate::fault::safe_error(&err))?;
-    let authorization = format!("Bearer {}", key.expose_secret());
-    let bytes = match http
-        .get_with_headers(&url, Some(&[("authorization", authorization.as_str())]))
-        .await
-    {
+    let raw_key = endpoint
+        .key
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .unwrap_or("");
+    let authorization = (!raw_key.is_empty()).then(|| format!("Bearer {raw_key}"));
+    let headers: Vec<(&str, &str)> = match authorization.as_deref() {
+        Some(auth) => vec![("authorization", auth)],
+        None => Vec::new(),
+    };
+    let request_headers = (!headers.is_empty()).then_some(headers.as_slice());
+    let bytes = match http.get_with_headers(&endpoint.url, request_headers).await {
         Ok(bytes) => bytes,
-        Err(err) => return Err(safe_gateway_error(&err, key.expose_secret())),
+        Err(err) => return Err(safe_gateway_error(&err, raw_key)),
     };
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(_) => return Err("model catalog failed".to_string()),
     };
-    let catalog = catalog_from_body(&body).map_err(str::to_string)?;
-    store_catalog(&catalog);
+    let catalog = catalog_from_kind(&body, endpoint.kind).map_err(str::to_string)?;
+    store_catalog(&endpoint.url, &catalog);
     Ok(catalog)
 }
 
-/// Catalog URL. Origin first, then public gateway, then the default host.
-fn catalog_url() -> String {
-    if let Some(url) = env_url(GATEWAY_MODELS_URL) {
-        return url;
+/// Gateway list when `SUPERGLUE_GATEWAY_KEY` is set. Otherwise the OpenAI list.
+fn resolve_catalog_endpoint() -> Result<ResolvedCatalog, &'static str> {
+    let gateway_key = env_url(GATEWAY_KEY);
+    let models_url = env_url(GATEWAY_MODELS_URL);
+    let origin_url = env_url(GATEWAY_ORIGIN_URL);
+    let gateway_url = env_url(GATEWAY_URL);
+    let openai_key = env_url(OPENAI_API_KEY);
+    let openai_base = env_url(OPENAI_BASE_URL);
+    resolve_catalog_parts(CatalogEnv {
+        gateway_key: gateway_key.as_deref(),
+        models_url: models_url.as_deref(),
+        origin_url: origin_url.as_deref(),
+        gateway_url: gateway_url.as_deref(),
+        openai_key: openai_key.as_deref(),
+        openai_base: openai_base.as_deref(),
+    })
+}
+
+fn resolve_catalog_parts(env: CatalogEnv<'_>) -> Result<ResolvedCatalog, &'static str> {
+    if let Some(key) = nonempty(env.gateway_key) {
+        return Ok(ResolvedCatalog {
+            url: gateway_models_url(env.models_url, env.origin_url, env.gateway_url),
+            key: Some(SecretString::from(key.to_string())),
+            kind: CatalogKind::Gateway,
+        });
     }
-    if let Some(base) = env_url(GATEWAY_ORIGIN_URL).or_else(|| env_url(GATEWAY_URL)) {
-        return join_models_path(&base);
+    let openai_key = nonempty(env.openai_key);
+    if let Some(base) = nonempty(env.openai_base) {
+        return Ok(ResolvedCatalog {
+            url: join_models_path(base),
+            key: openai_key.map(|key| SecretString::from(key.to_string())),
+            kind: CatalogKind::OpenAi,
+        });
+    }
+    if let Some(key) = openai_key {
+        return Ok(ResolvedCatalog {
+            url: DEFAULT_OPENAI_MODELS.to_string(),
+            key: Some(SecretString::from(key.to_string())),
+            kind: CatalogKind::OpenAi,
+        });
+    }
+    Err("model catalog credentials are missing")
+}
+
+/// Gateway catalog URL. An explicit models URL wins, then origin, then the public host.
+fn gateway_models_url(
+    models_url: Option<&str>,
+    origin_url: Option<&str>,
+    gateway_url: Option<&str>,
+) -> String {
+    if let Some(url) = nonempty(models_url) {
+        return url.to_string();
+    }
+    if let Some(base) = nonempty(origin_url).or_else(|| nonempty(gateway_url)) {
+        return join_models_path(base);
     }
     DEFAULT_GATEWAY_MODELS.to_string()
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 /// Gateway base URL and key when both `SUPERGLUE_GATEWAY_URL` and
@@ -210,6 +324,7 @@ pub(crate) fn allowed_gateway_url(url: &str) -> bool {
 
 struct CachedCatalog {
     at: Instant,
+    url: String,
     catalog: ModelCatalog,
 }
 
@@ -218,19 +333,20 @@ fn catalog_cache() -> &'static Mutex<Option<CachedCatalog>> {
     &CACHE
 }
 
-fn fresh_catalog() -> Option<ModelCatalog> {
+fn fresh_catalog(url: &str) -> Option<ModelCatalog> {
     let guard = catalog_cache().lock().ok()?;
     let cached = guard.as_ref()?;
-    if cached.at.elapsed() > Duration::from_secs(30) {
+    if cached.url != url || cached.at.elapsed() > Duration::from_secs(30) {
         return None;
     }
     Some(cached.catalog.clone())
 }
 
-fn store_catalog(catalog: &ModelCatalog) {
+fn store_catalog(url: &str, catalog: &ModelCatalog) {
     if let Ok(mut guard) = catalog_cache().lock() {
         *guard = Some(CachedCatalog {
             at: Instant::now(),
+            url: url.to_string(),
             catalog: catalog.clone(),
         });
     }
@@ -243,11 +359,14 @@ fn safe_gateway_error(err: &impl std::fmt::Display, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_MODELS, allowed_gateway_url, catalog_from_body, join_models_path, model_catalog,
-        model_info, safe_gateway_error,
-    };
+    use secrecy::ExposeSecret;
     use serde_json::json;
+
+    use super::{
+        CatalogEnv, CatalogKind, MAX_MODELS, allowed_gateway_url, catalog_from_body,
+        catalog_from_kind, join_models_path, model_catalog, model_info, resolve_catalog_parts,
+        safe_gateway_error,
+    };
 
     #[test]
     fn models_path_appends_once() {
@@ -368,5 +487,101 @@ mod tests {
     fn a_gateway_error_drops_the_key() {
         let line = safe_gateway_error(&"upstream rejected test-secret-value", "test-secret-value");
         assert!(!line.contains("test-secret-value"));
+    }
+
+    #[test]
+    fn openai_catalog_prefixes_bare_ids_and_keeps_the_window() {
+        let body = json!({
+            "data": [
+                {"id": "gpt-6-luna", "context_length": 128_000},
+                {"id": "openai:gpt-6-luna"},
+                {"id": "text-embedding-3-small"},
+            ]
+        });
+        let catalog = match catalog_from_kind(&body, CatalogKind::OpenAi) {
+            Ok(catalog) => catalog,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(
+            catalog.models,
+            vec![
+                "openai:gpt-6-luna".to_string(),
+                "openai:text-embedding-3-small".to_string(),
+            ]
+        );
+        assert_eq!(catalog.details[0].context_tokens, 128_000);
+        assert!(catalog.details[1].embedding);
+    }
+
+    #[test]
+    fn openai_key_lists_the_default_openai_host() {
+        let resolved = match resolve_catalog_parts(CatalogEnv {
+            gateway_key: None,
+            models_url: None,
+            origin_url: None,
+            gateway_url: None,
+            openai_key: Some("sk-test"),
+            openai_base: None,
+        }) {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(resolved.kind, CatalogKind::OpenAi);
+        assert_eq!(resolved.url, "https://api.openai.com/v1/models");
+        let key = resolved.key.expect("openai key");
+        assert_eq!(key.expose_secret(), "sk-test");
+    }
+
+    #[test]
+    fn openai_base_url_sets_the_list_path() {
+        let resolved = match resolve_catalog_parts(CatalogEnv {
+            gateway_key: Some(" "),
+            models_url: None,
+            origin_url: None,
+            gateway_url: Some("https://gateway.myharn.sh"),
+            openai_key: None,
+            openai_base: Some("https://api.openai.com/v1/"),
+        }) {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(resolved.kind, CatalogKind::OpenAi);
+        assert_eq!(resolved.url, "https://api.openai.com/v1/models");
+        assert!(resolved.key.is_none());
+    }
+
+    #[test]
+    fn gateway_key_keeps_the_gateway_list() {
+        let resolved = match resolve_catalog_parts(CatalogEnv {
+            gateway_key: Some("sgw-test"),
+            models_url: None,
+            origin_url: Some("https://origin.example"),
+            gateway_url: Some("https://gateway.myharn.sh"),
+            openai_key: Some("sk-test"),
+            openai_base: Some("https://api.openai.com"),
+        }) {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(resolved.kind, CatalogKind::Gateway);
+        assert_eq!(resolved.url, "https://origin.example/v1/models");
+        let key = resolved.key.expect("gateway key");
+        assert_eq!(key.expose_secret(), "sgw-test");
+    }
+
+    #[test]
+    fn missing_catalog_credentials_fail() {
+        let err = match resolve_catalog_parts(CatalogEnv {
+            gateway_key: None,
+            models_url: None,
+            origin_url: None,
+            gateway_url: None,
+            openai_key: Some("  "),
+            openai_base: None,
+        }) {
+            Ok(_) => panic!("missing credentials"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "model catalog credentials are missing");
     }
 }

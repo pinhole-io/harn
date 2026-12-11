@@ -146,7 +146,7 @@ pub fn thinking_levels(model: &str) -> Vec<String> {
     crate::server::catalog::reasoning_levels(model)
 }
 
-/// Non-embedding chat model ids from Harn's configured SuperGlue gateway catalog.
+/// Non-embedding chat model ids from the gateway or the OpenAI list.
 pub async fn model_catalog() -> Result<Vec<String>, RuntimeError> {
     let catalog = crate::server::catalog::fetch_model_catalog()
         .await

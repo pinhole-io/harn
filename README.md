@@ -467,12 +467,12 @@ The TUI writes the setting with `PUT /v1/config/core`.
 | `HARN_HOME` | User directory, default `~/.harn` |
 | `HARN_SESSION_DIR` | Session directory, replacing `$HARN_HOME/sessions` |
 | `HARN_RULES_DIR` | User rules directory |
-| `OPENAI_API_KEY` | OpenAI key (other providers use the SuperGlue env name) |
-| `OPENAI_BASE_URL` | OpenAI base URL |
+| `OPENAI_API_KEY` | OpenAI key. Also used by `GET /v1/models` when no gateway key is set |
+| `OPENAI_BASE_URL` | OpenAI base URL for turns and for the model catalog |
 | `SUPERGLUE_GATEWAY_URL` | SuperGlue gateway base URL (for example `https://gateway.myharn.sh`) |
-| `SUPERGLUE_GATEWAY_KEY` | SuperGlue gateway key for `GET /v1/models` and gateway-routed turns |
+| `SUPERGLUE_GATEWAY_KEY` | SuperGlue gateway key. When set, `GET /v1/models` uses the gateway |
 
-`GET /v1/models` calls `SUPERGLUE_GATEWAY_URL` (or `https://gateway.myharn.sh/v1/models` by default) with `SUPERGLUE_GATEWAY_KEY`. When both `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY` are set, Harn routes every provider (including `anthropic:*` and `typesafe:*`) through the gateway. When only `SUPERGLUE_GATEWAY_KEY` is set, chat uses direct provider keys. The catalog call fails when `SUPERGLUE_GATEWAY_KEY` is missing. The turn still runs.
+`GET /v1/models` calls the gateway when `SUPERGLUE_GATEWAY_KEY` is set. The URL is `SUPERGLUE_GATEWAY_MODELS_URL`, then `SUPERGLUE_GATEWAY_ORIGIN_URL` or `SUPERGLUE_GATEWAY_URL`, otherwise `https://gateway.myharn.sh/v1/models`. When that key is absent, `OPENAI_API_KEY` or `OPENAI_BASE_URL` loads `https://api.openai.com/v1/models` (or the configured base). Bare OpenAI ids gain an `openai:` prefix. When both `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY` are set, Harn routes every provider (including `anthropic:*` and `typesafe:*`) through the gateway. When the gateway route is absent, chat uses direct provider keys. The catalog call fails when neither a gateway key nor an OpenAI key or base URL is set. The turn still runs.
 
 ## Keel
 
