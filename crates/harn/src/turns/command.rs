@@ -10,8 +10,8 @@ use harn_protocol::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::hub::write_slot;
 use super::hub::{ActiveTurn, Job, PendingJob, TurnHub};
+use super::hub::{read_slot, write_slot};
 use super::limits::{
     INVALID_IMAGE, INVALID_MODEL, INVALID_SKILL, INVALID_THINKING, NO_TURN, TURN_FAILED,
     TURN_IN_PROGRESS,
@@ -640,6 +640,10 @@ impl TurnHub {
             _ => return CommandOutcome::BadRequest(INVALID_COMMAND_ID),
         };
         if !crate::config::valid_model(&model) {
+            return self.reject_stored(&command.command_id, INVALID_MODEL).await;
+        }
+        let thinking = read_slot(&self.thinking);
+        if !crate::server::catalog::accepts_thinking(&model, &thinking) {
             return self.reject_stored(&command.command_id, INVALID_MODEL).await;
         }
         let inner = self.inner.lock().await;

@@ -82,9 +82,12 @@ pub(crate) fn model_info(id: &str, known: Option<u32>) -> ModelInfo {
     }
 }
 
-/// Levels the picker may offer. SuperGlue wins when it has a table.
+/// Levels the picker may offer for a tool-using Chat Completions turn.
+///
+/// SuperGlue's tool table wins when it has one. An empty table keeps every
+/// configured level, because the model family is unknown.
 pub(crate) fn reasoning_levels(model: &str) -> Vec<String> {
-    let levels = superglue::chat::reasoning::supported_reasoning_efforts(model);
+    let levels = superglue::chat::reasoning::chat_tool_reasoning_efforts(model);
     if levels.is_empty() {
         crate::config::THINKING_LEVELS
             .iter()
@@ -93,6 +96,36 @@ pub(crate) fn reasoning_levels(model: &str) -> Vec<String> {
     } else {
         levels.iter().map(|level| (*level).to_string()).collect()
     }
+}
+
+/// `thinking` is allowed for `model` on a tool-using turn.
+///
+/// An empty thinking value is allowed. An empty table allows every level.
+pub(crate) fn accepts_thinking(model: &str, thinking: &str) -> bool {
+    let thinking = thinking.trim();
+    if thinking.is_empty() {
+        return true;
+    }
+    let levels = reasoning_levels(model);
+    levels.is_empty() || levels.iter().any(|level| level == thinking)
+}
+
+/// `thinking` when `model` accepts it. Otherwise the first published level.
+///
+/// An empty thinking value stays empty. The caller supplies the default.
+pub(crate) fn accepted_thinking(model: &str, thinking: &str) -> String {
+    let thinking = thinking.trim();
+    if thinking.is_empty() {
+        return String::new();
+    }
+    let levels = reasoning_levels(model);
+    if levels.is_empty() || levels.iter().any(|level| level == thinking) {
+        return thinking.to_string();
+    }
+    levels
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| thinking.to_string())
 }
 
 /// Where one catalog id came from.
@@ -456,14 +489,20 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_publishes_superglue_reasoning_levels() {
+    fn gpt6_luna_publishes_only_none_for_tool_turns() {
         let info = model_info("openai:gpt-6-luna", None);
         assert_eq!(info.context_tokens, 128_000);
+        assert_eq!(info.reasoning_levels, ["none"]);
+        assert!(!info.embedding);
+        assert!(!super::accepts_thinking("openai:gpt-6-luna", "high"));
         assert_eq!(
-            info.reasoning_levels,
+            super::accepted_thinking("openai:gpt-6-luna", "high"),
+            "none"
+        );
+        assert_eq!(
+            model_info("openai:gpt-5.4", None).reasoning_levels,
             ["none", "minimal", "low", "medium", "high", "xhigh"]
         );
-        assert!(!info.embedding);
     }
 
     #[test]

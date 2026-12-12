@@ -148,6 +148,16 @@ pub fn thinking_levels(model: &str) -> Vec<String> {
     crate::server::catalog::reasoning_levels(model)
 }
 
+/// `thinking` is allowed for `model` on a tool-using turn.
+pub fn accepts_thinking(model: &str, thinking: &str) -> bool {
+    crate::server::catalog::accepts_thinking(model, thinking)
+}
+
+/// `thinking` when `model` accepts it. Otherwise the first published level.
+pub fn accepted_thinking(model: &str, thinking: &str) -> String {
+    crate::server::catalog::accepted_thinking(model, thinking)
+}
+
 /// Non-embedding chat model ids from the gateway or the OpenAI list.
 pub async fn model_catalog() -> Result<Vec<String>, RuntimeError> {
     let catalog = crate::server::catalog::fetch_model_catalog()
@@ -1376,6 +1386,9 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let rows = session.threads().await.map_err(|error| error.to_string())?;
         let bad = session.set_model("bad model").await;
+        if session.set_model("openai:gpt-5.4").await.is_err() {
+            return Err("a reasoning model was rejected".to_string());
+        }
         let lowered = session.set_thinking("low").await;
         let bad_level = session.set_thinking("nope").await;
         let focused = session

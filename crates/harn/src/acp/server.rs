@@ -72,7 +72,12 @@ pub(crate) async fn ensure_server(base_url: &str) -> Result<Option<StartedServer
         .stderr(log)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|err| format!("harn server did not start: {}", crate::fault::safe_error(&err)))?;
+        .map_err(|err| {
+            format!(
+                "harn server did not start: {}",
+                crate::fault::safe_error(&err)
+            )
+        })?;
     let mut started = StartedServer { child };
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     while tokio::time::Instant::now() < deadline {

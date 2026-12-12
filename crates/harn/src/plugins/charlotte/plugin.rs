@@ -208,9 +208,8 @@ impl Charlotte {
         })
         .await
         .map_err(|err| format!("browser host failed: {}", crate::fault::safe_error(&err)))?;
-        let http = HttpClient::new(ClientConfig::default()).map_err(|err| {
-            format!("HTTP client failed: {}", crate::fault::safe_error(&err))
-        })?;
+        let http = HttpClient::new(ClientConfig::default())
+            .map_err(|err| format!("HTTP client failed: {}", crate::fault::safe_error(&err)))?;
         Ok(Self {
             host: Some(host),
             browser,

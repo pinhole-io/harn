@@ -458,8 +458,15 @@ impl TurnHub {
     }
 
     /// Thinking level used for the next completion.
+    ///
+    /// A stored level the active model rejects is replaced with one it accepts.
     pub(crate) fn current_thinking(&self) -> String {
-        read_slot(&self.thinking)
+        let raw = read_slot(&self.thinking);
+        let snapped = crate::server::catalog::accepted_thinking(&self.current_model(), &raw);
+        if snapped != raw {
+            write_slot(&self.thinking, &snapped);
+        }
+        snapped
     }
 
     /// Cancel the active model call. The turn task stores the error event.

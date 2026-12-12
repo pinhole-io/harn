@@ -718,10 +718,40 @@ async fn set_model_rejects_a_bad_name() {
 }
 
 #[tokio::test]
+async fn luna_rejects_a_reasoning_level_and_blocks_that_model() {
+    let (completer, _, _) = script(&["a"]);
+    let (hub, _) = hub(completer, Vec::new()).await;
+    let rejected = ack_of(hub.handle(set_thinking_command("t0", "high", "cli")).await);
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.error, INVALID_THINKING);
+    assert_eq!(hub.current_thinking(), "none");
+    let model = ack_of(
+        hub.handle(set_model_command("m1", "openai:gpt-5.4", "cli"))
+            .await,
+    );
+    assert!(model.accepted, "{}", model.error);
+    let high = ack_of(hub.handle(set_thinking_command("t1", "high", "cli")).await);
+    assert!(high.accepted, "{}", high.error);
+    let back = ack_of(
+        hub.handle(set_model_command("m2", "openai:gpt-6-luna", "cli"))
+            .await,
+    );
+    assert!(!back.accepted);
+    assert_eq!(back.error, INVALID_MODEL);
+    assert_eq!(hub.current_model(), "openai:gpt-5.4");
+    assert_eq!(hub.current_thinking(), "high");
+}
+
+#[tokio::test]
 async fn set_thinking_changes_the_level_for_the_next_turn() {
     let (completer, _, _) = script(&["a"]);
     let (hub, _) = hub(completer, Vec::new()).await;
     assert_eq!(hub.current_thinking(), "none");
+    let model = ack_of(
+        hub.handle(set_model_command("m0", "openai:gpt-5.4", "cli"))
+            .await,
+    );
+    assert!(model.accepted, "{}", model.error);
     let changed = ack_of(hub.handle(set_thinking_command("t1", "HIGH", "cli")).await);
     assert!(changed.accepted);
     assert_eq!(hub.current_thinking(), "high");
@@ -735,6 +765,11 @@ async fn set_thinking_changes_the_level_for_the_next_turn() {
 async fn summary_uses_no_thinking_and_the_turn_keeps_the_selected_level() {
     let (completer, _, _) = script(&["ok"]);
     let (hub, mut live) = hub(Arc::clone(&completer) as Arc<dyn Completer>, Vec::new()).await;
+    let model = ack_of(
+        hub.handle(set_model_command("m-think", "openai:gpt-5.4", "cli"))
+            .await,
+    );
+    assert!(model.accepted, "{}", model.error);
     let mut windows = std::collections::HashMap::new();
     windows.insert(hub.current_model(), 20_000);
     hub.context_windows.replace(windows);
