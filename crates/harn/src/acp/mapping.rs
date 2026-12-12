@@ -451,28 +451,28 @@ fn tool_diff(event: &v1::ToolEvent) -> Option<Diff> {
 }
 
 /// Plan entries from a successful `plan` tool result.
-pub(crate) fn plan_from_result(name: &str, arguments: &str, ok: bool) -> Option<Plan> {
-    if name != "plan" || !ok {
-        return None;
-    }
-    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    let entries = value.get("entries")?.as_array()?;
-    let mapped = entries
-        .iter()
-        .filter_map(|entry| {
-            let content = entry.get("content")?.as_str()?;
-            Some(PlanEntry::new(
-                content,
-                plan_priority(entry.get("priority").and_then(serde_json::Value::as_str)),
-                plan_status(entry.get("status").and_then(serde_json::Value::as_str)),
-            ))
-        })
-        .collect::<Vec<_>>();
-    if mapped.is_empty() {
-        None
-    } else {
-        Some(Plan::new(mapped))
-    }
+///
+/// An empty plan clears the list. `None` leaves the current list in place.
+pub(crate) fn plan_from_result(
+    name: &str,
+    arguments: &str,
+    result: &str,
+    ok: bool,
+    phase: i32,
+) -> Option<Plan> {
+    let steps = crate::plan_wire::plan_steps(name, arguments, result, ok, phase)?;
+    Some(Plan::new(
+        steps
+            .into_iter()
+            .map(|step| {
+                PlanEntry::new(
+                    step.content,
+                    plan_priority(Some(step.priority.as_str())),
+                    plan_status(Some(step.status.as_str())),
+                )
+            })
+            .collect(),
+    ))
 }
 
 fn plan_priority(value: Option<&str>) -> PlanEntryPriority {
@@ -513,8 +513,8 @@ fn resource_link(name: impl Into<String>, uri: impl Into<String>) -> ContentBloc
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_from_option, approval_options, prompt_parts, slash_command, stop_reason,
-        tool_kind, tool_update,
+        approval_from_option, approval_options, plan_from_result, prompt_parts, slash_command,
+        stop_reason, tool_kind, tool_update,
     };
     use agent_client_protocol::v1::schema::{
         ContentBlock, StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
@@ -687,6 +687,42 @@ mod tests {
         assert!(text.contains("tool: read"));
         assert!(text.contains("done"));
         assert!(!text.contains("finished"));
+    }
+
+    #[test]
+    fn a_commit_becomes_a_plan_and_delete_clears_it() {
+        let phase = v1::ToolPhase::Result as i32;
+        let committed = plan_from_result(
+            "plan",
+            r#"{"action":"commit","tasks":[{"title":"Add the route"}]}"#,
+            r#"{"message":"plan committed to registry"}"#,
+            true,
+            phase,
+        )
+        .expect("plan");
+        assert_eq!(committed.entries.len(), 1);
+        assert_eq!(committed.entries[0].content, "Add the route");
+        assert_eq!(
+            committed.entries[0].priority,
+            agent_client_protocol::v1::schema::PlanEntryPriority::Medium
+        );
+        assert_eq!(
+            committed.entries[0].status,
+            agent_client_protocol::v1::schema::PlanEntryStatus::Pending
+        );
+        let cleared =
+            plan_from_result("plan", r#"{"action":"delete"}"#, "", true, phase).expect("clear");
+        assert!(cleared.entries.is_empty());
+        assert!(
+            plan_from_result(
+                "plan",
+                r#"{"action":"get"}"#,
+                r#"{"tasks":[{"title":"Read"}]}"#,
+                true,
+                phase
+            )
+            .is_none()
+        );
     }
 
     fn text_of(content: &[ToolCallContent]) -> String {

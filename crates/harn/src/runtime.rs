@@ -107,6 +107,8 @@ pub enum TurnTrace {
     Thinking(String),
     /// A tool call, result, or block.
     Tool(String),
+    /// The plan list. An empty list clears it.
+    Plan(crate::plan_wire::PlanDraw),
 }
 
 /// The thread the window is showing.
@@ -669,6 +671,15 @@ impl Session {
                 let text = tool_line(&tool.name, tool.phase, &tool.error, &tool.arguments);
                 if !text.is_empty() {
                     on_trace(TurnTrace::Tool(text));
+                }
+                if let Some(draw) = crate::plan_wire::plan_draw(
+                    &tool.name,
+                    &tool.arguments,
+                    &tool.result,
+                    tool.ok,
+                    tool.phase,
+                ) {
+                    on_trace(TurnTrace::Plan(draw));
                 }
                 Ok(None)
             }

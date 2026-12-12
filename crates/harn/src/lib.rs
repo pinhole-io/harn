@@ -8,6 +8,7 @@ mod client;
 mod config;
 /// Example clients that use Harn.
 pub mod examples;
+mod plan_wire;
 mod plugins;
 mod prompting;
 pub mod runtime;

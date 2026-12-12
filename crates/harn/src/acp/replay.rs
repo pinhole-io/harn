@@ -90,7 +90,13 @@ fn replay_tool(entry_id: &str, tool: &v1::SessionTool) -> Vec<SessionUpdate> {
         ToolUpdate::Call(call) => updates.push(SessionUpdate::ToolCall(call)),
         ToolUpdate::Update(update) => updates.push(SessionUpdate::ToolCallUpdate(update)),
     }
-    if let Some(plan) = mapping::plan_from_result(&tool.name, &tool.arguments, tool.ok) {
+    if let Some(plan) = mapping::plan_from_result(
+        &tool.name,
+        &tool.arguments,
+        &tool.result,
+        tool.ok,
+        tool.phase,
+    ) {
         updates.push(SessionUpdate::Plan(plan));
     }
     updates
