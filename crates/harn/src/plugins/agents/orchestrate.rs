@@ -82,7 +82,8 @@ pub(crate) async fn run_orchestrate(
         Err(error) => return Err(TurnStop::Static(error)),
     };
     let mut volatile = prompt.volatile.clone();
-    volatile.push(ORCHESTRATE_NOTE.to_string());
+    let append = agents.lua_policy().note;
+    volatile.push(compose_note(append.as_deref()));
     volatile.push(summary);
     let prompt = PromptBlocks {
         cached: prompt.cached.clone(),
@@ -109,9 +110,16 @@ pub(crate) async fn run_orchestrate(
     result
 }
 
+fn compose_note(append: Option<&str>) -> String {
+    match append.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(append) => format!("{ORCHESTRATE_NOTE}{append}\n"),
+        None => ORCHESTRATE_NOTE.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ORCHESTRATE_NOTE;
+    use super::{LEAD_TOOLS, ORCHESTRATE_NOTE, compose_note};
 
     #[test]
     fn orchestrate_lead_coordinates_and_spawns_the_work() {
@@ -147,5 +155,18 @@ mod tests {
         );
         assert!(ORCHESTRATE_NOTE.contains("Omit `allowed_tools` to use that role's list."));
         assert!(ORCHESTRATE_NOTE.contains("workspace is not a git root"));
+    }
+
+    #[test]
+    fn a_lua_append_follows_the_rust_note() {
+        let text = compose_note(Some("Use explorer for docs."));
+        assert!(text.starts_with(ORCHESTRATE_NOTE));
+        assert!(text.contains("You coordinate this turn."));
+        assert!(text.trim_end().ends_with("Use explorer for docs."));
+        assert_eq!(compose_note(None), ORCHESTRATE_NOTE);
+        assert_eq!(compose_note(Some("   ")), ORCHESTRATE_NOTE);
+        assert!(!LEAD_TOOLS.contains(&"read"));
+        assert!(!LEAD_TOOLS.contains(&"shell"));
+        assert!(LEAD_TOOLS.contains(&"agents"));
     }
 }

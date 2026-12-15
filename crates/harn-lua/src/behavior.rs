@@ -304,6 +304,7 @@ fn scan_calls(source: &str) -> (bool, bool) {
             if call_name(rest, "check")
                 || call_name(rest, "config")
                 || call_name(rest, "every")
+                || call_name(rest, "note")
                 || call_name(rest, "on")
                 || call_name(rest, "permissions")
                 || call_name(rest, "tool")

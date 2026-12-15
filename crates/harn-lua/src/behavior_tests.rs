@@ -27,7 +27,7 @@ fn record(file: &str) -> FailureRecord {
 const ROLE: &str = r#"harn.role({
   name = "explorer",
   tools = { "read", "ls", "grep" },
-  instructions = "Read the named paths.",
+  instructions = "Read the named paths.\ndone: yes",
 })
 "#;
 
@@ -97,7 +97,10 @@ fn accept_copies_behavior_only_after_the_suite_passes() {
     let Some(role) = policy.role("explorer") else {
         panic!("explorer role");
     };
-    assert_eq!(role.instructions.as_deref(), Some("Read the named paths."));
+    assert_eq!(
+        role.instructions.as_deref(),
+        Some("Read the named paths.\ndone: yes")
+    );
     assert_eq!(role.tools, ["read", "ls", "grep"]);
     assert!(!lua_dir.join("config.lua").exists());
     let copied = fs::read_to_string(lua_dir.join("behavior/roles.lua"))
@@ -153,4 +156,17 @@ fn a_check_call_does_not_enter_the_active_config() {
     assert!(!lua_dir.join("behavior/prompt.lua").exists());
     let _ = fs::remove_dir_all(&proposal);
     let _ = fs::remove_dir_all(&lua_dir);
+}
+
+#[test]
+fn a_note_call_is_not_a_behavior_edit() {
+    let proposal = scratch("note");
+    let source = "harn.role({\n  name = \"explorer\",\n  tools = { \"read\", \"ls\", \"grep\" },\n  instructions = \"Read the named paths.\\ndone: yes\",\n})\nharn.note({ text = \"Use explorer for docs.\" })\n";
+    let Err(error) = write_behavior(&proposal, "roles.lua", source) else {
+        panic!("a note call was stored");
+    };
+    assert_eq!(error.to_string(), "authority call is not a behavior edit");
+    assert!(!error.to_string().contains("Use explorer for docs."));
+    assert!(!proposal.join("behavior/roles.lua").exists());
+    let _ = fs::remove_dir_all(&proposal);
 }

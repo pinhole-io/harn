@@ -294,7 +294,7 @@ async fn behavior_edit_applies_after_turns_evals() {
     let role = r#"harn.role({
   name = "explorer",
   tools = { "read", "ls", "grep" },
-  instructions = "Read the named paths.",
+  instructions = "Read the named paths.\ndone: yes",
 })
 "#;
     harn_lua::write_behavior(&proposal.0, "roles.lua", role)

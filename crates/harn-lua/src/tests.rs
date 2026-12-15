@@ -228,6 +228,122 @@ harn.permissions({
 }
 
 #[test]
+fn a_role_that_drops_the_done_phrase_fails_the_load() {
+    let root = dir("done-phrase");
+    write(
+        &root.join("behavior/roles.lua"),
+        r#"
+harn.role({
+  name = "explorer",
+  tools = { "read", "ls", "grep" },
+  instructions = "Read the named paths.",
+})
+"#,
+    );
+    match Runtime::open(root.clone()) {
+        Err(LuaError::Message(message)) => {
+            assert!(message.contains("explorer instructions omit done: yes"));
+            assert!(!message.contains("Read the named paths"));
+        }
+        Ok(_) => panic!("explorer instructions dropped the done line"),
+        Err(error) => panic!("{error}"),
+    }
+    write(
+        &root.join("behavior/roles.lua"),
+        r#"
+harn.role({
+  name = "reviewer",
+  tools = { "read", "ls", "grep" },
+  instructions = "End with verdict: accept.",
+})
+"#,
+    );
+    match Runtime::open(root.clone()) {
+        Err(LuaError::Message(message)) => {
+            assert!(message.contains("reviewer instructions omit the verdict line"));
+            assert!(!message.contains("End with"));
+        }
+        Ok(_) => panic!("reviewer instructions dropped the reject line"),
+        Err(error) => panic!("{error}"),
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generic_instructions_do_not_need_a_done_line() {
+    let root = dir("generic-role");
+    write(
+        &root.join("behavior/roles.lua"),
+        r#"
+harn.role({
+  name = "generic",
+  tools = { "read" },
+  instructions = "Finish the assigned task.",
+})
+harn.role({
+  name = "reviewer",
+  tools = { "read", "ls", "grep" },
+  instructions = "End with one line: verdict: accept or verdict: reject.",
+})
+"#,
+    );
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let Some(generic) = policy.role("generic") else {
+        panic!("generic role");
+    };
+    assert_eq!(
+        generic.instructions.as_deref(),
+        Some("Finish the assigned task.")
+    );
+    let Some(reviewer) = policy.role("reviewer") else {
+        panic!("reviewer role");
+    };
+    assert!(
+        reviewer
+            .instructions
+            .as_deref()
+            .is_some_and(|text| text.contains("verdict: accept"))
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_bad_note_keeps_the_previous_append() {
+    let root = dir("note");
+    write(
+        &root.join("config.lua"),
+        "harn.note({ text = \"Use explorer for docs.\" })\n",
+    );
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
+    write(&root.join("config.lua"), "harn.note({ text = \"\" })\n");
+    match runtime.reload_if_changed() {
+        Ok(Reload::Failed(message)) => {
+            assert!(message.contains("note text is invalid"));
+            assert!(!message.contains("Use explorer for docs."));
+        }
+        other => panic!("reload was {other:?}"),
+    }
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
+    write(
+        &root.join("behavior/roles.lua"),
+        "harn.note({ text = \"hidden append\" })\n",
+    );
+    match runtime.reload_if_changed() {
+        Ok(Reload::Failed(message)) => {
+            assert!(message.contains("authority call is not a behavior edit"));
+        }
+        other => panic!("reload was {other:?}"),
+    }
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn unknown_config_keys_fail_the_load() {
     let root = dir("unknown");
     write(
@@ -537,7 +653,7 @@ fn an_explorer_overlay_keeps_only_tools_inside_the_ceiling() {
 harn.role({
   name = "explorer",
   tools = { "shell", "read", "ls", "grep" },
-  instructions = "Look only.",
+  instructions = "Look only.\ndone: yes",
 })
 "#,
     );
@@ -545,7 +661,7 @@ harn.role({
     let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
     let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
     assert_eq!(role.tools, vec!["read", "ls", "grep"]);
-    assert_eq!(role.instructions.as_deref(), Some("Look only."));
+    assert_eq!(role.instructions.as_deref(), Some("Look only.\ndone: yes"));
     let _ = fs::remove_dir_all(&root);
 }
 

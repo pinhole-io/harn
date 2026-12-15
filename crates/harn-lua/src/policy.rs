@@ -10,6 +10,7 @@ use crate::error::LuaError;
 
 const MAX_INSTRUCTIONS: usize = 4 * 1024;
 const MAX_IDENTITY: usize = 8 * 1024;
+const MAX_NOTE: usize = 4 * 1024;
 const MAX_CHECK: usize = 512;
 const MAX_TOOLS: usize = 32;
 
@@ -66,6 +67,8 @@ pub struct PolicySpec {
     pub roles: BTreeMap<String, RoleOverlay>,
     /// Checks this layer set.
     pub checks: BTreeMap<String, CheckSpec>,
+    /// Text placed after the Rust orchestrate note. `None` leaves that note alone.
+    pub note: Option<String>,
 }
 
 impl PolicySpec {
@@ -102,6 +105,7 @@ impl PolicySpec {
             identity: user.identity.or(package.identity),
             roles,
             checks,
+            note: user.note.or(package.note),
         })
     }
 
@@ -140,7 +144,9 @@ pub(super) fn store_role(spec: &Table, slot: &std::sync::Mutex<PolicySpec>) -> m
     let tools = tool_list(spec, ceiling)?;
     let instructions = match spec.get::<Option<String>>("instructions")? {
         Some(text) if !text.is_empty() => {
-            Some(bounded(&text, MAX_INSTRUCTIONS, "role instructions")?)
+            let text = bounded(&text, MAX_INSTRUCTIONS, "role instructions")?;
+            require_done_phrase(&name, &text)?;
+            Some(text)
         }
         _ => None,
     };
@@ -152,6 +158,17 @@ pub(super) fn store_role(spec: &Table, slot: &std::sync::Mutex<PolicySpec>) -> m
             instructions,
         },
     );
+    Ok(())
+}
+
+pub(super) fn store_note(spec: &Table, slot: &std::sync::Mutex<PolicySpec>) -> mlua::Result<()> {
+    let text: String = spec.get("text")?;
+    if text.len() > MAX_NOTE || text.trim().is_empty() || text.chars().any(forbidden_note_char) {
+        return Err(mlua::Error::external("note text is invalid"));
+    }
+    slot.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .note = Some(text);
     Ok(())
 }
 
@@ -251,6 +268,30 @@ fn valid_tool(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
+fn require_done_phrase(role: &str, instructions: &str) -> mlua::Result<()> {
+    let required: &[&str] = match role {
+        "explorer" => &["done: yes"],
+        "reviewer" => &["verdict: accept", "verdict: reject"],
+        _ => return Ok(()),
+    };
+    if required.iter().any(|phrase| !instructions.contains(phrase)) {
+        return Err(mlua::Error::external(phrase_error(role)));
+    }
+    Ok(())
+}
+
+fn phrase_error(role: &str) -> &'static str {
+    match role {
+        "explorer" => "explorer instructions omit done: yes",
+        "reviewer" => "reviewer instructions omit the verdict line",
+        _ => "role instructions omit the done line",
+    }
+}
+
+fn forbidden_note_char(ch: char) -> bool {
+    ch.is_control() && ch != '\n' && ch != '\t'
+}
+
 fn bounded(value: &str, max: usize, label: &str) -> mlua::Result<String> {
     if value.len() > max || value.contains('\0') {
         return Err(mlua::Error::external(format!("{label} is invalid")));
@@ -263,4 +304,27 @@ fn intersect(user: &[String], package: &[String]) -> Vec<String> {
         .filter(|name| package.iter().any(|other| other == *name))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PolicySpec;
+
+    #[test]
+    fn the_user_note_wins_over_the_package_note() {
+        let user = PolicySpec {
+            note: Some("user rule".to_string()),
+            ..PolicySpec::default()
+        };
+        let package = PolicySpec {
+            note: Some("package rule".to_string()),
+            ..PolicySpec::default()
+        };
+        let merged =
+            PolicySpec::merge(user, package.clone()).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(merged.note.as_deref(), Some("user rule"));
+        let package_only = PolicySpec::merge(PolicySpec::default(), package)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(package_only.note.as_deref(), Some("package rule"));
+    }
 }

@@ -347,7 +347,7 @@ The loop may write `prompt.lua`, `roles.lua`, and `middleware/<name>.lua`.
 `harn lua show` prints the failure record and that one file.
 It does not print the session transcript.
 `harn lua accept` copies the behavior files into the user Lua directory after `turns/evals` passes.
-Permissions, config, and checks stay unread. A failed stamp leaves the active files in place.
+Permissions, config, checks, and `harn.note` stay unread. A failed stamp leaves the active files in place.
 `/config` still writes `config.toml`.
 
 A project package loads only from `lua_packages` in `config.toml` or from `HARN_LUA_PACKAGES`.
@@ -359,11 +359,18 @@ A package cannot turn a user deny into an allow.
 `harn.role`, `harn.prompt`, and `harn.check` record policy when the file loads.
 They do not spawn a process or call a tool.
 `harn.role` accepts `generic`, `explorer`, `implementer`, `tester`, or `reviewer`.
+Explorer instructions must include `done: yes`.
+Reviewer instructions must include `verdict: accept` and `verdict: reject`.
+The swarm still checks those lines. Lua cannot choose a new done rule.
 The tool list can only narrow the Rust ceiling for that role.
 Explorer stays inside `read`, `ls`, and `grep`.
 A tool outside the ceiling is dropped.
 A list that keeps no tools fails the load.
 `harn.prompt` replaces the primary identity.
+`harn.note` appends text after the orchestrate note.
+The Rust note stays. The lead tool list stays.
+A behavior proposal cannot call `harn.note`.
+An empty or oversized note fails the load and keeps the previous files.
 `harn.check` sets the `code` command or the `config` path.
 A `verify:` note or a `config_path:` note still overrides one run.
 The approval gate still runs for `shell` and `read`.

@@ -140,6 +140,13 @@ pub(super) fn install_host(
             .map_err(lua_message)?,
     )
     .map_err(lua_message)?;
+    let note_slot = Arc::clone(&slots.policy);
+    harn.set(
+        "note",
+        lua.create_function(move |_lua, spec: Table| policy::store_note(&spec, &note_slot))
+            .map_err(lua_message)?,
+    )
+    .map_err(lua_message)?;
     let check_slot = slots.policy;
     harn.set(
         "check",
