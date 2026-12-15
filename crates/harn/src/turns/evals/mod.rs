@@ -321,6 +321,19 @@ async fn behavior_edit_applies_after_turns_evals() {
     harn_lua::record_eval(&proposal.0, true).unwrap_or_else(|error| panic!("{error}"));
     harn_lua::accept_behavior(&lua_dir.0, &proposal.0).unwrap_or_else(|error| panic!("{error}"));
     assert!(lua_dir.0.join("behavior/roles.lua").is_file());
+    stamp_env_proposal();
+}
+
+fn stamp_env_proposal() {
+    let Ok(id) = std::env::var("HARN_BEHAVIOR_STAMP") else {
+        return;
+    };
+    if id.is_empty() {
+        return;
+    }
+    let path = crate::behavior::proposal_dir(&crate::behavior::home(), &id)
+        .unwrap_or_else(|error| panic!("{error}"));
+    crate::behavior::record_eval(&path, true).unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test]

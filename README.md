@@ -344,9 +344,11 @@ Search order for that directory:
 A behavior proposal lives under `$HARN_HOME/proposals/<id>/behavior`.
 The loop may write `prompt.lua`, `roles.lua`, and `middleware/<name>.lua`.
 `harn lua propose` writes one of those files.
+`harn lua failure` writes the failure record for that file.
 `harn lua show` prints the failure record and that one file.
 It does not print the session transcript.
-`harn lua accept` copies the behavior files into the user Lua directory after `turns/evals` passes.
+`harn lua eval` runs `turns/evals` and writes the stamp when the suite passes.
+`harn lua accept` copies the behavior files into the user Lua directory after that stamp exists.
 Permissions, config, checks, and `harn.note` stay unread. A failed stamp leaves the active files in place.
 `/config` still writes `config.toml`.
 

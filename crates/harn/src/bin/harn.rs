@@ -269,6 +269,33 @@ enum LuaCommand {
         #[arg(long)]
         id: String,
     },
+    /// Write the failure record for one behavior file.
+    Failure {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+        /// Conversation id.
+        #[arg(long)]
+        conversation: String,
+        /// Command id inside that conversation.
+        #[arg(long)]
+        command_id: String,
+        /// `prompt.lua`, `roles.lua`, or `middleware/<name>.lua`.
+        #[arg(long)]
+        file: String,
+        /// One line that names what the agent did.
+        #[arg(long)]
+        action: String,
+        /// `fail` or `pass`.
+        #[arg(long, default_value = "fail")]
+        verifier: String,
+    },
+    /// Run `turns/evals` and stamp the proposal when the suite passes.
+    Eval {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -378,6 +405,73 @@ fn show_behavior(id: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn fail_behavior(
+    id: &str,
+    conversation: &str,
+    command_id: &str,
+    file: &str,
+    action: &str,
+    verifier: &str,
+) -> Result<(), CliError> {
+    let proposal = proposal_path(id)?;
+    harn::behavior::store_failure(
+        &proposal,
+        &harn::behavior::FailureRecord {
+            conversation_id: conversation.to_string(),
+            command_id: command_id.to_string(),
+            verifier: verifier.to_string(),
+            action: action.to_string(),
+            file: file.to_string(),
+        },
+    )
+    .map_err(|error| CliError::Behavior(error.to_string()))
+}
+
+fn eval_behavior(id: &str) -> Result<(), CliError> {
+    let proposal = proposal_path(id)?;
+    let workspace = harn_workspace()?;
+    let status = Process::new("cargo")
+        .arg("test")
+        .arg("-p")
+        .arg("harn")
+        .arg("--lib")
+        .arg("--")
+        .arg("behavior_edit_applies_after_turns_evals")
+        .arg("--exact")
+        .current_dir(&workspace)
+        .env("HARN_BEHAVIOR_STAMP", id)
+        .status()
+        .map_err(|_| CliError::Behavior("turns/evals is not available".to_string()))?;
+    if !status.success() {
+        return Err(CliError::Behavior("turns/evals has not passed".to_string()));
+    }
+    let text = std::fs::read_to_string(proposal.join("eval.json"))
+        .map_err(|_| CliError::Behavior("turns/evals has not passed".to_string()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| CliError::Behavior("turns/evals has not passed".to_string()))?;
+    let suite = value.get("suite").and_then(|item| item.as_str());
+    let passed = value.get("passed").and_then(|item| item.as_bool());
+    if suite != Some(harn_lua::EVAL_SUITE) || passed != Some(true) {
+        return Err(CliError::Behavior("turns/evals has not passed".to_string()));
+    }
+    Ok(())
+}
+
+fn harn_workspace() -> Result<PathBuf, CliError> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let Some(workspace) = manifest.parent().and_then(Path::parent) else {
+        return Err(CliError::Behavior(
+            "turns/evals is not available".to_string(),
+        ));
+    };
+    if !workspace.join("Cargo.toml").is_file() {
+        return Err(CliError::Behavior(
+            "turns/evals is not available".to_string(),
+        ));
+    }
+    Ok(workspace.to_path_buf())
+}
+
 fn accept_behavior(id: &str) -> Result<(), CliError> {
     let config = Config::load(CliOverrides::default())?;
     let Some(lua_dir) = config.user_lua_dir() else {
@@ -457,6 +551,15 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
             } => propose_behavior(&id, &file, body_file),
             LuaCommand::Show { id } => show_behavior(&id),
             LuaCommand::Accept { id } => accept_behavior(&id),
+            LuaCommand::Failure {
+                id,
+                conversation,
+                command_id,
+                file,
+                action,
+                verifier,
+            } => fail_behavior(&id, &conversation, &command_id, &file, &action, &verifier),
+            LuaCommand::Eval { id } => eval_behavior(&id),
         },
         Command::Plugins => {
             let config = Config::load(CliOverrides::default())?;
