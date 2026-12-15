@@ -86,6 +86,84 @@ pub fn store_failure(proposal: &Path, record: &FailureRecord) -> Result<(), LuaE
     write_private(&proposal.join("failure.json"), &body)
 }
 
+/// One proposal directory the settings page can list.
+///
+/// `source` stays out of this row. Show reads that file on selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalSummary {
+    /// Directory name under `proposals/`.
+    pub id: String,
+    /// Behavior file from the failure record. Empty when the record is absent.
+    pub file: String,
+    /// Short action from the failure record. Empty when the record is absent.
+    pub action: String,
+    /// True when `turns/evals` has passed.
+    pub ready: bool,
+}
+
+const MAX_PROPOSALS: usize = 64;
+
+/// List proposal directories under `home/proposals`.
+///
+/// A missing directory is an empty list. Symlinks and invalid names are skipped.
+/// The list stops at 64 directories.
+pub fn list_proposals(home: &Path) -> Result<Vec<ProposalSummary>, LuaError> {
+    let root = home.join("proposals");
+    let meta = match fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(LuaError::Message(
+                "proposal list is unavailable".to_string(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(LuaError::Message(
+            "proposal list is unavailable".to_string(),
+        ));
+    }
+    let entries = fs::read_dir(&root)
+        .map_err(|_| LuaError::Message("proposal list is unavailable".to_string()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|_| LuaError::Message("proposal list is unavailable".to_string()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|_| LuaError::Message("proposal list is unavailable".to_string()))?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_id(&name) {
+            continue;
+        }
+        names.push(name);
+        if names.len() > MAX_PROPOSALS {
+            return Err(LuaError::Message("too many proposals".to_string()));
+        }
+    }
+    names.sort();
+    let mut rows = Vec::with_capacity(names.len());
+    for id in names {
+        let path = root.join(&id);
+        let (file, action) = match read_record(&path) {
+            Ok(record) => (record.file, record.action),
+            Err(_) => (String::new(), String::new()),
+        };
+        rows.push(ProposalSummary {
+            id,
+            file,
+            action,
+            ready: matches!(eval_passed(&path), Ok(true)),
+        });
+    }
+    Ok(rows)
+}
+
 /// Read the failure record and the one behavior file it names.
 ///
 /// This function does not open a session transcript, a permission file,

@@ -32,6 +32,56 @@ const ROLE: &str = r#"harn.role({
 "#;
 
 #[test]
+fn list_returns_valid_dirs_and_skips_the_rest() {
+    let home = scratch("list");
+    let root = home.join("proposals");
+    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+    let role_fix = root.join("role-fix");
+    fs::create_dir_all(&role_fix).unwrap_or_else(|error| panic!("{error}"));
+    store_failure(&role_fix, &record("roles.lua")).unwrap_or_else(|error| panic!("{error}"));
+    write_behavior(&role_fix, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error}"));
+    record_eval(&role_fix, true).unwrap_or_else(|error| panic!("{error}"));
+    fs::write(
+        role_fix.join("transcript.jsonl"),
+        "TRANSCRIPT_CANARY_9f2c\n",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(root.join("other-fix")).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(root.join("Nope")).unwrap_or_else(|error| panic!("{error}"));
+    fs::write(root.join("notes.txt"), "x").unwrap_or_else(|error| panic!("{error}"));
+    std::os::unix::fs::symlink(&role_fix, root.join("linked"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let rows = list_proposals(&home).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "other-fix");
+    assert!(rows[0].file.is_empty());
+    assert!(!rows[0].ready);
+    assert_eq!(rows[1].id, "role-fix");
+    assert_eq!(rows[1].file, "roles.lua");
+    assert!(rows[1].ready);
+    assert!(!rows[1].action.contains("TRANSCRIPT_CANARY_9f2c"));
+    let empty = list_proposals(&scratch("empty")).unwrap_or_else(|error| panic!("{error}"));
+    assert!(empty.is_empty());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn list_stops_when_the_directory_is_too_large() {
+    let home = scratch("cap");
+    let root = home.join("proposals");
+    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+    for index in 0..65 {
+        fs::create_dir(root.join(format!("item-{index:02}")))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let Err(error) = list_proposals(&home) else {
+        panic!("the cap was ignored");
+    };
+    assert_eq!(error.to_string(), "too many proposals");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn proposer_reads_the_record_and_not_the_transcript() {
     let proposal = scratch("read");
     store_failure(&proposal, &record("roles.lua")).unwrap_or_else(|error| panic!("{error}"));

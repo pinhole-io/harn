@@ -4,8 +4,8 @@
 //! `accept_behavior` copies them into the user Lua directory after `turns/evals` passes.
 
 pub use harn_lua::{
-    FailureRecord, ProposerView, accept_behavior, proposal_dir, read_proposer, record_eval,
-    store_failure, write_behavior,
+    FailureRecord, ProposalSummary, ProposerView, accept_behavior, list_proposals, proposal_dir,
+    read_proposer, record_eval, store_failure, write_behavior,
 };
 
 /// `$HARN_HOME`, or `~/.harn`.

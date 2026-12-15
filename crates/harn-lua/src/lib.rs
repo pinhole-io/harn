@@ -17,8 +17,8 @@ mod tests;
 
 pub use automations::{AutomationSpec, FireReport, Schedule, When};
 pub use behavior::{
-    EVAL_SUITE, FailureRecord, ProposerView, accept_behavior, proposal_dir, read_proposer,
-    record_eval, require_behavior, store_failure, write_behavior,
+    EVAL_SUITE, FailureRecord, ProposalSummary, ProposerView, accept_behavior, list_proposals,
+    proposal_dir, read_proposer, record_eval, require_behavior, store_failure, write_behavior,
 };
 pub use error::LuaError;
 pub use overlay::{ConfigOverlay, SettingValue, Snapshot};

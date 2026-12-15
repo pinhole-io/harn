@@ -436,7 +436,7 @@ fn eval_behavior(id: &str) -> Result<(), CliError> {
         .arg("harn")
         .arg("--lib")
         .arg("--")
-        .arg("behavior_edit_applies_after_turns_evals")
+        .arg("turns::evals::behavior_edit_applies_after_turns_evals")
         .arg("--exact")
         .current_dir(&workspace)
         .env("HARN_BEHAVIOR_STAMP", id)
