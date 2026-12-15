@@ -4,6 +4,7 @@
 //! Clients attach to the server.
 
 pub mod acp;
+pub mod behavior;
 mod client;
 mod config;
 /// Example clients that use Harn.

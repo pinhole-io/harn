@@ -280,6 +280,50 @@ fn has(names: &[String], tool: &str) -> bool {
 }
 
 #[tokio::test]
+async fn behavior_edit_applies_after_turns_evals() {
+    let model = EvalModel::new("answer", Script::Reply(ANSWER));
+    let text = run_prompt(
+        Arc::clone(&model),
+        CoordinationMode::Single,
+        "explain a Rust lifetime",
+    )
+    .await;
+    assert_eq!(text, ANSWER);
+    let proposal = scratch();
+    let lua_dir = scratch();
+    let role = r#"harn.role({
+  name = "explorer",
+  tools = { "read", "ls", "grep" },
+  instructions = "Read the named paths.",
+})
+"#;
+    harn_lua::write_behavior(&proposal.0, "roles.lua", role)
+        .unwrap_or_else(|error| panic!("{error}"));
+    harn_lua::store_failure(
+        &proposal.0,
+        &harn_lua::FailureRecord {
+            conversation_id: "abc123".to_string(),
+            command_id: "c1".to_string(),
+            verifier: "pass".to_string(),
+            action: "the scripted reply matched".to_string(),
+            file: "roles.lua".to_string(),
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let view = harn_lua::read_proposer(&proposal.0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(view.file, "roles.lua");
+    assert!(!view.action.contains(ANSWER));
+    assert!(!view.source.contains(ANSWER));
+    let Err(blocked) = harn_lua::accept_behavior(&lua_dir.0, &proposal.0) else {
+        panic!("accept ran before the suite");
+    };
+    assert_eq!(blocked.to_string(), "turns/evals has not passed");
+    harn_lua::record_eval(&proposal.0, true).unwrap_or_else(|error| panic!("{error}"));
+    harn_lua::accept_behavior(&lua_dir.0, &proposal.0).unwrap_or_else(|error| panic!("{error}"));
+    assert!(lua_dir.0.join("behavior/roles.lua").is_file());
+}
+
+#[tokio::test]
 async fn answer_keeps_the_scripted_sentence() {
     let model = EvalModel::new("answer", Script::Reply(ANSWER));
     let text = run_prompt(

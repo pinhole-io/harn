@@ -18,6 +18,8 @@ pub fn has_sources(dir: &Path) -> bool {
     dir_has_lua(&dir.join("middleware"))
         || dir_has_lua(&dir.join("automations"))
         || dir_has_lua(&dir.join("tools"))
+        || dir_has_lua(&dir.join("behavior"))
+        || dir_has_lua(&dir.join("behavior").join("middleware"))
 }
 
 pub(super) fn read_files(dir: &Path) -> Result<Vec<(PathBuf, String)>, LuaError> {
@@ -36,6 +38,31 @@ pub(super) fn read_files(dir: &Path) -> Result<Vec<(PathBuf, String)>, LuaError>
         let folder = dir.join(relative);
         if folder.is_dir() {
             files.extend(read_folder(&folder)?);
+        }
+    }
+    files.extend(read_behavior(dir)?);
+    Ok(files)
+}
+
+fn read_behavior(dir: &Path) -> Result<Vec<(PathBuf, String)>, LuaError> {
+    let root = dir.join("behavior");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for name in ["prompt.lua", "roles.lua"] {
+        let path = root.join(name);
+        if path.is_file() {
+            let (path, text) = read_source(&path)?;
+            crate::behavior::require_behavior(&text)?;
+            files.push((path, text));
+        }
+    }
+    let folder = root.join("middleware");
+    if folder.is_dir() {
+        for (path, text) in read_folder(&folder)? {
+            crate::behavior::require_behavior(&text)?;
+            files.push((path, text));
         }
     }
     Ok(files)

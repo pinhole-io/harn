@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -245,6 +245,30 @@ enum EventCommand {
 enum LuaCommand {
     /// Run `tests/*.lua` in the user directory and in opted-in packages.
     Test,
+    /// Write one behavior file into a proposal.
+    Propose {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+        /// `prompt.lua`, `roles.lua`, or `middleware/<name>.lua`.
+        #[arg(long)]
+        file: String,
+        /// Read the body from this file. Omit to read stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
+    /// Print the failure record and the one behavior file it names.
+    Show {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+    },
+    /// Copy behavior Lua after `turns/evals` passes.
+    Accept {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -269,6 +293,8 @@ enum CliError {
     Acp(String),
     #[error("lua tests failed")]
     LuaTests,
+    #[error("{0}")]
+    Behavior(String),
 }
 
 #[tokio::main]
@@ -315,6 +341,50 @@ fn run_lua_tests() -> Result<(), CliError> {
     } else {
         Ok(())
     }
+}
+
+fn proposal_path(id: &str) -> Result<PathBuf, CliError> {
+    harn::behavior::proposal_dir(&harn::behavior::home(), id)
+        .map_err(|error| CliError::Behavior(error.to_string()))
+}
+
+fn propose_behavior(id: &str, file: &str, body_file: Option<PathBuf>) -> Result<(), CliError> {
+    let mut text = String::new();
+    if let Some(path) = body_file {
+        text = std::fs::read_to_string(&path).map_err(|source| {
+            CliError::Behavior(format!("failed to read {}: {source}", path.display()))
+        })?;
+    } else {
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|source| CliError::Behavior(format!("failed to read stdin: {source}")))?;
+    }
+    if text.len() > 64 * 1024 {
+        return Err(CliError::Behavior("behavior file is invalid".to_string()));
+    }
+    harn::behavior::write_behavior(&proposal_path(id)?, file, &text)
+        .map_err(|error| CliError::Behavior(error.to_string()))
+}
+
+fn show_behavior(id: &str) -> Result<(), CliError> {
+    let view = harn::behavior::read_proposer(&proposal_path(id)?)
+        .map_err(|error| CliError::Behavior(error.to_string()))?;
+    println!("conversation_id={}", view.conversation_id);
+    println!("command_id={}", view.command_id);
+    println!("verifier={}", view.verifier);
+    println!("file={}", view.file);
+    println!("action={}", view.action);
+    println!("{}", view.source);
+    Ok(())
+}
+
+fn accept_behavior(id: &str) -> Result<(), CliError> {
+    let config = Config::load(CliOverrides::default())?;
+    let Some(lua_dir) = config.user_lua_dir() else {
+        return Err(CliError::Behavior("lua directory is missing".to_string()));
+    };
+    harn::behavior::accept_behavior(lua_dir, &proposal_path(id)?)
+        .map_err(|error| CliError::Behavior(error.to_string()))
 }
 
 fn resolve_url(url: Option<String>) -> Result<String, CliError> {
@@ -380,6 +450,13 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
         }
         Command::Lua { command } => match command {
             LuaCommand::Test => run_lua_tests(),
+            LuaCommand::Propose {
+                id,
+                file,
+                body_file,
+            } => propose_behavior(&id, &file, body_file),
+            LuaCommand::Show { id } => show_behavior(&id),
+            LuaCommand::Accept { id } => accept_behavior(&id),
         },
         Command::Plugins => {
             let config = Config::load(CliOverrides::default())?;

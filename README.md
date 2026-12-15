@@ -340,6 +340,14 @@ Search order for that directory:
 `automations/*.lua` registers schedules and event handlers.
 `tools/*.lua` registers small tools with `harn.tool`.
 `tests/*.lua` holds `harn.test` cases. `harn lua test` runs them.
+
+A behavior proposal lives under `$HARN_HOME/proposals/<id>/behavior`.
+The loop may write `prompt.lua`, `roles.lua`, and `middleware/<name>.lua`.
+`harn lua propose` writes one of those files.
+`harn lua show` prints the failure record and that one file.
+It does not print the session transcript.
+`harn lua accept` copies the behavior files into the user Lua directory after `turns/evals` passes.
+Permissions, config, and checks stay unread. A failed stamp leaves the active files in place.
 `/config` still writes `config.toml`.
 
 A project package loads only from `lua_packages` in `config.toml` or from `HARN_LUA_PACKAGES`.

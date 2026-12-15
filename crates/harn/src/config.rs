@@ -562,6 +562,11 @@ impl Config {
         Ok(config)
     }
 
+    /// User Lua directory. Package directories are not included.
+    pub fn user_lua_dir(&self) -> Option<&Path> {
+        self.lua_dir.as_deref()
+    }
+
     /// User directory first, then each opted-in package.
     ///
     /// An empty first path keeps a package from becoming the user layer.

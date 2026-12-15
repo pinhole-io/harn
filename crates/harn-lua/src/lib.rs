@@ -5,6 +5,7 @@
 //! are removed. A hook stops a callback that exceeds its time budget.
 
 mod automations;
+mod behavior;
 mod error;
 mod overlay;
 mod permissions;
@@ -15,6 +16,10 @@ mod runtime;
 mod tests;
 
 pub use automations::{AutomationSpec, FireReport, Schedule, When};
+pub use behavior::{
+    EVAL_SUITE, FailureRecord, ProposerView, accept_behavior, proposal_dir, read_proposer,
+    record_eval, require_behavior, store_failure, write_behavior,
+};
 pub use error::LuaError;
 pub use overlay::{ConfigOverlay, SettingValue, Snapshot};
 pub use permissions::{

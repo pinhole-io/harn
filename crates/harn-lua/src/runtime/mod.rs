@@ -747,7 +747,7 @@ fn load_layer(
     }
     for (path, text) in files
         .iter()
-        .filter(|(path, _)| is_automation(path) || is_tools(path))
+        .filter(|(path, _)| is_automation(path) || is_tools(path) || is_behavior_script(path))
     {
         exec_file(lua, budget, path, text)?;
     }
@@ -914,6 +914,17 @@ fn exec_file(
             .exec()
             .map_err(lua_message)
     })
+}
+
+fn is_behavior_script(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    (name == "prompt.lua" || name == "roles.lua")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|parent| parent == "behavior")
 }
 
 fn is_middleware(path: &std::path::Path) -> bool {
