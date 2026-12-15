@@ -59,6 +59,11 @@ enum Command {
         #[command(subcommand)]
         command: LuaCommand,
     },
+    /// Review agent logs and store a skill or a Harn behavior proposal.
+    Habits {
+        #[command(subcommand)]
+        command: Option<HabitsCommand>,
+    },
     /// Speak Agent Client Protocol on stdio.
     Acp {
         #[command(flatten)]
@@ -242,6 +247,20 @@ enum EventCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum HabitsCommand {
+    /// Copy one skill proposal into each user skill directory.
+    Accept {
+        /// Proposal id.
+        #[arg(long)]
+        id: String,
+    },
+    /// Write the daily Mancer automation.
+    Enable,
+    /// Remove the daily Mancer automation.
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
 enum LuaCommand {
     /// Run `tests/*.lua` in the user directory and in opted-in packages.
     Test,
@@ -368,6 +387,19 @@ fn run_lua_tests() -> Result<(), CliError> {
     } else {
         Ok(())
     }
+}
+
+fn accept_habit(id: &str) -> Result<(), CliError> {
+    let proposal = proposal_path(id)?;
+    let Some(user_home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return Err(CliError::Behavior(
+            "skill target is unavailable".to_string(),
+        ));
+    };
+    let targets = harn::habits::skill_targets(&harn::behavior::home(), Path::new(&user_home));
+    harn::habits::accept_skill(&proposal, &targets).map_err(CliError::Behavior)?;
+    println!("{id}");
+    Ok(())
 }
 
 fn proposal_path(id: &str) -> Result<PathBuf, CliError> {
@@ -560,6 +592,22 @@ async fn dispatch(command: Command, debug: bool) -> Result<(), CliError> {
                 verifier,
             } => fail_behavior(&id, &conversation, &command_id, &file, &action, &verifier),
             LuaCommand::Eval { id } => eval_behavior(&id),
+        },
+        Command::Habits { command } => match command {
+            None => {
+                let text = harn::habits::review().await.map_err(CliError::Behavior)?;
+                println!("{text}");
+                Ok(())
+            }
+            Some(HabitsCommand::Accept { id }) => accept_habit(&id),
+            Some(HabitsCommand::Enable) => {
+                harn::habits::enable_daily(&harn::habits::mancer_config_dir())
+                    .map_err(CliError::Behavior)
+            }
+            Some(HabitsCommand::Disable) => {
+                harn::habits::disable_daily(&harn::habits::mancer_config_dir())
+                    .map_err(CliError::Behavior)
+            }
         },
         Command::Plugins => {
             let config = Config::load(CliOverrides::default())?;

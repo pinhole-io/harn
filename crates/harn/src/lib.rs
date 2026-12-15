@@ -9,6 +9,7 @@ mod client;
 mod config;
 /// Example clients that use Harn.
 pub mod examples;
+pub mod habits;
 mod plan_wire;
 mod plugins;
 mod prompting;
