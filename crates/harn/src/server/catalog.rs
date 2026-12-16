@@ -155,6 +155,7 @@ struct CatalogEnv<'a> {
 }
 
 /// Ids and windows from a gateway `{"data":[...]}` body.
+#[cfg(test)]
 pub(crate) fn catalog_from_body(body: &Value) -> Result<ModelCatalog, &'static str> {
     catalog_from_kind(body, CatalogKind::Gateway)
 }

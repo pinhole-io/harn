@@ -149,6 +149,7 @@ fn client_protocol_error(error: crate::client::ClientError) -> agent_client_prot
 }
 
 impl AcpError {
+    #[cfg(test)]
     fn text(&self) -> String {
         match self {
             AcpError::Message(reason) => (*reason).to_string(),

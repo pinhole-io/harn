@@ -52,7 +52,7 @@ pub(crate) enum PluginSettingKind {
         max: i64,
     },
     #[cfg_attr(
-        not(test),
+        all(not(test), not(feature = "charlotte")),
         expect(dead_code, reason = "no plugin schema uses a text setting yet")
     )]
     Text {

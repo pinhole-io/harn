@@ -274,15 +274,6 @@ pub(crate) enum TurnRole {
     Assistant,
 }
 
-impl TurnRole {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
-        }
-    }
-}
-
 /// Mutable view of the next model call.
 #[derive(Clone)]
 pub(crate) struct TurnPrep {

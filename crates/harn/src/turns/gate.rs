@@ -41,6 +41,7 @@ pub(crate) fn tool_parent() -> Option<ToolParent> {
 }
 
 /// Run `future` as a tool call from `conversation_id`.
+#[cfg(test)]
 pub(crate) async fn with_tool_parent<T>(
     conversation_id: impl Into<String>,
     command_id: impl Into<String>,

@@ -34,9 +34,9 @@ pub(crate) use control::{Budget, LoopLane, TurnDriver};
 pub(crate) use control::{ChooserPick, WorkflowRegistry, catalog, is_chooser_prompt, triage};
 #[allow(unused_imports)]
 pub(crate) use control::{TaskType, WorkflowSpec, registry_from_plugins};
-pub(crate) use gate::{
-    ToolBus, ToolParent, ToolSelection, registry_from_selected, tool_parent, with_tool_parent,
-};
+#[cfg(test)]
+pub(crate) use gate::with_tool_parent;
+pub(crate) use gate::{ToolBus, ToolParent, ToolSelection, registry_from_selected, tool_parent};
 #[cfg(test)]
 pub(super) use gate::{registry_from, registry_from_excluding};
 #[cfg(test)]
