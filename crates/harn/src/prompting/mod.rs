@@ -5,6 +5,9 @@ mod clock;
 mod rules;
 mod skills;
 pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
+pub use rules::{
+    PromptRule, RuleMode, RuleWriteError, delete_prompt_rule, list_prompt_rules, put_prompt_rule,
+};
 pub(crate) use rules::{harn_home, workspace_root};
 pub(crate) use skills::{
     SkillOrigin, SkillTier, SkillWriteError, delete_skill, load_skill_catalog, skill_detail,

@@ -5,22 +5,91 @@
 //! A user file with the same id keeps its body. A project file does not replace it.
 //!
 //! `alwaysApply: true` is always attached. A `paths` glob is attached when
-//! the user text contains an `@path` that matches. Other rules stay out.
+//! the user text contains an `@path` that matches. A `description` with no
+//! paths joins a choice block. Other rules stay out.
 
 use std::collections::BTreeMap;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_DESCRIPTION: usize = 512;
 const MAX_PATHS: usize = 32;
+const MAX_PATH_LEN: usize = 256;
 const MAX_LABEL: usize = 64;
+
+/// How a saved rule joins the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleMode {
+    /// The body joins every prompt.
+    Always,
+    /// The model follows the rule when the description fits.
+    Choice,
+    /// The body joins when an `@path` matches.
+    Paths,
+}
+
+/// One rule file the desk can show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRule {
+    /// File id. This is the file stem.
+    pub id: String,
+    /// How the rule joins the prompt.
+    pub mode: RuleMode,
+    /// When a choice rule fits. Empty for the other modes.
+    pub description: String,
+    /// Globs for a path rule.
+    pub paths: Vec<String>,
+    /// Rule text.
+    pub body: String,
+    /// `true` when the file is in the user rules directory.
+    pub editable: bool,
+}
+
+/// Failure while listing, saving, or deleting a rule file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleWriteError {
+    /// The id is empty, too long, or a path.
+    InvalidId,
+    /// The body is empty or contains a null.
+    InvalidBody,
+    /// The description is empty or contains a control character.
+    InvalidDescription,
+    /// A path rule has no usable path.
+    InvalidPaths,
+    /// The rendered file is over 64 KiB.
+    TooLarge,
+    /// The user directory has no file with this id.
+    NotFound,
+    /// The directory is a symlink, or the write failed.
+    Io,
+}
+
+impl RuleWriteError {
+    /// A static message. It names no path and no file text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidId => "invalid rule id",
+            Self::InvalidBody => "invalid rule text",
+            Self::InvalidDescription => "invalid rule description",
+            Self::InvalidPaths => "invalid rule paths",
+            Self::TooLarge => "rule file is too large",
+            Self::NotFound => "rule not found",
+            Self::Io => "rule file is unavailable",
+        }
+    }
+}
 
 struct Rule {
     id: String,
     category: String,
     always_apply: bool,
+    description: String,
     paths: Vec<String>,
     body: String,
 }
@@ -30,9 +99,10 @@ struct Catalog {
     body_bytes: usize,
 }
 
-/// Stable rules and path-matched rules for one turn.
+/// Stable rules, choice rules, and path-matched rules for one turn.
 pub(crate) struct RuleBlocks {
     pub(crate) stable: Option<String>,
+    pub(crate) choice: Option<String>,
     pub(crate) matched: Option<String>,
 }
 
@@ -70,31 +140,48 @@ fn render(base: &str, user_text: &str, user_dir: &Path, project_dir: &Path) -> S
 
 fn split_rules(catalog: &Catalog, user_text: &str) -> RuleBlocks {
     let stable = catalog.always_rules();
+    let choice = catalog.choice_rules();
     let matched = catalog.matched_rules(user_text);
-    if !stable.is_empty() || !matched.is_empty() {
+    if !stable.is_empty() || !choice.is_empty() || !matched.is_empty() {
         tracing::debug!(
             stable = stable.len(),
+            choice = choice.len(),
             matched = matched.len(),
             "prompt rules"
         );
     }
     RuleBlocks {
         stable: format_rules(&stable),
+        choice: format_choice(&choice),
         matched: format_rules(&matched),
     }
 }
 
 #[cfg(test)]
 fn join_blocks(blocks: &RuleBlocks) -> Option<String> {
-    match (&blocks.stable, &blocks.matched) {
-        (None, None) => None,
-        (Some(stable), None) => Some(stable.clone()),
-        (None, Some(matched)) => Some(matched.clone()),
-        (Some(stable), Some(matched)) => {
+    match (&blocks.stable, &blocks.choice, &blocks.matched) {
+        (None, None, None) => None,
+        (Some(stable), None, None) => Some(stable.clone()),
+        (None, Some(choice), None) => Some(choice.clone()),
+        (None, None, Some(matched)) => Some(matched.clone()),
+        (Some(stable), None, Some(matched)) => {
             let mut joined = stable.clone();
             if let Some(rest) = matched.strip_prefix("## Active rules\n") {
                 joined.push_str(rest);
             } else {
+                joined.push_str(matched);
+            }
+            Some(joined)
+        }
+        (stable, Some(choice), matched) => {
+            let mut joined = String::new();
+            if let Some(stable) = stable {
+                joined.push_str(stable);
+                joined.push_str("\n\n");
+            }
+            joined.push_str(choice);
+            if let Some(matched) = matched {
+                joined.push_str("\n\n");
                 joined.push_str(matched);
             }
             Some(joined)
@@ -113,6 +200,27 @@ fn format_rules(chosen: &[&Rule]) -> Option<String> {
         prompt.push_str(" (");
         prompt.push_str(&rule.category);
         prompt.push_str(")\n\n");
+        prompt.push_str(rule.body.trim());
+        prompt.push('\n');
+    }
+    Some(prompt)
+}
+
+fn format_choice(chosen: &[&Rule]) -> Option<String> {
+    if chosen.is_empty() {
+        return None;
+    }
+    let mut prompt = String::from(
+        "## Rules to choose\nFollow a rule only when its description fits the request.\n",
+    );
+    for rule in chosen {
+        prompt.push_str("\n### ");
+        prompt.push_str(&rule.id);
+        prompt.push_str(" (");
+        prompt.push_str(&rule.category);
+        prompt.push_str(")\n\n");
+        prompt.push_str(rule.description.trim());
+        prompt.push_str("\n\n");
         prompt.push_str(rule.body.trim());
         prompt.push('\n');
     }
@@ -298,6 +406,7 @@ fn read_rule(path: &Path) -> Option<Rule> {
         id,
         category,
         always_apply: front.always_apply,
+        description: clean_description(&front.description),
         paths: front.paths,
         body: body.to_string(),
     })
@@ -314,6 +423,7 @@ struct Front {
     id: Option<String>,
     category: Option<String>,
     always_apply: bool,
+    description: String,
     paths: Vec<String>,
 }
 
@@ -337,6 +447,7 @@ impl Front {
             id: None,
             category: None,
             always_apply: false,
+            description: String::new(),
             paths: Vec::new(),
         }
     }
@@ -358,6 +469,7 @@ fn parse_front(front: &str) -> Front {
             "id" => meta.id = Some(unquote(value).to_string()),
             "category" => meta.category = Some(unquote(value).to_string()),
             "alwaysapply" => meta.always_apply = parse_bool(unquote(value)),
+            "description" => meta.description = unquote(value).to_string(),
             "paths" => meta.paths = parse_paths(value),
             _ => {}
         }
@@ -374,6 +486,17 @@ fn parse_bool(value: &str) -> bool {
         value.to_ascii_lowercase().as_str(),
         "true" | "yes" | "1" | "on"
     )
+}
+
+fn clean_description(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DESCRIPTION
+        || trimmed.chars().any(char::is_control)
+    {
+        return String::new();
+    }
+    trimmed.to_string()
 }
 
 fn parse_paths(value: &str) -> Vec<String> {
@@ -422,6 +545,15 @@ impl Catalog {
         self.rules
             .values()
             .filter(|rule| rule.always_apply)
+            .collect()
+    }
+
+    fn choice_rules(&self) -> Vec<&Rule> {
+        self.rules
+            .values()
+            .filter(|rule| {
+                !rule.always_apply && rule.paths.is_empty() && !rule.description.is_empty()
+            })
             .collect()
     }
 
@@ -525,6 +657,279 @@ fn chars(pat: &[char], text: &[char], budget: &mut u32) -> bool {
         return false;
     }
     (pat[0] == '?' || pat[0] == text[0]) && chars(&pat[1..], &text[1..], budget)
+}
+
+/// User rules, then project rules. A missing directory is an empty tier.
+pub fn list_prompt_rules() -> Result<Vec<PromptRule>, RuleWriteError> {
+    list_in(&user_rules_dir(), &project_rules_dir())
+}
+
+/// Write one user rule as `{id}.md`. A symlink at that path is refused.
+pub fn put_prompt_rule(
+    id: &str,
+    mode: RuleMode,
+    description: &str,
+    paths: &[String],
+    body: &str,
+) -> Result<(), RuleWriteError> {
+    put_in(&user_rules_dir(), id, mode, description, paths, body)
+}
+
+/// Remove the user file for `id`. A symlink is refused.
+pub fn delete_prompt_rule(id: &str) -> Result<(), RuleWriteError> {
+    delete_in(&user_rules_dir(), id)
+}
+
+fn list_in(user_dir: &Path, project_dir: &Path) -> Result<Vec<PromptRule>, RuleWriteError> {
+    let mut rules = Vec::new();
+    push_dir(&mut rules, user_dir, true)?;
+    push_dir(&mut rules, project_dir, false)?;
+    Ok(rules)
+}
+
+fn put_in(
+    dir: &Path,
+    id: &str,
+    mode: RuleMode,
+    description: &str,
+    paths: &[String],
+    body: &str,
+) -> Result<(), RuleWriteError> {
+    let id = accept_id(id)?;
+    let description = match mode {
+        RuleMode::Choice => require_description(description)?,
+        RuleMode::Always | RuleMode::Paths => String::new(),
+    };
+    let paths = match mode {
+        RuleMode::Paths => require_paths(paths)?,
+        RuleMode::Always | RuleMode::Choice => Vec::new(),
+    };
+    let body = require_body(body)?;
+    let rendered = render_rule_file(&id, mode, &description, &paths, &body);
+    if rendered.len() as u64 > MAX_FILE_BYTES {
+        return Err(RuleWriteError::TooLarge);
+    }
+    let dir = ensure_dir(dir)?;
+    let dest = dir.join(format!("{id}.md"));
+    if dest.parent() != Some(dir.as_path()) {
+        return Err(RuleWriteError::InvalidId);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RuleWriteError::Io);
+        }
+    }
+    write_private(&dest, &rendered)?;
+    drop_other_files(&dir, &id, &dest)?;
+    Ok(())
+}
+
+fn delete_in(dir: &Path, id: &str) -> Result<(), RuleWriteError> {
+    let id = accept_id(id)?;
+    let dir = real_dir(dir)?;
+    let path = find_rule_file(&dir, &id)?;
+    std::fs::remove_file(&path).map_err(|_| RuleWriteError::Io)
+}
+
+fn push_dir(out: &mut Vec<PromptRule>, dir: &Path, editable: bool) -> Result<(), RuleWriteError> {
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return Err(RuleWriteError::Io),
+    }
+    for path in rule_files(&dir)? {
+        let Some(rule) = read_rule(&path) else {
+            continue;
+        };
+        let mode = mode_of(&rule);
+        out.push(PromptRule {
+            id: rule.id,
+            mode,
+            description: rule.description,
+            paths: rule.paths,
+            body: rule.body,
+            editable,
+        });
+    }
+    Ok(())
+}
+
+fn mode_of(rule: &Rule) -> RuleMode {
+    if rule.always_apply {
+        RuleMode::Always
+    } else if !rule.paths.is_empty() {
+        RuleMode::Paths
+    } else {
+        RuleMode::Choice
+    }
+}
+
+fn accept_id(raw: &str) -> Result<String, RuleWriteError> {
+    let Some(id) = safe_label(raw) else {
+        return Err(RuleWriteError::InvalidId);
+    };
+    if id.starts_with('.') || id.contains("..") {
+        return Err(RuleWriteError::InvalidId);
+    }
+    Ok(id)
+}
+
+fn require_body(body: &str) -> Result<String, RuleWriteError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(RuleWriteError::InvalidBody);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn require_description(description: &str) -> Result<String, RuleWriteError> {
+    let cleaned = clean_description(description);
+    if cleaned.is_empty() {
+        return Err(RuleWriteError::InvalidDescription);
+    }
+    Ok(cleaned)
+}
+
+fn require_paths(paths: &[String]) -> Result<Vec<String>, RuleWriteError> {
+    let mut kept = Vec::new();
+    for path in paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_PATH_LEN
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(RuleWriteError::InvalidPaths);
+        }
+        kept.push(trimmed.to_string());
+        if kept.len() > MAX_PATHS {
+            return Err(RuleWriteError::InvalidPaths);
+        }
+    }
+    if kept.is_empty() {
+        return Err(RuleWriteError::InvalidPaths);
+    }
+    Ok(kept)
+}
+
+fn render_rule_file(
+    id: &str,
+    mode: RuleMode,
+    description: &str,
+    paths: &[String],
+    body: &str,
+) -> String {
+    let mut file = String::from("---\n");
+    file.push_str("id: ");
+    file.push_str(id);
+    file.push('\n');
+    match mode {
+        RuleMode::Always => file.push_str("alwaysApply: true\n"),
+        RuleMode::Choice => {
+            file.push_str("description: ");
+            file.push_str(description);
+            file.push('\n');
+        }
+        RuleMode::Paths => {
+            let encoded = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string());
+            file.push_str("paths: ");
+            file.push_str(&encoded);
+            file.push('\n');
+        }
+    }
+    file.push_str("---\n");
+    file.push_str(body);
+    file.push('\n');
+    file
+}
+
+fn ensure_dir(dir: &Path) -> Result<PathBuf, RuleWriteError> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .recursive(true)
+            .create(dir)
+            .map_err(|_| RuleWriteError::Io)?;
+    }
+    real_dir(dir)
+}
+
+fn real_dir(dir: &Path) -> Result<PathBuf, RuleWriteError> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| RuleWriteError::Io)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RuleWriteError::Io);
+    }
+    Ok(dir.to_path_buf())
+}
+
+fn write_private(path: &Path, body: &str) -> Result<(), RuleWriteError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| RuleWriteError::Io)?;
+    file.write_all(body.as_bytes())
+        .map_err(|_| RuleWriteError::Io)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| RuleWriteError::Io)
+}
+
+fn drop_other_files(dir: &Path, id: &str, keep: &Path) -> Result<(), RuleWriteError> {
+    for path in rule_files(dir)? {
+        if path == keep {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(rule) = read_rule(&path) else {
+            continue;
+        };
+        if rule.id == id {
+            std::fs::remove_file(&path).map_err(|_| RuleWriteError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_rule_file(dir: &Path, id: &str) -> Result<PathBuf, RuleWriteError> {
+    let mut found = None;
+    for path in rule_files(dir)? {
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| RuleWriteError::Io)?;
+        if meta.file_type().is_symlink() {
+            if path.file_stem().and_then(|stem| stem.to_str()) == Some(id) {
+                return Err(RuleWriteError::Io);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(rule) = read_rule(&path) else {
+            continue;
+        };
+        if rule.id == id {
+            found = Some(path);
+            break;
+        }
+    }
+    found.ok_or(RuleWriteError::NotFound)
+}
+
+fn rule_files(dir: &Path) -> Result<Vec<PathBuf>, RuleWriteError> {
+    let entries = std::fs::read_dir(dir).map_err(|_| RuleWriteError::Io)?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| RuleWriteError::Io)?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -683,5 +1088,88 @@ mod tests {
         assert!(path_matches("src/**/*.rs", "src/a/b.rs"));
         assert!(!path_matches("*.md", "dir/notes.md"));
         assert!(path_matches("lib.rs", "src/lib.rs"));
+    }
+
+    #[test]
+    fn a_choice_rule_joins_the_choice_block() {
+        let dir = scratch("choice");
+        let missing = scratch("choice-missing");
+        assert!(write_rule(
+            &dir,
+            "tone.md",
+            "---\nid: tone\ndescription: Short answers.\n---\nUse few words.\n"
+        ));
+        assert!(write_rule(
+            &dir,
+            "brief.md",
+            "---\nid: brief\nalwaysApply: true\n---\nBe brief.\n"
+        ));
+        let blocks = blocks_for("hello", &missing, &dir);
+        let stable = blocks.stable.expect("always rule");
+        let choice = blocks.choice.expect("choice rule");
+        assert!(stable.contains("Be brief."));
+        assert!(!stable.contains("Use few words."));
+        assert!(!stable.contains("Short answers."));
+        assert!(choice.contains("Follow a rule only when its description fits the request."));
+        assert!(choice.contains("Short answers."));
+        assert!(choice.contains("Use few words."));
+        assert!(!choice.contains("Be brief."));
+        assert!(blocks.matched.is_none());
+    }
+
+    #[test]
+    fn put_rejects_a_parent_path_and_a_symlink() {
+        let dir = scratch("put-guard");
+        let outside = scratch("put-outside");
+        assert!(std::fs::create_dir_all(&outside).is_ok());
+        let secret = outside.join("secret.txt");
+        assert!(std::fs::write(&secret, "SECRET_BODY").is_ok());
+        let rejected = put_in(&dir, "../secret", RuleMode::Always, "", &[], "nope");
+        assert_eq!(rejected, Err(RuleWriteError::InvalidId));
+        assert_eq!(
+            std::fs::read_to_string(&secret).ok().as_deref(),
+            Some("SECRET_BODY")
+        );
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(std::os::unix::fs::symlink(&secret, dir.join("brief.md")).is_ok());
+        let linked = put_in(&dir, "brief", RuleMode::Always, "", &[], "Be brief.");
+        assert_eq!(linked, Err(RuleWriteError::Io));
+        assert_eq!(
+            std::fs::read_to_string(&secret).ok().as_deref(),
+            Some("SECRET_BODY")
+        );
+    }
+
+    #[test]
+    fn a_deleted_rule_leaves_the_list() {
+        let dir = scratch("delete-rule");
+        let missing = scratch("delete-missing");
+        put_in(&dir, "brief", RuleMode::Always, "", &[], "Be brief.").expect("save");
+        put_in(
+            &dir,
+            "tone",
+            RuleMode::Choice,
+            "Short answers.",
+            &[],
+            "Use few words.",
+        )
+        .expect("save choice");
+        let saved = list_in(&dir, &missing).expect("list");
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|rule| rule.editable));
+        let mode = std::fs::metadata(dir.join("brief.md"))
+            .expect("file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        delete_in(&dir, "brief").expect("delete");
+        let left = list_in(&dir, &missing).expect("list again");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "tone");
+        assert_eq!(left[0].mode, RuleMode::Choice);
+        let blocks = blocks_for("hello", &missing, &dir);
+        assert!(blocks.stable.is_none());
+        assert!(blocks.choice.expect("choice").contains("Use few words."));
     }
 }

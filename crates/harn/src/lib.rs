@@ -19,6 +19,9 @@ mod turns;
 mod utilities;
 
 pub use config::{CliOverrides, Config, ConfigError};
+pub use prompting::{
+    PromptRule, RuleMode, RuleWriteError, delete_prompt_rule, list_prompt_rules, put_prompt_rule,
+};
 pub use turns::{PluginReport, PluginStatus, plugin_report};
 
 pub use client::{

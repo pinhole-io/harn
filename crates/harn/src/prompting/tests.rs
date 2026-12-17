@@ -24,6 +24,7 @@ fn slots_keep_cached_content_before_volatile_content() {
     .build_with_rules(super::rules::RuleBlocks {
         stable: None,
         matched: None,
+        choice: None,
     }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),
@@ -53,6 +54,7 @@ fn a_client_prompt_follows_the_agent_identity() {
     .build_with_rules(super::rules::RuleBlocks {
         stable: None,
         matched: None,
+        choice: None,
     }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),
@@ -100,6 +102,7 @@ fn core_context_stays_in_volatile_blocks() {
     .build_with_rules(super::rules::RuleBlocks {
         stable: None,
         matched: None,
+        choice: None,
     }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),
@@ -130,6 +133,7 @@ fn always_apply_rules_are_cached_and_path_rules_are_volatile() {
     .build_with_rules(super::rules::RuleBlocks {
         stable: Some("## Active rules\n\n### brief (style)\n\nBe brief.\n".to_string()),
         matched: Some("## Active rules\n\n### rust (general)\n\nUse Result.\n".to_string()),
+        choice: None,
     }) {
         Ok(prompt) => prompt,
         Err(err) => panic!("prompt: {err}"),

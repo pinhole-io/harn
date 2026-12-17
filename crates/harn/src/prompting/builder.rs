@@ -25,14 +25,20 @@ impl<'a> PromptBuilder<'a> {
     /// Render explicit rule blocks. Tests use this to avoid the process rule directories.
     #[cfg(test)]
     pub(super) fn build_with_rules(self, rules: RuleBlocks) -> Result<PromptBlocks, &'static str> {
-        self.inner
-            .build_with_rules(rules.stable.as_deref(), rules.matched.as_deref())
+        self.inner.build_with_rules(
+            rules.stable.as_deref(),
+            rules.choice.as_deref(),
+            rules.matched.as_deref(),
+        )
     }
 
     /// Render stable blocks before the conversation and volatile blocks after it.
     pub(crate) fn build(self) -> Result<PromptBlocks, &'static str> {
         let rules = rules::active_rules(self.inner.user_text());
-        self.inner
-            .build_with_rules(rules.stable.as_deref(), rules.matched.as_deref())
+        self.inner.build_with_rules(
+            rules.stable.as_deref(),
+            rules.choice.as_deref(),
+            rules.matched.as_deref(),
+        )
     }
 }
