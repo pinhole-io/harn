@@ -579,6 +579,7 @@ Install Chromium for the `playwright-rs` driver. Run SearXNG at `http://127.0.0.
 Keep connection values in the environment:
 
 - `CHARLOTTE_SEARXNG_URL`
+- `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS` (default `120`)
 - `OBSCURA_CDP_URL`
 - `CHARLOTTE_STORAGE_STATE_PATH`
 - `CHARLOTTE_CREDENTIALS_FILE`
