@@ -188,8 +188,8 @@ impl Charlotte {
 
         let search_url = env_setting("CHARLOTTE_SEARXNG_URL", 4_096)?
             .unwrap_or_else(|| charlotte::search::DEFAULT_SEARXNG_URL.to_string());
-        let searxng_timeout = charlotte::search::searxng_request_timeout_from_env()
-            .map_err(|err| err.to_string())?;
+        let searxng_timeout =
+            charlotte::search::searxng_request_timeout_from_env().map_err(|err| err.to_string())?;
         let search = SearchConfig::new(search_backend, search_url, Duration::from_secs(1))
             .with_searxng_request_timeout(searxng_timeout);
         let limits = CharlotteToolLimits {

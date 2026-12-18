@@ -134,6 +134,17 @@ impl TaskStatus {
     pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Verified | Self::Failed | Self::Stopped)
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::AwaitingVerify => "awaiting_verify",
+            Self::Verified => "verified",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +501,48 @@ pub(crate) fn ready_ids(run: &SwarmRun, max_parallel: u32) -> Vec<String> {
         .filter(|task| task.status == TaskStatus::Pending && deps_met(run, task))
         .take(slots)
         .map(|task| task.id.clone())
+        .collect()
+}
+
+/// Mermaid flowchart of task dependencies.
+///
+/// A node shows the task id, the role, and the status. An arrow runs from a
+/// `depends_on` task to the task that waits. A missing target adds no node.
+pub(crate) fn dag_mermaid(run: &SwarmRun) -> String {
+    if run.tasks.is_empty() {
+        return "flowchart TD".to_string();
+    }
+    let mut lines = Vec::with_capacity(1 + run.tasks.len() * 2);
+    lines.push("flowchart TD".to_string());
+    for (place, task) in run.tasks.iter().enumerate() {
+        let label = diagram_plain(&format!(
+            "{} · {} · {}",
+            task.id,
+            task.brief.role.as_str(),
+            task.status.as_str()
+        ));
+        // Round nodes. Square brackets are a markdown link, and the TUI drops them.
+        lines.push(format!("  n{place}(\"{label}\")"));
+    }
+    for (place, task) in run.tasks.iter().enumerate() {
+        for token in &task.brief.depends_on {
+            let Some(from) = run.tasks.iter().position(|other| names_task(other, token)) else {
+                continue;
+            };
+            lines.push(format!("  n{from} --> n{place}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Drop characters that would close a Mermaid label or start a comment.
+fn diagram_plain(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '"' | '|' | '[' | ']' | '(' | ')' | '{' | '}' | '#' => ' ',
+            other if other.is_control() => ' ',
+            other => other,
+        })
         .collect()
 }
 
@@ -1365,6 +1418,65 @@ mod tests {
         assert_eq!(ready_ids(&run, 1), vec!["b".to_string()]);
         run.tasks[1].status = TaskStatus::AwaitingVerify;
         assert_eq!(ready_ids(&run, 3), vec!["c".to_string()]);
+    }
+
+    #[test]
+    fn dag_mermaid_draws_edges_and_skips_a_missing_target() {
+        let mut run = new_run("run".to_string(), "compare");
+        run.tasks
+            .push(task("a", Role::Explorer, Dependency::Independent, &[]));
+        run.tasks
+            .push(task("b", Role::Tester, Dependency::Independent, &[]));
+        run.tasks.push(task(
+            "c",
+            Role::Implementer,
+            Dependency::Dependent,
+            &["a", "b", "missing"],
+        ));
+        let chart = dag_mermaid(&run);
+        assert!(chart.starts_with("flowchart TD\n"));
+        assert!(chart.contains("n0(\"a · explorer · pending\")"));
+        assert!(chart.contains("n1(\"b · tester · pending\")"));
+        assert!(chart.contains("n2(\"c · implementer · pending\")"));
+        assert!(chart.contains("n0 --> n2"));
+        assert!(chart.contains("n1 --> n2"));
+        assert!(!chart.contains('['));
+        assert!(!chart.contains("missing"));
+        assert!(!chart.contains("Do the task."));
+        assert!(!chart.contains("src"));
+    }
+
+    #[test]
+    fn dag_mermaid_empty_run_is_only_the_header() {
+        let run = new_run("run".to_string(), "compare");
+        assert_eq!(dag_mermaid(&run), "flowchart TD");
+    }
+
+    #[test]
+    fn dag_mermaid_strips_quotes_and_newlines_from_the_node_label() {
+        let mut run = new_run("run".to_string(), "compare");
+        let mut task = task(
+            "say \"hi\"\n#now",
+            Role::Explorer,
+            Dependency::Independent,
+            &[],
+        );
+        task.brief.objective = "SECRET_OBJECTIVE".to_string();
+        task.brief.scope = vec!["SECRET_SCOPE".to_string()];
+        task.result = "SECRET_RESULT".to_string();
+        task.failure = "SECRET_ERROR".to_string();
+        run.tasks.push(task);
+        let chart = dag_mermaid(&run);
+        let node = chart.lines().nth(1).expect("node");
+        assert_eq!(node.matches('"').count(), 2);
+        assert_eq!(node.matches('(').count(), 1);
+        assert_eq!(node.matches(')').count(), 1);
+        assert!(node.contains("say  hi   now · explorer · pending"));
+        assert!(!chart.contains("SECRET_OBJECTIVE"));
+        assert!(!chart.contains("SECRET_SCOPE"));
+        assert!(!chart.contains("SECRET_RESULT"));
+        assert!(!chart.contains("SECRET_ERROR"));
+        assert!(!chart.contains('#'));
     }
 
     #[test]

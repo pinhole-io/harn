@@ -20,6 +20,7 @@ Omit `allowed_tools` to use the role list. \
 Roles are `generic`, `explorer`, `implementer`, `tester`, and `reviewer`. \
 Omit `role` for generic. \
 `log` returns the append-only run timeline. \
+`graph` returns `{mermaid}` for the task dependency flowchart. \
 Explorer is read-only: `read`, `ls`, and `grep`. \
 Generic uses workspace tools except `agents`, `ask_user`, `dispatch`, and `schedules`. \
 A child does not receive `web_search`, the headed browser, or `agentic_crawl`. \
@@ -303,6 +304,9 @@ impl Tool for AgentsTool {
                     .map_err(invalid)?;
                 Ok(public_record(&record))
             }
+            "graph" => Ok(json!({
+                "mermaid": self.coordinator.graph_text(&self.parent_id).await
+            })),
             "log" => match self.snapshot().await? {
                 None => Ok(finished_agents()),
                 Some(records) => {
@@ -500,7 +504,7 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log"],
+                "enum": ["spawn", "list", "status", "wait", "cancel", "resume", "log", "graph"],
                 "description": action
             },
             "id": {
@@ -740,6 +744,22 @@ mod tests {
                 .contains("You do not read, edit, search, run commands, or look up the web.")
         );
         assert!(!orchestrate.contains("Do the rest of the turn yourself."));
+        assert!(orchestrate.contains("`graph` returns `{mermaid}`"));
+    }
+
+    #[tokio::test]
+    async fn graph_action_returns_the_header_when_no_run_is_open() {
+        let root = std::env::temp_dir().join(format!("harn-agents-graph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root);
+        let tool = AgentsTool::new(coordinator, "parent".to_string());
+        let spec = tool.spec();
+        let actions = spec.parameters_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("enum");
+        assert!(actions.iter().any(|item| item == "graph"));
+        let value = tool.call(json!({"action": "graph"})).await.expect("graph");
+        assert_eq!(value["mermaid"], "flowchart TD");
     }
 
     #[test]

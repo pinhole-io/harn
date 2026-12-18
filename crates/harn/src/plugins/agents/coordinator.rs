@@ -18,9 +18,9 @@ use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 use super::launch::{self, LaunchJob};
 use super::swarm::{
     self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, append_log, apply_report,
-    budget_block, child_prompt, finished, load_run, new_run, new_task, open_run_id, read_log,
-    ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error, summary,
-    take_lease,
+    budget_block, child_prompt, dag_mermaid, finished, load_run, new_run, new_task, open_run_id,
+    read_log, ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error,
+    summary, take_lease,
 };
 
 const SINGLE_MODE: u8 = 0;
@@ -324,6 +324,17 @@ impl AgentCoordinator {
             return String::new();
         };
         read_log(&run_dir(&self.root, parent_id, &run_id))
+    }
+
+    /// Mermaid flowchart for the open swarm run. No open run is the header only.
+    pub(crate) async fn graph_text(&self, parent_id: &str) -> String {
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return "flowchart TD".to_string();
+        };
+        match load_run(&run_dir(&self.root, parent_id, &run_id)) {
+            Some(run) => dag_mermaid(&run),
+            None => "flowchart TD".to_string(),
+        }
     }
 
     pub(crate) async fn enqueue(
@@ -1701,6 +1712,29 @@ mod tests {
             "depends_on": ["not-ready"]
         }))
         .expect("brief")
+    }
+
+    #[tokio::test]
+    async fn graph_text_reads_the_open_run() {
+        let root = std::env::temp_dir().join(format!(
+            "harn-swarm-graph-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        assert_eq!(coordinator.graph_text("parent").await, "flowchart TD");
+        let mut run = new_run("run".to_string(), "compare");
+        run.tasks
+            .push(new_task("a".to_string(), explorer_brief("look")));
+        save_run(&run_dir(&root, "parent", "run"), &run).expect("save");
+        set_open_run(&root, "parent", "run").expect("current");
+        let chart = coordinator.graph_text("parent").await;
+        assert!(chart.contains("n0(\"a · explorer · pending\")"));
+        assert!(!chart.contains("Read the crate."));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
