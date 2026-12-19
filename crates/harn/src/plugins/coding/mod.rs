@@ -9,6 +9,7 @@ mod merge;
 mod plan_graph;
 mod verify;
 
+pub(crate) use code_graph::host_client;
 pub(crate) use verify::register as register_verifiers;
 
 #[cfg(test)]

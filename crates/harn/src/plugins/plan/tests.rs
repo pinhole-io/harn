@@ -251,3 +251,60 @@ I have not called `set_status` this turn.";
     statuses.insert("0G38WPRQ".to_string(), "completed");
     assert!(super::plugin::false_completion_claims(false_claim, &statuses).is_empty());
 }
+
+#[test]
+fn lowercase_english_words_and_planned_do_not_trigger_plan_check() {
+    let known = std::collections::HashSet::new();
+    let review_prose = "...independently checking the planned work. This could allow work to be accepted without genuine human approval...";
+    assert!(
+        super::plugin::unknown_plan_claims(review_prose, &known).is_empty(),
+        "lowercase 'accepted' after 'planned' must not match as a plan id"
+    );
+    let same_sentence_lowercase = "The plan was accepted by the reviewer.";
+    assert!(
+        super::plugin::unknown_plan_claims(same_sentence_lowercase, &known).is_empty(),
+        "lowercase 'accepted' in the same sentence must not match as a plan id"
+    );
+    let planned_before_upper = "This planned feature is ACCEPTED.";
+    assert!(
+        super::plugin::unknown_plan_claims(planned_before_upper, &known).is_empty(),
+        "'planned' is not the whole word 'plan'"
+    );
+    let invented = "I created a new plan.\n\n**Plan `K3M9P2QX`**";
+    assert_eq!(
+        super::plugin::unknown_plan_claims(invented, &known),
+        vec!["K3M9P2QX".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn child_runtime_skips_plan_reply_correction() {
+    let plugin = Plans::new(persist_path());
+    let child_ctx = crate::turns::RuntimePluginContext {
+        parent_id: "child".to_string(),
+        primary_conversation: false,
+        tool_state: Arc::new(crate::turns::RuntimeToolState::new(
+            Arc::new(std::sync::Mutex::new(String::new())),
+            Arc::new(std::sync::Mutex::new(String::new())),
+        )),
+        client: Arc::new(crate::turns::ClientSession::inactive(Arc::new(
+            crate::turns::ClientBroker::new(),
+        ))),
+        workspace: std::env::temp_dir(),
+        host_bins: harn_sandbox::HostBins::none(),
+        shell_host: false,
+        input: Arc::new(crate::plugins::user_input::InputBroker::new()),
+        owns_session: false,
+    };
+    let Ok(crate::turns::StartedRuntime::Replace(child_plugin)) =
+        plugin.start_runtime(&child_ctx).await
+    else {
+        panic!("expected Replace for child runtime");
+    };
+    assert!(
+        child_plugin
+            .correct_reply("Created plan `K3M9P2QX`.")
+            .await
+            .is_none()
+    );
+}

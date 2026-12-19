@@ -17,7 +17,7 @@ use crate::turns::control::{
 };
 use crate::turns::{
     Budget, CODE_GRAPH_FAILED, Finished, Job, ModelReply, PromptBlocks, TURN_CANCELLED, TaskType,
-    TokenCounts, TurnHub, TurnPrep, TurnStop,
+    TokenCounts, TurnHub, TurnMessage, TurnPrep, TurnRole, TurnStop,
 };
 
 /// Edits allowed in one Code-lane run, including the first edit.
@@ -35,7 +35,7 @@ struct EditNode {
     command_id: String,
     cancel: superglue::cancel::CancellationToken,
     unattended: bool,
-    prep: TurnPrep,
+    prep: Arc<Mutex<TurnPrep>>,
     prompt: PromptBlocks,
     workflow: WorkflowSpec,
     last: Arc<Mutex<Option<EditRecord>>>,
@@ -45,6 +45,7 @@ struct TestNode {
     hub: Arc<TurnHub>,
     cancel: superglue::cancel::CancellationToken,
     unattended: bool,
+    last_failure: Arc<Mutex<Option<String>>>,
 }
 
 pub(super) fn code_edit_graph(
@@ -89,7 +90,7 @@ impl TurnHub {
             command_id: job.command_id.clone(),
             cancel: job.cancel.clone(),
             unattended: job.unattended,
-            prep: prep.clone(),
+            prep: Arc::new(Mutex::new(prep.clone())),
             prompt: prompt.clone(),
             workflow: workflow.clone(),
             last: Arc::clone(&last),
@@ -98,6 +99,7 @@ impl TurnHub {
             hub: Arc::clone(self),
             cancel: job.cancel.clone(),
             unattended: job.unattended,
+            last_failure: Arc::new(Mutex::new(None)),
         });
         let graph = code_edit_graph(edit, test).map_err(|_| TurnStop::Static(CODE_GRAPH_FAILED))?;
         let client = host_client(job.cancel.clone())?;
@@ -133,21 +135,32 @@ impl GraphCall for EditNode {
             return Err(GraphError::Cancelled);
         }
         let attempt = previous_attempt(state).saturating_add(1);
+        let evidence = state
+            .get("test")
+            .and_then(|test| test.get("evidence"))
+            .and_then(Value::as_str)
+            .filter(|evidence| !evidence.is_empty())
+            .map(str::to_string);
         if state.get("test").is_some() {
             self.hub
                 .publish_delta(&self.command_id, RETRY_STATUS)
                 .await
                 .map_err(|_| GraphError::Stalled)?;
         }
+        let current_prep = {
+            let mut guard = self.prep.lock().await;
+            if let Some(evidence) = &evidence {
+                guard.messages.push(TurnMessage {
+                    role: TurnRole::User,
+                    text: format!(
+                        "Verification failed on the previous attempt. Fix the root cause without repeating full exploration.\n\n{evidence}"
+                    ),
+                    images: Vec::new(),
+                });
+            }
+            guard.clone()
+        };
         let mut prompt = with_workflow_prompt(&self.prompt, &self.workflow);
-        if let Some(evidence) = state
-            .get("test")
-            .and_then(|test| test.get("evidence"))
-            .and_then(Value::as_str)
-            .filter(|evidence| !evidence.is_empty())
-        {
-            prompt.volatile.push(evidence.to_string());
-        }
         let source = if self.unattended {
             &self.hub.unattended_tools
         } else {
@@ -177,7 +190,7 @@ impl GraphCall for EditNode {
             .hub
             .drive_limited(
                 &job,
-                &self.prep,
+                &current_prep,
                 &prompt,
                 &tools,
                 ToolRoundLimit {
@@ -203,6 +216,16 @@ impl GraphCall for EditNode {
                 if stuck {
                     text = format!("{text}\n\nStopped: the same tool failure repeated.");
                 }
+                let assistant_text = if text.trim().is_empty() {
+                    "Completed previous edit attempt.".to_string()
+                } else {
+                    text.clone()
+                };
+                self.prep.lock().await.messages.push(TurnMessage {
+                    role: TurnRole::Assistant,
+                    text: assistant_text,
+                    images: Vec::new(),
+                });
                 *self.last.lock().await = Some(EditRecord {
                     usage: finished.reply.usage.map(|usage| TokenCounts {
                         prompt_tokens: usage.prompt_tokens,
@@ -247,10 +270,20 @@ impl GraphCall for TestNode {
             .await;
         let pass = result.ok && result.confidence > 0.0;
         let skipped = result.confidence == 0.0;
-        let stop = !pass && (skipped || attempt >= u64::from(EDIT_VISITS));
+        let repeated = if !pass && !skipped {
+            let normalized = normalize_failure(&result.evidence);
+            let mut last = self.last_failure.lock().await;
+            let same = !normalized.is_empty() && last.as_deref() == Some(normalized.as_str());
+            *last = Some(normalized);
+            same
+        } else {
+            false
+        };
+        let stop = !pass && (skipped || repeated || attempt >= u64::from(EDIT_VISITS));
         tracing::debug!(
             pass,
             stop,
+            repeated,
             attempt,
             evidence_len = result.evidence.len(),
             "code graph test"
@@ -258,9 +291,14 @@ impl GraphCall for TestNode {
         Ok(json!({
             "pass": pass,
             "stop": stop,
+            "repeated": repeated,
             "evidence": result.evidence,
         }))
     }
+}
+
+fn normalize_failure(evidence: &str) -> String {
+    evidence.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn edit_error_report(reason: &str, attempt: u64) -> Value {
@@ -325,7 +363,7 @@ fn empty_code_state() -> RunState {
 }
 
 /// Host client for an in-process graph. The steps do not call a provider.
-pub(super) fn host_client(
+pub(crate) fn host_client(
     cancel: superglue::cancel::CancellationToken,
 ) -> Result<superglue::Client, TurnStop> {
     let mut options = superglue::chat::ChatOptions::new("http://127.0.0.1", "unused", "unused");
@@ -524,5 +562,204 @@ mod tests {
         let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
         assert_eq!(run.value(), &json!("exceeded max tool rounds (8)"));
         assert_eq!(test.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct RecordingCompleter {
+        seen_messages: std::sync::Mutex<Vec<Vec<crate::turns::TurnMessage>>>,
+    }
+
+    impl crate::turns::Completer for RecordingCompleter {
+        fn complete<'a>(
+            &'a self,
+            request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let mut guard = self.seen_messages.lock().expect("seen");
+            let attempt = guard.len() + 1;
+            guard.push(request.messages.to_vec());
+            drop(guard);
+            Box::pin(async move {
+                Ok(crate::turns::ModelReply {
+                    text: format!("attempt-{attempt}"),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    struct SequencedTool {
+        name: &'static str,
+        responses: std::sync::Mutex<std::collections::VecDeque<Value>>,
+    }
+
+    #[async_trait]
+    impl superglue::tools::Tool for SequencedTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec::new(self.name, json!({}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: Value,
+        ) -> Result<Value, superglue::tools::ToolInvokeError> {
+            let mut guard = self.responses.lock().expect("responses");
+            Ok(guard
+                .pop_front()
+                .unwrap_or_else(|| json!({"ok": true, "exit_code": 0})))
+        }
+    }
+
+    async fn test_hub(
+        completer: Arc<dyn crate::turns::Completer>,
+        shell_responses: Vec<Value>,
+    ) -> Arc<crate::turns::TurnHub> {
+        let log = Arc::new(tokio::sync::Mutex::new(
+            crate::server::log::EventLog::new_for("test"),
+        ));
+        let tools = superglue::tools::ToolRegistry::new();
+        tools
+            .register(Arc::new(SequencedTool {
+                name: "read",
+                responses: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                    json!({"content": "[package]"}),
+                    json!({"content": "[package]"}),
+                    json!({"content": "[package]"}),
+                ])),
+            }))
+            .await
+            .unwrap();
+        tools
+            .register(Arc::new(SequencedTool {
+                name: "shell",
+                responses: std::sync::Mutex::new(shell_responses.into()),
+            }))
+            .await
+            .unwrap();
+        let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log), "test"));
+        let model = Arc::new(std::sync::Mutex::new("test-model".to_string()));
+        let thinking = Arc::new(std::sync::Mutex::new("none".to_string()));
+        let tool_state = Arc::new(crate::turns::RuntimeToolState::new(
+            Arc::clone(&model),
+            Arc::clone(&thinking),
+        ));
+        Arc::new(crate::turns::TurnHub::new_with_session(
+            crate::turns::TurnHubConfig {
+                log,
+                completer,
+                plugins: Vec::new(),
+                tools,
+                unattended_tools: superglue::tools::ToolRegistry::new(),
+                bus,
+                input: Arc::new(crate::plugins::user_input::InputBroker::new()),
+                client: Arc::new(crate::turns::ClientBroker::new()),
+                trusted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                tool_state,
+                pending: Vec::new(),
+                slots: crate::turns::ModelSlots { model, thinking },
+                session: None,
+                conversation_id: String::new(),
+                max_tool_rounds: 8,
+                workflows: crate::turns::control::WorkflowRegistry::with_chat(4),
+                skip_approvals: true,
+                context_windows: crate::turns::ContextWindows::default(),
+                coordination: crate::config::CoordinationMode::Single,
+                agents: None,
+                agent: &crate::plugins::coding::HARN,
+                client_prompt: String::new(),
+                bind_plugin_session: false,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_prior_attempt_context() {
+        let completer = Arc::new(RecordingCompleter {
+            seen_messages: std::sync::Mutex::new(Vec::new()),
+        });
+        let hub = test_hub(
+            Arc::clone(&completer) as Arc<dyn crate::turns::Completer>,
+            vec![
+                json!({"ok": true, "exit_code": 1, "stdout": "", "stderr": "error A"}),
+                json!({"ok": true, "exit_code": 0, "stdout": "ok", "stderr": ""}),
+            ],
+        )
+        .await;
+        let prep = crate::turns::TurnPrep {
+            messages: vec![crate::turns::TurnMessage {
+                role: crate::turns::TurnRole::User,
+                text: "fix bug".to_string(),
+                images: Vec::new(),
+            }],
+        };
+        let job = crate::turns::Job {
+            command_id: "cmd-1".to_string(),
+            prompt: "fix bug".to_string(),
+            images: Vec::new(),
+            unattended: false,
+            cancel: superglue::cancel::CancellationToken::new(),
+        };
+        let prompt = crate::turns::PromptBlocks::cached_only("system");
+        let workflow = crate::turns::control::WorkflowRegistry::with_chat(4)
+            .chat()
+            .clone();
+        let finished = match hub.run_code_graph(&job, &prep, &prompt, &workflow).await {
+            Ok(finished) => finished,
+            Err(stop) => panic!("unexpected stop: {}", stop.as_str()),
+        };
+        assert_eq!(finished.reply.text, "attempt-2");
+
+        let seen = completer.seen_messages.lock().expect("seen");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].len(), 1);
+        assert_eq!(seen[1].len(), 3);
+        assert_eq!(seen[1][0].text, "fix bug");
+        assert_eq!(seen[1][1].text, "attempt-1");
+        assert!(seen[1][2].text.contains("error A"), "{}", seen[1][2].text);
+    }
+
+    #[tokio::test]
+    async fn identical_verifier_failure_stops_early() {
+        let completer = Arc::new(RecordingCompleter {
+            seen_messages: std::sync::Mutex::new(Vec::new()),
+        });
+        let hub = test_hub(
+            Arc::clone(&completer) as Arc<dyn crate::turns::Completer>,
+            vec![
+                json!({"ok": true, "exit_code": 1, "stdout": "", "stderr": "identical panic"}),
+                json!({"ok": true, "exit_code": 1, "stdout": "", "stderr": "identical   panic"}),
+                json!({"ok": true, "exit_code": 0, "stdout": "ok", "stderr": ""}),
+            ],
+        )
+        .await;
+        let prep = crate::turns::TurnPrep {
+            messages: vec![crate::turns::TurnMessage {
+                role: crate::turns::TurnRole::User,
+                text: "fix bug".to_string(),
+                images: Vec::new(),
+            }],
+        };
+        let job = crate::turns::Job {
+            command_id: "cmd-2".to_string(),
+            prompt: "fix bug".to_string(),
+            images: Vec::new(),
+            unattended: false,
+            cancel: superglue::cancel::CancellationToken::new(),
+        };
+        let prompt = crate::turns::PromptBlocks::cached_only("system");
+        let workflow = crate::turns::control::WorkflowRegistry::with_chat(4)
+            .chat()
+            .clone();
+        let finished = match hub.run_code_graph(&job, &prep, &prompt, &workflow).await {
+            Ok(finished) => finished,
+            Err(stop) => panic!("unexpected stop: {}", stop.as_str()),
+        };
+        assert_eq!(completer.seen_messages.lock().expect("seen").len(), 2);
+        assert!(finished.reply.text.contains("identical   panic"));
     }
 }

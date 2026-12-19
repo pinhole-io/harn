@@ -45,7 +45,7 @@ pub(super) async fn prepare(
     for job in jobs {
         let (workspace, branch) = place(&job).await?;
         let (child_id, runtime) = manager
-            .create_agent(job.spec, Some(workspace.clone()))
+            .create_agent(job.spec, Some(workspace.clone()), Some(job.repo.clone()))
             .await
             .map_err(|_| "agent runtime unavailable".to_string())?;
         prepared.push(PreparedChild {
@@ -100,6 +100,20 @@ pub(super) async fn commit_worktree(
 }
 
 /// Merge one branch. `git` does not run on the async worker.
+pub(super) async fn cleanup_merged_worktree(
+    workspace: PathBuf,
+    branch: String,
+) -> Result<bool, String> {
+    match tokio::task::spawn_blocking(move || {
+        super::manage::cleanup_merged_worktree(&workspace, &branch)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err("worktree cleanup failed".to_string()),
+    }
+}
+
 pub(super) async fn merge_branch(workspace: PathBuf, branch: String) -> Result<(), String> {
     match tokio::task::spawn_blocking(move || swarm::merge_branch(&workspace, &branch)).await {
         Ok(result) => result,

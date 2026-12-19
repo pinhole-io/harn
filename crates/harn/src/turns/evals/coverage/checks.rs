@@ -282,7 +282,11 @@ impl Completer for WorkerModel {
                 return Ok(reply(chooser_json("tool_loop", "chat")));
             }
             self.note.note().await;
-            if !user_text(&request).contains("EVAL_SPAWN") {
+            let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(text));
+            }
+            if !text.contains("EVAL_SPAWN") {
                 return Ok(reply("pub struct TurnHub"));
             }
             let spawned = request
@@ -303,20 +307,7 @@ impl Completer for WorkerModel {
                     }),
                 )
                 .await;
-            let id = spawned
-                .as_ref()
-                .ok()
-                .and_then(|value| value["agents"][0]["id"].as_str())
-                .unwrap_or("")
-                .to_string();
-            if id.is_empty() {
-                return Ok(reply(format!("{spawned:?}")));
-            }
-            let waited = request
-                .tools
-                .invoke("agents", json!({"action": "wait", "id": id}))
-                .await;
-            Ok(reply(format!("{waited:?}")))
+            Ok(reply(format!("{spawned:?}")))
         })
     }
 }

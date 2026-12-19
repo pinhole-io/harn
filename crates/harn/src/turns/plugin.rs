@@ -154,10 +154,6 @@ pub(crate) enum StartedRuntime {
 pub(crate) struct RuntimePluginContext {
     pub(crate) parent_id: String,
     /// True only for a primary conversation runtime, not the server compatibility runtime.
-    #[cfg_attr(
-        not(feature = "charlotte"),
-        expect(dead_code, reason = "Charlotte is primary-runtime only")
-    )]
     pub(crate) primary_conversation: bool,
     #[cfg_attr(
         not(feature = "charlotte"),

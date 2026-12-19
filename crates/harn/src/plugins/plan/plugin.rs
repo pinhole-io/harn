@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 
 use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
-use crate::turns::{ApprovalResourceProjector, PluginSpec, PluginTool, TurnPlugin};
+use crate::turns::{
+    ApprovalResourceProjector, PluginSpec, PluginTool, RuntimePluginContext, StartedRuntime,
+    TurnError, TurnPlugin,
+};
 
 pub(crate) const ID: &str = "plan";
 const SPEC: PluginSpec = PluginSpec::new(ID, "Save and update implementation plans.");
@@ -30,6 +33,7 @@ Do not say the plan or its tasks are completed until `update_task` and `set_stat
 
 pub(crate) struct Plans {
     state: Arc<PlanToolState>,
+    reply_checks: bool,
 }
 
 impl Plans {
@@ -49,6 +53,7 @@ impl Plans {
                 None,
                 None,
             ),
+            reply_checks: true,
         }
     }
 }
@@ -56,6 +61,19 @@ impl Plans {
 impl TurnPlugin for Plans {
     fn spec(&self) -> PluginSpec {
         SPEC
+    }
+
+    fn start_runtime<'a>(
+        &'a self,
+        context: &'a RuntimePluginContext,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<StartedRuntime, TurnError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(StartedRuntime::Replace(Arc::new(Self {
+                state: Arc::clone(&self.state),
+                reply_checks: context.primary_conversation,
+            })))
+        })
     }
 
     fn tool_registrations(&self) -> Vec<PluginTool> {
@@ -85,6 +103,9 @@ impl TurnPlugin for Plans {
         &'a self,
         text: &'a str,
     ) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        if !self.reply_checks {
+            return Box::pin(async { None });
+        }
         Box::pin(async move {
             let items = self.state.catalog().await;
             let mut known = HashSet::new();
@@ -267,7 +288,11 @@ fn cited_plan_ids(text: &str) -> Vec<CitedPlanId> {
             .get(index)
             .map(|(byte, _)| *byte)
             .unwrap_or(text.len());
-        let token = text[byte_start..byte_end].to_ascii_uppercase();
+        let raw = &text[byte_start..byte_end];
+        if raw.bytes().any(|byte| byte.is_ascii_lowercase()) {
+            continue;
+        }
+        let token = raw.to_ascii_uppercase();
         if notepad::is_public_plan_id(&token) {
             found.push(CitedPlanId {
                 token,
@@ -378,7 +403,15 @@ fn is_plan_id_char(ch: char) -> bool {
 
 fn mentions_plan(text: &str, byte_start: usize) -> bool {
     let from = char_floor(text, byte_start.saturating_sub(48));
-    text[from..byte_start].to_ascii_lowercase().contains("plan")
+    let slice = &text[from..byte_start];
+    let sentence_start = slice
+        .rfind(['.', '!', '?', '\n'])
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let window = slice[sentence_start..].to_ascii_lowercase();
+    window
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| word == "plan" || word == "plans")
 }
 
 fn denies_claim(text: &str, byte_end: usize) -> bool {

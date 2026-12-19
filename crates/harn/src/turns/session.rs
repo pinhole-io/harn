@@ -93,7 +93,7 @@ impl TurnHub {
         let tools = superglue::tools::ToolRegistry::new();
         let lane = Arc::new(PieceLane::new());
         let model = self.current_model();
-        let thinking = "none".to_string();
+        let thinking = crate::server::catalog::accepted_thinking(&model, "none");
         let reply = self
             .completer
             .complete(CompletionRequest {

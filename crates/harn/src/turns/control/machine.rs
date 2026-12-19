@@ -40,6 +40,9 @@ impl TurnHub {
     ) -> Result<Finished, TurnStop> {
         let orchestrate =
             self.agent.swarm && self.coordination == crate::config::CoordinationMode::Orchestrate;
+        if orchestrate {
+            return crate::plugins::agents::run_orchestrate(self, job, prep, prompt, tools).await;
+        }
         let decision = if self.drivers.len() == 1 {
             sole_driver_decision(&self.workflows, &self.drivers)
         } else {
@@ -47,9 +50,6 @@ impl TurnHub {
             let allowed: Vec<&str> = self.drivers.iter().map(|driver| driver.id()).collect();
             triage(&self.workflows, Some(&pick), &allowed, &self.drivers)
         };
-        if orchestrate {
-            return crate::plugins::agents::run_orchestrate(self, job, prep, prompt, tools).await;
-        }
         {
             let previous = self.run_state.lock().await.take();
             let mut state = decision.state.clone();

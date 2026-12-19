@@ -82,12 +82,20 @@ pub(crate) fn model_info(id: &str, known: Option<u32>) -> ModelInfo {
     }
 }
 
-/// Levels the picker may offer for a tool-using Chat Completions turn.
+/// Levels the picker may offer for a tool-using turn.
 ///
-/// SuperGlue's tool table wins when it has one. An empty table keeps every
-/// configured level, because the model family is unknown.
+/// OpenAI turns use `/v1/responses`, so they publish SuperGlue's full
+/// [`supported_reasoning_efforts`](superglue::chat::reasoning::supported_reasoning_efforts)
+/// table. Non-OpenAI providers keep the Chat Completions tool table.
+/// An empty table keeps every configured level, because the model family is unknown.
 pub(crate) fn reasoning_levels(model: &str) -> Vec<String> {
-    let levels = superglue::chat::reasoning::chat_tool_reasoning_efforts(model);
+    let levels = if superglue::providers::parse_model_ref(model).provider
+        == superglue::providers::ProviderId::OpenAi
+    {
+        superglue::chat::reasoning::supported_reasoning_efforts(model)
+    } else {
+        superglue::chat::reasoning::chat_tool_reasoning_efforts(model)
+    };
     if levels.is_empty() {
         crate::config::THINKING_LEVELS
             .iter()
@@ -490,15 +498,22 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_luna_publishes_only_none_for_tool_turns() {
-        let info = model_info("openai:gpt-6-luna", None);
-        assert_eq!(info.context_tokens, 128_000);
-        assert_eq!(info.reasoning_levels, ["none"]);
-        assert!(!info.embedding);
-        assert!(!super::accepts_thinking("openai:gpt-6-luna", "high"));
+    fn gpt6_luna_publishes_full_responses_levels_and_astra_drops_none() {
+        let luna = model_info("openai:gpt-6-luna", None);
+        assert_eq!(luna.context_tokens, 128_000);
         assert_eq!(
-            super::accepted_thinking("openai:gpt-6-luna", "high"),
-            "none"
+            luna.reasoning_levels,
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert!(!luna.embedding);
+        assert!(super::accepts_thinking("openai:gpt-6-luna", "high"));
+
+        let astra = model_info("openai:gpt-6.3-astra", None);
+        assert_eq!(astra.reasoning_levels, ["low", "medium", "high", "xhigh"]);
+        assert!(!super::accepts_thinking("openai:gpt-6.3-astra", "none"));
+        assert_eq!(
+            super::accepted_thinking("openai:gpt-6.3-astra", "none"),
+            "low"
         );
         assert_eq!(
             model_info("openai:gpt-5.4", None).reasoning_levels,

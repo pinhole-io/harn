@@ -347,7 +347,25 @@ fn skip_build_dir(name: &std::ffi::OsStr) -> bool {
 }
 
 fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {
-    let mut pending = vec![root.join(dir)];
+    let mut pending = if dir == ".harn/worktrees" || dir == ".harn-wt" {
+        let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) else {
+            return false;
+        };
+        std::fs::read_dir(&parent)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect()
+    } else {
+        vec![root.join(dir)]
+    };
     let mut seen = 0usize;
     while let Some(path) = pending.pop() {
         seen += 1;

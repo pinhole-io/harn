@@ -1,7 +1,7 @@
 //! List, diff, merge, and remove Harn task worktrees.
 //!
-//! A task worktree is `<repo>/.harn/worktrees/<task>` on branch `harn/<task>`.
-//! The base commit is `<repo>/.harn/worktrees/<task>.base`.
+//! A task worktree is `<repo-parent>/.harn-wt-<repo-slug>-<task>` on branch `harn/<task>`.
+//! The base commit is `<git-common-dir>/harn-worktrees/<task>.base`.
 //! `list` and `diff` do not change the repo. `merge` and `remove` wait for approval.
 
 use std::path::{Path, PathBuf};
@@ -117,6 +117,16 @@ A task branch is `harn/<task>`. \
                         json!({ "ok": false, "error": "refusing a branch outside a task worktree" }),
                     );
                 }
+                if self
+                    .coordinator
+                    .branch_unverified_in_open_run(&self.parent_id, &branch)
+                    .await
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "branch is not verified yet; return so the orchestrate graph can run tester and reviewer"
+                    }));
+                }
                 let approved = self
                     .coordinator
                     .approve_merge_branch(&self.parent_id, &branch)
@@ -125,8 +135,11 @@ A task branch is `harn/<task>`. \
                 if !approved {
                     return Ok(json!({ "ok": false, "error": "merge refused" }));
                 }
-                blocking(workspace, move |repo| swarm::merge_branch(&repo, &branch)).await?;
-                Ok(json!({ "ok": true }))
+                let run_id = self.coordinator.open_swarm_run_id(&self.parent_id);
+                match merge_approved(workspace, branch, run_id).await {
+                    Ok(()) => Ok(json!({ "ok": true })),
+                    Err(error) => Ok(json!({ "ok": false, "error": error })),
+                }
             }
             "remove" => {
                 let branch = required_string(&arguments, "branch")?.to_string();
@@ -161,7 +174,7 @@ impl ManageWorktrees {
         force: bool,
     ) -> Result<Value, ToolInvokeError> {
         if branches.is_empty() {
-            return Ok(json!({ "ok": true, "removed": [] }));
+            return Ok(json!({ "ok": true, "removed": [], "skipped": [], "errors": [] }));
         }
         let detail = branches.join(", ");
         let approved = self
@@ -172,8 +185,13 @@ impl ManageWorktrees {
         if !approved {
             return Ok(json!({ "ok": false, "error": "remove refused" }));
         }
-        let removed = blocking(workspace, move |repo| remove_many(&repo, &branches, force)).await?;
-        Ok(json!({ "ok": true, "removed": removed }))
+        let report = blocking(workspace, move |repo| remove_many(&repo, &branches, force)).await?;
+        Ok(json!({
+            "ok": report.errors.is_empty(),
+            "removed": report.removed,
+            "skipped": report.skipped,
+            "errors": report.errors,
+        }))
     }
 }
 
@@ -189,8 +207,8 @@ fn list_rows(repo: &Path) -> Result<Vec<WorktreeRow>, String> {
     if !swarm::is_git_root(repo) {
         return Err("workspace is not a git root".to_string());
     }
-    let dir = repo.join(".harn").join("worktrees");
-    let entries = match std::fs::read_dir(&dir) {
+    let (parent, prefix) = swarm::worktree_prefix(repo)?;
+    let entries = match std::fs::read_dir(&parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err("worktrees cannot be read".to_string()),
@@ -206,17 +224,20 @@ fn list_rows(repo: &Path) -> Result<Vec<WorktreeRow>, String> {
         if !file_type.is_dir() {
             continue;
         }
-        let Some(task) = entry.file_name().to_str().map(str::to_string) else {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if !swarm::safe_task(&task) || !entry.path().join(".git").exists() {
+        let Some(task) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !swarm::safe_task(task) || !entry.path().join(".git").exists() {
             continue;
         }
         rows.push(WorktreeRow {
             branch: format!("harn/{task}"),
             path: entry.path().display().to_string(),
-            base_ref: swarm::read_base(repo, &task),
-            task,
+            base_ref: swarm::read_base(repo, task),
+            task: task.to_string(),
         });
     }
     rows.sort_by(|left, right| left.task.cmp(&right.task));
@@ -229,7 +250,7 @@ fn diff_text(repo: &Path, branch: &str, base: Option<&str>) -> Result<String, St
     if !path.join(".git").exists() {
         return Err("worktree is missing".to_string());
     }
-    let recorded = swarm::read_base(repo, task);
+    let recorded = swarm::worktree_diff_base(repo, branch);
     let base = match base {
         Some(value) if !value.is_empty() => value.to_string(),
         _ if !recorded.is_empty() => recorded,
@@ -252,41 +273,117 @@ fn diff_text(repo: &Path, branch: &str, base: Option<&str>) -> Result<String, St
     Ok(text)
 }
 
-fn remove_task(repo: &Path, branch: &str, force: bool) -> Result<(), String> {
-    let task = task_of(branch)?;
-    let path = task_path(repo, task)?;
-    let mut command = host_git(repo);
-    command.args(["worktree", "remove"]);
-    if force {
-        command.arg("--force");
-    }
-    let status = command.arg(&path).status().map_err(|err| err.to_string())?;
-    if !status.success() {
-        return Err("git worktree remove failed".to_string());
-    }
-    let flag = if force { "-D" } else { "-d" };
-    let deleted = host_git(repo)
-        .args(["branch", flag, branch])
-        .status()
-        .map_err(|err| err.to_string())?;
-    if !deleted.success() {
-        return Err("git branch delete failed".to_string());
-    }
-    let _ = std::fs::remove_file(
-        repo.join(".harn")
-            .join("worktrees")
-            .join(format!("{task}.base")),
-    );
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoveOutcome {
+    Removed,
+    Skipped,
 }
 
-fn remove_many(repo: &Path, branches: &[String], force: bool) -> Result<Vec<String>, String> {
-    let mut removed = Vec::new();
-    for branch in branches {
-        remove_task(repo, branch, force)?;
-        removed.push(branch.clone());
+struct RemoveReport {
+    removed: Vec<String>,
+    skipped: Vec<String>,
+    errors: Vec<Value>,
+}
+
+fn worktree_is_dirty(path: &Path) -> Result<bool, String> {
+    let output = host_git(path)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(swarm::git_error_message(
+            "git status failed",
+            &output.stderr,
+        ));
     }
-    Ok(removed)
+    Ok(!output.stdout.is_empty())
+}
+
+fn prune_worktrees(repo: &Path) {
+    let _ = host_git(repo).args(["worktree", "prune"]).output();
+}
+
+/// Remove a merged task worktree when it is clean. Never force-deletes.
+pub(super) fn cleanup_merged_worktree(repo: &Path, branch: &str) -> Result<bool, String> {
+    let task = task_of(branch)?;
+    let expected = swarm::worktree_path(repo, task)?;
+    if expected.exists() {
+        let path = task_path(repo, task)?;
+        if worktree_is_dirty(&path)? {
+            return Ok(false);
+        }
+    }
+    Ok(remove_task(repo, branch, false)? == RemoveOutcome::Removed)
+}
+
+fn remove_task(repo: &Path, branch: &str, force: bool) -> Result<RemoveOutcome, String> {
+    let task = task_of(branch)?;
+    if !swarm::is_git_root(repo) {
+        return Err("workspace is not a git root".to_string());
+    }
+    let expected = swarm::worktree_path(repo, task)?;
+    let mut changed = false;
+    if expected.exists() {
+        let path = task_path(repo, task)?;
+        let mut command = host_git(repo);
+        command.args(["worktree", "remove"]);
+        if force {
+            command.arg("--force");
+        }
+        let output = command.arg(&path).output().map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(swarm::git_error_message(
+                "git worktree remove failed",
+                &output.stderr,
+            ));
+        }
+        changed = true;
+    } else {
+        prune_worktrees(repo);
+    }
+    if swarm::branch_exists(repo, branch) {
+        let flag = if force { "-D" } else { "-d" };
+        let deleted = host_git(repo)
+            .args(["branch", flag, branch])
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !deleted.status.success() {
+            return Err(swarm::git_error_message(
+                "git branch delete failed",
+                &deleted.stderr,
+            ));
+        }
+        changed = true;
+    }
+    let base_existed = !swarm::read_base(repo, task).is_empty();
+    swarm::remove_base(repo, task);
+    if changed || base_existed {
+        Ok(RemoveOutcome::Removed)
+    } else {
+        Ok(RemoveOutcome::Skipped)
+    }
+}
+
+fn remove_many(repo: &Path, branches: &[String], force: bool) -> Result<RemoveReport, String> {
+    if !swarm::is_git_root(repo) {
+        return Err("workspace is not a git root".to_string());
+    }
+    let mut report = RemoveReport {
+        removed: Vec::new(),
+        skipped: Vec::new(),
+        errors: Vec::new(),
+    };
+    for branch in branches {
+        match remove_task(repo, branch, force) {
+            Ok(RemoveOutcome::Removed) => report.removed.push(branch.clone()),
+            Ok(RemoveOutcome::Skipped) => report.skipped.push(branch.clone()),
+            Err(error) => report.errors.push(json!({
+                "branch": branch,
+                "error": error,
+            })),
+        }
+    }
+    Ok(report)
 }
 
 fn task_of(branch: &str) -> Result<&str, String> {
@@ -303,19 +400,18 @@ fn task_path(repo: &Path, task: &str) -> Result<PathBuf, String> {
     if !swarm::is_git_root(repo) {
         return Err("workspace is not a git root".to_string());
     }
-    let repo = repo
-        .canonicalize()
-        .map_err(|_| "workspace is missing".to_string())?;
-    let path = repo.join(".harn").join("worktrees").join(task);
-    let path = path
+    if !swarm::safe_task(task) {
+        return Err("worktree is not a Harn task worktree".to_string());
+    }
+    let (parent, prefix) = swarm::worktree_prefix(repo)?;
+    let expected_name = format!("{prefix}{task}");
+    let path = parent
+        .join(&expected_name)
         .canonicalize()
         .map_err(|_| "worktree is missing".to_string())?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "worktree is not a Harn task worktree".to_string())?;
-    let expected = repo.join(".harn").join("worktrees");
-    let expected = expected.canonicalize().unwrap_or(expected);
-    if parent != expected {
+    if path.parent() != Some(parent.as_path())
+        || path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str())
+    {
         return Err("worktree is not a Harn task worktree".to_string());
     }
     Ok(path)
@@ -336,7 +432,7 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {
-        return Err("git diff failed".to_string());
+        return Err(swarm::git_error_message("git diff failed", &output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -372,6 +468,41 @@ where
     }
 }
 
+/// Switch to the integration branch when needed, then merge.
+///
+/// Merge refusals stay in the returned string so the tool can emit `ok: false`.
+async fn merge_approved(
+    workspace: PathBuf,
+    branch: String,
+    run_id: Option<String>,
+) -> Result<(), String> {
+    match tokio::task::spawn_blocking(move || {
+        prepare_merge_target(&workspace, run_id.as_deref())?;
+        swarm::merge_branch(&workspace, &branch)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err("git failed".to_string()),
+    }
+}
+
+fn prepare_merge_target(repo: &Path, run_id: Option<&str>) -> Result<(), String> {
+    match run_id {
+        Some(run_id) => {
+            swarm::ensure_integration_branch(repo, run_id)?;
+            Ok(())
+        }
+        None => {
+            if swarm::head_is_protected(repo)? {
+                Err("no open swarm run for an integration branch".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -382,6 +513,7 @@ mod tests {
     use super::{diff_text, list_rows, remove_task};
     use crate::plugins::agents::commit::commit_worktree;
     use crate::plugins::agents::swarm::{add_worktree, merge_branch};
+    use superglue::tools::Tool;
 
     fn git(dir: &PathBuf, args: &[&str]) {
         let status = Command::new("git")
@@ -396,8 +528,9 @@ mod tests {
     #[test]
     fn a_task_worktree_can_be_committed_diffed_merged_and_removed() {
         let n = AtomicU64::new(1).fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("harn-manage-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let sandbox = std::env::temp_dir().join(format!("harn-manage-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("repo");
         fs::create_dir_all(&root).expect("dir");
         let root = root.canonicalize().expect("canonical");
         git(&root, &["init", "-q", "-b", "dev"]);
@@ -417,6 +550,7 @@ mod tests {
             ],
         );
         let tree = add_worktree(&root, "task1").expect("worktree");
+        assert_eq!(tree.path.parent(), root.parent());
         fs::write(tree.path.join("note.txt"), "hello").expect("write");
         let committed = commit_worktree(&root, &tree.path, &tree.branch, "harn sub-agent task1")
             .expect("commit");
@@ -436,6 +570,295 @@ mod tests {
         assert!(!tree.path.exists());
         assert!(list_rows(&root).expect("list after remove").is_empty());
         assert!(remove_task(&root, "main", false).is_err());
-        let _ = fs::remove_dir_all(&root);
+        assert!(remove_task(&root, "harn/../other", false).is_err());
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    struct QuietCompleter;
+
+    impl crate::turns::Completer for QuietCompleter {
+        fn complete<'a>(
+            &'a self,
+            _request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(crate::turns::ModelReply {
+                    text: "ok".to_string(),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    async fn manage_fixture(
+        branch: &str,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        std::sync::Arc<crate::plugins::agents::coordinator::AgentCoordinator>,
+        String,
+        super::ManageWorktrees,
+        std::sync::Arc<crate::turns::ConversationManager>,
+    ) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sandbox = std::env::temp_dir().join(format!(
+            "harn-manage-merge-{}-{stamp}-{branch}",
+            std::process::id()
+        ));
+        let repo = sandbox.join("repo");
+        let sessions = sandbox.join("sessions");
+        let _ = fs::remove_dir_all(&sandbox);
+        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let repo = repo.canonicalize().expect("canonical");
+        git(&repo, &["init", "-q", "-b", branch]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let coordinator =
+            crate::plugins::agents::coordinator::AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                repo.clone(),
+            )
+            .await;
+        let initial =
+            crate::plugins::sessions::Conversation::disk(&sessions, &repo.to_string_lossy());
+        let manager = std::sync::Arc::new(
+            crate::turns::ConversationManager::new(crate::turns::ConversationManagerConfig {
+                root: sessions.clone(),
+                cwd: repo.to_string_lossy().into_owned(),
+                completer: std::sync::Arc::new(QuietCompleter),
+                plugins: Vec::new(),
+                model: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+                thinking: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+                initial: Some(std::sync::Arc::new(std::sync::Mutex::new(initial))),
+                approval_policy: std::sync::Arc::new(
+                    crate::turns::ApprovalPolicy::allow_all(&repo).skipping_approvals(),
+                ),
+                agent_coordinator: Some(std::sync::Arc::clone(&coordinator)),
+                max_tool_rounds: 4,
+                tool_loop_rounds: 4,
+                host_bins: harn_sandbox::HostBins::none(),
+                shell_host: false,
+                context_windows: crate::turns::ContextWindows::new(),
+                coordination: crate::config::CoordinationMode::Orchestrate,
+                swarm: crate::config::SwarmLimits::default(),
+                delegate_client: false,
+            })
+            .await
+            .expect("manager"),
+        );
+        coordinator
+            .set_manager(std::sync::Arc::downgrade(&manager))
+            .await;
+        let hub = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(repo.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .expect("parent");
+        let parent = hub.conversation_id();
+        let tool = super::ManageWorktrees::new(std::sync::Arc::clone(&coordinator), parent.clone());
+        (sandbox, repo, coordinator, parent, tool, manager)
+    }
+
+    fn seed_open_task(
+        sessions: &std::path::Path,
+        parent: &str,
+        task_id: &str,
+        status: crate::plugins::agents::swarm::TaskStatus,
+    ) {
+        let brief = crate::plugins::agents::swarm::parse_brief(&serde_json::json!({
+            "label": "Implement",
+            "role": "implementer",
+            "objective": "Change a file.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .expect("brief");
+        let mut run = crate::plugins::agents::swarm::new_run("run-1".to_string(), "fix");
+        let mut task = crate::plugins::agents::swarm::new_task(task_id.to_string(), brief);
+        task.status = status;
+        task.branch = format!("harn/{task_id}");
+        run.tasks.push(task);
+        let dir = crate::plugins::agents::swarm::run_dir(sessions, parent, "run-1");
+        crate::plugins::agents::swarm::save_run(&dir, &run).expect("save");
+        crate::plugins::agents::swarm::set_open_run(sessions, parent, "run-1").expect("open");
+    }
+
+    #[tokio::test]
+    async fn merge_returns_ok_false_for_an_unverified_branch() {
+        let (sandbox, _repo, coordinator, parent, tool, _manager) = manage_fixture("dev").await;
+        seed_open_task(
+            &coordinator_root(&sandbox),
+            &parent,
+            "task-impl",
+            crate::plugins::agents::swarm::TaskStatus::AwaitingVerify,
+        );
+        let merged = tool
+            .call(serde_json::json!({"action": "merge", "branch": "harn/task-impl"}))
+            .await
+            .expect("merge json");
+        assert_eq!(merged["ok"], false);
+        assert!(
+            merged["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not verified"),
+            "{merged}"
+        );
+        let _ = coordinator;
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    fn coordinator_root(sandbox: &std::path::Path) -> PathBuf {
+        sandbox.join("sessions")
+    }
+
+    #[tokio::test]
+    async fn merge_returns_ok_false_when_git_merge_fails() {
+        let (sandbox, _repo, _coordinator, parent, tool, _manager) = manage_fixture("dev").await;
+        seed_open_task(
+            &coordinator_root(&sandbox),
+            &parent,
+            "missing",
+            crate::plugins::agents::swarm::TaskStatus::Verified,
+        );
+        let merged = tool
+            .call(serde_json::json!({"action": "merge", "branch": "harn/missing"}))
+            .await
+            .expect("failed merge stays data");
+        assert_eq!(merged["ok"], false);
+        assert!(merged.get("error").is_some(), "{merged}");
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn cleanup_merged_worktree_removes_clean_branch_and_keeps_dirty_one() {
+        let n = AtomicU64::new(1).fetch_add(1, Ordering::Relaxed);
+        let sandbox =
+            std::env::temp_dir().join(format!("harn-manage-clean-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("repo");
+        fs::create_dir_all(&root).expect("dir");
+        let root = root.canonicalize().expect("canonical");
+        git(&root, &["init", "-q", "-b", "dev"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let clean = add_worktree(&root, "clean1").expect("clean wt");
+        fs::write(clean.path.join("a.txt"), "ok").expect("write");
+        commit_worktree(&root, &clean.path, &clean.branch, "harn: clean").expect("commit");
+        merge_branch(&root, &clean.branch).expect("merge");
+        assert!(super::cleanup_merged_worktree(&root, &clean.branch).expect("cleanup"));
+        assert!(!clean.path.exists());
+        assert!(!crate::plugins::agents::swarm::branch_exists(
+            &root,
+            &clean.branch
+        ));
+        assert!(crate::plugins::agents::swarm::read_base(&root, "clean1").is_empty());
+
+        let dirty = add_worktree(&root, "dirty1").expect("dirty wt");
+        fs::write(dirty.path.join("b.txt"), "saved").expect("write");
+        commit_worktree(&root, &dirty.path, &dirty.branch, "harn: dirty").expect("commit");
+        merge_branch(&root, &dirty.branch).expect("merge");
+        fs::write(dirty.path.join("uncommitted.txt"), "keep").expect("uncommitted");
+        assert!(!super::cleanup_merged_worktree(&root, &dirty.branch).expect("skip dirty"));
+        assert!(dirty.path.exists());
+        assert!(crate::plugins::agents::swarm::branch_exists(
+            &root,
+            &dirty.branch
+        ));
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn remove_many_continues_past_missing_and_reports_errors() {
+        let n = AtomicU64::new(1).fetch_add(1, Ordering::Relaxed);
+        let sandbox =
+            std::env::temp_dir().join(format!("harn-manage-many-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("repo");
+        fs::create_dir_all(&root).expect("dir");
+        let root = root.canonicalize().expect("canonical");
+        git(&root, &["init", "-q", "-b", "dev"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let merged = add_worktree(&root, "ok1").expect("ok wt");
+        fs::write(merged.path.join("ok.txt"), "ok").expect("write");
+        commit_worktree(&root, &merged.path, &merged.branch, "harn: ok").expect("commit");
+        merge_branch(&root, &merged.branch).expect("merge");
+
+        let report = super::remove_many(
+            &root,
+            &[
+                "harn/never-existed".to_string(),
+                "main".to_string(),
+                merged.branch.clone(),
+            ],
+            false,
+        )
+        .expect("report");
+        assert_eq!(report.skipped, vec!["harn/never-existed".to_string()]);
+        assert_eq!(report.removed, vec![merged.branch]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.errors[0]["branch"], "main");
+        assert!(!merged.path.exists());
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

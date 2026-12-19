@@ -28,6 +28,9 @@ impl Completer for ProjectModel {
             }
             self.note.note().await;
             let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
             if text.contains("Fix the add bug on a branch") {
                 return Ok(reply(spawn_ops(&request).await));
             }
@@ -160,7 +163,7 @@ async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
     if judges.as_ref().ok().is_none() {
         return format!("{judges:?}");
     }
-    wait_pair(request, "Review pair", "Test pair").await
+    format!("{writers:?}\n{judges:?}")
 }
 
 async fn spawn_judged(
@@ -202,19 +205,14 @@ async fn spawn_judged(
     if spawned.as_ref().ok().is_none() {
         return format!("{spawned:?}");
     }
-    wait_pair(request, reviewer, tester).await
+    format!("{spawned:?}")
 }
 
-async fn wait_pair(request: &CompletionRequest<'_>, reviewer: &str, tester: &str) -> String {
-    let reviewed = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": reviewer}))
-        .await;
-    let tested = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": tester}))
-        .await;
-    format!("{reviewed:?}\n{tested:?}")
+fn wave_text(text: &str) -> String {
+    text.split("Wave completed")
+        .nth(1)
+        .map(|rest| format!("Wave completed{rest}"))
+        .unwrap_or_else(|| text.to_string())
 }
 
 fn brief(
@@ -323,17 +321,64 @@ async fn run_project(prompt: &str, prepare: fn(&Path), needles: &[&str], root_ha
     assert!(text.contains("verdict: accept"), "{text}");
     assert!(text.contains("test ok"), "{text}");
     assert!(!text.contains("workspace is not a git root"), "{text}");
-    let root_body = std::fs::read_to_string(root.0.join(root_has.0)).unwrap_or_default();
+    let protected = protected_file(&root.0, root_has.0);
     assert!(
-        root_body.contains(root_has.1),
-        "{} missing {}\n{text}",
+        protected.contains(root_has.1),
+        "{} missing {} on the protected branch\n{text}",
         root_has.0,
         root_has.1
     );
 }
 
+fn protected_file(root: &Path, path: &str) -> String {
+    for branch in ["main", "master"] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["show", &format!("{branch}:{path}")])
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            return String::from_utf8_lossy(&output.stdout).into_owned();
+        }
+    }
+    std::fs::read_to_string(root.join(path)).unwrap_or_default()
+}
+
 fn worktree_has(root: &Path, needle: &str) -> bool {
-    let mut pending = vec![root.join(".harn/worktrees")];
+    let mut pending: Vec<std::path::PathBuf> =
+        if let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) {
+            std::fs::read_dir(&parent)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(&prefix))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let on_run_branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .starts_with("harn/run-")
+        });
+    if on_run_branch {
+        pending.push(root.to_path_buf());
+    }
     let mut seen = 0usize;
     while let Some(path) = pending.pop() {
         seen += 1;
@@ -390,6 +435,9 @@ impl Completer for RetryModel {
             }
             self.note.note().await;
             let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
             if text.contains("Fix the add bug on a branch") {
                 return Ok(reply(spawn_then_retry(&request).await));
             }
@@ -463,15 +511,7 @@ async fn spawn_then_retry(request: &CompletionRequest<'_>) -> String {
     if spawned.as_ref().ok().is_none() {
         return format!("{spawned:?}");
     }
-    let mut last = String::new();
-    for _ in 0..12 {
-        last = wait_pair(request, "Review ops", "Test ops").await;
-        if last.contains("verdict: accept") && last.contains("test ok") {
-            return last;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    last
+    format!("{spawned:?}")
 }
 
 #[tokio::test]

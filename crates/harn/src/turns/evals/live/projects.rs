@@ -218,6 +218,7 @@ fn write_crate(root: &Path, lib: &str, extra: &str, body: &str) {
     std::fs::create_dir_all(root.join("src")).expect("src");
     std::fs::write(root.join("Cargo.toml"), CARGO_TOML).expect("cargo toml");
     std::fs::write(root.join("Cargo.lock"), CARGO_LOCK).expect("cargo lock");
+    std::fs::write(root.join(".gitignore"), "target/\n").expect("gitignore");
     std::fs::write(root.join("src/lib.rs"), lib).expect("lib");
     std::fs::write(root.join(extra), body).expect("extra");
 }

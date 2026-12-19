@@ -98,6 +98,21 @@ pub struct ThreadLine {
     pub text: String,
 }
 
+/// Context window occupancy for one thread, in tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    /// Tokens currently occupying the model context window.
+    pub used: u64,
+    /// Total model context window capacity in tokens.
+    pub size: u64,
+}
+
+/// Returns the model context window capacity in tokens for `model`.
+#[must_use]
+pub fn context_window(model: &str) -> u64 {
+    u64::from(crate::turns::model_budget(model, None).context_tokens)
+}
+
 /// One live piece of a turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnTrace {
@@ -109,6 +124,13 @@ pub enum TurnTrace {
     Tool(String),
     /// The plan list. An empty list clears it.
     Plan(crate::plan_wire::PlanDraw),
+    /// Context window occupancy reported after a model step.
+    Usage {
+        /// Tokens currently occupying the context window.
+        used: u64,
+        /// Total context window capacity in tokens.
+        size: u64,
+    },
 }
 
 /// The thread the window is showing.
@@ -128,6 +150,8 @@ pub struct ThreadView {
     pub folder: String,
     /// Visible user and assistant lines, newest last.
     pub lines: Vec<ThreadLine>,
+    /// Context window occupancy for this thread.
+    pub usage: Option<ContextUsage>,
 }
 
 /// Model ids the picker can offer.
@@ -420,14 +444,17 @@ impl Session {
                 text: line.text,
             })
             .collect();
+        let model = session.saved_model();
+        let usage = snapshot_context_usage(&session.snapshot(), &model);
         Ok(ThreadView {
             id: id.to_string(),
             preview: session.preview(),
             updated_at: session.updated_at().to_string(),
-            model: session.saved_model(),
+            model,
             thinking: session.saved_thinking(),
             folder: session.cwd().to_string(),
             lines: cap_lines(lines),
+            usage,
         })
     }
 
@@ -694,6 +721,15 @@ impl Session {
                 Ok(None)
             }
             v1::agent_event::Event::Assistant(reply) if reply.command_id == command_id => {
+                if let Some(used) = reply.prompt_tokens {
+                    let size = context_window(&hub.current_model());
+                    if size > 0 {
+                        on_trace(TurnTrace::Usage {
+                            used: u64::from(used),
+                            size,
+                        });
+                    }
+                }
                 Ok(Some(reply.text.clone()))
             }
             v1::agent_event::Event::Error(error) if error.command_id == command_id => {
@@ -845,15 +881,49 @@ async fn view_of(hub: &TurnHub) -> Result<ThreadView, RuntimeError> {
         .await
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let model = hub.current_model();
+    let usage = snapshot_context_usage(&snapshot, &model);
     Ok(ThreadView {
         id,
         preview: snapshot.preview.clone(),
         updated_at: snapshot.updated_at.clone(),
-        model: hub.current_model(),
+        model,
         thinking: hub.current_thinking(),
         folder,
         lines: cap_lines(lines_from(&snapshot)),
+        usage,
     })
+}
+
+fn snapshot_context_usage(snapshot: &v1::SessionSnapshot, model: &str) -> Option<ContextUsage> {
+    let size = context_window(model);
+    if size == 0 {
+        return None;
+    }
+    let used = last_prompt_tokens(snapshot).map(u64::from).unwrap_or(0);
+    Some(ContextUsage { used, size })
+}
+
+fn last_prompt_tokens(snapshot: &v1::SessionSnapshot) -> Option<u32> {
+    let mut by_id = std::collections::HashMap::new();
+    for entry in &snapshot.entries {
+        by_id.insert(entry.id.as_str(), entry);
+    }
+    let mut cursor = snapshot.leaf_id.as_str();
+    let mut guard = 0usize;
+    while !cursor.is_empty() && guard < 10_000 {
+        let Some(entry) = by_id.get(cursor) else {
+            break;
+        };
+        if let Some(v1::session_entry::Body::Assistant(reply)) = entry.body.as_ref()
+            && let Some(tokens) = reply.prompt_tokens
+        {
+            return Some(tokens);
+        }
+        cursor = entry.parent_id.as_str();
+        guard += 1;
+    }
+    None
 }
 
 fn lines_from(snapshot: &v1::SessionSnapshot) -> Vec<ThreadLine> {
@@ -1448,5 +1518,55 @@ mod tests {
             return Err(format!("plugins were {kept:?}"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_context_usage_defaults_to_zero_and_uses_active_branch_leaf() {
+        let empty = v1::SessionSnapshot {
+            id: "empty".to_string(),
+            ..Default::default()
+        };
+        let initial = snapshot_context_usage(&empty, "openai:gpt-5.4");
+        assert!(initial.is_some_and(|u| u.used == 0 && u.size > 0));
+
+        let branched = v1::SessionSnapshot {
+            id: "branched".to_string(),
+            leaf_id: "a2".to_string(),
+            entries: vec![
+                v1::SessionEntry {
+                    id: "a1".to_string(),
+                    parent_id: String::new(),
+                    timestamp: String::new(),
+                    body: Some(v1::session_entry::Body::Assistant(v1::SessionAssistant {
+                        text: "first".to_string(),
+                        prompt_tokens: Some(4_000),
+                        ..Default::default()
+                    })),
+                },
+                v1::SessionEntry {
+                    id: "a2".to_string(),
+                    parent_id: "a1".to_string(),
+                    timestamp: String::new(),
+                    body: Some(v1::session_entry::Body::Assistant(v1::SessionAssistant {
+                        text: "active".to_string(),
+                        prompt_tokens: Some(9_500),
+                        ..Default::default()
+                    })),
+                },
+                v1::SessionEntry {
+                    id: "abandoned".to_string(),
+                    parent_id: "a1".to_string(),
+                    timestamp: String::new(),
+                    body: Some(v1::session_entry::Body::Assistant(v1::SessionAssistant {
+                        text: "off-branch".to_string(),
+                        prompt_tokens: Some(99_000),
+                        ..Default::default()
+                    })),
+                },
+            ],
+            ..Default::default()
+        };
+        let active = snapshot_context_usage(&branched, "openai:gpt-5.4");
+        assert!(active.is_some_and(|u| u.used == 9_500 && u.size > 9_500));
     }
 }

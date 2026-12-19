@@ -107,17 +107,14 @@ impl Choices {
         if model.is_empty() {
             return None;
         }
-        let list = crate::client::fetch_model_list(&self.base_url).await.ok()?;
-        let tokens = list
-            .details
-            .iter()
-            .find(|info| info.id == model)?
-            .context_tokens;
-        if tokens == 0 {
-            None
-        } else {
-            Some(u64::from(tokens))
+        if let Ok(list) = crate::client::fetch_model_list(&self.base_url).await
+            && let Some(info) = list.details.iter().find(|info| info.id == model)
+            && info.context_tokens > 0
+        {
+            return Some(u64::from(info.context_tokens));
         }
+        let fallback = crate::runtime::context_window(&model);
+        (fallback > 0).then_some(fallback)
     }
 
     pub(super) async fn session_options(&self, session: &str) -> Vec<SessionConfigOption> {

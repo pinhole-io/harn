@@ -360,15 +360,28 @@ impl ConversationManager {
         &self,
         spec: &'static AgentSpec,
         workspace: Option<PathBuf>,
+        session_workspace: Option<PathBuf>,
     ) -> Result<(String, Arc<TurnHub>), ConversationManagerError> {
         self.ensure_enabled()?;
+        let workspace = workspace.unwrap_or_else(|| PathBuf::from(&self.cwd));
+        let session_dir = session_workspace
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                workspace
+                    .to_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.cwd.clone())
+            });
         let mut session = Conversation::disk_with_visibility(
             &self.root,
-            &self.cwd,
+            &session_dir,
             ConversationVisibility::Internal,
         );
         let id = session.id().to_string();
-        let workspace = workspace.unwrap_or_else(|| PathBuf::from(&self.cwd));
         self.reserve_runtime(&id).await?;
         if session.persist_header().is_err() {
             self.release_runtime(&id).await;
@@ -410,7 +423,8 @@ impl ConversationManager {
         if self.occupied(&runtimes).await >= MAX_LOADED_CONVERSATIONS {
             return Err(ConversationManagerError::Capacity);
         }
-        let session = Conversation::load_by_id(&self.root, &self.cwd, id)
+        let session = Conversation::load_any(&self.root, id)
+            .or_else(|| Conversation::load_by_id(&self.root, &self.cwd, id))
             .ok_or(ConversationManagerError::NotFound)?;
         if session.visibility() != ConversationVisibility::Internal {
             return Err(ConversationManagerError::NotFound);
@@ -1006,7 +1020,12 @@ impl ConversationManager {
                 return Err(ConversationManagerError::Build);
             }
         };
-        let workflows = match registry_from_plugins(&plugins, self.tool_loop_rounds) {
+        let workflow_rounds = if spec.primary {
+            self.tool_loop_rounds
+        } else {
+            self.tool_loop_rounds.max(self.swarm.task_max_steps)
+        };
+        let workflows = match registry_from_plugins(&plugins, workflow_rounds) {
             Ok(workflows) => workflows,
             Err(_) => {
                 shutdown_plugins(&plugins).await;
@@ -1287,5 +1306,96 @@ mod tests {
         assert!(!child.single_attended.allows("agents"));
         assert!(!child.single_attended.allows("dispatch"));
         assert!(!child.single_attended.allows("schedules"));
+    }
+
+    struct NoopCompleter;
+
+    impl crate::turns::Completer for NoopCompleter {
+        fn complete<'a>(
+            &'a self,
+            _request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(crate::turns::ModelReply {
+                    text: "ok".to_string(),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn create_agent_groups_child_session_under_parent_workspace() {
+        let sandbox = std::env::temp_dir().join(format!("harn-mgr-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("sessions");
+        let server_dir = sandbox.join("mancer");
+        let parent_dir = sandbox.join("jig");
+        let worktree_dir = sandbox.join(".harn-wt-jig-t1");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&server_dir).expect("server dir");
+        std::fs::create_dir_all(&parent_dir).expect("parent dir");
+        std::fs::create_dir_all(&worktree_dir).expect("worktree dir");
+        let server_cwd = server_dir.to_string_lossy().into_owned();
+        let parent_cwd = parent_dir.to_string_lossy().into_owned();
+
+        let initial = super::session_handle(crate::plugins::sessions::Conversation::disk(
+            &root,
+            &server_cwd,
+        ));
+        let manager = super::ConversationManager::new(super::ConversationManagerConfig {
+            root: root.clone(),
+            cwd: server_cwd.clone(),
+            completer: std::sync::Arc::new(NoopCompleter),
+            plugins: Vec::new(),
+            model: std::sync::Arc::new(std::sync::Mutex::new("test-model".to_string())),
+            thinking: std::sync::Arc::new(std::sync::Mutex::new("none".to_string())),
+            initial: Some(initial),
+            approval_policy: std::sync::Arc::new(crate::turns::ApprovalPolicy::safe(&server_dir)),
+            agent_coordinator: None,
+            max_tool_rounds: 8,
+            tool_loop_rounds: 8,
+            host_bins: harn_sandbox::HostBins::none(),
+            shell_host: false,
+            context_windows: crate::turns::ContextWindows::default(),
+            coordination: crate::config::CoordinationMode::Single,
+            swarm: crate::config::SwarmLimits::default(),
+            delegate_client: false,
+        })
+        .await
+        .expect("manager");
+
+        let (child_id, _) = manager
+            .create_agent(
+                &crate::plugins::coding::GENERIC,
+                Some(worktree_dir.clone()),
+                Some(parent_dir.clone()),
+            )
+            .await
+            .expect("create child");
+        assert!(
+            crate::plugins::sessions::Conversation::load_by_id(&root, &parent_cwd, &child_id)
+                .is_some()
+        );
+        assert!(
+            crate::plugins::sessions::Conversation::load_by_id(&root, &server_cwd, &child_id)
+                .is_none()
+        );
+        manager.runtimes.lock().await.remove(&child_id);
+        assert!(
+            manager
+                .agent_runtime(&child_id, &crate::plugins::coding::GENERIC)
+                .await
+                .is_ok()
+        );
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

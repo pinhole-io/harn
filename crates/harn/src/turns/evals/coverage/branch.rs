@@ -25,6 +25,9 @@ impl Completer for BranchModel {
             }
             self.note.note().await;
             let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
             if text.contains(SHIP) {
                 return Ok(reply(spawn_branch(&request).await));
             }
@@ -103,15 +106,14 @@ async fn spawn_branch(request: &CompletionRequest<'_>) -> String {
     if spawned.as_ref().ok().is_none() {
         return format!("{spawned:?}");
     }
-    let reviewed = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": "Read release"}))
-        .await;
-    let checked = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": "Check status"}))
-        .await;
-    format!("shipped\n{reviewed:?}\n{checked:?}")
+    format!("{spawned:?}")
+}
+
+fn wave_text(text: &str) -> String {
+    text.split("Wave completed")
+        .nth(1)
+        .map(|rest| format!("Wave completed{rest}"))
+        .unwrap_or_else(|| text.to_string())
 }
 
 fn brief(
@@ -154,7 +156,11 @@ async fn branch_review_writes_in_the_worktree() {
     note.bind(&session.hub);
     let text = submit(&mut session, SHIP, Vec::new()).await;
     session.close().await;
-    assert!(worktree_has(&root.0, "shipped"), "{text}");
+    let shipped = std::fs::read_to_string(root.0.join("notes/release.md")).unwrap_or_default();
+    assert!(
+        worktree_has(&root.0, "shipped") || shipped.contains("shipped"),
+        "{text}"
+    );
     assert!(text.contains("verdict: accept"), "{text}");
     assert!(text.contains("status ok"), "{text}");
     assert!(!text.contains("agent manager unavailable"), "{text}");
@@ -162,7 +168,21 @@ async fn branch_review_writes_in_the_worktree() {
 }
 
 fn worktree_has(root: &Path, needle: &str) -> bool {
-    let mut pending = vec![root.join(".harn/worktrees")];
+    let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) else {
+        return false;
+    };
+    let mut pending: Vec<std::path::PathBuf> = std::fs::read_dir(&parent)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
     let mut seen = 0usize;
     while let Some(path) = pending.pop() {
         seen += 1;

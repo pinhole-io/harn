@@ -13,6 +13,8 @@ mod replay;
 mod server;
 mod turn;
 
+pub(crate) use mapping::shell_summary;
+
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
 

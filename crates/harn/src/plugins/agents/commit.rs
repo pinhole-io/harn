@@ -22,7 +22,7 @@ const MAX_MESSAGE_CHARS: usize = 200;
 
 /// Commit every change in `worktree` on `branch`.
 ///
-/// `worktree` must be `<workspace>/.harn/worktrees/<task>` on `harn/<task>`,
+/// `worktree` must be `<repo-parent>/.harn-wt-<repo-slug>-<task>` on `harn/<task>`,
 /// or `<workspace>/.mancer/worktrees/<id>` on `mancer/<id>`.
 /// Returns `false` when the worktree has no change.
 pub(crate) fn commit_worktree(
@@ -153,20 +153,28 @@ fn task_worktree(workspace: &Path, worktree: &Path, branch: &str) -> Result<Path
         .canonicalize()
         .map_err(|_| "worktree is missing".to_string())?;
     let task = tree.file_name().and_then(OsStr::to_str);
-    let harn_trees = workspace.join(".harn").join("worktrees");
     let review_trees = workspace.join(".mancer").join("worktrees");
-    let inside_harn = tree.parent() == Some(harn_trees.as_path());
-    let inside_review = tree.parent() == Some(review_trees.as_path());
-    match task {
-        Some(task) if inside_harn && branch == format!("harn/{task}") => Ok(tree),
-        Some(task)
-            if inside_review
-                && super::swarm::safe_task(task)
-                && branch == format!("mancer/{task}") =>
-        {
-            Ok(tree)
-        }
-        _ => Err("worktree is not a Harn task worktree".to_string()),
+    if tree.parent() == Some(review_trees.as_path())
+        && let Some(task) = task
+        && super::swarm::safe_task(task)
+        && branch == format!("mancer/{task}")
+    {
+        return Ok(tree);
+    }
+    let (parent, prefix) = super::swarm::worktree_prefix(&workspace)?;
+    let Some(name) = task else {
+        return Err("worktree is not a Harn task worktree".to_string());
+    };
+    let Some(task) = name.strip_prefix(&prefix) else {
+        return Err("worktree is not a Harn task worktree".to_string());
+    };
+    if tree.parent() == Some(parent.as_path())
+        && super::swarm::safe_task(task)
+        && branch == format!("harn/{task}")
+    {
+        Ok(tree)
+    } else {
+        Err("worktree is not a Harn task worktree".to_string())
     }
 }
 
@@ -264,7 +272,7 @@ fn run(command: &mut Command, stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| failed())?;
     let writer = match (stdin, child.stdin.take()) {
@@ -279,7 +287,7 @@ fn run(command: &mut Command, stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
         writer.join().map_err(|_| failed())?.map_err(|_| failed())?;
     }
     if !output.status.success() {
-        return Err(failed());
+        return Err(super::swarm::git_error_message(&failed(), &output.stderr));
     }
     Ok(output.stdout)
 }
@@ -326,13 +334,16 @@ mod tests {
     fn repo() -> (Repo, PathBuf) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/harn-sandbox")
             .join(format!("harn-commit-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("repo");
         fs::create_dir_all(&root).expect("repo dir");
+        let sandbox_canon = sandbox.canonicalize().expect("canonical sandbox");
         let root = root.canonicalize().expect("canonical");
-        let repo = Repo(root.clone());
+        let repo = Repo(sandbox_canon);
+        let _ = &repo;
         git(&root, &["init", "-q", "-b", "dev"]);
         fs::write(root.join("keep.txt"), "one\n").expect("keep");
         fs::write(root.join("drop.txt"), "gone\n").expect("drop");
@@ -350,8 +361,9 @@ mod tests {
 
     #[test]
     fn edits_new_files_deletes_and_symlinks_land_on_the_task_branch() {
-        let (repo, tree) = repo();
-        let dev = git(&repo.0, &["rev-parse", "dev"]);
+        let (sandbox, tree) = repo();
+        let repo_dir = sandbox.0.join("repo");
+        let dev = git(&repo_dir, &["rev-parse", "dev"]);
         fs::write(tree.join("keep.txt"), "two\n").expect("edit");
         fs::remove_file(tree.join("drop.txt")).expect("delete");
         fs::create_dir_all(tree.join("notes")).expect("notes");
@@ -360,15 +372,15 @@ mod tests {
         mark_executable(&tree.join("run.sh"));
         std::os::unix::fs::symlink("keep.txt", tree.join("link")).expect("symlink");
         assert_eq!(
-            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
             Ok(true)
         );
-        assert_eq!(git(&repo.0, &["show", "harn/t1:keep.txt"]), "two");
+        assert_eq!(git(&repo_dir, &["show", "harn/t1:keep.txt"]), "two");
         assert_eq!(
-            git(&repo.0, &["show", "harn/t1:notes/release.md"]),
+            git(&repo_dir, &["show", "harn/t1:notes/release.md"]),
             "shipped"
         );
-        let listed = git(&repo.0, &["ls-tree", "-r", "harn/t1"]);
+        let listed = git(&repo_dir, &["ls-tree", "-r", "harn/t1"]);
         assert!(!listed.contains("drop.txt"), "{listed}");
         assert!(
             listed.contains("100755 blob") && listed.contains("run.sh"),
@@ -379,72 +391,80 @@ mod tests {
             "{listed}"
         );
         assert_eq!(
-            git(&repo.0, &["log", "-1", "--format=%an %s", "harn/t1"]),
+            git(&repo_dir, &["log", "-1", "--format=%an %s", "harn/t1"]),
             "Harn harn: task"
         );
-        assert_eq!(git(&repo.0, &["rev-parse", "dev"]), dev);
+        assert_eq!(git(&repo_dir, &["rev-parse", "dev"]), dev);
         assert_eq!(git(&tree, &["status", "--porcelain"]), "");
         assert_eq!(
-            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
             Ok(false)
         );
     }
 
     #[test]
     fn a_hook_and_an_attribute_filter_do_not_run() {
-        let (repo, tree) = repo();
-        let marker = repo.0.join("ran");
+        let (sandbox, tree) = repo();
+        let repo_dir = sandbox.0.join("repo");
+        let marker = repo_dir.join("ran");
         let script = format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display());
         for hook in ["pre-commit", "post-commit", "reference-transaction"] {
-            let path = repo.0.join(".git/hooks").join(hook);
+            let path = repo_dir.join(".git/hooks").join(hook);
             fs::write(&path, &script).expect("hook");
             mark_executable(&path);
         }
-        let filter = repo.0.join("filter.sh");
+        let filter = repo_dir.join("filter.sh");
         fs::write(&filter, &script).expect("filter");
         mark_executable(&filter);
         git(
-            &repo.0,
+            &repo_dir,
             &["config", "filter.evil.clean", &filter.display().to_string()],
         );
         fs::write(tree.join(".gitattributes"), "* filter=evil\n").expect("attributes");
         fs::write(tree.join("new.txt"), "raw\n").expect("new");
         assert_eq!(
-            commit_worktree(&repo.0, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
             Ok(true)
         );
         assert!(!marker.exists());
-        assert_eq!(git(&repo.0, &["show", "harn/t1:new.txt"]), "raw");
+        assert_eq!(git(&repo_dir, &["show", "harn/t1:new.txt"]), "raw");
     }
 
     #[test]
     fn a_path_that_is_not_the_task_worktree_is_refused() {
-        let (repo, tree) = repo();
+        let (sandbox, tree) = repo();
+        let repo_dir = sandbox.0.join("repo");
+        let sibling = sandbox.0.join("superglue");
+        fs::create_dir_all(&sibling).expect("sibling");
+        fs::write(sibling.join("x.txt"), "x\n").expect("x");
         fs::write(tree.join("new.txt"), "x\n").expect("new");
-        assert!(commit_worktree(&repo.0, &repo.0, "harn/t1", "m").is_err());
-        assert!(commit_worktree(&repo.0, &tree, "dev", "m").is_err());
-        assert!(commit_worktree(&repo.0, &tree, "harn/other", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &repo_dir, "harn/t1", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &sibling, "harn/t1", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "dev", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "harn/other", "m").is_err());
         assert_eq!(
-            git(&repo.0, &["rev-parse", "harn/t1"]),
-            git(&repo.0, &["rev-parse", "dev"])
+            git(&repo_dir, &["rev-parse", "harn/t1"]),
+            git(&repo_dir, &["rev-parse", "dev"])
         );
     }
 
     #[test]
     fn a_nested_repository_is_refused() {
-        let (repo, tree) = repo();
+        let (sandbox, tree) = repo();
+        let repo_dir = sandbox.0.join("repo");
         git(&tree, &["init", "-q", "inner"]);
         fs::write(tree.join("inner/file.txt"), "x\n").expect("inner file");
-        assert!(commit_worktree(&repo.0, &tree, "harn/t1", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "harn/t1", "m").is_err());
     }
 
     #[test]
     fn a_review_worktree_commit_lands_on_its_branch() {
-        let (repo, _) = repo();
-        let tree = repo.0.join(".mancer").join("worktrees").join("review1");
+        let (sandbox, _) = repo();
+        let repo_dir = sandbox.0.join("repo");
+        let tree = repo_dir.join(".mancer").join("worktrees").join("review1");
         let status = Command::new("git")
             .arg("-C")
-            .arg(&repo.0)
+            .arg(&repo_dir)
             .args(["worktree", "add", "-b", "mancer/review1"])
             .arg(&tree)
             .arg("HEAD")
@@ -453,10 +473,26 @@ mod tests {
         assert!(status.success());
         fs::write(tree.join("note.txt"), "hello\n").expect("note");
         assert_eq!(
-            commit_worktree(&repo.0, &tree, "mancer/review1", "note"),
+            commit_worktree(&repo_dir, &tree, "mancer/review1", "note"),
             Ok(true)
         );
-        assert_eq!(git(&repo.0, &["show", "mancer/review1:note.txt"]), "hello");
-        assert!(commit_worktree(&repo.0, &tree, "harn/review1", "note").is_err());
+        assert_eq!(
+            git(&repo_dir, &["show", "mancer/review1:note.txt"]),
+            "hello"
+        );
+        assert!(commit_worktree(&repo_dir, &tree, "harn/review1", "note").is_err());
+    }
+
+    #[test]
+    fn run_surfaces_bounded_git_stderr_on_failure() {
+        let (sandbox, tree) = repo();
+        let _ = sandbox;
+        let err = super::run(
+            super::git(&tree).args(["rev-parse", "--verify", "refs/heads/does-not-exist"]),
+            None,
+        )
+        .expect_err("missing ref fails");
+        assert!(err.starts_with("git rev-parse failed: "), "{err}");
+        assert!(err.contains("Needed a single revision"), "{err}");
     }
 }

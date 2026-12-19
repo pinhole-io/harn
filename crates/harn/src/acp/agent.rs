@@ -18,9 +18,10 @@ use agent_client_protocol::v1::schema::{
     SessionId, SessionInfo, SessionListCapabilities, SessionMode, SessionModeState,
     SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse,
+    SetSessionModeResponse, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
+use harn_protocol::v1::{self, session_entry::Body};
 
 use super::command;
 use super::options::Choices;
@@ -516,6 +517,7 @@ async fn create_session(
     bridge.choices.store_mode(&id, "ask");
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     let options = bridge.choices.session_options(&id).await;
+    publish_usage(bridge, cx, &id, 0).await;
     Ok(NewSessionResponse::new(SessionId::new(id.clone()))
         .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(options))
@@ -555,9 +557,11 @@ async fn load_session(
         .map_err(AcpError::Protocol)?;
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
+    let options = bridge.choices.session_options(&id).await;
+    publish_usage(bridge, cx, &id, last_prompt_tokens(entries)).await;
     Ok(LoadSessionResponse::new()
         .modes(modes(bridge.choices.mode_name(&id)))
-        .config_options(bridge.choices.session_options(&id).await))
+        .config_options(options))
 }
 
 async fn resume_session(
@@ -571,18 +575,49 @@ async fn resume_session(
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
         .map_err(AcpError::Client)?;
-    if let Ok(snapshot) = crate::client::fetch_conversation(&bridge.base_url, &id).await
-        && snapshot
+    let mut used = 0u64;
+    if let Ok(snapshot) = crate::client::fetch_conversation(&bridge.base_url, &id).await {
+        if snapshot
             .summary
             .as_ref()
             .is_some_and(|summary| !summary.preview.is_empty())
-    {
-        bridge.choices.mark_titled(&id);
+        {
+            bridge.choices.mark_titled(&id);
+        }
+        if let Some(transcript) = snapshot.transcript.as_ref() {
+            used = last_prompt_tokens(&transcript.entries);
+        }
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
+    let options = bridge.choices.session_options(&id).await;
+    publish_usage(bridge, cx, &id, used).await;
     Ok(ResumeSessionResponse::new()
         .modes(modes(bridge.choices.mode_name(&id)))
-        .config_options(bridge.choices.session_options(&id).await))
+        .config_options(options))
+}
+
+async fn publish_usage(bridge: &Bridge, cx: &ConnectionTo<Client>, session_id: &str, used: u64) {
+    let Some(size) = bridge.choices.context_window(session_id).await else {
+        return;
+    };
+    if size == 0 {
+        return;
+    }
+    let _ = cx.send_notification(SessionNotification::new(
+        SessionId::new(session_id),
+        SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
+    ));
+}
+
+fn last_prompt_tokens(entries: &[v1::SessionEntry]) -> u64 {
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry.body.as_ref() {
+            Some(Body::Assistant(assistant)) => assistant.prompt_tokens.map(u64::from),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 async fn delete_session(
@@ -818,6 +853,38 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("404"));
         assert!(text.contains("missing"));
+    }
+
+    #[test]
+    fn last_prompt_tokens_returns_newest_assistant_usage() {
+        assert_eq!(super::last_prompt_tokens(&[]), 0);
+        let entries = vec![
+            harn_protocol::v1::SessionEntry {
+                id: "1".to_string(),
+                parent_id: String::new(),
+                timestamp: String::new(),
+                body: Some(harn_protocol::v1::session_entry::Body::Assistant(
+                    harn_protocol::v1::SessionAssistant {
+                        text: "first".to_string(),
+                        prompt_tokens: Some(1_200),
+                        ..Default::default()
+                    },
+                )),
+            },
+            harn_protocol::v1::SessionEntry {
+                id: "2".to_string(),
+                parent_id: "1".to_string(),
+                timestamp: String::new(),
+                body: Some(harn_protocol::v1::session_entry::Body::Assistant(
+                    harn_protocol::v1::SessionAssistant {
+                        text: "second".to_string(),
+                        prompt_tokens: Some(6_400),
+                        ..Default::default()
+                    },
+                )),
+            },
+        ];
+        assert_eq!(super::last_prompt_tokens(&entries), 6_400);
     }
 }
 

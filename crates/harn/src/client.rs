@@ -17,6 +17,13 @@ use prost::Message;
 
 const CLIENT_NAME: &str = "harn";
 
+/// Idle wait on a live event stream.
+///
+/// A parent can sit silent while a child runs. The wait matches the default
+/// run wall time so the UI does not drop the stream first.
+const IDLE_EVENT_STREAM_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_RUN_TIMEOUT_SECS);
+
 /// Origin the CLI writes when the caller does not pass `--source`.
 pub const DEFAULT_SOURCE: &str = "cli";
 
@@ -754,6 +761,7 @@ pub(crate) struct EventStream {
         Box<dyn futures_util::Stream<Item = Result<prost::bytes::Bytes, reqwest::Error>> + Send>,
     >,
     decoder: FrameDecoder,
+    idle_timeout: Duration,
 }
 
 impl EventStream {
@@ -789,6 +797,7 @@ impl EventStream {
         Ok(Self {
             stream: Box::pin(response.bytes_stream()),
             decoder: FrameDecoder::new(),
+            idle_timeout: IDLE_EVENT_STREAM_TIMEOUT,
         })
     }
 
@@ -797,7 +806,7 @@ impl EventStream {
         &mut self,
     ) -> Result<Option<Vec<AgentEventEnvelope>>, ClientError> {
         loop {
-            let next = tokio::time::timeout(Duration::from_secs(60), self.stream.as_mut().next())
+            let next = tokio::time::timeout(self.idle_timeout, self.stream.as_mut().next())
                 .await
                 .map_err(|_| ClientError::Timeout("idle event stream".to_string()))?;
             let Some(chunk) = next else {
@@ -1231,9 +1240,78 @@ fn write_line(line: &str) -> Result<(), ClientError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_ack, format_envelope, format_info, one_line, parse_meta};
+    use super::{
+        EventStream, IDLE_EVENT_STREAM_TIMEOUT, format_ack, format_envelope, format_info, one_line,
+        parse_meta,
+    };
+    use std::time::Duration;
+
     use harn_protocol::v1::{CommandAck, ServerInfo};
-    use harn_protocol::{envelope, error_event};
+    use harn_protocol::{FrameDecoder, encode_frame, envelope, error_event};
+
+    #[test]
+    fn idle_event_stream_timeout_covers_a_full_run() {
+        assert_eq!(
+            IDLE_EVENT_STREAM_TIMEOUT,
+            Duration::from_secs(crate::config::DEFAULT_RUN_TIMEOUT_SECS)
+        );
+        assert!(IDLE_EVENT_STREAM_TIMEOUT > Duration::from_secs(60));
+    }
+
+    fn event_frame() -> prost::bytes::Bytes {
+        let event = envelope(1, "server", error_event("ready"));
+        let frame = match encode_frame(&event) {
+            Ok(frame) => frame,
+            Err(err) => panic!("frame: {err}"),
+        };
+        prost::bytes::Bytes::from(frame)
+    }
+
+    fn stream_from(
+        stream: impl futures_util::Stream<Item = Result<prost::bytes::Bytes, reqwest::Error>>
+        + Send
+        + 'static,
+        idle_timeout: Duration,
+    ) -> EventStream {
+        EventStream {
+            stream: Box::pin(stream),
+            decoder: FrameDecoder::new(),
+            idle_timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn next_batch_returns_an_event_after_silence() {
+        let frame = event_frame();
+        let stream = futures_util::stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(frame)
+        });
+        let mut live = stream_from(stream, Duration::from_secs(1));
+        let batch = match live.next_batch().await {
+            Ok(batch) => batch,
+            Err(err) => panic!("batch: {err}"),
+        };
+        let events = match batch {
+            Some(events) => events,
+            None => panic!("events"),
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_seq, 1);
+    }
+
+    #[tokio::test]
+    async fn next_batch_times_out_when_the_stream_stays_silent() {
+        let stream = futures_util::stream::pending();
+        let mut live = stream_from(stream, Duration::from_millis(40));
+        let err = match live.next_batch().await {
+            Ok(_) => panic!("timeout"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, super::ClientError::Timeout(message) if message == "idle event stream")
+        );
+    }
 
     #[test]
     fn display_lines_have_no_newline() {

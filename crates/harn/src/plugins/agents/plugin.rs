@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -151,6 +152,7 @@ struct AgentsTool {
     coordinator: Arc<AgentCoordinator>,
     parent_id: String,
     told: AtomicBool,
+    inspected: Mutex<HashSet<String>>,
 }
 
 impl AgentsTool {
@@ -159,18 +161,41 @@ impl AgentsTool {
             coordinator,
             parent_id,
             told: AtomicBool::new(false),
+            inspected: Mutex::new(HashSet::new()),
         }
     }
 
-    /// Wait for every running child, then return their records.
-    ///
-    /// `None` means this parent already received that finished snapshot.
-    async fn snapshot(
+    fn reset_told(&self) {
+        self.told.store(false, Ordering::Release);
+        match self.inspected.lock() {
+            Ok(mut set) => set.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+    }
+
+    fn already_inspected(&self, id: &str) -> bool {
+        match self.inspected.lock() {
+            Ok(set) => set.contains(id),
+            Err(poisoned) => poisoned.into_inner().contains(id),
+        }
+    }
+
+    fn mark_inspected<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
+        let mut set = match self.inspected.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for id in ids {
+            set.insert(id.to_string());
+        }
+    }
+
+    async fn settled_records(
         &self,
-    ) -> Result<Option<Vec<super::coordinator::AgentRecord>>, ToolInvokeError> {
+    ) -> Result<Vec<super::coordinator::AgentRecord>, ToolInvokeError> {
         let mut records = self.coordinator.list(&self.parent_id).await;
         if records.iter().any(|record| !record.state.terminal()) {
-            self.told.store(false, Ordering::Release);
+            self.reset_told();
             for record in &records {
                 if !record.state.terminal() {
                     self.coordinator
@@ -181,6 +206,16 @@ impl AgentsTool {
             }
             records = self.coordinator.list(&self.parent_id).await;
         }
+        Ok(records)
+    }
+
+    /// Wait for every running child, then return their records.
+    ///
+    /// `None` means this parent already received that finished snapshot.
+    async fn snapshot(
+        &self,
+    ) -> Result<Option<Vec<super::coordinator::AgentRecord>>, ToolInvokeError> {
+        let records = self.settled_records().await?;
         if repeated_terminal_read(
             &self.told,
             !records.is_empty(),
@@ -220,6 +255,16 @@ impl Tool for AgentsTool {
                 let cap = self.coordinator.parallel_cap().await;
                 if self.coordinator.orchestrates().await {
                     let briefs = swarm_briefs(&arguments, cap, &self.coordinator.lua_policy())?;
+                    if self.coordinator.review_closed(&self.parent_id)
+                        && !briefs
+                            .iter()
+                            .any(|brief| brief.role == super::swarm::Role::Implementer)
+                    {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "The review wave is complete. Answer the user from the wave results."
+                        }));
+                    }
                     let agents = match self.coordinator.enqueue(&self.parent_id, briefs).await {
                         Ok(agents) => agents,
                         Err("workspace is not a git root") => {
@@ -236,7 +281,8 @@ impl Tool for AgentsTool {
                         }
                         Err(error) => return Err(invalid(error)),
                     };
-                    return Ok(json!({ "agents": agents }));
+                    self.reset_told();
+                    return Ok(json!({ "agents": agents, "handoff": true }));
                 }
                 let tasks = spawn_tasks(&arguments, cap)?;
                 let records = self
@@ -244,40 +290,90 @@ impl Tool for AgentsTool {
                     .start_many(&self.parent_id, tasks)
                     .await
                     .map_err(invalid)?;
+                self.reset_told();
                 Ok(json!({
                     "agents": records.iter().map(public_record).collect::<Vec<_>>()
                 }))
             }
-            "list" => match self.snapshot().await? {
-                None => Ok(finished_agents()),
-                Some(records) => {
-                    self.mark_told(
-                        !records.is_empty(),
-                        records.iter().all(|record| record.state.terminal()),
-                    );
-                    Ok(Value::Array(records.iter().map(public_record).collect()))
+            "list" => {
+                if self.coordinator.in_lead_graph(&self.parent_id) {
+                    let records = self.coordinator.list(&self.parent_id).await;
+                    return Ok(Value::Array(
+                        self.coordinator
+                            .public_records_for(&self.parent_id, &records)
+                            .await,
+                    ));
                 }
-            },
+                match self.snapshot().await? {
+                    None => Ok(finished_agents()),
+                    Some(records) => {
+                        self.mark_told(
+                            !records.is_empty(),
+                            records.iter().all(|record| record.state.terminal()),
+                        );
+                        self.mark_inspected(
+                            records
+                                .iter()
+                                .filter(|record| record.state.terminal())
+                                .map(|record| record.id.as_str()),
+                        );
+                        Ok(Value::Array(
+                            self.coordinator
+                                .public_records_for(&self.parent_id, &records)
+                                .await,
+                        ))
+                    }
+                }
+            }
             "status" => {
                 let id = call_id(&arguments)?;
                 // An unknown id is an error. The finished-snapshot guard must not hide it.
                 if let Err(error) = self.coordinator.status(&self.parent_id, id).await {
                     return Err(invalid(error));
                 }
-                if self.snapshot().await?.is_none() {
-                    return Ok(finished_agents());
+                if self.coordinator.in_lead_graph(&self.parent_id) {
+                    let record = self
+                        .coordinator
+                        .status(&self.parent_id, id)
+                        .await
+                        .map_err(invalid)?;
+                    return Ok(self
+                        .coordinator
+                        .public_record_for(&self.parent_id, &record)
+                        .await);
                 }
+                let records = self.settled_records().await?;
                 let record = self
                     .coordinator
                     .status(&self.parent_id, id)
                     .await
                     .map_err(invalid)?;
-                self.mark_told(true, record.state.terminal());
-                Ok(public_record(&record))
+                let all_terminal =
+                    !records.is_empty() && records.iter().all(|item| item.state.terminal());
+                if all_terminal && self.already_inspected(&record.id) {
+                    return Ok(finished_agents());
+                }
+                if record.state.terminal() {
+                    self.mark_inspected([record.id.as_str()]);
+                }
+                if all_terminal && records.iter().all(|item| self.already_inspected(&item.id)) {
+                    self.mark_told(true, true);
+                }
+                Ok(self
+                    .coordinator
+                    .public_record_for(&self.parent_id, &record)
+                    .await)
             }
             "wait" => {
                 // `wait` looks up one id. A second id is not a repeat of the first reply.
                 let ids = agent_ids(&arguments)?;
+                if self.coordinator.in_lead_graph(&self.parent_id) {
+                    return Ok(json!({
+                        "ok": true,
+                        "handoff": true,
+                        "message": "Orchestrate graph manages this wave. Stop calling tools and return now."
+                    }));
+                }
                 let mut records = Vec::with_capacity(ids.len());
                 for id in &ids {
                     records.push(
@@ -287,12 +383,25 @@ impl Tool for AgentsTool {
                             .map_err(invalid)?,
                     );
                 }
-                self.mark_told(true, records.iter().all(|record| record.state.terminal()));
+                let all_records = self.coordinator.list(&self.parent_id).await;
+                let all_terminal =
+                    !all_records.is_empty() && all_records.iter().all(|item| item.state.terminal());
+                let all_waited = all_terminal
+                    && all_records
+                        .iter()
+                        .all(|item| records.iter().any(|waited| waited.id == item.id));
+                self.mark_told(true, all_waited);
                 if records.len() == 1 {
-                    return Ok(public_record(&records[0]));
+                    return Ok(self
+                        .coordinator
+                        .public_record_for(&self.parent_id, &records[0])
+                        .await);
                 }
                 Ok(json!({
-                    "agents": records.iter().map(public_record).collect::<Vec<_>>()
+                    "agents": self
+                        .coordinator
+                        .public_records_for(&self.parent_id, &records)
+                        .await
                 }))
             }
             "cancel" => {
@@ -327,6 +436,7 @@ impl Tool for AgentsTool {
                     .resume(&self.parent_id, id, prompt)
                     .await
                     .map_err(invalid)?;
+                self.reset_told();
                 Ok(public_record(&record))
             }
             _ => Err(invalid("unknown agent action")),
@@ -446,13 +556,21 @@ fn missing_argument(key: &str) -> &'static str {
     }
 }
 
+fn explicit_id(arguments: &Value) -> Option<&str> {
+    ["id", "task_id", "agent_id"].into_iter().find_map(|key| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// Resolve `id` or `ids` for wait. Accepts a JSON array string when models stringify it.
 fn call_id(arguments: &Value) -> Result<&str, ToolInvokeError> {
-    ["id", "task_id", "agent_id", "label"]
-        .into_iter()
-        .find_map(|key| {
+    explicit_id(arguments)
+        .or_else(|| {
             arguments
-                .get(key)
+                .get("label")
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
         })
@@ -460,14 +578,9 @@ fn call_id(arguments: &Value) -> Result<&str, ToolInvokeError> {
 }
 
 fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
-    if arguments.get("ids").is_some() && call_id(arguments).is_ok() {
-        return Err(invalid("use id or ids, not both"));
-    }
-    if arguments.get("ids").is_none() {
-        return Ok(vec![call_id(arguments)?.to_string()]);
-    }
+    let single = explicit_id(arguments);
     let Some(raw) = arguments.get("ids") else {
-        return Err(invalid("id or ids is required"));
+        return Ok(vec![call_id(arguments)?.to_string()]);
     };
     let values = match raw {
         Value::Array(items) => items.clone(),
@@ -477,7 +590,13 @@ fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
         },
         _ => return Err(invalid("ids must be an array of agent ids")),
     };
-    if values.is_empty() || values.len() > 16 {
+    if values.is_empty() {
+        if let Some(id) = single {
+            return Ok(vec![id.to_string()]);
+        }
+        return Err(invalid("wait requires one to sixteen agent ids"));
+    }
+    if values.len() > 16 {
         return Err(invalid("wait requires one to sixteen agent ids"));
     }
     let mut ids = Vec::with_capacity(values.len());
@@ -487,6 +606,11 @@ fn agent_ids(arguments: &Value) -> Result<Vec<String>, ToolInvokeError> {
             .filter(|item| !item.is_empty() && item.len() <= 128)
             .ok_or_else(|| invalid("ids must be an array of agent ids"))?;
         ids.push(id.to_string());
+    }
+    if let Some(id) = single
+        && !ids.iter().any(|item| item == id)
+    {
+        return Err(invalid("use id or ids, not both"));
     }
     Ok(ids)
 }
@@ -906,6 +1030,38 @@ mod tests {
     }
 
     #[test]
+    fn wait_handles_strict_schema_fields_alongside_ids() {
+        let with_label = agent_ids(&json!({
+            "action": "wait",
+            "id": "",
+            "label": "wait",
+            "ids": ["a", "b"]
+        }));
+        assert_eq!(
+            with_label.ok(),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+
+        let with_overlap = agent_ids(&json!({
+            "action": "wait",
+            "id": "a",
+            "label": "wait",
+            "ids": ["a", "b"]
+        }));
+        assert_eq!(
+            with_overlap.ok(),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+
+        let empty_ids = agent_ids(&json!({
+            "action": "wait",
+            "id": "a",
+            "ids": []
+        }));
+        assert_eq!(empty_ids.ok(), Some(vec!["a".to_string()]));
+    }
+
+    #[test]
     fn spawn_accepts_tasks_as_a_json_string() {
         let tasks = r#"[{"label":"project-survey","role":"explorer","objective":"Identify the project.","scope":["README"],"output_format":"Markdown","definition_of_done":"The report names the project.","dependency":"independent","depends_on":[]}]"#;
         let briefs = swarm_briefs(
@@ -924,5 +1080,423 @@ mod tests {
         )
         .expect_err("prose tasks");
         assert!(err.to_string().contains("tasks must be an array"));
+    }
+
+    fn completed_record(
+        parent_id: &str,
+        id: &str,
+        label: &str,
+    ) -> super::super::coordinator::AgentRecord {
+        super::super::coordinator::AgentRecord {
+            id: id.to_string(),
+            parent_id: parent_id.to_string(),
+            child_id: format!("child-{id}"),
+            label: label.to_string(),
+            profile: AgentProfile::Generic,
+            state: super::super::coordinator::AgentState::Completed,
+            run_number: 1,
+            current_step: "completed".to_string(),
+            result: "done".to_string(),
+            error: String::new(),
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+            delivered: false,
+        }
+    }
+
+    struct QuietCompleter;
+
+    impl crate::turns::Completer for QuietCompleter {
+        fn complete<'a>(
+            &'a self,
+            _request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(crate::turns::ModelReply {
+                    text: "ok".to_string(),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrate_wait_status_and_list_include_task_status_branch_and_merged() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-agents-status-{stamp}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                root.clone(),
+            )
+            .await;
+
+        let parent = "parent";
+        let mut run = super::super::swarm::new_run("run-1".to_string(), "fix it");
+        let impl_brief = super::super::swarm::parse_brief(&json!({
+            "label": "Implement fixes",
+            "role": "implementer",
+            "objective": "Fix it.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .expect("impl brief");
+        let mut impl_task = super::super::swarm::new_task("task-impl".to_string(), impl_brief);
+        impl_task.status = super::super::swarm::TaskStatus::AwaitingVerify;
+        impl_task.agent_id = "agent-impl".to_string();
+        impl_task.branch = "harn/task-impl".to_string();
+
+        let rev_brief = super::super::swarm::parse_brief(&json!({
+            "label": "Review fixes",
+            "role": "reviewer",
+            "objective": "Review it.",
+            "scope": ["."],
+            "output_format": "Verdict",
+            "definition_of_done": "Verdict posted"
+        }))
+        .expect("rev brief");
+        let mut rev_task = super::super::swarm::new_task("task-rev".to_string(), rev_brief);
+        rev_task.status = super::super::swarm::TaskStatus::Verified;
+        rev_task.agent_id = "agent-rev".to_string();
+
+        run.tasks.push(impl_task);
+        run.tasks.push(rev_task);
+        let dir = super::super::swarm::run_dir(&root, parent, "run-1");
+        super::super::swarm::save_run(&dir, &run).expect("save run");
+        super::super::swarm::set_open_run(&root, parent, "run-1").expect("set open run");
+        super::super::coordinator::seed_records_for_test(
+            &root,
+            parent,
+            &[
+                completed_record(parent, "agent-impl", "Implement fixes"),
+                completed_record(parent, "agent-rev", "Review fixes"),
+            ],
+        )
+        .expect("seed records");
+
+        let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
+        let waited = tool
+            .call(json!({"action": "wait", "id": "agent-impl"}))
+            .await
+            .expect("wait");
+        assert_eq!(waited["task_status"], "awaiting_verify");
+        assert_eq!(waited["branch"], "harn/task-impl");
+        assert_eq!(waited["merged"], false);
+
+        let rev_status = tool
+            .call(json!({"action": "status", "id": "agent-rev"}))
+            .await
+            .expect("status rev");
+        assert!(rev_status.get("finished").is_none(), "{rev_status}");
+        assert_eq!(rev_status["task_status"], "verified");
+        assert_eq!(rev_status["branch"], "");
+        assert_eq!(rev_status["merged"], false);
+
+        let impl_status = tool
+            .call(json!({"action": "status", "id": "agent-impl"}))
+            .await
+            .expect("status impl");
+        assert!(impl_status.get("finished").is_none(), "{impl_status}");
+        assert_eq!(impl_status["task_status"], "awaiting_verify");
+        assert_eq!(impl_status["branch"], "harn/task-impl");
+        assert_eq!(impl_status["merged"], false);
+
+        let repeat_status = tool
+            .call(json!({"action": "status", "id": "agent-impl"}))
+            .await
+            .expect("repeat status");
+        assert_eq!(repeat_status["finished"], true);
+
+        run.merged.push("harn/task-impl".to_string());
+        super::super::swarm::save_run(&dir, &run).expect("save merged");
+
+        let list_tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
+        let listed = list_tool
+            .call(json!({"action": "list"}))
+            .await
+            .expect("list");
+        let items = listed.as_array().expect("list array");
+        assert_eq!(items.len(), 2);
+        let listed_impl = items
+            .iter()
+            .find(|item| item["id"] == "agent-impl")
+            .expect("listed impl");
+        assert_eq!(listed_impl["task_status"], "awaiting_verify");
+        assert_eq!(listed_impl["branch"], "harn/task-impl");
+        assert_eq!(listed_impl["merged"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn lead_graph_wait_returns_handoff_without_blocking() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-agents-handoff-{stamp}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                root.clone(),
+            )
+            .await;
+        let parent = "parent";
+        let mut running = completed_record(parent, "agent-run", "Implement");
+        running.state = super::super::coordinator::AgentState::Running;
+        running.result.clear();
+        super::super::coordinator::seed_records_for_test(&root, parent, &[running]).expect("seed");
+        let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
+
+        let guard = coordinator.enter_lead_graph(parent);
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            tool.call(json!({"action": "wait", "id": "agent-run"})),
+        )
+        .await
+        .expect("wait must not block")
+        .expect("wait");
+        assert_eq!(waited["handoff"], true);
+        assert_eq!(waited["ok"], true);
+        let listed = tool.call(json!({"action": "list"})).await.expect("list");
+        assert!(listed.is_array(), "{listed}");
+        assert_eq!(listed[0]["id"], "agent-run");
+        let status = tool
+            .call(json!({"action": "status", "id": "agent-run"}))
+            .await
+            .expect("status");
+        assert_eq!(status["id"], "agent-run");
+        drop(guard);
+
+        super::super::coordinator::seed_records_for_test(
+            &root,
+            parent,
+            &[completed_record(parent, "agent-run", "Implement")],
+        )
+        .expect("seed done");
+        let finished = tool
+            .call(json!({"action": "wait", "id": "agent-run"}))
+            .await
+            .expect("blocking wait");
+        assert_eq!(finished["id"], "agent-run");
+        assert!(finished.get("handoff").is_none(), "{finished}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn review_brief(label: &str, role: &str) -> Value {
+        json!({
+            "label": label,
+            "role": role,
+            "objective": "Review the crate.",
+            "scope": ["."],
+            "output_format": "findings",
+            "definition_of_done": "the review ends with a verdict",
+            "dependency": "independent",
+            "depends_on": []
+        })
+    }
+
+    #[tokio::test]
+    async fn a_closed_review_refuses_another_read_only_spawn() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-agents-review-closed-{stamp}"));
+        let workspace = root.join("repo");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&workspace).expect("repo");
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace)
+            .status()
+            .expect("git init");
+        assert!(git.success());
+        let coordinator = AgentCoordinator::new(root.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                workspace.clone(),
+            )
+            .await;
+        let parent = "parent";
+        let mut run = super::super::swarm::new_run("run-1".to_string(), "review");
+        let brief = super::super::swarm::parse_brief(&review_brief("runtime-review", "reviewer"))
+            .expect("brief");
+        let mut task = super::super::swarm::new_task("task-rev".to_string(), brief);
+        task.status = super::super::swarm::TaskStatus::Verified;
+        task.result = "found a defect\nverdict: reject".to_string();
+        run.tasks.push(task);
+        run.status = super::super::swarm::RunStatus::Done;
+        let dir = super::super::swarm::run_dir(&root, parent, "run-1");
+        super::super::swarm::save_run(&dir, &run).expect("save run");
+        super::super::swarm::set_open_run(&root, parent, "run-1").expect("set open run");
+        coordinator
+            .close_review_wave(parent, &["task-rev".to_string()])
+            .await;
+        assert!(coordinator.review_closed(parent));
+
+        let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
+        let refused = tool
+            .call(json!({
+                "action": "spawn",
+                "tasks": [review_brief("second-review", "reviewer")]
+            }))
+            .await
+            .expect("structured refusal");
+        assert_eq!(refused["ok"], false);
+        assert_eq!(
+            refused["error"],
+            "The review wave is complete. Answer the user from the wave results."
+        );
+
+        let mut implementer = review_brief("fix-review", "implementer");
+        implementer["dependency"] = json!("dependent");
+        implementer["depends_on"] = json!(["not-ready"]);
+        let spawned = tool
+            .call(json!({
+                "action": "spawn",
+                "tasks": [implementer]
+            }))
+            .await
+            .expect("implementer spawn");
+        assert!(spawned["agents"].is_array(), "{spawned}");
+        assert!(!coordinator.review_closed(parent));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn spawn_and_resume_reset_told_guard() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("harn-agents-reset-ws-{stamp}"));
+        let sessions = std::env::temp_dir().join(format!("harn-agents-reset-sess-{stamp}"));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&sessions);
+        std::fs::create_dir_all(&workspace).expect("ws");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        let workspace = workspace.canonicalize().expect("ws path");
+
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Single,
+                crate::config::SwarmLimits::default(),
+                workspace.clone(),
+            )
+            .await;
+        let initial =
+            crate::plugins::sessions::Conversation::disk(&sessions, &workspace.to_string_lossy());
+        let manager = Arc::new(
+            crate::turns::ConversationManager::new(crate::turns::ConversationManagerConfig {
+                root: sessions.clone(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                completer: Arc::new(QuietCompleter),
+                plugins: Vec::new(),
+                model: Arc::new(std::sync::Mutex::new(String::new())),
+                thinking: Arc::new(std::sync::Mutex::new(String::new())),
+                initial: Some(Arc::new(std::sync::Mutex::new(initial))),
+                approval_policy: Arc::new(crate::turns::ApprovalPolicy::safe(&workspace)),
+                agent_coordinator: Some(Arc::clone(&coordinator)),
+                max_tool_rounds: 4,
+                tool_loop_rounds: 4,
+                host_bins: harn_sandbox::HostBins::none(),
+                shell_host: false,
+                context_windows: crate::turns::ContextWindows::new(),
+                coordination: crate::config::CoordinationMode::Single,
+                swarm: crate::config::SwarmLimits::default(),
+                delegate_client: false,
+            })
+            .await
+            .expect("manager"),
+        );
+        coordinator.set_manager(Arc::downgrade(&manager)).await;
+        let hub = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(workspace.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .expect("parent");
+        let tool = AgentsTool::new(Arc::clone(&coordinator), hub.conversation_id());
+
+        let first = tool
+            .call(json!({
+                "action": "spawn",
+                "label": "first",
+                "profile": "explorer",
+                "prompt": "Check files."
+            }))
+            .await
+            .expect("spawn first");
+        let first_id = first["agents"][0]["id"]
+            .as_str()
+            .expect("first id")
+            .to_string();
+
+        let listed = tool.call(json!({"action": "list"})).await.expect("list 1");
+        assert!(listed.is_array(), "{listed}");
+        let repeat = tool.call(json!({"action": "list"})).await.expect("list 2");
+        assert_eq!(repeat["finished"], true);
+
+        tool.call(json!({
+            "action": "spawn",
+            "label": "second",
+            "profile": "explorer",
+            "prompt": "Check more."
+        }))
+        .await
+        .expect("spawn second");
+        assert!(!tool.told.load(Ordering::Acquire));
+        let after_spawn = tool
+            .call(json!({"action": "list"}))
+            .await
+            .expect("list after spawn");
+        assert!(after_spawn.is_array(), "{after_spawn}");
+
+        let repeat_again = tool
+            .call(json!({"action": "list"}))
+            .await
+            .expect("list repeat again");
+        assert_eq!(repeat_again["finished"], true);
+
+        tool.call(json!({
+            "action": "resume",
+            "id": first_id,
+            "prompt": "Check again."
+        }))
+        .await
+        .expect("resume");
+        assert!(!tool.told.load(Ordering::Acquire));
+        let after_resume = tool
+            .call(json!({"action": "list"}))
+            .await
+            .expect("list after resume");
+        assert!(after_resume.is_array(), "{after_resume}");
+
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&sessions);
     }
 }

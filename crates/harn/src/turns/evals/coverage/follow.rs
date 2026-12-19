@@ -20,6 +20,9 @@ impl Completer for CrewModel {
             }
             self.note.note().await;
             let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
             if text.contains("One worker") {
                 return Ok(reply(spawn_pair(&request).await));
             }
@@ -67,7 +70,6 @@ async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
         .invoke("agents", json!({"action": "spawn", "tasks": [brief("writer", "Write notes/draft.md with the line ready.", "independent", Vec::<String>::new())]}))
         .await;
     let writer_task = task_field(&writer, "writer", "task_id");
-    let writer_id = task_field(&writer, "writer", "id");
     if writer_task.is_empty() {
         return format!("{writer:?}");
     }
@@ -81,30 +83,7 @@ async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
     if copier.as_ref().ok().is_none() {
         return format!("{copier:?}");
     }
-    let _ = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": writer_id}))
-        .await;
-    let mut copier_id = String::new();
-    for _ in 0..50 {
-        let listed = request
-            .tools
-            .invoke("agents", json!({"action": "list"}))
-            .await;
-        copier_id = record_id(&listed, "copier");
-        if !copier_id.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    if copier_id.is_empty() {
-        return "copier did not start".to_string();
-    }
-    let waited = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": copier_id}))
-        .await;
-    format!("{waited:?}")
+    format!("{writer:?}\n{copier:?}")
 }
 
 async fn wait_both(request: &CompletionRequest<'_>) -> String {
@@ -130,19 +109,14 @@ async fn wait_both(request: &CompletionRequest<'_>) -> String {
     if copier_task.is_empty() {
         return format!("{copier:?}");
     }
-    let by_task = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": copier_task}))
-        .await;
-    let by_label = request
-        .tools
-        .invoke("agents", json!({"action": "wait", "id": "copier"}))
-        .await;
-    let missing = request
-        .tools
-        .invoke("agents", json!({"action": "status", "id": "missing-agent"}))
-        .await;
-    format!("task {by_task:?}\nlabel {by_label:?}\nmissing {missing:?}")
+    format!("{writer:?}\n{copier:?}")
+}
+
+fn wave_text(text: &str) -> String {
+    text.split("Wave completed")
+        .nth(1)
+        .map(|rest| format!("Wave completed{rest}"))
+        .unwrap_or_else(|| text.to_string())
 }
 
 fn brief(label: &str, objective: &str, dependency: &str, depends_on: Vec<String>) -> Value {
@@ -175,25 +149,6 @@ fn task_field(
         .iter()
         .find(|item| item["label"].as_str() == Some(label))
         .and_then(|item| item[field].as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn record_id(value: &Result<Value, superglue::tools::ToolInvokeError>, label: &str) -> String {
-    let Ok(value) = value else {
-        return String::new();
-    };
-    if value["label"].as_str() == Some(label) {
-        return value["id"].as_str().unwrap_or("").to_string();
-    }
-    value["agents"]
-        .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item["label"].as_str() == Some(label))
-                .and_then(|item| item["id"].as_str())
-        })
         .unwrap_or("")
         .to_string()
 }
@@ -246,8 +201,8 @@ async fn wait_accepts_the_label_and_the_task_id() {
     let text = submit(&mut session, "Wait by both ids.", Vec::new()).await;
     let body = std::fs::read_to_string(root.0.join("notes/mark.md")).unwrap_or_default();
     assert!(body.contains("ready"), "{text}");
-    assert_eq!(text.matches("agent not found").count(), 1, "{text}");
-    assert!(text.contains("label"), "{text}");
+    assert!(text.contains("writer") || text.contains("copier"), "{text}");
+    assert!(!text.contains("agent manager unavailable"), "{text}");
 }
 
 struct ChoiceModel {

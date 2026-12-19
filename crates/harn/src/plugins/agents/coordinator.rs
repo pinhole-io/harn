@@ -17,10 +17,10 @@ use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 
 use super::launch::{self, LaunchJob};
 use super::swarm::{
-    self, Brief, ChildReport, GateEffect, Role, SwarmRun, TaskStatus, append_log, apply_report,
-    budget_block, child_prompt, dag_mermaid, finished, load_run, new_run, new_task, open_run_id,
-    read_log, ready_ids, release_lease, run_dir, save_run, scope_within, set_open_run, stop_error,
-    summary, take_lease,
+    self, Brief, ChildOutcome, ChildReport, Dependency, GateEffect, Role, SwarmRun, TaskStatus,
+    append_log, apply_report, budget_block, child_prompt, dag_mermaid, finished, load_run,
+    names_task, new_run, new_task, open_run_id, read_log, ready_ids, release_lease, run_dir,
+    save_run, scope_within, set_open_run, stop_error, summary, take_lease,
 };
 
 const SINGLE_MODE: u8 = 0;
@@ -167,6 +167,34 @@ pub(crate) fn public_record(record: &AgentRecord) -> serde_json::Value {
     })
 }
 
+fn enrich_orchestrate_record(run: &SwarmRun, record: &AgentRecord) -> serde_json::Value {
+    let mut value = public_record(record);
+    let task = run
+        .tasks
+        .iter()
+        .rev()
+        .find(|task| !task.agent_id.is_empty() && task.agent_id == record.id)
+        .or_else(|| {
+            run.tasks
+                .iter()
+                .rev()
+                .find(|task| task.agent_id.is_empty() && task.brief.label == record.label)
+        });
+    if let Some(task) = task
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "task_status".to_string(),
+            serde_json::json!(task.status.as_str()),
+        );
+        object.insert("branch".to_string(), serde_json::json!(task.branch));
+        let merged =
+            !task.branch.is_empty() && run.merged.iter().any(|branch| branch == &task.branch);
+        object.insert("merged".to_string(), serde_json::json!(merged));
+    }
+    value
+}
+
 struct AgentHandle {
     cancel: CancellationToken,
 }
@@ -191,6 +219,26 @@ pub(crate) struct AgentCoordinator {
     cap_flag: AtomicU32,
     runs: Mutex<()>,
     lua_policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
+    /// Parent ids whose `LeadNode` turn is inside `drive_limited`.
+    lead_graph: std::sync::Mutex<HashSet<String>>,
+    /// Parent ids whose last settled wave was a finished read-only review.
+    review_closed: std::sync::Mutex<HashSet<String>>,
+}
+
+/// Holds the graph-managed lead flag for one `LeadNode` visit.
+pub(crate) struct LeadGraphGuard {
+    coordinator: Arc<AgentCoordinator>,
+    parent_id: String,
+}
+
+impl Drop for LeadGraphGuard {
+    fn drop(&mut self) {
+        let mut set = match self.coordinator.lead_graph.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        set.remove(&self.parent_id);
+    }
 }
 
 impl AgentCoordinator {
@@ -223,6 +271,102 @@ impl AgentCoordinator {
             cap_flag: AtomicU32::new(cap),
             runs: Mutex::new(()),
             lua_policy,
+            lead_graph: std::sync::Mutex::new(HashSet::new()),
+            review_closed: std::sync::Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Mark `parent_id` as inside a graph-managed `LeadNode` until the guard drops.
+    pub(crate) fn enter_lead_graph(self: &Arc<Self>, parent_id: &str) -> LeadGraphGuard {
+        let mut set = match self.lead_graph.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        set.insert(parent_id.to_string());
+        LeadGraphGuard {
+            coordinator: Arc::clone(self),
+            parent_id: parent_id.to_string(),
+        }
+    }
+
+    /// True while `LeadNode` holds the graph guard for `parent_id`.
+    pub(crate) fn in_lead_graph(&self, parent_id: &str) -> bool {
+        match self.lead_graph.lock() {
+            Ok(set) => set.contains(parent_id),
+            Err(poisoned) => poisoned.into_inner().contains(parent_id),
+        }
+    }
+
+    /// True after a settled read-only review wave for `parent_id`.
+    pub(crate) fn review_closed(&self, parent_id: &str) -> bool {
+        match self.review_closed.lock() {
+            Ok(set) => set.contains(parent_id),
+            Err(poisoned) => poisoned.into_inner().contains(parent_id),
+        }
+    }
+
+    fn set_review_closed(&self, parent_id: &str, closed: bool) {
+        let mut set = match self.review_closed.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if closed {
+            set.insert(parent_id.to_string());
+        } else {
+            set.remove(parent_id);
+        }
+    }
+
+    /// Close the review when `wave_ids` is a settled reviewer or tester wave.
+    pub(crate) async fn close_review_wave(&self, parent_id: &str, wave_ids: &[String]) {
+        let _guard = self.runs.lock().await;
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return;
+        };
+        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+            return;
+        };
+        let wave: Vec<&swarm::SwarmTask> = run
+            .tasks
+            .iter()
+            .filter(|task| wave_ids.contains(&task.id))
+            .collect();
+        if wave.is_empty() {
+            return;
+        }
+        let has_review = wave
+            .iter()
+            .any(|task| matches!(task.brief.role, Role::Reviewer | Role::Tester));
+        let has_implementer = wave.iter().any(|task| task.brief.role == Role::Implementer);
+        let all_terminal = wave.iter().all(|task| task.status.terminal());
+        if has_review && !has_implementer && all_terminal {
+            self.set_review_closed(parent_id, true);
+        }
+    }
+
+    /// Open swarm run id for `parent_id`, if one is recorded.
+    pub(crate) fn open_swarm_run_id(&self, parent_id: &str) -> Option<String> {
+        open_run_id(&self.root, parent_id)
+    }
+
+    /// True when `branch` belongs to a task in the open run that is not verified.
+    pub(crate) async fn branch_unverified_in_open_run(
+        &self,
+        parent_id: &str,
+        branch: &str,
+    ) -> bool {
+        let Some(task_id) = branch.strip_prefix("harn/") else {
+            return false;
+        };
+        let _guard = self.runs.lock().await;
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return false;
+        };
+        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+            return false;
+        };
+        run.tasks.iter().any(|task| {
+            (task.branch == branch || task.id == task_id) && task.status != TaskStatus::Verified
         })
     }
 
@@ -291,16 +435,26 @@ impl AgentCoordinator {
         owner: &str,
         request: &str,
     ) -> Result<String, &'static str> {
-        let _guard = self.runs.lock().await;
-        let (run_id, run) = self.open_or_create(parent_id, request)?;
-        let (run_id, mut run) = if run.status == swarm::RunStatus::Active && !finished(&run) {
-            (run_id, run)
-        } else {
-            self.fresh_run(parent_id, request)?
+        self.set_review_closed(parent_id, false);
+        let (resume, run_id, mut run) = {
+            let _guard = self.runs.lock().await;
+            let (run_id, run) = self.open_or_create(parent_id, request)?;
+            let resume = run.status == swarm::RunStatus::Active && !finished(&run);
+            let (run_id, run) = if resume {
+                (run_id, run)
+            } else {
+                self.fresh_run(parent_id, request)?
+            };
+            let dir = run_dir(&self.root, parent_id, &run_id);
+            take_lease(&dir, owner)?;
+            (resume, run_id, run)
         };
-        let dir = run_dir(&self.root, parent_id, &run_id);
-        take_lease(&dir, owner)?;
+        if !resume {
+            let workspace = self.conversation_workspace(parent_id).await;
+            let _ = swarm::record_run_base(&workspace);
+        }
         if let Some(reason) = budget_block(&run, &self.settings.lock().await.limits) {
+            let dir = run_dir(&self.root, parent_id, &run_id);
             run.status = swarm::RunStatus::Stopped;
             run.report = format!("Stopped: {reason}.");
             save_run(&dir, &run)?;
@@ -313,6 +467,7 @@ impl AgentCoordinator {
     }
 
     pub(crate) async fn end_turn(&self, parent_id: &str, owner: &str) {
+        self.set_review_closed(parent_id, false);
         let Some(run_id) = open_run_id(&self.root, parent_id) else {
             return;
         };
@@ -358,10 +513,13 @@ impl AgentCoordinator {
         let git_root = tokio::task::spawn_blocking(move || swarm::is_git_root(&workspace))
             .await
             .unwrap_or(false);
-        let run_id = {
+        let (run_id, enqueued_ids) = {
             let _guard = self.runs.lock().await;
             for brief in &mut briefs {
                 brief.role = swarm::role_for_workspace(brief.role, git_root);
+            }
+            if briefs.iter().any(|brief| brief.role == Role::Implementer) {
+                self.set_review_closed(parent_id, false);
             }
             let (run_id, mut run) = self.open_or_create(parent_id, "")?;
             // A verified wave stays open so the lead can spawn the next wave.
@@ -371,6 +529,34 @@ impl AgentCoordinator {
                 run.report.clear();
             } else if run.status != swarm::RunStatus::Active {
                 return Err(stop_error(&run.report));
+            }
+            let mut enqueued_ids = Vec::new();
+            for (idx, brief) in briefs.iter().enumerate() {
+                if brief.role != Role::Implementer || brief.dependency != Dependency::Independent {
+                    continue;
+                }
+                for other in briefs.iter().skip(idx + 1) {
+                    if other.role == Role::Implementer
+                        && other.dependency == Dependency::Independent
+                        && swarm::scopes_overlap(&brief.scope, &other.scope)
+                    {
+                        return Err(
+                            "independent implementers in the same wave cannot have overlapping scopes",
+                        );
+                    }
+                }
+                for existing in &run.tasks {
+                    if !existing.status.terminal()
+                        && existing.brief.role == Role::Implementer
+                        && existing.brief.dependency == Dependency::Independent
+                        && existing.brief.label != brief.label
+                        && swarm::scopes_overlap(&brief.scope, &existing.brief.scope)
+                    {
+                        return Err(
+                            "independent implementers in the same wave cannot have overlapping scopes",
+                        );
+                    }
+                }
             }
             for brief in briefs {
                 // A live label stays. A finished label can be replaced.
@@ -390,10 +576,11 @@ impl AgentCoordinator {
                         brief.role.as_str()
                     ),
                 );
+                enqueued_ids.push(id.clone());
                 run.tasks.push(new_task(id, brief));
             }
             save_run(&run_dir(&self.root, parent_id, &run_id), &run)?;
-            run_id
+            (run_id, enqueued_ids)
         };
         self.start_ready(parent_id, &run_id).await?;
         let _guard = self.runs.lock().await;
@@ -403,13 +590,14 @@ impl AgentCoordinator {
         Ok(run
             .tasks
             .iter()
+            .filter(|task| enqueued_ids.contains(&task.id))
             .map(|task| {
                 serde_json::json!({
                     "id": swarm::lookup_agent_id(&run, &task.id),
                     "task_id": task.id,
                     "label": task.brief.label,
                     "role": task.brief.role.as_str(),
-                    "status": format!("{:?}", task.status).to_ascii_lowercase(),
+                    "status": task.status.as_str(),
                 })
             })
             .collect())
@@ -457,6 +645,38 @@ impl AgentCoordinator {
 
     pub(crate) async fn list(&self, parent_id: &str) -> Vec<AgentRecord> {
         load_records(&self.root, parent_id)
+    }
+
+    pub(crate) async fn public_record_for(
+        &self,
+        parent_id: &str,
+        record: &AgentRecord,
+    ) -> serde_json::Value {
+        let mut items = self
+            .public_records_for(parent_id, std::slice::from_ref(record))
+            .await;
+        items.pop().unwrap_or_else(|| public_record(record))
+    }
+
+    pub(crate) async fn public_records_for(
+        &self,
+        parent_id: &str,
+        records: &[AgentRecord],
+    ) -> Vec<serde_json::Value> {
+        if !self.orchestrates().await {
+            return records.iter().map(public_record).collect();
+        }
+        let Some(run_id) = open_run_id(&self.root, parent_id) else {
+            return records.iter().map(public_record).collect();
+        };
+        let _guard = self.runs.lock().await;
+        let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+            return records.iter().map(public_record).collect();
+        };
+        records
+            .iter()
+            .map(|record| enrich_orchestrate_record(&run, record))
+            .collect()
     }
 
     pub(crate) async fn summaries(&self, parent_id: &str) -> Vec<v1::SubAgentSummary> {
@@ -633,12 +853,17 @@ Review them before using them:\n",
             return Err("too many active agents for this conversation");
         }
         let manager = self.manager().await?;
+        let parent_workspace = self.conversation_workspace(parent_id).await;
         let now = timestamp();
         let mut prepared = Vec::with_capacity(tasks.len());
         for task in tasks {
             let spec = self.allowed_child(parent_id, task.profile.spec()).await?;
             let (child_id, runtime) = manager
-                .create_agent(spec, None)
+                .create_agent(
+                    spec,
+                    Some(parent_workspace.clone()),
+                    Some(parent_workspace.clone()),
+                )
                 .await
                 .map_err(|_| "agent runtime unavailable")?;
             let record = AgentRecord {
@@ -841,7 +1066,7 @@ Review them before using them:\n",
     ) -> Result<(), &'static str> {
         let settings = self.settings.lock().await.clone();
         let workspace = self.conversation_workspace(parent_id).await;
-        let (dir, jobs, ids) = {
+        let (dir, mut jobs, ids) = {
             let _guard = self.runs.lock().await;
             let dir = run_dir(&self.root, parent_id, run_id);
             let Some(mut run) = load_run(&dir) else {
@@ -870,7 +1095,7 @@ Review them before using them:\n",
                     role: task.brief.role,
                     label: task.brief.label.clone(),
                     retries: task.retries,
-                    prompt: child_prompt(task, &self.lua_policy()),
+                    prompt: child_prompt(&run, task, &self.lua_policy()),
                     spec,
                     repo: workspace.clone(),
                     worktree: placed.worktree,
@@ -904,6 +1129,30 @@ Review them before using them:\n",
                     return Err("swarm store unavailable");
                 };
                 return self.fail_unstarted(parent_id, run_id, &mut run, &ids, error);
+            }
+        }
+        for job in &mut jobs {
+            if !matches!(job.role, Role::Reviewer | Role::Tester) {
+                continue;
+            }
+            let branch = job
+                .inherited
+                .as_ref()
+                .map(|(_, branch)| branch.clone())
+                .filter(|branch| !branch.is_empty())
+                .or_else(|| (!job.branch.is_empty()).then(|| job.branch.clone()));
+            let Some(branch) = branch else {
+                continue;
+            };
+            let repo = job.repo.clone();
+            let role = job.role;
+            let diff = tokio::task::spawn_blocking(move || {
+                swarm::branch_diff_context(&repo, &branch, role)
+            })
+            .await
+            .unwrap_or_default();
+            if !diff.is_empty() {
+                job.prompt.push_str(&diff);
             }
         }
         let prepared = match launch::prepare(&manager, jobs).await {
@@ -975,19 +1224,32 @@ Review them before using them:\n",
         ids: &[String],
         error: &str,
     ) -> Result<(), &'static str> {
-        let reason: &'static str = if error == "invalid profile" {
-            "invalid profile"
-        } else if error == "workspace is not a git root" {
-            "workspace is not a git root"
-        } else if error == "agent runtime unavailable" {
-            "agent runtime unavailable"
-        } else if error == "agent manager unavailable" {
-            "agent manager unavailable"
-        } else {
+        let detail = error.trim();
+        let stored = if detail.is_empty() {
             "git worktree add failed"
+        } else {
+            detail
         };
-        swarm::fail_unstarted(run, ids, reason);
+        swarm::fail_unstarted(run, ids, stored);
         save_run(&run_dir(&self.root, parent_id, run_id), run)?;
+        let reason: &'static str = match stored {
+            "invalid profile" => "invalid profile",
+            "workspace is not a git root" => "workspace is not a git root",
+            "agent runtime unavailable" => "agent runtime unavailable",
+            "agent manager unavailable" => "agent manager unavailable",
+            "refusing a protected branch" => "refusing a protected branch",
+            "worktree base cannot be saved" => "worktree base cannot be saved",
+            "run base cannot be saved" => "run base cannot be saved",
+            _ => {
+                tracing::warn!(
+                    parent = parent_id,
+                    run = run_id,
+                    reason = stored,
+                    "swarm task failed to start"
+                );
+                "git worktree add failed"
+            }
+        };
         Err(reason)
     }
 
@@ -1018,6 +1280,7 @@ Review them before using them:\n",
                             &record.parent_id,
                             task_id,
                             None,
+                            ChildOutcome::Failed,
                             "agent capacity unavailable",
                         )
                         .await;
@@ -1048,27 +1311,39 @@ Review them before using them:\n",
                 ),
             )
             .await;
-            let (state, output, error, report) = match result {
+            let (state, output, error, report, outcome) = match result {
                 Ok(Ok(report)) => (
                     AgentState::Completed,
                     report.text.clone(),
                     String::new(),
                     Some(report),
+                    ChildOutcome::Completed,
                 ),
-                Ok(Err(message)) if message == "cancelled" => {
-                    (AgentState::Cancelled, String::new(), message, None)
-                }
-                Ok(Err(message)) => (AgentState::Failed, String::new(), message, None),
+                Ok(Err(message)) if message == "cancelled" => (
+                    AgentState::Cancelled,
+                    String::new(),
+                    message,
+                    None,
+                    ChildOutcome::Cancelled,
+                ),
+                Ok(Err(message)) => (
+                    AgentState::Failed,
+                    String::new(),
+                    message,
+                    None,
+                    ChildOutcome::Failed,
+                ),
                 Err(_) => (
                     AgentState::Failed,
                     String::new(),
                     "agent timed out".to_string(),
                     None,
+                    ChildOutcome::TimedOut,
                 ),
             };
             if let Some(task_id) = task_id {
                 coordinator
-                    .note_swarm(&record.parent_id, &task_id, report, &error)
+                    .note_swarm(&record.parent_id, &task_id, report, outcome, &error)
                     .await;
             }
             coordinator.finish(&record, state, &output, &error).await;
@@ -1080,6 +1355,7 @@ Review them before using them:\n",
         parent_id: &str,
         task_id: &str,
         report: Option<ChildReport>,
+        outcome: ChildOutcome,
         error: &str,
     ) {
         let workspace = self.conversation_workspace(parent_id).await;
@@ -1092,7 +1368,7 @@ Review them before using them:\n",
                 let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
                     return;
                 };
-                let wants_commit = report.as_ref().is_some_and(|item| !item.shell_failed);
+                let wants_commit = outcome == ChildOutcome::Completed && report.is_some();
                 let task = run
                     .tasks
                     .iter()
@@ -1102,16 +1378,14 @@ Review them before using them:\n",
                             && task.brief.role.spec().awaits_verify
                             && !task.branch.is_empty()
                     });
-                if let Some(task) = task {
-                    Some((
+                task.map(|task| {
+                    (
                         workspace.clone(),
                         PathBuf::from(&task.worktree),
                         task.branch.clone(),
                         format!("harn: {}", task.brief.label),
-                    ))
-                } else {
-                    None
-                }
+                    )
+                })
             };
             if let Some((workspace, worktree, branch, message)) = pending {
                 launch::commit_worktree(workspace, worktree, branch, message)
@@ -1122,13 +1396,13 @@ Review them before using them:\n",
             }
         };
         let Some((run_id, branches)) = self
-            .record_swarm(parent_id, task_id, report, error, commit_error)
+            .record_swarm(parent_id, task_id, report, outcome, error, commit_error)
             .await
         else {
             return;
         };
         for branch in branches {
-            self.merge_verified(parent_id, &run_id, &branch).await;
+            let _ = self.merge_verified(parent_id, &run_id, &branch).await;
         }
         let _ = self.start_ready(parent_id, &run_id).await;
     }
@@ -1138,6 +1412,7 @@ Review them before using them:\n",
         parent_id: &str,
         task_id: &str,
         report: Option<ChildReport>,
+        outcome: ChildOutcome,
         error: &str,
         commit_error: Option<String>,
     ) -> Option<(String, Vec<String>)> {
@@ -1147,6 +1422,7 @@ Review them before using them:\n",
         let mut run = load_run(&dir)?;
         let limits = self.settings.lock().await.limits;
         let mut report = report.unwrap_or(ChildReport {
+            outcome,
             text: error.to_string(),
             tools: Vec::new(),
             shell_ok: false,
@@ -1159,6 +1435,7 @@ Review them before using them:\n",
                 &dir,
                 &format!(r#"{{"event":"commit_failed","task":"{task_id}","error":"{error}"}}"#),
             );
+            report.outcome = ChildOutcome::Failed;
             report.shell_failed = true;
             report.text = format!(
                 "{}\nHarn could not commit the worktree: {error}",
@@ -1196,7 +1473,12 @@ Review them before using them:\n",
         Some((run_id, branches))
     }
 
-    async fn merge_verified(self: &Arc<Self>, parent_id: &str, run_id: &str, branch: &str) {
+    async fn merge_verified(
+        self: &Arc<Self>,
+        parent_id: &str,
+        run_id: &str,
+        branch: &str,
+    ) -> Result<Option<String>, MergeStop> {
         let workspace = self.conversation_workspace(parent_id).await;
         let approved = match self.manager().await {
             Ok(manager) => match manager.runtime(parent_id).await {
@@ -1208,21 +1490,82 @@ Review them before using them:\n",
         let dir = run_dir(&self.root, parent_id, run_id);
         if !approved {
             let _ = append_log(&dir, r#"{"event":"merge_refused"}"#);
-            return;
+            return Err(MergeStop::Refused);
         }
-        match launch::merge_branch(workspace, branch.to_string()).await {
+        let switched = {
+            let repo = workspace.clone();
+            let run = run_id.to_string();
+            match tokio::task::spawn_blocking(move || swarm::ensure_integration_branch(&repo, &run))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err("git failed".to_string()),
+            }
+        };
+        let integration_branch = match switched {
+            Ok(branch) => branch,
+            Err(error) => {
+                let _ = append_log(
+                    &dir,
+                    &format!(
+                        r#"{{"event":"merge_failed","error":"{}"}}"#,
+                        error.replace('"', "'")
+                    ),
+                );
+                return Err(MergeStop::Conflict(error));
+            }
+        };
+        match launch::merge_branch(workspace.clone(), branch.to_string()).await {
             Ok(()) => {
-                let _guard = self.runs.lock().await;
-                if let Some(mut run) = load_run(&dir)
-                    && !run.merged.iter().any(|merged| merged == branch)
-                {
-                    run.merged.push(branch.to_string());
-                    let _ = save_run(&dir, &run);
-                }
+                let branch_in_use = {
+                    let _guard = self.runs.lock().await;
+                    let mut in_use = false;
+                    if let Some(mut run) = load_run(&dir) {
+                        if !run.merged.iter().any(|merged| merged == branch) {
+                            run.merged.push(branch.to_string());
+                            let _ = save_run(&dir, &run);
+                        }
+                        let branch_tasks: Vec<(String, String, String)> = run
+                            .tasks
+                            .iter()
+                            .filter(|task| task.branch == branch)
+                            .map(|task| {
+                                (
+                                    task.id.clone(),
+                                    task.brief.label.clone(),
+                                    task.agent_id.clone(),
+                                )
+                            })
+                            .collect();
+                        in_use = run.tasks.iter().any(|task| {
+                            matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
+                                && (task.branch == branch
+                                    || task.brief.depends_on.iter().any(|dep| {
+                                        branch_tasks.iter().any(|(id, label, agent_id)| {
+                                            swarm::names_saved(id, label, agent_id, dep)
+                                        })
+                                    }))
+                        });
+                    }
+                    in_use
+                };
                 let _ = append_log(
                     &dir,
                     &format!(r#"{{"event":"merged","branch":"{branch}"}}"#),
                 );
+                if !branch_in_use
+                    && let Err(error) =
+                        launch::cleanup_merged_worktree(workspace, branch.to_string()).await
+                {
+                    tracing::warn!(
+                        parent = parent_id,
+                        run = run_id,
+                        branch,
+                        error,
+                        "failed to clean up merged worktree"
+                    );
+                }
+                Ok(integration_branch)
             }
             Err(error) => {
                 let _ = append_log(
@@ -1232,8 +1575,284 @@ Review them before using them:\n",
                         error.replace('"', "'")
                     ),
                 );
+                Err(MergeStop::Conflict(error))
             }
         }
+    }
+
+    pub(super) async fn current_limits(&self) -> SwarmLimits {
+        self.settings.lock().await.limits
+    }
+
+    pub(super) async fn wave_snapshot(&self, parent_id: &str) -> Option<SwarmRun> {
+        let _guard = self.runs.lock().await;
+        let run_id = open_run_id(&self.root, parent_id)?;
+        load_run(&run_dir(&self.root, parent_id, &run_id))
+    }
+
+    pub(super) async fn ensure_started(self: &Arc<Self>, parent_id: &str) {
+        let run_id = {
+            let _guard = self.runs.lock().await;
+            open_run_id(&self.root, parent_id)
+        };
+        if let Some(run_id) = run_id {
+            let _ = self.start_ready(parent_id, &run_id).await;
+        }
+    }
+
+    /// Wait until every `task_id` in `task_ids` leaves `Pending` and `Running`.
+    pub(super) async fn wait_until_settled(
+        &self,
+        parent_id: &str,
+        task_ids: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<Option<SwarmRun>, ()> {
+        if task_ids.is_empty() {
+            return Ok(self.wave_snapshot(parent_id).await);
+        }
+        loop {
+            if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                return Err(());
+            }
+            if let Some(run) = self.wave_snapshot(parent_id).await {
+                if run.status != swarm::RunStatus::Active {
+                    return Ok(Some(run));
+                }
+                let all_settled = task_ids.iter().all(|id| {
+                    run.tasks
+                        .iter()
+                        .find(|task| task.id == *id)
+                        .is_none_or(|task| {
+                            !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
+                        })
+                });
+                if all_settled {
+                    return Ok(Some(run));
+                }
+            } else {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(()),
+                _ = self.shutdown.cancelled() => return Err(()),
+                _ = self.changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    /// Ensure each `AwaitingVerify` implementer in `impl_ids` has one tester and one reviewer.
+    pub(super) async fn ensure_auto_judges(
+        self: &Arc<Self>,
+        parent_id: &str,
+        impl_ids: &[String],
+    ) -> Result<Vec<String>, &'static str> {
+        let (run_id, judge_ids) = {
+            let _guard = self.runs.lock().await;
+            let Some(run_id) = open_run_id(&self.root, parent_id) else {
+                return Ok(Vec::new());
+            };
+            let dir = run_dir(&self.root, parent_id, &run_id);
+            let Some(mut run) = load_run(&dir) else {
+                return Ok(Vec::new());
+            };
+            if run.status != swarm::RunStatus::Active {
+                return Ok(Vec::new());
+            }
+            let mut used_labels: HashSet<String> = run
+                .tasks
+                .iter()
+                .filter(|task| !task.status.terminal())
+                .map(|task| task.brief.label.clone())
+                .collect();
+            let mut judge_ids = Vec::new();
+            let mut added = false;
+            for impl_id in impl_ids {
+                let Some(impl_task) = run
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == *impl_id && task.status == TaskStatus::AwaitingVerify)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let existing_tester = run
+                    .tasks
+                    .iter()
+                    .find(|task| {
+                        task.brief.role == Role::Tester
+                            && !matches!(task.status, TaskStatus::Failed | TaskStatus::Stopped)
+                            && task
+                                .brief
+                                .depends_on
+                                .iter()
+                                .any(|dep| names_task(&impl_task, dep))
+                    })
+                    .map(|task| task.id.clone());
+                if let Some(id) = existing_tester {
+                    judge_ids.push(id);
+                } else {
+                    let id = unique_id();
+                    let label =
+                        auto_judge_label("Verify", &impl_task.brief.label, &mut used_labels);
+                    let objective = format!(
+                        "Run the relevant build and test checks for `{}` in this worktree.\nOriginal objective: {}",
+                        impl_task.brief.label, impl_task.brief.objective
+                    )
+                    .chars()
+                    .take(2_048)
+                    .collect();
+                    let brief = Brief {
+                        label,
+                        role: Role::Tester,
+                        objective,
+                        scope: impl_task.brief.scope.clone(),
+                        allowed_tools: Vec::new(),
+                        output_format: "Command results and short summary".to_string(),
+                        definition_of_done: "Build and test checks pass with exit code 0"
+                            .to_string(),
+                        dependency: Dependency::Dependent,
+                        depends_on: vec![impl_id.clone()],
+                    };
+                    let _ = append_log(
+                        &dir,
+                        &format!(r#"{{"event":"enqueue","task":"{id}","role":"tester"}}"#),
+                    );
+                    run.tasks.push(new_task(id.clone(), brief));
+                    judge_ids.push(id);
+                    added = true;
+                }
+
+                let existing_reviewer = run
+                    .tasks
+                    .iter()
+                    .find(|task| {
+                        task.brief.role == Role::Reviewer
+                            && !matches!(task.status, TaskStatus::Failed | TaskStatus::Stopped)
+                            && task
+                                .brief
+                                .depends_on
+                                .iter()
+                                .any(|dep| names_task(&impl_task, dep))
+                    })
+                    .map(|task| task.id.clone());
+                if let Some(id) = existing_reviewer {
+                    judge_ids.push(id);
+                } else {
+                    let id = unique_id();
+                    let label =
+                        auto_judge_label("Review", &impl_task.brief.label, &mut used_labels);
+                    let objective = format!(
+                        "Review the branch diff for `{}` against the original objective and criteria.\nOriginal objective: {}",
+                        impl_task.brief.label, impl_task.brief.objective
+                    )
+                    .chars()
+                    .take(2_048)
+                    .collect();
+                    let brief = Brief {
+                        label,
+                        role: Role::Reviewer,
+                        objective,
+                        scope: impl_task.brief.scope.clone(),
+                        allowed_tools: Vec::new(),
+                        output_format: "Review findings ending with `verdict: accept` or `verdict: reject`".to_string(),
+                        definition_of_done: "Diff matches objective with no defects; end with `verdict: accept` or `verdict: reject`".to_string(),
+                        dependency: Dependency::Dependent,
+                        depends_on: vec![impl_id.clone()],
+                    };
+                    let _ = append_log(
+                        &dir,
+                        &format!(r#"{{"event":"enqueue","task":"{id}","role":"reviewer"}}"#),
+                    );
+                    run.tasks.push(new_task(id.clone(), brief));
+                    judge_ids.push(id);
+                    added = true;
+                }
+            }
+            if added {
+                save_run(&dir, &run)?;
+            }
+            (run_id, judge_ids)
+        };
+        if !judge_ids.is_empty() {
+            self.start_ready(parent_id, &run_id).await?;
+        }
+        Ok(judge_ids)
+    }
+
+    /// Merge verified branches from `task_ids` and collect `git diff --stat`.
+    pub(super) async fn integrate_wave(
+        self: &Arc<Self>,
+        parent_id: &str,
+        task_ids: &[String],
+    ) -> IntegrateOutcome {
+        let workspace = self.conversation_workspace(parent_id).await;
+        let Some((run_id, candidates)) = ({
+            let _guard = self.runs.lock().await;
+            let Some(run_id) = open_run_id(&self.root, parent_id) else {
+                return IntegrateOutcome::default();
+            };
+            let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
+                return IntegrateOutcome::default();
+            };
+            let mut candidates = Vec::new();
+            let mut seen = HashSet::new();
+            for task in &run.tasks {
+                if !task_ids.is_empty() && !task_ids.contains(&task.id) {
+                    continue;
+                }
+                if task.brief.role.spec().awaits_verify
+                    && task.status == TaskStatus::Verified
+                    && !task.branch.is_empty()
+                    && seen.insert(task.branch.clone())
+                {
+                    candidates.push((
+                        task.branch.clone(),
+                        run.merged.iter().any(|merged| merged == &task.branch),
+                    ));
+                }
+            }
+            Some((run_id, candidates))
+        }) else {
+            return IntegrateOutcome::default();
+        };
+
+        let mut outcome = IntegrateOutcome::default();
+        for (branch, already_merged) in candidates {
+            if already_merged {
+                outcome.merged.push((branch, String::new()));
+                continue;
+            }
+            let repo = workspace.clone();
+            let branch_for_stat = branch.clone();
+            let stat = tokio::task::spawn_blocking(move || {
+                swarm::branch_diff_stat(&repo, &branch_for_stat)
+            })
+            .await
+            .unwrap_or_default();
+            match self.merge_verified(parent_id, &run_id, &branch).await {
+                Ok(created) => {
+                    if outcome.integration_branch.is_none() {
+                        outcome.integration_branch = created;
+                    }
+                    outcome.merged.push((branch, stat));
+                }
+                Err(MergeStop::Refused) => outcome.unapproved.push((branch, stat)),
+                Err(MergeStop::Conflict(reason)) => outcome.conflicts.push((branch, reason)),
+            }
+        }
+        if outcome.integration_branch.is_none() {
+            let expected = swarm::integration_branch_name(&run_id);
+            let repo = workspace.clone();
+            let head = tokio::task::spawn_blocking(move || swarm::current_head_branch(&repo))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if head.as_deref() == Some(expected.as_str()) {
+                outcome.integration_branch = Some(expected);
+            }
+        }
+        outcome
     }
 
     /// Workspace of the parent conversation. The server workspace is the fallback.
@@ -1390,6 +2009,19 @@ fn recover_records(root: &Path) {
     }
 }
 
+/// A shell tool result is a pass only when the command ran and exited 0.
+fn shell_command_ok(ok: bool, result: &str) -> bool {
+    if !ok {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(result) else {
+        return true;
+    };
+    let rejected = value.get("ok").and_then(serde_json::Value::as_bool) == Some(false);
+    let exit = value.get("exit_code").and_then(serde_json::Value::as_i64);
+    !rejected && exit.is_none_or(|code| code == 0)
+}
+
 fn parent_tool(
     command_id: &str,
     agent_id: &str,
@@ -1418,19 +2050,22 @@ fn short_tool_step(tool: &v1::ToolEvent) -> String {
     let detail = ["path", "command", "url", "pattern"]
         .into_iter()
         .find_map(|key| {
-            value
+            let text = value
                 .get(key)
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| {
-                    std::path::Path::new(text)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(text)
-                        .to_string()
-                })
+                .filter(|text| !text.is_empty())?;
+            let short = match key {
+                "path" => std::path::Path::new(text)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(text)
+                    .to_string(),
+                "command" => crate::acp::shell_summary(text),
+                _ => text.to_string(),
+            };
+            (!short.is_empty()).then_some(short)
         });
     match detail {
         Some(detail) => format!("{} {detail}", tool.name),
@@ -1518,6 +2153,7 @@ async fn run_child(
                     prompt_tokens = prompt_tokens.max(tokens);
                 }
                 return Ok(ChildReport {
+                    outcome: ChildOutcome::Completed,
                     text: reply.text,
                     tools,
                     shell_ok,
@@ -1541,7 +2177,7 @@ async fn run_child(
                     steps = steps.saturating_add(1);
                     tools.push(tool.name.clone());
                     if tool.name == "shell" {
-                        if tool.ok {
+                        if shell_command_ok(tool.ok, &tool.result) {
                             shell_ok = true;
                         } else {
                             shell_failed = true;
@@ -1567,6 +2203,44 @@ fn inherited_worktree(run: &SwarmRun, depends_on: &[String]) -> Option<(PathBuf,
         }
     }
     None
+}
+
+#[derive(Debug)]
+enum MergeStop {
+    Refused,
+    Conflict(String),
+}
+
+#[derive(Default)]
+pub(super) struct IntegrateOutcome {
+    pub(super) merged: Vec<(String, String)>,
+    pub(super) unapproved: Vec<(String, String)>,
+    pub(super) conflicts: Vec<(String, String)>,
+    pub(super) integration_branch: Option<String>,
+}
+
+fn auto_judge_label(prefix: &str, impl_label: &str, used: &mut HashSet<String>) -> String {
+    let base: String = format!("{prefix} {impl_label}")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(28)
+        .collect();
+    let trimmed = base.trim().to_string();
+    let candidate = if trimmed.is_empty() {
+        prefix.to_string()
+    } else {
+        trimmed
+    };
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    for n in 2..=99 {
+        let numbered: String = format!("{candidate} {n}").chars().take(32).collect();
+        if used.insert(numbered.clone()) {
+            return numbered;
+        }
+    }
+    candidate
 }
 
 fn mode_flag(mode: CoordinationMode) -> u8 {
@@ -1645,6 +2319,15 @@ fn save_records(root: &Path, parent_id: &str, records: &[AgentRecord]) -> Result
     fs::rename(temp, path).map_err(|_| "agent store unavailable")
 }
 
+#[cfg(test)]
+pub(super) fn seed_records_for_test(
+    root: &Path,
+    parent_id: &str,
+    records: &[AgentRecord],
+) -> Result<(), &'static str> {
+    save_records(root, parent_id, records)
+}
+
 fn prune_records(records: &mut Vec<AgentRecord>) {
     while records.len() > MAX_RETAINED_AGENTS {
         let Some(index) = records.iter().position(|record| record.state.terminal()) else {
@@ -1678,6 +2361,14 @@ fn unique_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nonzero_shell_exit_is_not_a_pass() {
+        assert!(shell_command_ok(true, r#"{"ok":true,"exit_code":0}"#));
+        assert!(!shell_command_ok(true, r#"{"ok":true,"exit_code":101}"#));
+        assert!(!shell_command_ok(false, r#"{"ok":true,"exit_code":0}"#));
+        assert!(!shell_command_ok(true, r#"{"ok":false,"exit_code":0}"#));
+    }
 
     #[tokio::test]
     async fn a_sentence_scope_does_not_start_a_child() {
@@ -1811,7 +2502,8 @@ mod tests {
             .enqueue(parent, vec![explorer_brief("audit")])
             .await
             .expect("next wave");
-        assert!(spawned.iter().any(|task| task["label"] == "audit"));
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0]["label"], "audit");
         let run = load_run(&run_dir(&root, parent, "run")).expect("run");
         assert_eq!(run.status, swarm::RunStatus::Active);
         assert_eq!(run.tasks.len(), 2);
@@ -1851,18 +2543,9 @@ mod tests {
             )
             .await
             .expect("replacement");
-        assert!(
-            spawned
-                .iter()
-                .any(|task| task["label"] == "Verify suites" && task["status"] == "running")
-        );
-        assert_eq!(
-            spawned
-                .iter()
-                .filter(|task| task["label"] == "Review diff")
-                .count(),
-            2
-        );
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0]["label"], "Review diff");
+        assert_eq!(spawned[0]["status"], "pending");
         let run = load_run(&run_dir(&root, parent, "run")).expect("run");
         assert_eq!(run.tasks.len(), 3);
         assert_eq!(run.tasks[0].id, "verify");
@@ -2005,6 +2688,24 @@ mod tests {
         assert!(parent_tool("", "agent", "Explorer", &tool).is_none());
     }
 
+    #[test]
+    fn short_tool_step_does_not_slice_shell_urls_as_paths() {
+        let tool = v1::ToolEvent {
+            command_id: "child".to_string(),
+            name: "shell".to_string(),
+            phase: v1::ToolPhase::Call as i32,
+            ok: true,
+            error: String::new(),
+            arguments: r#"{"command":"cargo --config 'patch.\"https://github.com/pinhole-io/superglue\"' clippy --offline --locked --all-targets -- -D warnings"}"#.to_string(),
+            call_id: "call-4".to_string(),
+            result: String::new(),
+            owner: String::new(),
+        };
+        let step = short_tool_step(&tool);
+        assert_eq!(step, "shell cargo clippy");
+        assert!(!step.contains("superglue"));
+    }
+
     struct QuietCompleter;
 
     impl crate::turns::Completer for QuietCompleter {
@@ -2092,5 +2793,685 @@ mod tests {
         let _ = fs::remove_dir_all(&server);
         let _ = fs::remove_dir_all(&client);
         let _ = fs::remove_dir_all(&sessions);
+    }
+
+    #[tokio::test]
+    async fn parallel_independent_implementers_reject_overlapping_scopes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-overlap-{stamp}"));
+        let repo = root.join("repo");
+        let sessions = root.join("sessions");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(repo.join("src")).expect("src");
+        fs::create_dir_all(&sessions).expect("sessions");
+        fs::write(repo.join("src/a.rs"), "").expect("a");
+        fs::write(repo.join("src/b.rs"), "").expect("b");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q", "-b", "dev"])
+            .status()
+            .expect("git");
+        assert!(status.success());
+
+        let coordinator = AgentCoordinator::new(sessions);
+        coordinator
+            .configure(CoordinationMode::Orchestrate, SwarmLimits::default(), repo)
+            .await;
+
+        let make_impl = |label: &str, scope: &str| Brief {
+            label: label.to_string(),
+            role: Role::Implementer,
+            objective: "Edit file.".to_string(),
+            scope: vec![scope.to_string()],
+            allowed_tools: Vec::new(),
+            output_format: "summary".to_string(),
+            definition_of_done: "tests pass".to_string(),
+            dependency: Dependency::Independent,
+            depends_on: Vec::new(),
+        };
+
+        let err = coordinator
+            .enqueue(
+                "parent",
+                vec![
+                    make_impl("Impl A", "src/a.rs"),
+                    make_impl("Impl B", "src/a.rs"),
+                ],
+            )
+            .await
+            .expect_err("overlapping scopes must fail");
+        assert!(err.contains("overlapping scopes"), "{err}");
+
+        assert!(swarm::scopes_overlap(
+            &["src".to_string()],
+            &["src/a.rs".to_string()]
+        ));
+        assert!(!swarm::scopes_overlap(
+            &["src/a".to_string()],
+            &["src/ab".to_string()]
+        ));
+        assert!(!swarm::scopes_overlap(
+            &["src/a.rs".to_string()],
+            &["src/b.rs".to_string()]
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct FakeWorkspaceTool {
+        name: &'static str,
+        workspace: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl superglue::tools::Tool for FakeWorkspaceTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec::new(self.name, serde_json::json!({"type": "object"}))
+        }
+
+        async fn call(
+            &self,
+            arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+            match self.name {
+                "shell" => Ok(serde_json::json!({
+                    "ok": true,
+                    "exit_code": 0,
+                    "stdout": "ok",
+                    "stderr": ""
+                })),
+                "read" => {
+                    let path = arguments["path"].as_str().unwrap_or("");
+                    let body = fs::read_to_string(self.workspace.join(path)).map_err(|e| {
+                        superglue::tools::ToolInvokeError::handler(e.to_string(), None)
+                    })?;
+                    Ok(serde_json::json!({ "content": body }))
+                }
+                "write" => {
+                    let path = arguments["path"].as_str().unwrap_or("");
+                    let content = arguments["content"].as_str().unwrap_or("");
+                    let full = self.workspace.join(path);
+                    if let Some(parent) = full.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(&full, content).map_err(|e| {
+                        superglue::tools::ToolInvokeError::handler(e.to_string(), None)
+                    })?;
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+                _ => Ok(serde_json::json!({ "ok": true })),
+            }
+        }
+    }
+
+    struct FakeWorkspacePlugin {
+        workspace: std::path::PathBuf,
+    }
+
+    impl crate::turns::TurnPlugin for FakeWorkspacePlugin {
+        fn spec(&self) -> crate::turns::PluginSpec {
+            crate::turns::PluginSpec::named("fake-workspace")
+        }
+
+        fn start_runtime<'a>(
+            &'a self,
+            context: &'a crate::turns::RuntimePluginContext,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::StartedRuntime, crate::turns::TurnError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(crate::turns::StartedRuntime::Replace(Arc::new(Self {
+                    workspace: context.workspace.clone(),
+                })))
+            })
+        }
+
+        fn tool_registrations(&self) -> Vec<crate::turns::PluginTool> {
+            ["read", "write", "shell"]
+                .into_iter()
+                .map(|name| {
+                    crate::turns::PluginTool::new(Arc::new(FakeWorkspaceTool {
+                        name,
+                        workspace: self.workspace.clone(),
+                    }))
+                })
+                .collect()
+        }
+    }
+
+    struct AutoOrchestrateCompleter {
+        chooser_calls: std::sync::atomic::AtomicUsize,
+        impl_attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::turns::Completer for AutoOrchestrateCompleter {
+        fn complete<'a>(
+            &'a self,
+            request: crate::turns::CompletionRequest<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::turns::ModelReply, crate::turns::CompleterError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if request
+                    .messages
+                    .iter()
+                    .any(|m| crate::turns::is_chooser_prompt(&m.text))
+                {
+                    self.chooser_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(crate::turns::ModelReply {
+                        text: r#"{"workflow_id":"chat","lane":"tool_loop"}"#.to_string(),
+                        usage: None,
+                    });
+                }
+                let mut joined = request.prompt.volatile.join("\n");
+                for m in request.messages {
+                    joined.push('\n');
+                    joined.push_str(&m.text);
+                }
+
+                if joined.contains("You are the Tester.") {
+                    let _ = request
+                        .tools
+                        .invoke("shell", serde_json::json!({"command": "cargo test"}))
+                        .await;
+                    return Ok(crate::turns::ModelReply {
+                        text: "status ok".to_string(),
+                        usage: None,
+                    });
+                }
+                if joined.contains("You are the Reviewer.") {
+                    let read = request
+                        .tools
+                        .invoke("read", serde_json::json!({"path": "src/lib.rs"}))
+                        .await;
+                    let text = format!("{read:?}");
+                    let verdict = if text.contains("42") {
+                        "verdict: accept"
+                    } else {
+                        "verdict: reject — expected 42"
+                    };
+                    return Ok(crate::turns::ModelReply {
+                        text: verdict.to_string(),
+                        usage: None,
+                    });
+                }
+                if joined.contains("You are the Implementer.") {
+                    let attempt = self.impl_attempts.fetch_add(1, Ordering::SeqCst);
+                    let content = if attempt == 0 {
+                        "pub fn val() -> i32 { 1 }\n"
+                    } else {
+                        assert!(
+                            joined.contains("verdict: reject"),
+                            "retry prompt should include judge failure: {joined}"
+                        );
+                        "pub fn val() -> i32 { 42 }\n"
+                    };
+                    let _ = request
+                        .tools
+                        .invoke(
+                            "write",
+                            serde_json::json!({"path": "src/lib.rs", "content": content}),
+                        )
+                        .await;
+                    return Ok(crate::turns::ModelReply {
+                        text: format!("wrote attempt {}", attempt + 1),
+                        usage: None,
+                    });
+                }
+                if joined.contains("Merged branch") {
+                    return Ok(crate::turns::ModelReply {
+                        text: "Done: merged 42".to_string(),
+                        usage: None,
+                    });
+                }
+                if joined.contains("Fix val") {
+                    let _ = request
+                        .tools
+                        .invoke(
+                            "agents",
+                            serde_json::json!({
+                                "action": "spawn",
+                                "tasks": [{
+                                    "label": "Fix val",
+                                    "role": "implementer",
+                                    "objective": "Change val to 42 in src/lib.rs.",
+                                    "scope": ["src/lib.rs"],
+                                    "allowed_tools": [],
+                                    "output_format": "summary",
+                                    "definition_of_done": "val returns 42",
+                                    "dependency": "independent",
+                                    "depends_on": []
+                                }]
+                            }),
+                        )
+                        .await
+                        .expect("spawn implementer");
+                    return Ok(crate::turns::ModelReply {
+                        text: "Spawned Fix val".to_string(),
+                        usage: None,
+                    });
+                }
+                Ok(crate::turns::ModelReply {
+                    text: "unexpected".to_string(),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrate_graph_end_to_end_verifies_repairs_and_merges_without_chooser() {
+        orchestrate_graph_e2e("dev").await;
+    }
+
+    #[tokio::test]
+    async fn orchestrate_graph_from_main_creates_an_integration_branch() {
+        orchestrate_graph_e2e("main").await;
+    }
+
+    async fn orchestrate_graph_e2e(start_branch: &str) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-e2e-orch-{start_branch}-{stamp}"));
+        let repo = root.join("repo");
+        let sessions = root.join("sessions");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(repo.join("src")).expect("src");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let repo = repo.canonicalize().expect("repo");
+        fs::write(repo.join("src/lib.rs"), "pub fn val() -> i32 { 0 }\n").expect("write");
+        for args in [
+            vec!["init", "-q", "-b", start_branch],
+            vec!["config", "user.name", "Harn Test"],
+            vec!["config", "user.email", "harn@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "base"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "{args:?}");
+        }
+
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                CoordinationMode::Orchestrate,
+                SwarmLimits::default(),
+                repo.clone(),
+            )
+            .await;
+        let completer = Arc::new(AutoOrchestrateCompleter {
+            chooser_calls: std::sync::atomic::AtomicUsize::new(0),
+            impl_attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let initial =
+            crate::plugins::sessions::Conversation::disk(&sessions, &repo.to_string_lossy());
+        let plugins: Vec<Arc<dyn crate::turns::TurnPlugin>> = vec![
+            Arc::new(FakeWorkspacePlugin {
+                workspace: repo.clone(),
+            }),
+            Arc::new(super::super::Agents::new(Arc::clone(&coordinator))),
+        ];
+        let manager =
+            crate::turns::ConversationManager::new(crate::turns::ConversationManagerConfig {
+                root: sessions.clone(),
+                cwd: repo.to_string_lossy().into_owned(),
+                completer: Arc::clone(&completer) as Arc<dyn crate::turns::Completer>,
+                plugins,
+                model: Arc::new(std::sync::Mutex::new(String::new())),
+                thinking: Arc::new(std::sync::Mutex::new(String::new())),
+                initial: Some(Arc::new(std::sync::Mutex::new(initial))),
+                approval_policy: Arc::new(
+                    crate::turns::ApprovalPolicy::allow_all(&repo).skipping_approvals(),
+                ),
+                agent_coordinator: Some(Arc::clone(&coordinator)),
+                max_tool_rounds: 8,
+                tool_loop_rounds: 8,
+                host_bins: harn_sandbox::HostBins::none(),
+                shell_host: false,
+                context_windows: crate::turns::ContextWindows::new(),
+                coordination: CoordinationMode::Orchestrate,
+                swarm: SwarmLimits::default(),
+                delegate_client: false,
+            })
+            .await
+            .expect("manager");
+        let manager = Arc::new(manager);
+        coordinator.set_manager(Arc::downgrade(&manager)).await;
+
+        let hub = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(repo.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .expect("conversation");
+        let mut live = hub.subscribe(0).await.live;
+        let outcome = hub
+            .handle(harn_protocol::submit_command("cmd-1", "Fix val", "test"))
+            .await;
+        let crate::server::log::CommandOutcome::Ack(ack) = outcome else {
+            panic!("expected ack");
+        };
+        assert!(ack.accepted, "{}", ack.error);
+
+        let mut assistant_text = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), live.recv()).await
+            else {
+                continue;
+            };
+            let mut decoder = harn_protocol::FrameDecoder::new();
+            let Ok(payloads) = decoder.push(&event.frame) else {
+                continue;
+            };
+            for payload in payloads {
+                if let Ok(env) = harn_protocol::decode_message::<v1::AgentEventEnvelope>(&payload)
+                    && let Some(ev) = env.event.and_then(|e| e.event)
+                {
+                    match ev {
+                        v1::agent_event::Event::Assistant(a) => {
+                            assistant_text = a.text;
+                            break;
+                        }
+                        v1::agent_event::Event::Error(e) => {
+                            panic!("turn failed: {}", e.message);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !assistant_text.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(assistant_text, "Done: merged 42");
+        assert_eq!(
+            completer.chooser_calls.load(Ordering::SeqCst),
+            0,
+            "orchestrate mode must skip choose_path"
+        );
+        assert_eq!(completer.impl_attempts.load(Ordering::SeqCst), 2);
+        let merged = fs::read_to_string(repo.join("src/lib.rs")).expect("merged file");
+        assert!(merged.contains("42"), "{merged}");
+        let run = coordinator
+            .wave_snapshot(&hub.conversation_id())
+            .await
+            .expect("snapshot");
+        assert_eq!(run.merged.len(), 1);
+        let impl_task = run
+            .tasks
+            .iter()
+            .find(|t| t.brief.role == Role::Implementer)
+            .expect("impl task");
+        assert_eq!(impl_task.retries, 1);
+        assert_eq!(impl_task.status, TaskStatus::Verified);
+        if start_branch == "main" {
+            let head = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .expect("head");
+            let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            assert!(head.starts_with("harn/run-"), "{head}");
+            let main_body = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["show", "main:src/lib.rs"])
+                .output()
+                .expect("main file");
+            let main_body = String::from_utf8_lossy(&main_body.stdout);
+            assert!(main_body.contains('0'), "{main_body}");
+            assert!(!main_body.contains("42"), "{main_body}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn note_swarm_commits_completed_implementer_even_when_shell_failed() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-commit-shell-fail-{stamp}"));
+        let repo = root.join("repo");
+        let sessions = root.join("sessions");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let repo = repo.canonicalize().expect("repo");
+        for args in [
+            vec!["init", "-q", "-b", "dev"],
+            vec!["config", "user.name", "Harn Test"],
+            vec!["config", "user.email", "harn@example.com"],
+            vec!["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "{args:?}");
+        }
+        let tree = swarm::add_worktree(&repo, "impl1").expect("worktree");
+        fs::write(
+            tree.path.join("fix.rs"),
+            "pub fn fixed() -> bool { true }\n",
+        )
+        .expect("write");
+
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                CoordinationMode::Orchestrate,
+                SwarmLimits::default(),
+                repo.clone(),
+            )
+            .await;
+        let parent = "parent-commit";
+        let run_id = "run-1";
+        let dir = run_dir(&sessions, parent, run_id);
+        let brief = swarm::parse_brief(&serde_json::json!({
+            "label": "implementer",
+            "role": "implementer",
+            "objective": "Fix it.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .expect("brief");
+        let mut run = new_run(run_id.to_string(), "fix");
+        let mut task = new_task("impl1".to_string(), brief);
+        task.status = TaskStatus::Running;
+        task.worktree = tree.path.display().to_string();
+        task.branch = tree.branch.clone();
+        run.tasks.push(task);
+        save_run(&dir, &run).expect("save");
+        set_open_run(&sessions, parent, run_id).expect("open");
+
+        let report = ChildReport {
+            outcome: ChildOutcome::Completed,
+            text: "Fixed after an initial failed check.".to_string(),
+            tools: vec!["apply_patch".to_string(), "shell".to_string()],
+            shell_ok: true,
+            shell_failed: true,
+            prompt_tokens: 10,
+            steps: 2,
+        };
+        coordinator
+            .note_swarm(parent, "impl1", Some(report), ChildOutcome::Completed, "")
+            .await;
+
+        let diff = swarm::branch_diff_context(&repo, &tree.branch, Role::Reviewer);
+        assert!(diff.contains("Branch diff excerpt."), "{diff}");
+        assert!(diff.contains("+pub fn fixed() -> bool { true }"), "{diff}");
+        let saved = load_run(&dir).expect("reload");
+        assert_eq!(saved.tasks[0].status, TaskStatus::AwaitingVerify);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fail_unstarted_preserves_specific_git_error_on_task() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sessions = std::env::temp_dir().join(format!("harn-fail-unstarted-{stamp}"));
+        fs::create_dir_all(&sessions).expect("sessions");
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        let brief = swarm::parse_brief(&serde_json::json!({
+            "label": "implementer",
+            "role": "implementer",
+            "objective": "Fix it.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .expect("brief");
+        let mut run = new_run("run-1".to_string(), "fix");
+        run.tasks.push(new_task("t1".to_string(), brief));
+        let detail = "git worktree add failed: fatal: already exists";
+        let err = coordinator
+            .fail_unstarted("p1", "run-1", &mut run, &["t1".to_string()], detail)
+            .expect_err("fails");
+        assert_eq!(err, "git worktree add failed");
+        assert_eq!(run.tasks[0].failure, detail);
+        let _ = fs::remove_dir_all(&sessions);
+    }
+
+    #[tokio::test]
+    async fn merge_verified_auto_cleans_merged_worktree() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-merge-cleanup-{stamp}"));
+        let repo = root.join("repo");
+        let sessions = root.join("sessions");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let repo = repo.canonicalize().expect("repo");
+        for args in [
+            vec!["init", "-q", "-b", "dev"],
+            vec!["config", "user.name", "Harn Test"],
+            vec!["config", "user.email", "harn@example.com"],
+            vec!["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "{args:?}");
+        }
+        let tree = swarm::add_worktree(&repo, "cleanme").expect("worktree");
+        fs::write(tree.path.join("done.txt"), "ok\n").expect("write");
+        super::super::commit::commit_worktree(&repo, &tree.path, &tree.branch, "harn: done")
+            .expect("commit");
+
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        coordinator
+            .configure(
+                CoordinationMode::Orchestrate,
+                SwarmLimits::default(),
+                repo.clone(),
+            )
+            .await;
+        let initial =
+            crate::plugins::sessions::Conversation::disk(&sessions, &repo.to_string_lossy());
+        let manager = Arc::new(
+            ConversationManager::new(crate::turns::ConversationManagerConfig {
+                root: sessions.clone(),
+                cwd: repo.to_string_lossy().into_owned(),
+                completer: Arc::new(QuietCompleter),
+                plugins: Vec::new(),
+                model: Arc::new(std::sync::Mutex::new(String::new())),
+                thinking: Arc::new(std::sync::Mutex::new(String::new())),
+                initial: Some(Arc::new(std::sync::Mutex::new(initial))),
+                approval_policy: Arc::new(
+                    crate::turns::ApprovalPolicy::allow_all(&repo).skipping_approvals(),
+                ),
+                agent_coordinator: Some(Arc::clone(&coordinator)),
+                max_tool_rounds: 4,
+                tool_loop_rounds: 4,
+                host_bins: harn_sandbox::HostBins::none(),
+                shell_host: false,
+                context_windows: crate::turns::ContextWindows::new(),
+                coordination: CoordinationMode::Orchestrate,
+                swarm: SwarmLimits::default(),
+                delegate_client: false,
+            })
+            .await
+            .expect("manager"),
+        );
+        coordinator.set_manager(Arc::downgrade(&manager)).await;
+        let hub = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(repo.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .expect("parent");
+        let parent = hub.conversation_id();
+        let dir = run_dir(&sessions, &parent, "run-1");
+        let brief = swarm::parse_brief(&serde_json::json!({
+            "label": "implementer",
+            "role": "implementer",
+            "objective": "Fix it.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .expect("brief");
+        let mut run = new_run("run-1".to_string(), "fix");
+        let mut task = new_task("cleanme".to_string(), brief);
+        task.status = TaskStatus::Verified;
+        task.worktree = tree.path.display().to_string();
+        task.branch = tree.branch.clone();
+        run.tasks.push(task);
+        save_run(&dir, &run).expect("save");
+        set_open_run(&sessions, &parent, "run-1").expect("open");
+
+        coordinator
+            .merge_verified(&parent, "run-1", &tree.branch)
+            .await
+            .expect("merge");
+        assert!(!tree.path.exists());
+        assert!(!swarm::branch_exists(&repo, &tree.branch));
+        assert!(swarm::read_base(&repo, "cleanme").is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

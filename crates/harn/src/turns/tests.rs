@@ -718,28 +718,42 @@ async fn set_model_rejects_a_bad_name() {
 }
 
 #[tokio::test]
-async fn luna_rejects_a_reasoning_level_and_blocks_that_model() {
+async fn luna_accepts_reasoning_levels_over_responses() {
     let (completer, _, _) = script(&["a"]);
     let (hub, _) = hub(completer, Vec::new()).await;
-    let rejected = ack_of(hub.handle(set_thinking_command("t0", "high", "cli")).await);
-    assert!(!rejected.accepted);
-    assert_eq!(rejected.error, INVALID_THINKING);
-    assert_eq!(hub.current_thinking(), "none");
+    let high = ack_of(hub.handle(set_thinking_command("t0", "high", "cli")).await);
+    assert!(high.accepted, "{}", high.error);
+    assert_eq!(hub.current_thinking(), "high");
     let model = ack_of(
         hub.handle(set_model_command("m1", "openai:gpt-5.4", "cli"))
             .await,
     );
     assert!(model.accepted, "{}", model.error);
-    let high = ack_of(hub.handle(set_thinking_command("t1", "high", "cli")).await);
-    assert!(high.accepted, "{}", high.error);
     let back = ack_of(
         hub.handle(set_model_command("m2", "openai:gpt-6-luna", "cli"))
             .await,
     );
-    assert!(!back.accepted);
-    assert_eq!(back.error, INVALID_MODEL);
-    assert_eq!(hub.current_model(), "openai:gpt-5.4");
+    assert!(back.accepted, "{}", back.error);
+    assert_eq!(hub.current_model(), "openai:gpt-6-luna");
     assert_eq!(hub.current_thinking(), "high");
+}
+
+#[tokio::test]
+async fn astra_rejects_none_and_snaps_on_model_switch() {
+    let (completer, _, _) = script(&["a"]);
+    let (hub, _) = hub(completer, Vec::new()).await;
+    assert_eq!(hub.current_thinking(), "none");
+    let switched = ack_of(
+        hub.handle(set_model_command("m1", "openai:gpt-6.3-astra", "cli"))
+            .await,
+    );
+    assert!(switched.accepted, "{}", switched.error);
+    assert_eq!(hub.current_model(), "openai:gpt-6.3-astra");
+    assert_eq!(hub.current_thinking(), "low");
+    let rejected = ack_of(hub.handle(set_thinking_command("t1", "none", "cli")).await);
+    assert!(!rejected.accepted);
+    assert_eq!(rejected.error, INVALID_THINKING);
+    assert_eq!(hub.current_thinking(), "low");
 }
 
 #[tokio::test]
@@ -794,6 +808,47 @@ async fn summary_uses_no_thinking_and_the_turn_keeps_the_selected_level() {
     assert!(
         levels.iter().any(|level| level == "none"),
         "summary thinking: {levels:?}"
+    );
+    assert_eq!(levels.last().map(String::as_str), Some("high"));
+}
+
+#[tokio::test]
+async fn summary_snaps_to_low_on_astra() {
+    let (completer, _, _) = script(&["ok"]);
+    let (hub, mut live) = hub(Arc::clone(&completer) as Arc<dyn Completer>, Vec::new()).await;
+    let model = ack_of(
+        hub.handle(set_model_command("m-astra", "openai:gpt-6.3-astra", "cli"))
+            .await,
+    );
+    assert!(model.accepted, "{}", model.error);
+    let mut windows = std::collections::HashMap::new();
+    windows.insert(hub.current_model(), 20_000);
+    hub.context_windows.replace(windows);
+    let changed = ack_of(
+        hub.handle(set_thinking_command("t-astra", "high", "cli"))
+            .await,
+    );
+    assert!(changed.accepted, "{}", changed.error);
+    let first = ack_of(
+        hub.handle(submit_command("s1", &"y".repeat(12_000), "cli"))
+            .await,
+    );
+    assert!(first.accepted, "{}", first.error);
+    let _ = wait_kind(&mut live, "assistant").await;
+    let second = ack_of(
+        hub.handle(submit_command("s2", &"x".repeat(4_000), "cli"))
+            .await,
+    );
+    assert!(second.accepted, "{}", second.error);
+    let _ = wait_kind(&mut live, "assistant").await;
+    let levels = completer.thinking.lock().await.clone();
+    assert!(
+        !levels.iter().any(|level| level == "none"),
+        "astra summary must not send none: {levels:?}"
+    );
+    assert!(
+        levels.iter().any(|level| level == "low"),
+        "astra summary must snap to low: {levels:?}"
     );
     assert_eq!(levels.last().map(String::as_str), Some("high"));
 }

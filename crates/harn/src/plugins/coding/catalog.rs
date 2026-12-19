@@ -89,7 +89,8 @@ const PRIMARY_DRIVERS: &[&str] = &[
     "research",
     "plan_execute",
 ];
-const CHILD_DRIVERS: &[&str] = &["answer", "read", "tool_loop", "code", "research"];
+const READ_ONLY_DRIVER: &[&str] = &["read"];
+const TOOL_LOOP_DRIVER: &[&str] = &["tool_loop"];
 
 const CHILDREN: &[&str] = &[
     "harn/explorer",
@@ -132,8 +133,8 @@ pub(crate) const HARN: AgentSpec = AgentSpec {
 pub(crate) const EXPLORER: AgentSpec = child!(
     EXPLORER_ID,
     ToolPolicy::same(ToolSet::Only(READ_TOOLS)),
-    RoundBudget::Fixed(256),
-    CHILD_DRIVERS,
+    RoundBudget::SwarmSteps,
+    READ_ONLY_DRIVER,
     false,
     DoneCheck::EvidenceLine,
     false,
@@ -147,8 +148,8 @@ the evidence."
 pub(crate) const GENERIC: AgentSpec = child!(
     GENERIC_ID,
     ToolPolicy::same(ToolSet::Except(GENERIC_EXCEPT)),
-    RoundBudget::Fixed(256),
-    PRIMARY_DRIVERS,
+    RoundBudget::SwarmSteps,
+    TOOL_LOOP_DRIVER,
     false,
     DoneCheck::NonEmpty,
     false,
@@ -162,13 +163,14 @@ pub(crate) const IMPLEMENTER: AgentSpec = child!(
     IMPLEMENTER_ID,
     ToolPolicy::same(ToolSet::Only(IMPLEMENTER_TOOLS)),
     RoundBudget::SwarmSteps,
-    CHILD_DRIVERS,
+    TOOL_LOOP_DRIVER,
     true,
     DoneCheck::NonEmpty,
     true,
     "implementer tools are read, ls, grep, write, apply_patch, delete, shell",
     "You are the Implementer. Change only files inside this worktree \
-and the brief scope. Harn commits your changes on this branch when you finish, \
+and the brief scope. Run the relevant build and tests in this worktree before \
+finishing. Harn commits your changes on this branch when you finish, \
 so do not run `git commit`. Do not merge. Do not push. \
 Do not treat your own summary as success."
 );
@@ -177,7 +179,7 @@ pub(crate) const TESTER: AgentSpec = child!(
     TESTER_ID,
     ToolPolicy::same(ToolSet::Only(TESTER_TOOLS)),
     RoundBudget::SwarmSteps,
-    CHILD_DRIVERS,
+    TOOL_LOOP_DRIVER,
     true,
     DoneCheck::ShellOk,
     false,
@@ -191,7 +193,7 @@ pub(crate) const REVIEWER: AgentSpec = child!(
     REVIEWER_ID,
     ToolPolicy::same(ToolSet::Only(READ_TOOLS)),
     RoundBudget::SwarmSteps,
-    CHILD_DRIVERS,
+    READ_ONLY_DRIVER,
     true,
     DoneCheck::VerdictAccept,
     false,
@@ -217,5 +219,24 @@ pub(crate) fn spec_for_disk_role(role: &str) -> Option<&'static AgentSpec> {
         "tester" => Some(&TESTER),
         "reviewer" => Some(&REVIEWER),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_roles_are_locked_to_single_pass_drivers() {
+        assert_eq!(EXPLORER.drivers, &["read"]);
+        assert_eq!(REVIEWER.drivers, &["read"]);
+        assert_eq!(TESTER.drivers, &["tool_loop"]);
+        assert_eq!(IMPLEMENTER.drivers, &["tool_loop"]);
+        assert_eq!(GENERIC.drivers, &["tool_loop"]);
+        for spec in [EXPLORER, REVIEWER, TESTER, IMPLEMENTER, GENERIC] {
+            assert_eq!(spec.drivers.len(), 1);
+            assert_eq!(spec.max_tool_rounds, RoundBudget::SwarmSteps);
+            assert!(!spec.drivers.contains(&"code"));
+        }
     }
 }

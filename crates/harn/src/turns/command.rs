@@ -643,9 +643,7 @@ impl TurnHub {
             return self.reject_stored(&command.command_id, INVALID_MODEL).await;
         }
         let thinking = read_slot(&self.thinking);
-        if !crate::server::catalog::accepts_thinking(&model, &thinking) {
-            return self.reject_stored(&command.command_id, INVALID_MODEL).await;
-        }
+        let snapped = crate::server::catalog::accepted_thinking(&model, &thinking);
         let inner = self.inner.lock().await;
         let mut log = self.log.lock().await;
         if let Some(ack) = log.stored_ack(&command.command_id) {
@@ -660,9 +658,13 @@ impl TurnHub {
         let session = inner.session.clone();
         drop(inner);
         if let Some(session) = session {
-            if let Err(err) =
-                lock_session(&session).and_then(|mut guard| guard.append_model(&model))
-            {
+            if let Err(err) = lock_session(&session).and_then(|mut guard| {
+                guard.append_model(&model)?;
+                if snapped != thinking {
+                    guard.append_thinking(&snapped)?;
+                }
+                Ok(())
+            }) {
                 return CommandOutcome::Ack(
                     log.rejection(&command.command_id, err.client_reason()),
                 );
@@ -674,6 +676,10 @@ impl TurnHub {
             }
         }
         write_slot(&self.model, &model);
+        if snapped != thinking {
+            write_slot(&self.thinking, &snapped);
+            tracing::info!(model = %model, thinking = %snapped, "thinking snapped for model");
+        }
         tracing::info!(model = %model, "model set");
         let ack = harn_protocol::v1::CommandAck {
             command_id: command.command_id.clone(),
