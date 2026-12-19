@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_TOOL_LOOP_ROUNDS: u32 = 250;
 pub const DEFAULT_MAX_PARALLEL_AGENTS: u32 = 3;
 
 /// Default fresh attempts after a failed swarm task.
-pub const DEFAULT_TASK_RETRIES: u32 = 2;
+pub const DEFAULT_TASK_RETRIES: u32 = 8;
 
 /// Default tool rounds for one swarm task.
 pub const DEFAULT_TASK_MAX_STEPS: u32 = 250;
@@ -1668,7 +1668,7 @@ mod tests {
         };
         assert_eq!(config.coordination, CoordinationMode::Single);
         assert_eq!(config.swarm.max_parallel_agents, 3);
-        assert_eq!(config.swarm.task_retries, 2);
+        assert_eq!(config.swarm.task_retries, 8);
         let file_only = match from_layers(layers(Some(
             "coordination = \"orchestrate\"\nmax_parallel_agents = 4\ntask_retries = 1\n",
         ))) {

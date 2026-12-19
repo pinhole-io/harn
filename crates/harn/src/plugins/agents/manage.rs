@@ -552,8 +552,9 @@ mod tests {
         let tree = add_worktree(&root, "task1").expect("worktree");
         assert_eq!(tree.path.parent(), root.parent());
         fs::write(tree.path.join("note.txt"), "hello").expect("write");
-        let committed = commit_worktree(&root, &tree.path, &tree.branch, "harn sub-agent task1")
-            .expect("commit");
+        let committed =
+            commit_worktree(&root, &tree.path, &tree.branch, "harn sub-agent task1", &[])
+                .expect("commit");
         assert!(committed);
         let listed = list_rows(&root).expect("list");
         assert_eq!(listed.len(), 1);
@@ -789,7 +790,7 @@ mod tests {
         );
         let clean = add_worktree(&root, "clean1").expect("clean wt");
         fs::write(clean.path.join("a.txt"), "ok").expect("write");
-        commit_worktree(&root, &clean.path, &clean.branch, "harn: clean").expect("commit");
+        commit_worktree(&root, &clean.path, &clean.branch, "harn: clean", &[]).expect("commit");
         merge_branch(&root, &clean.branch).expect("merge");
         assert!(super::cleanup_merged_worktree(&root, &clean.branch).expect("cleanup"));
         assert!(!clean.path.exists());
@@ -801,7 +802,7 @@ mod tests {
 
         let dirty = add_worktree(&root, "dirty1").expect("dirty wt");
         fs::write(dirty.path.join("b.txt"), "saved").expect("write");
-        commit_worktree(&root, &dirty.path, &dirty.branch, "harn: dirty").expect("commit");
+        commit_worktree(&root, &dirty.path, &dirty.branch, "harn: dirty", &[]).expect("commit");
         merge_branch(&root, &dirty.branch).expect("merge");
         fs::write(dirty.path.join("uncommitted.txt"), "keep").expect("uncommitted");
         assert!(!super::cleanup_merged_worktree(&root, &dirty.branch).expect("skip dirty"));
@@ -841,7 +842,7 @@ mod tests {
         );
         let merged = add_worktree(&root, "ok1").expect("ok wt");
         fs::write(merged.path.join("ok.txt"), "ok").expect("write");
-        commit_worktree(&root, &merged.path, &merged.branch, "harn: ok").expect("commit");
+        commit_worktree(&root, &merged.path, &merged.branch, "harn: ok", &[]).expect("commit");
         merge_branch(&root, &merged.branch).expect("merge");
 
         let report = super::remove_many(

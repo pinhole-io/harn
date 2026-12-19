@@ -179,7 +179,7 @@ async fn follow(
     elicitation: bool,
     cancel: &CancellationToken,
 ) -> Result<StopReason, TurnFault> {
-    let mut seen_agents = HashSet::new();
+    let mut stream_state = StreamState::default();
     let mut pending: JoinSet<Result<(), TurnFault>> = JoinSet::new();
     loop {
         tokio::select! {
@@ -227,7 +227,7 @@ async fn follow(
                     command_id,
                     elicitation,
                     cancel,
-                    &mut seen_agents,
+                    &mut stream_state,
                     &mut pending,
                     batch,
                 )
@@ -256,7 +256,7 @@ async fn apply_batch(
     command_id: &str,
     elicitation: bool,
     cancel: &CancellationToken,
-    seen_agents: &mut HashSet<String>,
+    stream_state: &mut StreamState,
     pending: &mut JoinSet<Result<(), TurnFault>>,
     batch: Vec<v1::AgentEventEnvelope>,
 ) -> Result<Option<StopReason>, TurnFault> {
@@ -279,7 +279,7 @@ async fn apply_batch(
             if let Some(message) = failure_message(&event) {
                 return Err(detail(message));
             }
-            emit(cx, choices, session_id, &event, seen_agents).await?;
+            emit(cx, choices, session_id, &event, stream_state).await?;
             return Ok(Some(reason));
         }
         if event_command(&event).is_some_and(|id| id != command_id) {
@@ -314,7 +314,7 @@ async fn apply_batch(
                     editor::answer_client(&cx, &base_url, &session_id, &request, &cancel).await
                 });
             }
-            _ => emit(cx, choices, session_id, &event, seen_agents).await?,
+            _ => emit(cx, choices, session_id, &event, stream_state).await?,
         }
     }
     Ok(None)
@@ -470,15 +470,53 @@ fn event_command(event: &v1::AgentEvent) -> Option<&str> {
     }
 }
 
+const MAX_STREAMED_TAIL: usize = 256 * 1024;
+
+#[derive(Default)]
+struct StreamState {
+    seen_agents: HashSet<String>,
+    streamed_text: String,
+}
+
+impl StreamState {
+    fn record_delta(&mut self, text: &str) {
+        self.streamed_text.push_str(text);
+        if self.streamed_text.len() > MAX_STREAMED_TAIL {
+            let mut boundary = self.streamed_text.len() - MAX_STREAMED_TAIL;
+            while boundary < self.streamed_text.len()
+                && !self.streamed_text.is_char_boundary(boundary)
+            {
+                boundary += 1;
+            }
+            self.streamed_text.drain(..boundary);
+        }
+    }
+
+    fn record_tool(&mut self, tool: &v1::ToolEvent) {
+        if tool.owner.is_empty() && !tool.call_id.starts_with("agent-") {
+            self.streamed_text.clear();
+        }
+    }
+
+    fn missing_assistant_text<'a>(&self, assistant: &'a v1::Assistant) -> Option<&'a str> {
+        let trimmed = assistant.text.trim();
+        if trimmed.is_empty() || self.streamed_text.trim_end().ends_with(trimmed) {
+            return None;
+        }
+        Some(&assistant.text)
+    }
+}
+
 async fn emit(
     cx: &Conn,
     choices: &Choices,
     session_id: &str,
     event: &v1::AgentEvent,
-    seen_agents: &mut HashSet<String>,
+    stream_state: &mut StreamState,
 ) -> Result<(), TurnFault> {
     let updates = match event.event.as_ref() {
         Some(Event::Delta(delta)) => {
+            stream_state.record_delta(&delta.text);
             vec![chunk(
                 SessionUpdate::AgentMessageChunk,
                 &delta.text,
@@ -492,9 +530,25 @@ async fn emit(
                 &reasoning.command_id,
             )]
         }
-        Some(Event::Assistant(assistant)) => usage_updates(choices, session_id, assistant).await,
-        Some(Event::Tool(tool)) => tool_updates(tool),
-        Some(Event::SubAgentUpdate(update)) => subagent_update(update, seen_agents),
+        Some(Event::Assistant(assistant)) => {
+            let mut updates = Vec::new();
+            if let Some(text) = stream_state.missing_assistant_text(assistant) {
+                updates.push(chunk(
+                    SessionUpdate::AgentMessageChunk,
+                    text,
+                    &assistant.command_id,
+                ));
+            }
+            updates.extend(usage_updates(choices, session_id, assistant).await);
+            updates
+        }
+        Some(Event::Tool(tool)) => {
+            stream_state.record_tool(tool);
+            tool_updates(tool)
+        }
+        Some(Event::SubAgentUpdate(update)) => {
+            subagent_update(update, &mut stream_state.seen_agents)
+        }
         _ => Vec::new(),
     };
     for update in updates {
@@ -687,6 +741,53 @@ mod tests {
             reason: 99,
         };
         assert!(!super::changed_session_ends_turn("conv", &unknown, "conv"));
+    }
+
+    #[test]
+    fn non_streamed_final_assistant_text_is_emitted_without_duplicating_deltas() {
+        let assistant = |text: &str| v1::Assistant {
+            text: text.to_string(),
+            command_id: "cmd".to_string(),
+            prompt_tokens: None,
+            cached_tokens: None,
+        };
+        let tool = |call_id: &str, owner: &str| v1::ToolEvent {
+            call_id: call_id.to_string(),
+            owner: owner.to_string(),
+            ..Default::default()
+        };
+
+        // Synthesized final report with no deltas is emitted.
+        let mut state = super::StreamState::default();
+        assert_eq!(
+            state.missing_assistant_text(&assistant("Swarm run unavailable.")),
+            Some("Swarm run unavailable.")
+        );
+
+        // Streamed deltas across child tool events match the final assistant text -> no duplicate.
+        state.record_delta("Wave two is launched");
+        state.record_tool(&tool("agent-1-call-2", "swarm-readme"));
+        state.record_delta(" — three chunks.\n");
+        assert_eq!(
+            state.missing_assistant_text(&assistant("Wave two is launched — three chunks.")),
+            None
+        );
+
+        // A synthesized stop report after earlier streamed deltas is still emitted.
+        assert_eq!(
+            state.missing_assistant_text(&assistant("Stopped: retry cap reached.")),
+            Some("Stopped: retry cap reached.")
+        );
+
+        // A parent tool call resets streamed text for the next model turn.
+        state.record_tool(&tool("call-9", ""));
+        assert_eq!(
+            state.missing_assistant_text(&assistant("Wave two is launched — three chunks.")),
+            Some("Wave two is launched — three chunks.")
+        );
+
+        // Blank assistant text emits nothing.
+        assert_eq!(state.missing_assistant_text(&assistant("   \n")), None);
     }
 
     fn error_event(code: i32, command_id: &str, message: &str) -> v1::AgentEvent {

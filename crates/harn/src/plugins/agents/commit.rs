@@ -20,7 +20,11 @@ const MAX_FILES: usize = 2_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 200;
 
-/// Commit every change in `worktree` on `branch`.
+/// Commit every change in `worktree` on `branch` when all changes match `scope`.
+///
+/// Out-of-scope tracked changes are restored from `HEAD` and out-of-scope
+/// untracked files/symlinks are removed using host Git plumbing (no hooks or
+/// filters). No commit is created when any out-of-scope change is present.
 ///
 /// `worktree` must be `<repo-parent>/.harn-wt-<repo-slug>-<task>` on `harn/<task>`,
 /// or `<workspace>/.mancer/worktrees/<id>` on `mancer/<id>`.
@@ -30,6 +34,7 @@ pub(crate) fn commit_worktree(
     worktree: &Path,
     branch: &str,
     message: &str,
+    scope: &[String],
 ) -> Result<bool, String> {
     let tree = task_worktree(workspace, worktree, branch)?;
     let empty = text(
@@ -48,6 +53,23 @@ pub(crate) fn commit_worktree(
     let paths = changed_paths(cmd())?;
     if paths.is_empty() {
         return Ok(false);
+    }
+    let out_of_scope: Vec<String> = paths
+        .iter()
+        .filter(|path| !super::swarm::path_in_scope(path, scope))
+        .cloned()
+        .collect();
+    if !out_of_scope.is_empty() {
+        revert_out_of_scope(&tree, &cmd, &out_of_scope)?;
+        let listed = summarize_paths(&out_of_scope);
+        let allowed = if scope.is_empty() {
+            ".".to_string()
+        } else {
+            scope.join(", ")
+        };
+        return Err(format!(
+            "out-of-scope changes reverted to HEAD: {listed} (allowed scope: {allowed})"
+        ));
     }
     let mut regular: Vec<(&str, &'static str)> = Vec::new();
     let mut links: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -202,6 +224,173 @@ fn changed_paths(mut git: Command) -> Result<Vec<String>, String> {
         paths.push(path.to_string());
     }
     Ok(paths)
+}
+
+/// Revert out-of-scope paths in `tree` back to `HEAD` using Git plumbing only.
+fn revert_out_of_scope(
+    tree: &Path,
+    cmd: &impl Fn() -> Command,
+    out_of_scope: &[String],
+) -> Result<(), String> {
+    let mut index_restore = Vec::new();
+    let mut index_remove = Vec::new();
+    for path in out_of_scope {
+        let full = checked_path_for_revert(tree, path)?;
+        let entry = head_entry(cmd, path)?;
+        match entry {
+            Some((mode, oid)) => {
+                restore_blob(cmd, &full, &mode, &oid)?;
+                index_restore.extend(format!("{mode} {oid}\t{path}\0").into_bytes());
+            }
+            None => {
+                remove_untracked(&full)?;
+                index_remove.extend(path.bytes().chain([0]));
+            }
+        }
+    }
+    if !index_restore.is_empty() {
+        text(
+            cmd().args(["update-index", "--add", "-z", "--index-info"]),
+            Some(&index_restore),
+        )?;
+    }
+    if !index_remove.is_empty() {
+        text(
+            cmd().args(["update-index", "--force-remove", "-z", "--stdin"]),
+            Some(&index_remove),
+        )?;
+    }
+    Ok(())
+}
+
+fn head_entry(cmd: &impl Fn() -> Command, path: &str) -> Result<Option<(String, String)>, String> {
+    let output = run(
+        cmd()
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-tree", "-z", "HEAD", "--", path]),
+        None,
+    )?;
+    for record in output.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let line =
+            std::str::from_utf8(record).map_err(|_| "git ls-tree output is not UTF-8")?;
+        let Some((meta, entry_path)) = line.split_once('\t') else {
+            return Err("git ls-tree output is malformed".to_string());
+        };
+        if entry_path != path {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        let Some(mode) = fields.next() else {
+            return Err("git ls-tree mode is missing".to_string());
+        };
+        let Some(kind) = fields.next() else {
+            return Err("git ls-tree kind is missing".to_string());
+        };
+        let Some(oid) = fields.next() else {
+            return Err("git ls-tree object id is missing".to_string());
+        };
+        if kind != "blob" {
+            return Err(format!(
+                "cannot revert out-of-scope non-file entry: {path}"
+            ));
+        }
+        return Ok(Some((mode.to_string(), oid.to_string())));
+    }
+    Ok(None)
+}
+
+fn restore_blob(
+    cmd: &impl Fn() -> Command,
+    full: &Path,
+    mode: &str,
+    oid: &str,
+) -> Result<(), String> {
+    let bytes = run(cmd().args(["cat-file", "blob", oid]), None)?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| "cannot recreate parent directory for out-of-scope file".to_string())?;
+    }
+    match std::fs::symlink_metadata(full) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(full)
+                .map_err(|_| "cannot remove out-of-scope directory".to_string())?;
+        }
+        Ok(_) => {
+            std::fs::remove_file(full)
+                .map_err(|_| "cannot remove out-of-scope file".to_string())?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("cannot inspect out-of-scope file".to_string()),
+    }
+    if mode == "120000" {
+        std::os::unix::fs::symlink(OsStr::from_bytes(&bytes), full)
+            .map_err(|_| "cannot restore out-of-scope symlink".to_string())?;
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(full)
+        .map_err(|_| "cannot restore out-of-scope file".to_string())?;
+    file.write_all(&bytes)
+        .map_err(|_| "cannot write restored out-of-scope file".to_string())?;
+    let perms = if mode == "100755" { 0o755 } else { 0o644 };
+    std::fs::set_permissions(full, std::fs::Permissions::from_mode(perms))
+        .map_err(|_| "cannot set permissions on restored out-of-scope file".to_string())?;
+    Ok(())
+}
+
+fn remove_untracked(full: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(full) {
+        Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+            std::fs::remove_file(full)
+                .map_err(|_| "cannot remove untracked out-of-scope file".to_string())
+        }
+        Ok(_) => Err("only files and symlinks can be removed as out-of-scope".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("cannot inspect untracked out-of-scope file".to_string()),
+    }
+}
+
+fn checked_path_for_revert(tree: &Path, path: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(path);
+    let plain = relative.components().all(|part| match part {
+        Component::Normal(name) => name != ".git",
+        _ => false,
+    });
+    if path.is_empty() || path.contains('\n') || path.ends_with('/') || !plain {
+        return Err("an out-of-scope path cannot be reverted".to_string());
+    }
+    let mut current = tree.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            current.push(component);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err("an out-of-scope path goes through a symlink".to_string());
+                }
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err("an out-of-scope parent path is not a directory".to_string());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("an out-of-scope path cannot be inspected".to_string()),
+            }
+        }
+    }
+    Ok(tree.join(relative))
+}
+
+fn summarize_paths(paths: &[String]) -> String {
+    const LIMIT: usize = 10;
+    if paths.len() <= LIMIT {
+        return paths.join(", ");
+    }
+    let head = paths[..LIMIT].join(", ");
+    format!("{head}, ... (+{} more)", paths.len() - LIMIT)
 }
 
 /// `tree.join(path)`, refused when `path` leaves `tree` or names Git metadata.
@@ -372,7 +561,7 @@ mod tests {
         mark_executable(&tree.join("run.sh"));
         std::os::unix::fs::symlink("keep.txt", tree.join("link")).expect("symlink");
         assert_eq!(
-            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task", &[]),
             Ok(true)
         );
         assert_eq!(git(&repo_dir, &["show", "harn/t1:keep.txt"]), "two");
@@ -397,7 +586,7 @@ mod tests {
         assert_eq!(git(&repo_dir, &["rev-parse", "dev"]), dev);
         assert_eq!(git(&tree, &["status", "--porcelain"]), "");
         assert_eq!(
-            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task", &[]),
             Ok(false)
         );
     }
@@ -423,7 +612,7 @@ mod tests {
         fs::write(tree.join(".gitattributes"), "* filter=evil\n").expect("attributes");
         fs::write(tree.join("new.txt"), "raw\n").expect("new");
         assert_eq!(
-            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task"),
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task", &[]),
             Ok(true)
         );
         assert!(!marker.exists());
@@ -438,10 +627,10 @@ mod tests {
         fs::create_dir_all(&sibling).expect("sibling");
         fs::write(sibling.join("x.txt"), "x\n").expect("x");
         fs::write(tree.join("new.txt"), "x\n").expect("new");
-        assert!(commit_worktree(&repo_dir, &repo_dir, "harn/t1", "m").is_err());
-        assert!(commit_worktree(&repo_dir, &sibling, "harn/t1", "m").is_err());
-        assert!(commit_worktree(&repo_dir, &tree, "dev", "m").is_err());
-        assert!(commit_worktree(&repo_dir, &tree, "harn/other", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &repo_dir, "harn/t1", "m", &[]).is_err());
+        assert!(commit_worktree(&repo_dir, &sibling, "harn/t1", "m", &[]).is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "dev", "m", &[]).is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "harn/other", "m", &[]).is_err());
         assert_eq!(
             git(&repo_dir, &["rev-parse", "harn/t1"]),
             git(&repo_dir, &["rev-parse", "dev"])
@@ -454,7 +643,7 @@ mod tests {
         let repo_dir = sandbox.0.join("repo");
         git(&tree, &["init", "-q", "inner"]);
         fs::write(tree.join("inner/file.txt"), "x\n").expect("inner file");
-        assert!(commit_worktree(&repo_dir, &tree, "harn/t1", "m").is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "harn/t1", "m", &[]).is_err());
     }
 
     #[test]
@@ -473,14 +662,52 @@ mod tests {
         assert!(status.success());
         fs::write(tree.join("note.txt"), "hello\n").expect("note");
         assert_eq!(
-            commit_worktree(&repo_dir, &tree, "mancer/review1", "note"),
+            commit_worktree(&repo_dir, &tree, "mancer/review1", "note", &[]),
             Ok(true)
         );
         assert_eq!(
             git(&repo_dir, &["show", "mancer/review1:note.txt"]),
             "hello"
         );
-        assert!(commit_worktree(&repo_dir, &tree, "harn/review1", "note").is_err());
+        assert!(commit_worktree(&repo_dir, &tree, "harn/review1", "note", &[]).is_err());
+    }
+
+    #[test]
+    fn out_of_scope_changes_are_reverted_and_not_committed() {
+        let (sandbox, tree) = repo();
+        let repo_dir = sandbox.0.join("repo");
+        let base = git(&repo_dir, &["rev-parse", "harn/t1"]);
+        let scope = vec!["allowed.txt".to_string()];
+
+        fs::write(tree.join("allowed.txt"), "good\n").expect("allowed");
+        fs::write(tree.join("keep.txt"), "poisoned\n").expect("poison");
+        fs::remove_file(tree.join("drop.txt")).expect("delete tracked");
+        fs::write(tree.join("stray.tmp"), "junk\n").expect("untracked");
+        std::os::unix::fs::symlink("allowed.txt", tree.join("stray_link")).expect("symlink");
+
+        let err = commit_worktree(&repo_dir, &tree, "harn/t1", "harn: scoped", &scope)
+            .expect_err("out-of-scope edits must fail commit");
+        assert!(err.contains("out-of-scope changes reverted to HEAD"), "{err}");
+        assert!(err.contains("keep.txt"), "{err}");
+        assert!(err.contains("drop.txt"), "{err}");
+        assert!(err.contains("stray.tmp"), "{err}");
+        assert!(err.contains("stray_link"), "{err}");
+        assert_eq!(git(&repo_dir, &["rev-parse", "harn/t1"]), base);
+        assert_eq!(fs::read_to_string(tree.join("keep.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(tree.join("drop.txt")).unwrap(), "gone\n");
+        assert!(!tree.join("stray.tmp").exists());
+        assert!(!tree.join("stray_link").exists());
+        assert_eq!(
+            fs::read_to_string(tree.join("allowed.txt")).unwrap(),
+            "good\n"
+        );
+
+        assert_eq!(
+            commit_worktree(&repo_dir, &tree, "harn/t1", "harn: scoped", &scope),
+            Ok(true)
+        );
+        assert_eq!(git(&repo_dir, &["show", "harn/t1:allowed.txt"]), "good");
+        assert_eq!(git(&repo_dir, &["show", "harn/t1:keep.txt"]), "one");
     }
 
     #[test]

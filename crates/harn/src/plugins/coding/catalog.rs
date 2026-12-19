@@ -185,7 +185,11 @@ pub(crate) const TESTER: AgentSpec = child!(
     false,
     "tester tools are read, ls, grep, shell",
     "You are the Tester. Run the checks named in the brief. \
-Do not edit source. A failing command is a failed task. \
+Do not edit source. If a shell command hits a syntax error or sandbox-guard refusal, recover and rerun with a safe command. \
+Ensure your final shell check exits 0 when checks pass. \
+End with one line: `verdict: accept` or `verdict: reject`. \
+Do not use `rm -rf`; remove specific temp files with `rm -f` or the `delete` tool. \
+Avoid heredocs and unquoted `$`, `(`, `)`, `{`, `}` expansions so the sandbox guard does not refuse commands. \
 Do not push."
 );
 
@@ -200,6 +204,7 @@ pub(crate) const REVIEWER: AgentSpec = child!(
     "reviewer tools are read, ls, grep",
     "You are the Reviewer. You did not write this change. \
 Read the diff and the test output. Do not edit files. \
+Judge strictly against the stated objective, criteria, and brief; do not reject for unrequested changes or contradict explicit spec requirements. \
 End with one line: `verdict: accept` or `verdict: reject`."
 );
 

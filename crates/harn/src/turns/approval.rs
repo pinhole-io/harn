@@ -193,7 +193,15 @@ impl ApprovalGate {
         };
         crate::turns::plugin::notify_interaction(&self.observers, &event).await;
     }
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalFailure {
+    Denied(&'static str),
+    InvalidInput(String),
+}
+
+impl ApprovalGate {
     #[cfg(test)]
     pub(crate) async fn check(
         &self,
@@ -204,6 +212,7 @@ impl ApprovalGate {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn check_with_policy(
         &self,
         tool: &str,
@@ -213,11 +222,35 @@ impl ApprovalGate {
         skip_approvals_allowed: bool,
         exact_unattended_rule: bool,
     ) -> Result<(), &'static str> {
+        self.check_with_policy_detail(
+            tool,
+            arguments,
+            projected_resource,
+            projected_detail,
+            skip_approvals_allowed,
+            exact_unattended_rule,
+        )
+        .await
+        .map_err(|failure| match failure {
+            ApprovalFailure::Denied(reason) => reason,
+            ApprovalFailure::InvalidInput(_) => "invalid patch",
+        })
+    }
+
+    pub(crate) async fn check_with_policy_detail(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        projected_resource: Option<&str>,
+        projected_detail: Option<&'static str>,
+        skip_approvals_allowed: bool,
+        exact_unattended_rule: bool,
+    ) -> Result<(), ApprovalFailure> {
         let resources = resources_for(tool, arguments, projected_resource)?;
         if resources.iter().any(|resource| {
             self.policy.lua_verdict(tool, arguments, resource) == harn_lua::Verdict::Deny
         }) {
-            return Err("tool denied by policy");
+            return Err(ApprovalFailure::Denied("tool denied by policy"));
         }
         if self.policy.skip_approvals && skip_approvals_allowed {
             return Ok(());
@@ -238,7 +271,9 @@ impl ApprovalGate {
                 .await
             {
                 PolicyDecision::Allow => {}
-                PolicyDecision::Deny => return Err("tool denied by policy"),
+                PolicyDecision::Deny => {
+                    return Err(ApprovalFailure::Denied("tool denied by policy"));
+                }
                 PolicyDecision::Ask => pending.push(capability),
             }
         }
@@ -246,7 +281,7 @@ impl ApprovalGate {
             return Ok(());
         }
         if !self.interactive {
-            return Err("tool requires approval");
+            return Err(ApprovalFailure::Denied("tool requires approval"));
         }
         let detail = if pending
             .iter()
@@ -270,11 +305,11 @@ impl ApprovalGate {
             Ok(answer) => answer,
             Err(_) => {
                 self.emit_unanswered("tool").await;
-                return Err("tool approval unavailable");
+                return Err(ApprovalFailure::Denied("tool approval unavailable"));
             }
         };
         let InputAnswer::Approval { decision, scope } = answer else {
-            return Err("invalid tool approval");
+            return Err(ApprovalFailure::Denied("invalid tool approval"));
         };
         let resources: Vec<String> = pending
             .iter()
@@ -299,14 +334,14 @@ impl ApprovalGate {
                     self.policy
                         .project
                         .remember(capability, selected)
-                        .map_err(|_| "approval persistence failed")?;
+                        .map_err(|_| ApprovalFailure::Denied("approval persistence failed"))?;
                 }
             }
         }
         if selected == PolicyDecision::Allow {
             Ok(())
         } else {
-            Err("tool denied by user")
+            Err(ApprovalFailure::Denied("tool denied by user"))
         }
     }
 
@@ -453,7 +488,7 @@ fn resources_for(
     tool: &str,
     arguments: &serde_json::Value,
     projected_resource: Option<&str>,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Vec<String>, ApprovalFailure> {
     if tool == "apply_patch" {
         return patch_resources(arguments);
     }
@@ -463,14 +498,19 @@ fn resources_for(
     Ok(vec![resource(tool, arguments)])
 }
 
-fn patch_resources(arguments: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+fn patch_resources(arguments: &serde_json::Value) -> Result<Vec<String>, ApprovalFailure> {
     let patch = arguments
         .get("patch")
         .and_then(serde_json::Value::as_str)
-        .ok_or("invalid patch")?;
-    let paths = crate::plugins::tools_core::header_paths(patch).map_err(|_| "invalid patch")?;
+        .ok_or_else(|| {
+            ApprovalFailure::InvalidInput("invalid patch: missing 'patch' string".to_string())
+        })?;
+    let paths =
+        crate::plugins::tools_core::header_paths(patch).map_err(ApprovalFailure::InvalidInput)?;
     if paths.is_empty() {
-        return Err("invalid patch");
+        return Err(ApprovalFailure::InvalidInput(
+            "invalid patch: no file operations".to_string(),
+        ));
     }
     Ok(paths
         .into_iter()
@@ -1058,6 +1098,43 @@ mod tests {
             )
             .await,
             Err("tool denied by policy")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_patch_reports_invalid_input_detail() {
+        let policy = ApprovalPolicy::with_rules(Path::new("."), Vec::new());
+        let gate = policy.gate(Arc::new(InputBroker::new()), false);
+        let result = gate
+            .check_with_policy_detail(
+                "apply_patch",
+                &serde_json::json!({"patch": "not a patch"}),
+                None,
+                None,
+                true,
+                false,
+            )
+            .await;
+        match result {
+            Err(super::ApprovalFailure::InvalidInput(detail)) => {
+                assert!(detail.contains("Begin Patch"), "{detail}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+
+        let denied = gate
+            .check_with_policy_detail(
+                "write",
+                &serde_json::json!({"path": "secret.txt", "content": "x"}),
+                None,
+                None,
+                true,
+                false,
+            )
+            .await;
+        assert_eq!(
+            denied,
+            Err(super::ApprovalFailure::Denied("tool requires approval"))
         );
     }
 }

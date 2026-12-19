@@ -274,9 +274,9 @@ impl Tool for GatedTool {
             .approval_resource
             .as_ref()
             .map(|project| project(&arguments));
-        if let Err(reason) = self
+        match self
             .approval
-            .check_with_policy(
+            .check_with_policy_detail(
                 &name,
                 &arguments,
                 approval_resource.as_deref(),
@@ -286,26 +286,45 @@ impl Tool for GatedTool {
             )
             .await
         {
-            tracing::warn!(
-                conversation_id,
-                command_id = command_id.as_str(),
-                tool = %name,
-                reason,
-                "tool blocked"
-            );
-            self.announce(
-                &call_id,
-                &name,
-                &arguments,
-                ToolPoint::Blocked,
-                false,
-                reason,
-            )
-            .await;
-            return Err(ToolInvokeError::handler(
-                reason,
-                Some("approval".to_string()),
-            ));
+            Ok(()) => {}
+            Err(super::approval::ApprovalFailure::InvalidInput(reason)) => {
+                tracing::warn!(
+                    conversation_id,
+                    command_id = command_id.as_str(),
+                    tool = %name,
+                    reason,
+                    "tool input invalid"
+                );
+                let value = serde_json::json!({
+                    "ok": false,
+                    "error": reason,
+                });
+                self.announce_result(&call_id, &name, &arguments, &value, false, &reason)
+                    .await;
+                return Ok(value);
+            }
+            Err(super::approval::ApprovalFailure::Denied(reason)) => {
+                tracing::warn!(
+                    conversation_id,
+                    command_id = command_id.as_str(),
+                    tool = %name,
+                    reason,
+                    "tool blocked"
+                );
+                self.announce(
+                    &call_id,
+                    &name,
+                    &arguments,
+                    ToolPoint::Blocked,
+                    false,
+                    reason,
+                )
+                .await;
+                return Err(ToolInvokeError::handler(
+                    reason,
+                    Some("approval".to_string()),
+                ));
+            }
         }
         if let Err(err) = run_hook(&self.plugins, Hook::BeforeTool(&request)).await {
             let reason = crate::fault::sanitize(err.message);
@@ -1247,6 +1266,80 @@ password = "password-ref"
                 .await
                 .iter()
                 .all(|spec| spec.name != "ask_user")
+        );
+    }
+
+    struct NamedHitTool {
+        name: &'static str,
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for NamedHitTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new(self.name, serde_json::json!({"type": "object"}))
+                .with_description("named hit tool")
+        }
+
+        async fn call(&self, _arguments: serde_json::Value) -> Result<serde_json::Value, ToolInvokeError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_apply_patch_returns_recoverable_error_without_executing() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let approval = ApprovalPolicy::with_rules(std::path::Path::new("."), Vec::new()).gate(
+            Arc::new(crate::plugins::user_input::InputBroker::new()),
+            false,
+        );
+        let bus = test_bus();
+        bus.set_command("patch-cmd").await;
+        let gated = GatedTool {
+            inner: Arc::new(NamedHitTool {
+                name: "apply_patch",
+                hits: Arc::clone(&hits),
+            }),
+            plugins: Vec::new(),
+            bus: Arc::clone(&bus),
+            approval: Arc::new(approval),
+            approval_resource: None,
+            approval_detail: None,
+            skip_approvals_allowed: true,
+            exact_unattended_rule: false,
+            audit_arguments: None,
+            audit_result: None,
+        };
+
+        let value = gated
+            .call(serde_json::json!({"patch": "oops"}))
+            .await
+            .expect("malformed patch should return tool output instead of aborting");
+        assert_eq!(value.get("ok"), Some(&serde_json::json!(false)));
+        let error = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        assert!(error.contains("Begin Patch"), "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let events = bus.log.lock().await.subscribe(0).replay;
+        let mut phases = Vec::new();
+        for event in events {
+            let mut decoder = harn_protocol::FrameDecoder::new();
+            let payloads = decoder.push(&event.frame).expect("frame");
+            let envelope =
+                harn_protocol::decode_message::<v1::AgentEventEnvelope>(&payloads[0]).expect("env");
+            if let Some(v1::agent_event::Event::Tool(tool)) =
+                envelope.event.as_ref().and_then(|body| body.event.as_ref())
+            {
+                phases.push(tool.phase);
+            }
+        }
+        assert_eq!(
+            phases,
+            vec![v1::ToolPhase::Call as i32, v1::ToolPhase::Result as i32]
         );
     }
 }

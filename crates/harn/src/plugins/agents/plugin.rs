@@ -748,6 +748,11 @@ fn brief_fields() -> Value {
             "maxItems": 8,
             "items": {"type": "string", "minLength": 1, "maxLength": 128},
             "description": "Task ids, spawn ids, or labels this task waits on. Use an empty array when dependency is independent."
+        },
+        "worktree": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Optional workspace mode for implementers. Omit or use \"shared\" to edit the current workspace directly with no auto-commit. Use a feature slug (e.g. \"auth\") so tasks for one feature share one harn/<slug> worktree. Use \"isolated\" for a dedicated harn/<task_id> worktree."
         }
     })
 }

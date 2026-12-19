@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 
-use super::swarm::{self, Role, add_worktree};
+use super::swarm::{self, Role, add_worktree_with_deps};
 
 pub(super) struct LaunchJob {
     pub(super) task_id: String,
@@ -20,7 +20,9 @@ pub(super) struct LaunchJob {
     pub(super) repo: PathBuf,
     pub(super) worktree: String,
     pub(super) branch: String,
+    pub(super) worktree_key: Option<String>,
     pub(super) inherited: Option<(PathBuf, String)>,
+    pub(super) dep_branches: Vec<String>,
     pub(super) needs_worktree: bool,
 }
 
@@ -74,8 +76,14 @@ async fn place(job: &LaunchJob) -> Result<(PathBuf, String), String> {
         return Ok((job.repo.clone(), String::new()));
     }
     let repo = job.repo.clone();
-    let task_id = job.task_id.clone();
-    match tokio::task::spawn_blocking(move || add_worktree(&repo, &task_id)).await {
+    let key = job
+        .worktree_key
+        .clone()
+        .unwrap_or_else(|| job.task_id.clone());
+    let dep_branches = job.dep_branches.clone();
+    match tokio::task::spawn_blocking(move || add_worktree_with_deps(&repo, &key, &dep_branches))
+        .await
+    {
         Ok(Ok(tree)) => Ok((tree.path, tree.branch)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("git worktree add failed".to_string()),
@@ -88,9 +96,10 @@ pub(super) async fn commit_worktree(
     worktree: PathBuf,
     branch: String,
     message: String,
+    scope: Vec<String>,
 ) -> Result<bool, String> {
     match tokio::task::spawn_blocking(move || {
-        super::commit::commit_worktree(&workspace, &worktree, &branch, &message)
+        super::commit::commit_worktree(&workspace, &worktree, &branch, &message, &scope)
     })
     .await
     {
