@@ -472,8 +472,9 @@ mod tests {
 
     fn write_skill(dir: &Path, id: &str, text: &str) {
         let skill_dir = dir.join(id);
-        fs::create_dir_all(&skill_dir).expect("skill dir");
-        fs::write(skill_dir.join("SKILL.md"), text).expect("skill file");
+        fs::create_dir_all(&skill_dir).unwrap_or_else(|error| panic!("skill dir: {error:?}"));
+        fs::write(skill_dir.join("SKILL.md"), text)
+            .unwrap_or_else(|error| panic!("skill file: {error:?}"));
     }
 
     #[test]
@@ -485,7 +486,7 @@ mod tests {
             "---\nname: debug\ndescription: Local debug\n---\nLook here.\n",
         );
         write_skill(&user, "notes", "   ");
-        fs::write(user.join("Bad Name"), "").expect("bad name");
+        fs::write(user.join("Bad Name"), "").unwrap_or_else(|error| panic!("bad name: {error:?}"));
         let builtins = [
             Skill {
                 id: "debug".into(),
@@ -525,12 +526,15 @@ mod tests {
         );
         write_skill(&project, "plan", "Plan the work.\n");
         let outside = root.join("outside");
-        fs::create_dir_all(&outside).expect("outside");
-        fs::write(outside.join("SKILL.md"), "Secret.\n").expect("secret");
-        symlink(&outside, project.join("secret")).expect("dir symlink");
+        fs::create_dir_all(&outside).unwrap_or_else(|error| panic!("outside: {error:?}"));
+        fs::write(outside.join("SKILL.md"), "Secret.\n")
+            .unwrap_or_else(|error| panic!("secret: {error:?}"));
+        symlink(&outside, project.join("secret"))
+            .unwrap_or_else(|error| panic!("dir symlink: {error:?}"));
         let linked = project.join("notes");
-        fs::create_dir_all(&linked).expect("notes");
-        symlink(outside.join("SKILL.md"), linked.join("SKILL.md")).expect("file symlink");
+        fs::create_dir_all(&linked).unwrap_or_else(|error| panic!("notes: {error:?}"));
+        symlink(outside.join("SKILL.md"), linked.join("SKILL.md"))
+            .unwrap_or_else(|error| panic!("file symlink: {error:?}"));
         let skills = load_skills_from(&[], &user, &project);
         assert_eq!(
             skills
@@ -552,8 +556,9 @@ mod tests {
     fn skill_directory_and_file_name_match_without_case() {
         let project = scratch("case").join("skills");
         let dir = project.join("STORY");
-        fs::create_dir_all(&dir).expect("dir");
-        fs::write(dir.join("SKILL.MD"), "Tell a story like a pirate\n").expect("file");
+        fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("dir: {error:?}"));
+        fs::write(dir.join("SKILL.MD"), "Tell a story like a pirate\n")
+            .unwrap_or_else(|error| panic!("file: {error:?}"));
         let skills = load_skills_from(&[], Path::new("/missing"), &project);
         assert_eq!(
             skills,
@@ -590,13 +595,15 @@ mod tests {
         let root = scratch("crud-shadow");
         let user = root.join("user");
         let project = root.join("project");
-        upsert_skill_in_dir(&user, "debug", "User", "User body.", 0, false).expect("user");
+        upsert_skill_in_dir(&user, "debug", "User", "User body.", 0, false)
+            .unwrap_or_else(|error| panic!("user: {error:?}"));
         upsert_skill_in_dir(&project, "debug", "Project", "Project body.", 1, true)
-            .expect("project");
+            .unwrap_or_else(|error| panic!("project: {error:?}"));
         let skills = load_skills_from(&[], &user, &project);
         assert_eq!(skills[0].skill.body, "User body.");
         assert_eq!(skills[0].origin, SkillOrigin::User);
-        delete_skill_in_dir(&project, "debug").expect("delete project");
+        delete_skill_in_dir(&project, "debug")
+            .unwrap_or_else(|error| panic!("delete project: {error:?}"));
         let skills = load_skills_from(&[], &user, &project);
         assert_eq!(skills[0].skill.body, "User body.");
         assert_eq!(skills[0].origin, SkillOrigin::User);
@@ -624,10 +631,10 @@ mod tests {
     fn upsert_refuses_symlink_skill_dir() {
         let root = scratch("crud-symlink");
         let dir = root.join("skills");
-        fs::create_dir_all(&dir).expect("skills");
+        fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("skills: {error:?}"));
         let outside = root.join("outside");
-        fs::create_dir_all(&outside).expect("outside");
-        symlink(&outside, dir.join("debug")).expect("symlink");
+        fs::create_dir_all(&outside).unwrap_or_else(|error| panic!("outside: {error:?}"));
+        symlink(&outside, dir.join("debug")).unwrap_or_else(|error| panic!("symlink: {error:?}"));
         assert_eq!(
             upsert_skill_in_dir(&dir, "debug", "", "Body.", 0, false),
             Err(SkillWriteError::Io)
@@ -641,6 +648,7 @@ mod tests {
             upsert_skill_in_dir(&dir, "extra", "", "Body.", MAX_SKILLS, false),
             Err(SkillWriteError::CapReached)
         );
-        upsert_skill_in_dir(&dir, "extra", "", "Body.", MAX_SKILLS, true).expect("overwrite");
+        upsert_skill_in_dir(&dir, "extra", "", "Body.", MAX_SKILLS, true)
+            .unwrap_or_else(|error| panic!("overwrite: {error:?}"));
     }
 }

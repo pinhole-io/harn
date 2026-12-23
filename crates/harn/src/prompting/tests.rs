@@ -63,12 +63,12 @@ fn a_client_prompt_follows_the_agent_identity() {
         .cached
         .iter()
         .position(|block| *block == HARN_PROMPT)
-        .expect("identity");
+        .unwrap_or_else(|| panic!("identity"));
     let extra = prompt
         .cached
         .iter()
         .position(|block| *block == client)
-        .expect("client prompt");
+        .unwrap_or_else(|| panic!("client prompt"));
     assert!(identity < extra);
 }
 

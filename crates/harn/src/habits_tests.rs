@@ -11,15 +11,15 @@ fn scratch(label: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
     path
 }
 
 fn write_log(config: &Path, agent: &str, thread: &str, lines: &[&str]) {
     let path = config.join("logs").join(agent);
-    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(path.join(format!("{thread}.jsonl")), lines.join("\n"))
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 #[test]
@@ -38,8 +38,8 @@ fn a_sample_skips_tool_lines_and_stops_at_the_cap() {
         "t1",
         &lines.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let (sample, next) =
-        sample_user_lines(&config, &Watermark::default()).unwrap_or_else(|error| panic!("{error}"));
+    let (sample, next) = sample_user_lines(&config, &Watermark::default())
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(sample.len(), MAX_LINES);
     assert!(sample.iter().all(|line| line.text.starts_with("line ")));
     assert!(!sample.iter().any(|line| line.text.contains("TOOL_CANARY")));
@@ -47,11 +47,11 @@ fn a_sample_skips_tool_lines_and_stops_at_the_cap() {
         next.files.get("cursor/t1").copied(),
         sample.last().map(|line| line.seq)
     );
-    let (rest, _) = sample_user_lines(&config, &next).unwrap_or_else(|error| panic!("{error}"));
+    let (rest, _) = sample_user_lines(&config, &next).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(!rest.is_empty());
     assert!(
         rest.iter()
-            .all(|line| line.seq > sample.last().unwrap().seq)
+            .all(|line| line.seq > sample.last().unwrap_or_else(|| panic!("missing value")).seq)
     );
     let _ = fs::remove_dir_all(&config);
 }
@@ -69,13 +69,13 @@ fn a_second_sample_does_not_reread_the_watermark() {
             r#"{"seq":3,"kind":"user","text":"use the new command"}"#,
         ],
     );
-    let mark = load_watermark(&config).unwrap_or_else(|error| panic!("{error}"));
+    let mark = load_watermark(&config).unwrap_or_else(|error| panic!("{error:?}"));
     let (sample, next) =
-        sample_user_lines(&config, &mark).unwrap_or_else(|error| panic!("{error}"));
+        sample_user_lines(&config, &mark).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(sample.len(), 2);
-    store_watermark(&config, &next).unwrap_or_else(|error| panic!("{error}"));
-    let saved = load_watermark(&config).unwrap_or_else(|error| panic!("{error}"));
-    let (again, _) = sample_user_lines(&config, &saved).unwrap_or_else(|error| panic!("{error}"));
+    store_watermark(&config, &next).unwrap_or_else(|error| panic!("{error:?}"));
+    let saved = load_watermark(&config).unwrap_or_else(|error| panic!("{error:?}"));
+    let (again, _) = sample_user_lines(&config, &saved).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(again.is_empty());
     let _ = fs::remove_dir_all(&config);
 }
@@ -102,11 +102,11 @@ fn accept_copies_the_skill_and_leaves_a_project_directory() {
             quote: "keep the tests small".to_string(),
         },
     )
-    .unwrap_or_else(|error| panic!("{error}"));
-    accept_skill(&proposal, &targets).unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    accept_skill(&proposal, &targets).unwrap_or_else(|error| panic!("{error:?}"));
     for target in &targets {
         let text = fs::read_to_string(target.join("tidy-tests").join("SKILL.md"))
-            .unwrap_or_else(|error| panic!("{error}"));
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert!(text.contains("Run the nearest test before a wide suite."));
     }
     assert!(!project.join("tidy-tests").exists());
@@ -136,12 +136,12 @@ fn a_permission_call_is_rejected() {
 #[test]
 fn enable_writes_the_daily_file_and_disable_removes_it() {
     let config = scratch("daily");
-    enable_daily(&config).unwrap_or_else(|error| panic!("{error}"));
+    enable_daily(&config).unwrap_or_else(|error| panic!("{error:?}"));
     let text = fs::read_to_string(config.join("automations").join("habits.lua"))
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert!(text.contains("ctx:habits()"));
     assert!(text.contains("daily 08:00"));
-    disable_daily(&config).unwrap_or_else(|error| panic!("{error}"));
+    disable_daily(&config).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(!config.join("automations").join("habits.lua").exists());
     let _ = fs::remove_dir_all(&config);
 }

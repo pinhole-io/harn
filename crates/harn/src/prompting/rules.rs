@@ -299,7 +299,48 @@ fn user_rules_dir() -> PathBuf {
     harn_home().join("rules")
 }
 
+#[cfg(test)]
+static TEST_HARN_HOME: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_WORKSPACE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct PathOverride;
+
+#[cfg(test)]
+impl PathOverride {
+    pub(crate) fn set(home: &Path, workspace: &Path) -> Self {
+        *TEST_HARN_HOME
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(home.to_path_buf());
+        *TEST_WORKSPACE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(workspace.to_path_buf());
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PathOverride {
+    fn drop(&mut self) {
+        *TEST_HARN_HOME
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        *TEST_WORKSPACE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+}
+
 pub(crate) fn harn_home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_HARN_HOME
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+    {
+        return path;
+    }
     if let Ok(value) = std::env::var("HARN_HOME") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
@@ -320,6 +361,14 @@ fn project_rules_dir() -> PathBuf {
 /// `HARN_WORKSPACE` when that variable is set.
 /// Otherwise the directory that started this process.
 pub(crate) fn workspace_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_WORKSPACE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+    {
+        return path;
+    }
     match std::env::var("HARN_WORKSPACE") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
         _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -714,10 +763,10 @@ fn put_in(
     if dest.parent() != Some(dir.as_path()) {
         return Err(RuleWriteError::InvalidId);
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(RuleWriteError::Io);
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(RuleWriteError::Io);
     }
     write_private(&dest, &rendered)?;
     drop_other_files(&dir, &id, &dest)?;
@@ -737,7 +786,7 @@ fn push_dir(out: &mut Vec<PromptRule>, dir: &Path, editable: bool) -> Result<(),
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
         _ => return Err(RuleWriteError::Io),
     }
-    for path in rule_files(&dir)? {
+    for path in rule_files(dir)? {
         let Some(rule) = read_rule(&path) else {
             continue;
         };
@@ -1052,8 +1101,8 @@ mod tests {
             "---\nid: rust\npaths: [\"src/**/*.rs\"]\n---\nUse Result.\n"
         ));
         let blocks = blocks_for("see @src/main.rs please", &missing, &dir);
-        let stable = blocks.stable.expect("stable rules");
-        let matched = blocks.matched.expect("matched rules");
+        let stable = blocks.stable.unwrap_or_else(|| panic!("stable rules"));
+        let matched = blocks.matched.unwrap_or_else(|| panic!("matched rules"));
         assert!(stable.contains("Be brief."));
         assert!(!stable.contains("Use Result."));
         assert!(matched.contains("Use Result."));
@@ -1070,14 +1119,19 @@ mod tests {
             "---\nid: brief\nalwaysApply: true\n---\nOne.\n"
         ));
         let first = blocks_for("hello", &missing, &dir);
-        assert!(first.stable.expect("first").contains("One."));
+        assert!(
+            first
+                .stable
+                .unwrap_or_else(|| panic!("first"))
+                .contains("One.")
+        );
         assert!(write_rule(
             &dir,
             "brief.md",
             "---\nid: brief\nalwaysApply: true\n---\nTwo lines now.\n"
         ));
         let second = blocks_for("hello", &missing, &dir);
-        let stable = second.stable.expect("second");
+        let stable = second.stable.unwrap_or_else(|| panic!("second"));
         assert!(stable.contains("Two lines now."));
         assert!(!stable.contains("One."));
     }
@@ -1105,8 +1159,8 @@ mod tests {
             "---\nid: brief\nalwaysApply: true\n---\nBe brief.\n"
         ));
         let blocks = blocks_for("hello", &missing, &dir);
-        let stable = blocks.stable.expect("always rule");
-        let choice = blocks.choice.expect("choice rule");
+        let stable = blocks.stable.unwrap_or_else(|| panic!("always rule"));
+        let choice = blocks.choice.unwrap_or_else(|| panic!("choice rule"));
         assert!(stable.contains("Be brief."));
         assert!(!stable.contains("Use few words."));
         assert!(!stable.contains("Short answers."));
@@ -1144,7 +1198,8 @@ mod tests {
     fn a_deleted_rule_leaves_the_list() {
         let dir = scratch("delete-rule");
         let missing = scratch("delete-missing");
-        put_in(&dir, "brief", RuleMode::Always, "", &[], "Be brief.").expect("save");
+        put_in(&dir, "brief", RuleMode::Always, "", &[], "Be brief.")
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
         put_in(
             &dir,
             "tone",
@@ -1153,23 +1208,28 @@ mod tests {
             &[],
             "Use few words.",
         )
-        .expect("save choice");
-        let saved = list_in(&dir, &missing).expect("list");
+        .unwrap_or_else(|error| panic!("save choice: {error:?}"));
+        let saved = list_in(&dir, &missing).unwrap_or_else(|error| panic!("list: {error:?}"));
         assert_eq!(saved.len(), 2);
         assert!(saved.iter().all(|rule| rule.editable));
         let mode = std::fs::metadata(dir.join("brief.md"))
-            .expect("file")
+            .unwrap_or_else(|error| panic!("file: {error:?}"))
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        delete_in(&dir, "brief").expect("delete");
-        let left = list_in(&dir, &missing).expect("list again");
+        delete_in(&dir, "brief").unwrap_or_else(|error| panic!("delete: {error:?}"));
+        let left = list_in(&dir, &missing).unwrap_or_else(|error| panic!("list again: {error:?}"));
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "tone");
         assert_eq!(left[0].mode, RuleMode::Choice);
         let blocks = blocks_for("hello", &missing, &dir);
         assert!(blocks.stable.is_none());
-        assert!(blocks.choice.expect("choice").contains("Use few words."));
+        assert!(
+            blocks
+                .choice
+                .unwrap_or_else(|| panic!("choice"))
+                .contains("Use few words.")
+        );
     }
 }

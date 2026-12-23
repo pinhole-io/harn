@@ -1216,14 +1216,14 @@ mod tests {
             dir.0.join("Cargo.toml"),
             "[package]\nname = \"add\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
-        .expect("manifest");
-        std::fs::create_dir(dir.0.join("src")).expect("src");
+        .unwrap_or_else(|error| panic!("manifest: {error:?}"));
+        std::fs::create_dir(dir.0.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
         std::fs::write(
             dir.0.join("src/lib.rs"),
             "pub fn add(left: i32, right: i32) -> i32 { left + right }\n\
 #[test]\nfn adds() { assert_eq!(add(1, -2), -1); }\n",
         )
-        .expect("lib");
+        .unwrap_or_else(|error| panic!("lib: {error:?}"));
         let output = match shell(&dir.0, "cargo test --offline --quiet", &HostBins::none()).await {
             Ok(output) => output,
             Err(err) => panic!("shell: {err}"),

@@ -215,8 +215,9 @@ fn worktree_has(root: &Path, needle: &str) -> bool {
 }
 
 fn init_repo(root: &Path) {
-    std::fs::create_dir_all(root.join("notes")).expect("notes");
-    std::fs::write(root.join("README.md"), "# Workspace\n").expect("readme");
+    std::fs::create_dir_all(root.join("notes")).unwrap_or_else(|error| panic!("notes: {error:?}"));
+    std::fs::write(root.join("README.md"), "# Workspace\n")
+        .unwrap_or_else(|error| panic!("readme: {error:?}"));
     git(root, &["init", "-q"]);
     git(root, &["add", "README.md"]);
     git(root, &["commit", "-q", "--no-gpg-sign", "-m", "init"]);
@@ -231,6 +232,6 @@ fn git(root: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_NAME", "Harn Eval")
         .env("GIT_COMMITTER_EMAIL", "eval@example.com")
         .status()
-        .expect("git");
+        .unwrap_or_else(|error| panic!("git: {error:?}"));
     assert!(status.success(), "git {args:?}");
 }

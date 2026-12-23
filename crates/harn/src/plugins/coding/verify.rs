@@ -335,14 +335,14 @@ mod tests {
                 response: Err("missing"),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         no_cargo
             .register(Arc::new(FakeTool {
                 name: "shell",
                 response: Ok(serde_json::json!({"ok": true, "exit_code": 0})),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         let skipped = verifier.verify(&state, &no_cargo).await;
         assert!(skipped.ok);
         assert_eq!(skipped.confidence, 0.0);
@@ -354,7 +354,7 @@ mod tests {
                 response: Ok(serde_json::json!({"content": "[package]"})),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         let prefix = "Compiling foo v0.1.0\n".repeat(120);
         let tail_error = "error[E0308]: mismatched types\ntest result: FAILED";
         with_cargo
@@ -368,7 +368,7 @@ mod tests {
                 })),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         let failed = verifier.verify(&state, &with_cargo).await;
         assert!(!failed.ok);
         assert!(failed.evidence.contains(tail_error), "{}", failed.evidence);

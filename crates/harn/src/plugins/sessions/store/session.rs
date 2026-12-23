@@ -532,11 +532,11 @@ impl Session {
             }
             return;
         }
-        if let (Some(path), Some(len)) = (&self.file, prior_len) {
-            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
-                let _ = file.set_len(len);
-                let _ = file.sync_all();
-            }
+        if let (Some(path), Some(len)) = (&self.file, prior_len)
+            && let Ok(file) = std::fs::OpenOptions::new().write(true).open(path)
+        {
+            let _ = file.set_len(len);
+            let _ = file.sync_all();
         }
     }
 

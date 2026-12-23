@@ -5,6 +5,8 @@ mod clock;
 mod rules;
 mod skills;
 pub(crate) use builder::{PromptBlocks, PromptBuilder, PromptContext, PromptSlot, PromptSlots};
+#[cfg(test)]
+pub(crate) use rules::PathOverride;
 pub use rules::{
     PromptRule, RuleMode, RuleWriteError, delete_prompt_rule, list_prompt_rules, put_prompt_rule,
 };

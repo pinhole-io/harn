@@ -362,7 +362,7 @@ fn compile_command(pattern: &str) -> Result<Regex, LuaError> {
     }
     let translated = translate_percent_escapes(pattern);
     Regex::new(&translated)
-        .map_err(|error| LuaError::Message(format!("invalid command pattern: {error}")))
+        .map_err(|error| LuaError::Message(format!("invalid command pattern: {error:?}")))
 }
 
 fn translate_percent_escapes(pattern: &str) -> String {
@@ -598,7 +598,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("harn-lua-perm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("project: {error}"));
+        std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("project: {error:?}"));
         path
     }
 
@@ -621,8 +621,8 @@ mod tests {
 
     #[test]
     fn balanced_preset_allows_cargo_and_denies_rm() {
-        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error}"));
-        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error}"));
+        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error:?}"));
+        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error:?}"));
         let root = project("balanced");
         assert_eq!(
             judge(&perms, "shell", Some("cargo test --lib"), &[], &root),
@@ -649,12 +649,12 @@ mod tests {
 
     #[test]
     fn a_symlink_outside_the_project_is_not_inside() {
-        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error}"));
-        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error}"));
+        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error:?}"));
+        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error:?}"));
         let root = project("symlink");
         let outside = project("symlink-out");
         let link = root.join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap_or_else(|error| panic!("{error}"));
+        std::os::unix::fs::symlink(&outside, &link).unwrap_or_else(|error| panic!("{error:?}"));
         let paths = [link.join("secret")];
         assert_eq!(judge(&perms, "write", None, &paths, &root), Verdict::Ask);
         let _ = std::fs::remove_dir_all(&root);
@@ -663,11 +663,11 @@ mod tests {
 
     #[test]
     fn a_config_path_is_outside_the_allow() {
-        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error}"));
-        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error}"));
+        let spec = PermissionSpec::preset("balanced").unwrap_or_else(|error| panic!("{error:?}"));
+        let perms = Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error:?}"));
         let root = project("config");
         let config = root.join("lua");
-        std::fs::create_dir_all(&config).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::create_dir_all(&config).unwrap_or_else(|error| panic!("{error:?}"));
         let paths = [config.join("config.lua")];
         let verdict = perms.verdict(&Query {
             tool: "write",
@@ -695,10 +695,10 @@ mod tests {
                 outcome: Outcome::Deny,
             }],
         })
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
         let package = match PermissionSpec::preset("trusting") {
-            Ok(spec) => Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error}")),
-            Err(error) => panic!("{error}"),
+            Ok(spec) => Permissions::compile(&spec).unwrap_or_else(|error| panic!("{error:?}")),
+            Err(error) => panic!("{error:?}"),
         };
         let root = project("tighten");
         let perms = user.tighten(package);

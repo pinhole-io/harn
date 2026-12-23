@@ -35,18 +35,13 @@ impl Drop for StartedServer {
 }
 
 fn signal_term(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else {
+    let Ok(raw) = i32::try_from(pid) else {
         return;
     };
-    if pid <= 0 {
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
         return;
-    }
-    // SAFETY: `pid` is the child from `Child::id`. Signal 15 is SIGTERM.
-    let _ = unsafe { kill(pid, 15) };
-}
-
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+    };
+    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
 }
 
 /// Return a child when this process had to start the server.

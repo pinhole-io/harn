@@ -210,19 +210,22 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
             }
             let overrides = crate::plugins::porque::external_agent_overrides(&resolved_settings)
                 .map_err(|reason| ServeError::Plugins(reason.to_string()))?;
-            let config = porque::config::PorqueConfig::from_env_for_external_agent_with(overrides)
-                .map_err(|error| {
-                    let error = crate::fault::safe_error(&error);
-                    tracing::warn!(
-                        plugin = crate::plugins::porque::ID,
-                        %error,
-                        "porque configuration failed"
-                    );
-                    ServeError::PluginStart {
-                        plugin: crate::plugins::porque::ID,
-                        reason: error,
-                    }
-                })?;
+            let mut config = porque::config::PorqueConfig::from_env_for_external_agent_with(
+                overrides,
+            )
+            .map_err(|error| {
+                let error = crate::fault::safe_error(&error);
+                tracing::warn!(
+                    plugin = crate::plugins::porque::ID,
+                    %error,
+                    "porque configuration failed"
+                );
+                ServeError::PluginStart {
+                    plugin: crate::plugins::porque::ID,
+                    reason: error,
+                }
+            })?;
+            stack.apply_unset_urls(&mut config);
             let porque = porque::AppState::build(config).await.map_err(|error| {
                 let error = crate::fault::safe_error(&error);
                 tracing::warn!(

@@ -15,15 +15,15 @@ fn dir(label: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
     path
 }
 
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|error| panic!("{error}"));
+        fs::create_dir_all(parent).unwrap_or_else(|error| panic!("{error:?}"));
     }
-    fs::write(path, text).unwrap_or_else(|error| panic!("{error}"));
+    fs::write(path, text).unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 #[test]
@@ -41,8 +41,8 @@ local ok = pcall(function() string.rep("x", 10001) end)
 assert(ok == false)
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let overlay = runtime.config().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let overlay = runtime.config().unwrap_or_else(|error| panic!("{error:?}"));
     assert!(overlay.model.is_none());
     let _ = fs::remove_dir_all(&root);
 }
@@ -68,18 +68,18 @@ return harn.middleware({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let started = Instant::now();
     let effect = runtime
         .prepare_prompt("s", "first")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(effect.aborted.is_none());
     assert!(!effect.notes.is_empty());
     assert_eq!(effect.text, "first");
     let next = runtime
         .prepare_prompt("s", "second")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(next.text, "second");
     let _ = fs::remove_dir_all(&root);
 }
@@ -99,10 +99,10 @@ return harn.middleware({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let effect = runtime
         .prepare_prompt("s", "keep")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(effect.text, "keep");
     assert!(
         effect
@@ -130,10 +130,10 @@ return harn.middleware({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let effect = runtime
         .prepare_prompt("s", "hello")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert!(effect.changed);
     assert_eq!(effect.text, "note\n\nhello");
     assert!(effect.aborted.is_none());
@@ -156,7 +156,7 @@ return harn.middleware({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     write(
         &root.join("middleware/bad.lua"),
         "return harn.middleware({\n",
@@ -167,7 +167,7 @@ return harn.middleware({
     }
     let effect = runtime
         .prepare_prompt("s", "text")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(effect.text, "ok text");
     let _ = fs::remove_dir_all(&root);
 }
@@ -181,7 +181,7 @@ fn a_large_file_is_rejected() {
     match Runtime::open(root.clone()) {
         Err(LuaError::Message(message)) => assert!(message.contains("64 KiB")),
         Ok(_) => panic!("a large file was accepted"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -207,13 +207,13 @@ harn.permissions({
 "#,
     );
     let snapshot = load_snapshot(&root)
-        .unwrap_or_else(|error| panic!("{error}"))
+        .unwrap_or_else(|error| panic!("{error:?}"))
         .unwrap_or_else(|| panic!("missing snapshot"));
     assert_eq!(snapshot.overlay.model.as_deref(), Some("openai:from-lua"));
     assert_eq!(snapshot.overlay.thinking.as_deref(), Some("low"));
     assert!(snapshot.permissions.configured);
     let perms =
-        Permissions::compile(&snapshot.permissions).unwrap_or_else(|error| panic!("{error}"));
+        Permissions::compile(&snapshot.permissions).unwrap_or_else(|error| panic!("{error:?}"));
     let project = root.clone();
     let verdict = perms.verdict(&Query {
         tool: "shell",
@@ -246,7 +246,7 @@ harn.role({
             assert!(!message.contains("Read the named paths"));
         }
         Ok(_) => panic!("explorer instructions dropped the done line"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     write(
         &root.join("behavior/roles.lua"),
@@ -264,7 +264,7 @@ harn.role({
             assert!(!message.contains("End with"));
         }
         Ok(_) => panic!("reviewer instructions dropped the reject line"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -287,8 +287,8 @@ harn.role({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     let Some(generic) = policy.role("generic") else {
         panic!("generic role");
     };
@@ -315,8 +315,8 @@ fn a_bad_note_keeps_the_previous_append() {
         &root.join("config.lua"),
         "harn.note({ text = \"Use explorer for docs.\" })\n",
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
     write(&root.join("config.lua"), "harn.note({ text = \"\" })\n");
     match runtime.reload_if_changed() {
@@ -326,7 +326,7 @@ fn a_bad_note_keeps_the_previous_append() {
         }
         other => panic!("reload was {other:?}"),
     }
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
     write(
         &root.join("behavior/roles.lua"),
@@ -338,7 +338,7 @@ fn a_bad_note_keeps_the_previous_append() {
         }
         other => panic!("reload was {other:?}"),
     }
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(policy.note.as_deref(), Some("Use explorer for docs."));
     let _ = fs::remove_dir_all(&root);
 }
@@ -353,7 +353,7 @@ fn unknown_config_keys_fail_the_load() {
     match Runtime::open(root.clone()) {
         Err(LuaError::Message(message)) => assert!(message.contains("unknown config key")),
         Ok(_) => panic!("an unknown key was accepted"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -372,18 +372,18 @@ harn.on("turn.completed", { name = "after", rate = "60s" }, function(ctx, ev)
 end)
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let jobs = runtime
         .automations()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(jobs.len(), 2);
     let fired = runtime
         .fire_automation("review", "")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(fired.prompt, "Review open work");
     let event = runtime
         .fire_automation("after", "turn.completed")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(event.prompt, "turn.completed");
     write(
         &root.join("automations/dup.lua"),
@@ -399,7 +399,7 @@ end)
 #[test]
 fn an_empty_directory_has_no_snapshot() {
     let root = dir("empty");
-    let snapshot = load_snapshot(&root).unwrap_or_else(|error| panic!("{error}"));
+    let snapshot = load_snapshot(&root).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(snapshot.is_none());
     let _ = fs::remove_dir_all(&root);
 }
@@ -421,10 +421,10 @@ return harn.middleware({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let effect = runtime
         .before_tool("s", "shell", "command://echo")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert!(effect.denied);
     assert!(effect.aborted.is_none());
     let _ = fs::remove_dir_all(&root);
@@ -440,7 +440,7 @@ fn harn_test_is_closed_until_the_runner_starts() {
     match Runtime::open(root.clone()) {
         Err(LuaError::Message(message)) => assert!(message.contains("harn lua test"), "{message}"),
         Ok(_) => panic!("harn.test ran during server load"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -464,13 +464,13 @@ harn.tool({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let specs = runtime.tools().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let specs = runtime.tools().unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].name, "note");
     let effect = runtime
         .call_tool("note", r#"{"text":"hi"}"#)
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(effect.value["text"], "hi");
     assert_eq!(effect.prompt.as_deref(), Some("saved"));
     let blocked = dir("engine-tool");
@@ -488,7 +488,7 @@ harn.tool({
     match Runtime::open(blocked.clone()) {
         Err(LuaError::Message(message)) => assert!(message.contains("engine"), "{message}"),
         Ok(_) => panic!("an engine tool name was accepted"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&blocked);
@@ -538,7 +538,8 @@ end)
 "#,
     );
     write(&root.join("tests/empty.lua"), "return 1\n");
-    let results = run_tests(std::slice::from_ref(&root)).unwrap_or_else(|error| panic!("{error}"));
+    let results =
+        run_tests(std::slice::from_ref(&root)).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(
         results
             .iter()
@@ -572,7 +573,8 @@ end)
 "#,
     );
     let started = Instant::now();
-    let results = run_tests(std::slice::from_ref(&root)).unwrap_or_else(|error| panic!("{error}"));
+    let results =
+        run_tests(std::slice::from_ref(&root)).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
         results
@@ -601,7 +603,7 @@ end)
     match run_tests(std::slice::from_ref(&root)) {
         Err(LuaError::Message(message)) => assert!(message.contains("sandbox escape"), "{message}"),
         Ok(_) => panic!("a restored os was accepted"),
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -619,15 +621,15 @@ fn a_package_allow_does_not_replace_the_user_layer() {
         "harn.permissions({ preset = \"trusting\" })\n",
     );
     let snapshot =
-        load_tree(&[user.clone(), package.clone()]).unwrap_or_else(|error| panic!("{error}"));
+        load_tree(&[user.clone(), package.clone()]).unwrap_or_else(|error| panic!("{error:?}"));
     let snapshot = snapshot.unwrap_or_else(|| panic!("snapshot was missing"));
     assert!(snapshot.permissions.configured);
     assert!(snapshot.package_permissions.configured);
     let runtime = Runtime::open_dirs(vec![user.clone(), package.clone()])
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     let perms = runtime
         .permissions()
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     let paths: Vec<PathBuf> = Vec::new();
     assert_eq!(
         perms.verdict(&Query {
@@ -657,8 +659,8 @@ harn.role({
 })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
     assert_eq!(role.tools, vec!["read", "ls", "grep"]);
     assert_eq!(role.instructions.as_deref(), Some("Look only.\ndone: yes"));
@@ -672,8 +674,8 @@ fn an_explorer_read_list_drops_ls_and_grep() {
         &root.join("config.lua"),
         "harn.role({ name = \"explorer\", tools = { \"read\" } })\n",
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
     assert_eq!(role.tools, vec!["read"]);
     let _ = fs::remove_dir_all(&root);
@@ -711,8 +713,8 @@ fn a_package_cannot_restore_a_tool_the_user_removed() {
         "harn.role({ name = \"explorer\", tools = { \"shell\", \"read\", \"ls\", \"grep\" } })\n",
     );
     let runtime = Runtime::open_dirs(vec![user.clone(), package.clone()])
-        .unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     let role = policy.role("explorer").unwrap_or_else(|| panic!("role"));
     assert_eq!(role.tools, vec!["read", "grep"]);
     let _ = fs::remove_dir_all(&user);
@@ -723,8 +725,8 @@ fn a_package_cannot_restore_a_tool_the_user_removed() {
 fn an_empty_policy_keeps_the_rust_defaults() {
     let root = dir("policy-empty");
     write(&root.join("config.lua"), "-- no policy\n");
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     assert!(policy.identity.is_none());
     assert!(policy.roles.is_empty());
     assert!(policy.code_command().is_none());
@@ -743,8 +745,8 @@ harn.check({ id = "code", command = "cargo test -p harn" })
 harn.check({ id = "config", path = "harn.toml" })
 "#,
     );
-    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    let runtime = Runtime::open(root.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(policy.identity.as_deref(), Some("Lua identity."));
     assert_eq!(policy.code_command(), Some("cargo test -p harn"));
     assert_eq!(policy.config_path(), Some("harn.toml"));

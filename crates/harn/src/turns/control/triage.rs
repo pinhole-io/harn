@@ -254,7 +254,7 @@ mod tests {
                 max_rounds: 2,
                 outline: Vec::new(),
             })
-            .expect("demo workflow");
+            .unwrap_or_else(|error| panic!("demo workflow: {error:?}"));
         registry
     }
 
@@ -296,8 +296,12 @@ mod tests {
         let Some(Question::Choice { criteria, .. }) = questions.0.get("lane") else {
             panic!("lane question");
         };
-        let read = criteria["read"].as_str().expect("read text");
-        let research = criteria["research"].as_str().expect("research text");
+        let read = criteria["read"]
+            .as_str()
+            .unwrap_or_else(|| panic!("read text"));
+        let research = criteria["research"]
+            .as_str()
+            .unwrap_or_else(|| panic!("research text"));
         assert!(read.contains("does not ask to cite"));
         assert!(read.contains("read a file and report what it says"));
         assert!(!read.contains("cite a source"));

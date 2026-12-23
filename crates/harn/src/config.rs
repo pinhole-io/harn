@@ -1257,7 +1257,7 @@ fn read_config_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|err| ConfigError::Read(crate::fault::safe_error(&err)))?;
-        return Ok(bytes);
+        Ok(bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1757,20 +1757,20 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error:?}"));
         let package = root.join("pkg");
-        std::fs::create_dir(&package).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::create_dir(&package).unwrap_or_else(|error| panic!("{error:?}"));
         let text = format!("lua_packages = [\"{}\"]\n", package.display());
         let stored = match configured_lua_packages(Some(&text), None) {
             Ok(stored) => stored,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         let canonical = package
             .canonicalize()
-            .unwrap_or_else(|error| panic!("{error}"));
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(stored, vec![canonical]);
         let link = root.join("link");
-        std::os::unix::fs::symlink(&package, &link).unwrap_or_else(|error| panic!("{error}"));
+        std::os::unix::fs::symlink(&package, &link).unwrap_or_else(|error| panic!("{error:?}"));
         let linked = format!("lua_packages = [\"{}\"]\n", link.display());
         let err = match configured_lua_packages(Some(&linked), None) {
             Ok(_) => panic!("symlink package was accepted"),
@@ -1783,7 +1783,7 @@ mod tests {
         let replaced = format!("{}", package.display());
         let from_env = match configured_lua_packages(Some(&linked), Some(&replaced)) {
             Ok(stored) => stored,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         assert_eq!(from_env.len(), 1);
         let _ = std::fs::remove_dir_all(&root);

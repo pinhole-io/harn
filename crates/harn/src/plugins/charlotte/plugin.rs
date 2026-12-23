@@ -168,7 +168,7 @@ impl Charlotte {
             }
         };
         let allow_host_suffixes =
-            parse_allowlist(&text_setting(settings, "host_allowlist")?).map_err(str::to_string)?;
+            parse_allowlist(text_setting(settings, "host_allowlist")?).map_err(str::to_string)?;
         let headless = bool_setting(settings, "headless")?;
         let mut browser = BrowserConfig {
             headless,
@@ -1023,7 +1023,7 @@ username = "username-ref"
             tokio::task::yield_now().await;
             let failed = self
                 .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok();

@@ -234,17 +234,14 @@ fn env_flag(command: &str, start: usize) -> Option<Hit> {
             return None;
         }
         skip_ws(bytes, start + "--env".len())
-    } else if let Some(after) = command.get(start..)?.strip_prefix("-e") {
-        if after.starts_with('-') {
-            return None;
-        }
+    } else {
+        let after = command.get(start..)?.strip_prefix("-e")?;
+        (!after.starts_with('-')).then_some(())?;
         let mut index = start + 2;
         if bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
             index = skip_ws(bytes, index);
         }
         index
-    } else {
-        return None;
     };
     assignment_from(command, start, name_at, true)
 }

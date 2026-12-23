@@ -160,7 +160,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("steps");
+        .unwrap_or_else(|| panic!("steps"));
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].content, "Add the model");
         assert_eq!(steps[0].priority, "medium");
@@ -179,7 +179,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("steps");
+        .unwrap_or_else(|| panic!("steps"));
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].content, "Ship it");
         assert_eq!(steps[0].priority, "low");
@@ -195,7 +195,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("plan");
+        .unwrap_or_else(|| panic!("plan"));
         assert_eq!(draw.title, "Add the route");
         assert!(draw.body.contains("## Overview"));
         assert_eq!(draw.steps[0].content, "Add the route");
@@ -210,7 +210,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("steps");
+        .unwrap_or_else(|| panic!("steps"));
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].content, "Add the route");
         assert_eq!(steps[0].status, "pending");
@@ -225,7 +225,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("steps");
+        .unwrap_or_else(|| panic!("steps"));
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].content, "Kept");
         assert_eq!(steps[0].status, "completed");
@@ -248,7 +248,7 @@ mod tests {
             true,
             result_phase(),
         )
-        .expect("clear");
+        .unwrap_or_else(|| panic!("clear"));
         assert!(steps.is_empty());
     }
 

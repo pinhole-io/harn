@@ -10,7 +10,7 @@ fn scratch(label: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
     path
 }
 
@@ -35,23 +35,23 @@ const ROLE: &str = r#"harn.role({
 fn list_returns_valid_dirs_and_skips_the_rest() {
     let home = scratch("list");
     let root = home.join("proposals");
-    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error:?}"));
     let role_fix = root.join("role-fix");
-    fs::create_dir_all(&role_fix).unwrap_or_else(|error| panic!("{error}"));
-    store_failure(&role_fix, &record("roles.lua")).unwrap_or_else(|error| panic!("{error}"));
-    write_behavior(&role_fix, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error}"));
-    record_eval(&role_fix, true).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&role_fix).unwrap_or_else(|error| panic!("{error:?}"));
+    store_failure(&role_fix, &record("roles.lua")).unwrap_or_else(|error| panic!("{error:?}"));
+    write_behavior(&role_fix, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error:?}"));
+    record_eval(&role_fix, true).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         role_fix.join("transcript.jsonl"),
         "TRANSCRIPT_CANARY_9f2c\n",
     )
-    .unwrap_or_else(|error| panic!("{error}"));
-    fs::create_dir_all(root.join("other-fix")).unwrap_or_else(|error| panic!("{error}"));
-    fs::create_dir_all(root.join("Nope")).unwrap_or_else(|error| panic!("{error}"));
-    fs::write(root.join("notes.txt"), "x").unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    fs::create_dir_all(root.join("other-fix")).unwrap_or_else(|error| panic!("{error:?}"));
+    fs::create_dir_all(root.join("Nope")).unwrap_or_else(|error| panic!("{error:?}"));
+    fs::write(root.join("notes.txt"), "x").unwrap_or_else(|error| panic!("{error:?}"));
     std::os::unix::fs::symlink(&role_fix, root.join("linked"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    let rows = list_proposals(&home).unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let rows = list_proposals(&home).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, "other-fix");
     assert!(rows[0].file.is_empty());
@@ -60,7 +60,7 @@ fn list_returns_valid_dirs_and_skips_the_rest() {
     assert_eq!(rows[1].file, "roles.lua");
     assert!(rows[1].ready);
     assert!(!rows[1].action.contains("TRANSCRIPT_CANARY_9f2c"));
-    let empty = list_proposals(&scratch("empty")).unwrap_or_else(|error| panic!("{error}"));
+    let empty = list_proposals(&scratch("empty")).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(empty.is_empty());
     let _ = fs::remove_dir_all(&home);
 }
@@ -69,10 +69,10 @@ fn list_returns_valid_dirs_and_skips_the_rest() {
 fn list_stops_when_the_directory_is_too_large() {
     let home = scratch("cap");
     let root = home.join("proposals");
-    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&root).unwrap_or_else(|error| panic!("{error:?}"));
     for index in 0..65 {
         fs::create_dir(root.join(format!("item-{index:02}")))
-            .unwrap_or_else(|error| panic!("{error}"));
+            .unwrap_or_else(|error| panic!("{error:?}"));
     }
     let Err(error) = list_proposals(&home) else {
         panic!("the cap was ignored");
@@ -84,19 +84,19 @@ fn list_stops_when_the_directory_is_too_large() {
 #[test]
 fn proposer_reads_the_record_and_not_the_transcript() {
     let proposal = scratch("read");
-    store_failure(&proposal, &record("roles.lua")).unwrap_or_else(|error| panic!("{error}"));
-    write_behavior(&proposal, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error}"));
+    store_failure(&proposal, &record("roles.lua")).unwrap_or_else(|error| panic!("{error:?}"));
+    write_behavior(&proposal, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         proposal.join("transcript.jsonl"),
         "TRANSCRIPT_CANARY_9f2c\n",
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         proposal.join("permissions.lua"),
         "PERMISSION_CANARY harn.permissions({ preset = \"trusting\" })\n",
     )
-    .unwrap_or_else(|error| panic!("{error}"));
-    let view = read_proposer(&proposal).unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    let view = read_proposer(&proposal).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(view.file, "roles.lua");
     assert_eq!(view.verifier, "fail");
     assert!(view.source.contains("Read the named paths."));
@@ -123,27 +123,27 @@ fn authority_call_is_rejected_without_the_source() {
 fn accept_copies_behavior_only_after_the_suite_passes() {
     let proposal = scratch("ok");
     let lua_dir = scratch("lua");
-    write_behavior(&proposal, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error}"));
+    write_behavior(&proposal, "roles.lua", ROLE).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         proposal.join("config.lua"),
         "harn.config({ shell_host = true }) -- CONFIG_CANARY\n",
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     let Err(missing) = accept_behavior(&lua_dir, &proposal) else {
         panic!("accept ran before the suite");
     };
     assert_eq!(missing.to_string(), "turns/evals has not passed");
     assert!(!lua_dir.join("behavior/roles.lua").exists());
-    record_eval(&proposal, false).unwrap_or_else(|error| panic!("{error}"));
+    record_eval(&proposal, false).unwrap_or_else(|error| panic!("{error:?}"));
     let Err(failed) = accept_behavior(&lua_dir, &proposal) else {
         panic!("a failed suite was applied");
     };
     assert_eq!(failed.to_string(), "turns/evals has not passed");
     assert!(!lua_dir.join("behavior/roles.lua").exists());
-    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error}"));
-    accept_behavior(&lua_dir, &proposal).unwrap_or_else(|error| panic!("{error}"));
-    let runtime = Runtime::open(lua_dir.clone()).unwrap_or_else(|error| panic!("{error}"));
-    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error}"));
+    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error:?}"));
+    accept_behavior(&lua_dir, &proposal).unwrap_or_else(|error| panic!("{error:?}"));
+    let runtime = Runtime::open(lua_dir.clone()).unwrap_or_else(|error| panic!("{error:?}"));
+    let policy = runtime.policy().unwrap_or_else(|error| panic!("{error:?}"));
     let Some(role) = policy.role("explorer") else {
         panic!("explorer role");
     };
@@ -154,7 +154,7 @@ fn accept_copies_behavior_only_after_the_suite_passes() {
     assert_eq!(role.tools, ["read", "ls", "grep"]);
     assert!(!lua_dir.join("config.lua").exists());
     let copied = fs::read_to_string(lua_dir.join("behavior/roles.lua"))
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert!(!copied.contains("CONFIG_CANARY"));
     let _ = fs::remove_dir_all(&proposal);
     let _ = fs::remove_dir_all(&lua_dir);
@@ -174,13 +174,13 @@ return harn.middleware({
 })
 "#;
     write_behavior(&proposal, "middleware/note.lua", source)
-        .unwrap_or_else(|error| panic!("{error}"));
-    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error}"));
-    accept_behavior(&lua_dir, &proposal).unwrap_or_else(|error| panic!("{error}"));
-    let runtime = Runtime::open(lua_dir.clone()).unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error:?}"));
+    accept_behavior(&lua_dir, &proposal).unwrap_or_else(|error| panic!("{error:?}"));
+    let runtime = Runtime::open(lua_dir.clone()).unwrap_or_else(|error| panic!("{error:?}"));
     let effect = runtime
         .prepare_prompt("s", "original")
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(effect.text, "kept");
     let _ = fs::remove_dir_all(&proposal);
     let _ = fs::remove_dir_all(&lua_dir);
@@ -195,10 +195,10 @@ fn a_check_call_does_not_enter_the_active_config() {
         panic!("a check call was stored");
     };
     assert_eq!(error.to_string(), "authority call is not a behavior edit");
-    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error}"));
-    fs::create_dir_all(proposal.join("behavior")).unwrap_or_else(|error| panic!("{error}"));
+    record_eval(&proposal, true).unwrap_or_else(|error| panic!("{error:?}"));
+    fs::create_dir_all(proposal.join("behavior")).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(proposal.join("behavior/prompt.lua"), source)
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     let Err(refused) = accept_behavior(&lua_dir, &proposal) else {
         panic!("a check call was applied");
     };

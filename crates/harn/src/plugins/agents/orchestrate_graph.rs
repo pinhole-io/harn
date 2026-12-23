@@ -757,7 +757,7 @@ mod tests {
         superglue::Client::builder()
             .api_key("test")
             .build()
-            .expect("client")
+            .unwrap_or_else(|error| panic!("client: {error:?}"))
     }
 
     struct ScriptNode {
@@ -789,7 +789,7 @@ mod tests {
             Ok(self
                 .replies
                 .lock()
-                .expect("replies")
+                .unwrap_or_else(|error| panic!("replies: {error:?}"))
                 .pop_front()
                 .unwrap_or_else(|| json!({"next": "report", "text": "exhausted"})))
         }
@@ -813,8 +813,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("hello!"));
         assert_eq!(lead.calls(), 1);
         assert_eq!(wait_wave.calls(), 0);
@@ -839,8 +842,11 @@ mod tests {
             empty(),
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("synthesized findings"));
         assert_eq!(lead.calls(), 2);
         assert_eq!(wait_wave.calls(), 1);
@@ -870,8 +876,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("merged and verified"));
         assert_eq!(lead.calls(), 2);
         assert_eq!(implement_wave.calls(), 1);
@@ -900,8 +909,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             0,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("Stopped: retry cap."));
         assert_eq!(integrate.calls(), 0);
         assert_eq!(lead.calls(), 1);
@@ -932,8 +944,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("recovered and verified"));
         assert_eq!(lead.calls(), 3);
         assert_eq!(implement_wave.calls(), 2);
@@ -962,8 +977,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("handled failure"));
         assert_eq!(lead.calls(), 2);
         assert_eq!(repair_wave.calls(), 1);
@@ -1000,8 +1018,11 @@ mod tests {
             Arc::clone(&integrate) as Arc<dyn GraphCall>,
             2,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("all stages done"));
         assert_eq!(implement_wave.calls(), 2);
         assert_eq!(verify_wave.calls(), 2);

@@ -114,13 +114,14 @@ impl Completer for SearchModel {
 #[tokio::test]
 async fn find_callers_reads_and_does_not_edit() {
     let root = scratch();
-    std::fs::create_dir_all(root.0.join("src/turns")).expect("dir");
+    std::fs::create_dir_all(root.0.join("src/turns"))
+        .unwrap_or_else(|error| panic!("dir: {error:?}"));
     let plan = root.0.join("src/turns/plan_graph.rs");
     let code = root.0.join("src/turns/code_graph.rs");
     let plan_body = "fn run() {\n    drive_limited();\n}\n";
     let code_body = "fn run() {\n    drive_limited();\n}\n";
-    std::fs::write(&plan, plan_body).expect("plan");
-    std::fs::write(&code, code_body).expect("code");
+    std::fs::write(&plan, plan_body).unwrap_or_else(|error| panic!("plan: {error:?}"));
+    std::fs::write(&code, code_body).unwrap_or_else(|error| panic!("code: {error:?}"));
     let note = Note::new();
     let mut session = open(
         Arc::new(SearchModel {

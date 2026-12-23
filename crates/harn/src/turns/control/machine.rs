@@ -846,7 +846,10 @@ mod tests {
     #[test]
     fn parse_plan_accepts_any_useful_length() {
         let one = r#"{"steps":[{"id":"1","intent":"read the spec","tools":["read"],"expected":"seen","risk":"read"}]}"#;
-        assert_eq!(parse_plan(one).expect("one step").len(), 1);
+        assert_eq!(
+            parse_plan(one).unwrap_or_else(|| panic!("one step")).len(),
+            1
+        );
         let mut steps = Vec::new();
         for id in 1..=9 {
             steps.push(format!(
@@ -854,13 +857,19 @@ mod tests {
             ));
         }
         let nine = format!(r#"{{"steps":[{}]}}"#, steps.join(","));
-        assert_eq!(parse_plan(&nine).expect("nine steps").len(), 9);
+        assert_eq!(
+            parse_plan(&nine)
+                .unwrap_or_else(|| panic!("nine steps"))
+                .len(),
+            9
+        );
         assert!(parse_plan(r#"{"steps":[]}"#).is_none());
     }
 
     #[test]
     fn parse_plan_keeps_a_short_plan_and_its_risk() {
-        let one = parse_plan(r#"{"steps":[{"intent":"a","risk":"read"}]}"#).expect("one step");
+        let one = parse_plan(r#"{"steps":[{"intent":"a","risk":"read"}]}"#)
+            .unwrap_or_else(|| panic!("one step"));
         assert_eq!(one.len(), 1);
         let plan = parse_plan(
             r#"{"steps":[
@@ -869,7 +878,7 @@ mod tests {
             {"id":"3","intent":"c","tools":["write"],"expected":"z","risk":"write"}
             ]}"#,
         )
-        .expect("plan");
+        .unwrap_or_else(|| panic!("plan"));
         assert_eq!(plan.len(), 3);
         assert_eq!(plan[2].risk, Risk::Write);
     }
@@ -1088,7 +1097,7 @@ mod tests {
             source
                 .register(std::sync::Arc::new(NamedTool(name)))
                 .await
-                .expect("register");
+                .unwrap_or_else(|error| panic!("register: {error:?}"));
         }
         let (kept, mcp) = answer_registry(&source).await;
         let mut names = kept

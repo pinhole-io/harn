@@ -1339,10 +1339,13 @@ mod tests {
         let server_dir = sandbox.join("mancer");
         let parent_dir = sandbox.join("jig");
         let worktree_dir = sandbox.join(".harn-wt-jig-t1");
-        std::fs::create_dir_all(&root).expect("root");
-        std::fs::create_dir_all(&server_dir).expect("server dir");
-        std::fs::create_dir_all(&parent_dir).expect("parent dir");
-        std::fs::create_dir_all(&worktree_dir).expect("worktree dir");
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("root: {error:?}"));
+        std::fs::create_dir_all(&server_dir)
+            .unwrap_or_else(|error| panic!("server dir: {error:?}"));
+        std::fs::create_dir_all(&parent_dir)
+            .unwrap_or_else(|error| panic!("parent dir: {error:?}"));
+        std::fs::create_dir_all(&worktree_dir)
+            .unwrap_or_else(|error| panic!("worktree dir: {error:?}"));
         let server_cwd = server_dir.to_string_lossy().into_owned();
         let parent_cwd = parent_dir.to_string_lossy().into_owned();
 
@@ -1370,7 +1373,7 @@ mod tests {
             delegate_client: false,
         })
         .await
-        .expect("manager");
+        .unwrap_or_else(|error| panic!("manager: {error:?}"));
 
         let (child_id, _) = manager
             .create_agent(
@@ -1379,7 +1382,7 @@ mod tests {
                 Some(parent_dir.clone()),
             )
             .await
-            .expect("create child");
+            .unwrap_or_else(|error| panic!("create child: {error:?}"));
         assert!(
             crate::plugins::sessions::Conversation::load_by_id(&root, &parent_cwd, &child_id)
                 .is_some()

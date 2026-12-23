@@ -38,6 +38,7 @@ charlotte = { path = "../../../charlotte", default-features = false, features = 
 keel = { path = "../../../keel/crates/keel", optional = true }
 lockbox = { path = "../../../lockbox", optional = true }
 reqwest = { workspace = true }
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 rrule = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
@@ -54,3 +55,7 @@ uuid = { version = "1", features = ["v4", "v5"], optional = true }
 http-body-util = "0.1"
 lockbox = { path = "../../../lockbox", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "ideas_blind_eval"
+required-features = ["ideas"]

@@ -200,7 +200,18 @@ mod tests {
         let root = must(root.canonicalize(), "canonical repo");
         let dir = TempDir(sandbox.clone());
         git(&root, &["init", "-q", "-b", "dev"]);
-        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
         let worktree = sandbox.join(format!(".harn-wt-{}-t1", super::repo_slug(&root)));
         git(
             &root,

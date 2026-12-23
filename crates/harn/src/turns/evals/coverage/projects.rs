@@ -40,38 +40,50 @@ impl Completer for ProjectModel {
             if text.contains("Add parse_pair and format_pair on a branch") {
                 return Ok(reply(spawn_pair(&request).await));
             }
-            if text.contains("Replace a - b with a + b") {
-                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
-            }
-            if text.contains("adds fn clamp in src/clamp.rs") {
-                return Ok(reply(write_file(&request, "src/clamp.rs", CLAMP_FIX).await));
-            }
-            if text.contains("adds fn parse_pair") {
-                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_PARSE).await));
-            }
-            if text.contains("adds fn format_pair") {
-                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_BOTH).await));
-            }
-            if text.contains("Run cargo test --offline") {
+            if text.contains("Run cargo test --offline")
+                || text.contains("Run the relevant build and test checks")
+            {
                 return Ok(reply(run_tests(&request).await));
             }
-            if text.contains("reads src/ops.rs") {
+            if text.contains("reads src/ops.rs")
+                || (text.contains("Review the") && text.contains("src/ops.rs"))
+            {
                 return Ok(reply(accept_when(&request, "src/ops.rs", &["a + b"]).await));
             }
-            if text.contains("reads src/clamp.rs") {
+            if text.contains("reads src/clamp.rs")
+                || (text.contains("Review the") && text.contains("src/clamp.rs"))
+            {
                 return Ok(reply(
                     accept_when(&request, "src/clamp.rs", &["fn clamp"]).await,
                 ));
             }
-            if text.contains("reads src/pair.rs") {
-                return Ok(reply(
-                    accept_when(
-                        &request,
-                        "src/pair.rs",
-                        &["fn parse_pair", "fn format_pair"],
-                    )
-                    .await,
-                ));
+            if text.contains("reads src/pair.rs")
+                || (text.contains("Review the") && text.contains("src/pair.rs"))
+            {
+                let needles: &[&str] = if text.contains("both functions")
+                    || text.contains("adds fn format_pair")
+                    || text.contains("fn format_pair")
+                {
+                    &["fn parse_pair", "fn format_pair"]
+                } else {
+                    &["fn parse_pair"]
+                };
+                return Ok(reply(accept_when(&request, "src/pair.rs", needles).await));
+            }
+            if text.contains("You are the Implementer") && text.contains("Replace a - b with a + b")
+            {
+                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
+            }
+            if text.contains("You are the Implementer")
+                && text.contains("adds fn clamp in src/clamp.rs")
+            {
+                return Ok(reply(write_file(&request, "src/clamp.rs", CLAMP_FIX).await));
+            }
+            if text.contains("You are the Implementer") && text.contains("adds fn parse_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_PARSE).await));
+            }
+            if text.contains("You are the Implementer") && text.contains("adds fn format_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_BOTH).await));
             }
             Ok(reply("unused"))
         })
@@ -81,13 +93,15 @@ impl Completer for ProjectModel {
 async fn spawn_ops(request: &CompletionRequest<'_>) -> String {
     spawn_judged(
         request,
-        "Fix ops",
-        "implementer",
-        "Replace a - b with a + b in src/ops.rs.",
-        "Test ops",
-        "Run cargo test --offline in the ops worktree.",
-        "Review ops",
-        "The reviewer reads src/ops.rs and accepts the sum.",
+        JudgedSpawn {
+            writer: "Fix ops",
+            role: "implementer",
+            objective: "Replace a - b with a + b in src/ops.rs.",
+            tester: "Test ops",
+            test_objective: "Run cargo test --offline in the ops worktree.",
+            reviewer: "Review ops",
+            review_objective: "The reviewer reads src/ops.rs and accepts the sum.",
+        },
     )
     .await
 }
@@ -95,13 +109,15 @@ async fn spawn_ops(request: &CompletionRequest<'_>) -> String {
 async fn spawn_clamp(request: &CompletionRequest<'_>) -> String {
     spawn_judged(
         request,
-        "Write clamp",
-        "implementer",
-        "The implementer adds fn clamp in src/clamp.rs.",
-        "Test clamp",
-        "Run cargo test --offline for clamp.",
-        "Review clamp",
-        "The reviewer reads src/clamp.rs and accepts it.",
+        JudgedSpawn {
+            writer: "Write clamp",
+            role: "implementer",
+            objective: "The implementer adds fn clamp in src/clamp.rs.",
+            tester: "Test clamp",
+            test_objective: "Run cargo test --offline for clamp.",
+            reviewer: "Review clamp",
+            review_objective: "The reviewer reads src/clamp.rs and accepts it.",
+        },
     )
     .await
 }
@@ -166,16 +182,17 @@ async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
     format!("{writers:?}\n{judges:?}")
 }
 
-async fn spawn_judged(
-    request: &CompletionRequest<'_>,
-    writer: &str,
-    role: &str,
-    objective: &str,
-    tester: &str,
-    test_objective: &str,
-    reviewer: &str,
-    review_objective: &str,
-) -> String {
+struct JudgedSpawn<'a> {
+    writer: &'a str,
+    role: &'a str,
+    objective: &'a str,
+    tester: &'a str,
+    test_objective: &'a str,
+    reviewer: &'a str,
+    review_objective: &'a str,
+}
+
+async fn spawn_judged(request: &CompletionRequest<'_>, spawn: JudgedSpawn<'_>) -> String {
     let spawned = request
         .tools
         .invoke(
@@ -183,20 +200,26 @@ async fn spawn_judged(
             json!({
                 "action": "spawn",
                 "tasks": [
-                    brief(writer, role, objective, "independent", Vec::<String>::new()),
                     brief(
-                        tester,
-                        "tester",
-                        test_objective,
-                        "dependent",
-                        vec![writer.to_string()],
+                        spawn.writer,
+                        spawn.role,
+                        spawn.objective,
+                        "independent",
+                        Vec::<String>::new(),
                     ),
                     brief(
-                        reviewer,
-                        "reviewer",
-                        review_objective,
+                        spawn.tester,
+                        "tester",
+                        spawn.test_objective,
                         "dependent",
-                        vec![writer.to_string()],
+                        vec![spawn.writer.to_string()],
+                    ),
+                    brief(
+                        spawn.reviewer,
+                        "reviewer",
+                        spawn.review_objective,
+                        "dependent",
+                        vec![spawn.writer.to_string()],
                     ),
                 ]
             }),
@@ -252,7 +275,7 @@ async fn run_tests(request: &CompletionRequest<'_>) -> String {
         .await;
     let shown = format!("{status:?}");
     if shown.contains("test result: ok") {
-        "test ok".to_string()
+        "test ok\nverdict: accept".to_string()
     } else {
         shown
     }
@@ -364,21 +387,7 @@ fn worktree_has(root: &Path, needle: &str) -> bool {
         } else {
             Vec::new()
         };
-    let on_run_branch = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .is_some_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .starts_with("harn/run-")
-        });
-    if on_run_branch {
-        pending.push(root.to_path_buf());
-    }
+    pending.push(root.to_path_buf());
     let mut seen = 0usize;
     while let Some(path) = pending.pop() {
         seen += 1;
@@ -441,19 +450,24 @@ impl Completer for RetryModel {
             if text.contains("Fix the add bug on a branch") {
                 return Ok(reply(spawn_then_retry(&request).await));
             }
-            if text.contains("Replace a - b with a + b") {
+            if text.contains("Run cargo test --offline")
+                || text.contains("Run the relevant build and test checks")
+            {
+                return Ok(reply(run_tests(&request).await));
+            }
+            if text.contains("reads src/ops.rs")
+                || (text.contains("Review the") && text.contains("src/ops.rs"))
+            {
+                return Ok(reply(judge_ops(&request).await));
+            }
+            if text.contains("You are the Implementer") && text.contains("Replace a - b with a + b")
+            {
                 let body = if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
                     OPS_TIMES
                 } else {
                     OPS_FIX
                 };
                 return Ok(reply(write_file(&request, "src/ops.rs", body).await));
-            }
-            if text.contains("Run cargo test --offline") {
-                return Ok(reply(run_tests(&request).await));
-            }
-            if text.contains("reads src/ops.rs") {
-                return Ok(reply(judge_ops(&request).await));
             }
             Ok(reply("unused"))
         })

@@ -37,7 +37,7 @@ impl ServerAuth {
     pub(crate) fn persist(&self) -> Result<(), ServeError> {
         #[cfg(test)]
         {
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(test))]
         {
@@ -99,7 +99,7 @@ pub(crate) fn harn_home() -> PathBuf {
 pub(crate) fn read_bearer() -> Result<String, &'static str> {
     #[cfg(test)]
     {
-        return Ok(TEST_BEARER.to_string());
+        Ok(TEST_BEARER.to_string())
     }
     #[cfg(not(test))]
     {
@@ -275,7 +275,12 @@ mod tests {
     fn any_origin_is_a_browser() {
         let mut headers = HeaderMap::new();
         assert!(!browser_origin(&headers));
-        headers.insert("origin", "http://127.0.0.1".parse().expect("origin"));
+        headers.insert(
+            "origin",
+            "http://127.0.0.1"
+                .parse()
+                .unwrap_or_else(|error| panic!("origin: {error:?}")),
+        );
         assert!(browser_origin(&headers));
     }
 }

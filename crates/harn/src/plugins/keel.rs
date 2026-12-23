@@ -617,10 +617,9 @@ async fn before_finish(
         .feedback
         .iter()
         .any(|item| item.reason_code == ReasonCode::SourceInvalid)
+        && let Ok(mut guard) = sources.lock()
     {
-        if let Ok(mut guard) = sources.lock() {
-            guard.clear();
-        }
+        guard.clear();
     }
     for item in &decision.feedback {
         done.assistant_text.push_str("\n\n");
@@ -1146,10 +1145,7 @@ mod tests {
             child: ChildReturn,
         ) -> Result<ReturnDecision, KeelError> {
             let receipt_source = match child.receipt_id {
-                Some(id) => Some(match keel::SourceId::new(format!("src_{}", id.as_str())) {
-                    Ok(source) => source,
-                    Err(err) => panic!("{err}"),
-                }),
+                Some(id) => keel::SourceId::new(format!("src_{}", id.as_str())).ok(),
                 None => None,
             };
             Ok(ReturnDecision {
@@ -1189,12 +1185,13 @@ mod tests {
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(dir.join(".agents").join("parent")).expect("dir");
+        std::fs::create_dir_all(dir.join(".agents").join("parent"))
+            .unwrap_or_else(|error| panic!("dir: {error:?}"));
         std::fs::write(
             dir.join(".agents").join("parent").join("records.json"),
             r#"[{"id":"rec1","parent_id":"parent","child_id":"childconv","label":"scout","profile":"explorer","state":"completed","run_number":1,"current_step":"","result":"done","error":"","created_at":"0","updated_at":"0","delivered":false}]"#,
         )
-        .expect("records");
+        .unwrap_or_else(|error| panic!("records: {error:?}"));
         let coordinator = crate::plugins::agents::AgentCoordinator::new(dir);
         let carry = Arc::new(Carry {
             inputs: Mutex::new(Vec::new()),

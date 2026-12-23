@@ -2483,7 +2483,8 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         });
-        let brief = parse_brief(&generic).expect("generic default");
+        let brief =
+            parse_brief(&generic).unwrap_or_else(|error| panic!("generic default: {error:?}"));
         assert_eq!(brief.role, Role::Generic);
         assert!(brief.allowed_tools.is_empty());
         let unknown_role = serde_json::json!({
@@ -2510,8 +2511,8 @@ mod tests {
             "depends_on": []
         });
         let work = std::env::temp_dir().join(format!("harn-scope-{}", std::process::id()));
-        std::fs::create_dir_all(&work).expect("workspace");
-        let brief = parse_brief(&escaped).expect("shape");
+        std::fs::create_dir_all(&work).unwrap_or_else(|error| panic!("workspace: {error:?}"));
+        let brief = parse_brief(&escaped).unwrap_or_else(|error| panic!("shape: {error:?}"));
         assert!(!scope_within(&work, &brief.scope[0]));
         let inside = serde_json::json!({
             "label": "Look",
@@ -2525,8 +2526,9 @@ mod tests {
         });
         assert!(parse_brief(&inside).is_ok());
         assert!(scope_within(&work, "src/lib.rs"));
-        std::fs::create_dir_all(work.join("src")).expect("src");
-        std::fs::write(work.join("src/lib.rs"), "fn main() {}\n").expect("file");
+        std::fs::create_dir_all(work.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
+        std::fs::write(work.join("src/lib.rs"), "fn main() {}\n")
+            .unwrap_or_else(|error| panic!("file: {error:?}"));
         assert!(chunk_scope(&work, "src/lib.rs").is_ok());
         assert!(chunk_scope(&work, "src").is_ok());
         assert!(chunk_scope(&work, ".").is_ok());
@@ -2549,7 +2551,7 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         });
-        let brief = parse_brief(&wide).expect("long scope");
+        let brief = parse_brief(&wide).unwrap_or_else(|error| panic!("long scope: {error:?}"));
         assert!(brief.scope[0].chars().count() <= 2_048);
         assert!(!brief.scope[0].is_empty());
     }
@@ -2565,7 +2567,7 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         });
-        let brief = parse_brief(&omitted).expect("brief");
+        let brief = parse_brief(&omitted).unwrap_or_else(|error| panic!("brief: {error:?}"));
         assert_eq!(brief.dependency, Dependency::Independent);
         assert!(brief.depends_on.is_empty());
         let unknown = serde_json::json!({
@@ -2647,7 +2649,7 @@ mod tests {
         task.failure = "SECRET_ERROR".to_string();
         run.tasks.push(task);
         let chart = dag_mermaid(&run);
-        let node = chart.lines().nth(1).expect("node");
+        let node = chart.lines().nth(1).unwrap_or_else(|| panic!("node"));
         assert_eq!(node.matches('"').count(), 2);
         assert_eq!(node.matches('(').count(), 1);
         assert_eq!(node.matches(')').count(), 1);
@@ -2671,7 +2673,7 @@ mod tests {
             owner: "owner-a".to_string(),
             expires_unix: 1,
         };
-        write_json(&path, &expired).expect("lease");
+        write_json(&path, &expired).unwrap_or_else(|error| panic!("lease: {error:?}"));
         assert!(take_lease(&dir, "owner-b").is_ok());
         release_lease(&dir, "owner-b");
         assert!(take_lease(&dir, "owner-c").is_ok());
@@ -3080,7 +3082,7 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         });
-        let brief = parse_brief(&mixed).expect("brief");
+        let brief = parse_brief(&mixed).unwrap_or_else(|error| panic!("brief: {error:?}"));
         assert_eq!(brief.allowed_tools, vec!["read".to_string()]);
         let omitted = serde_json::json!({
             "label": "Look",
@@ -3090,7 +3092,7 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         });
-        let brief = parse_brief(&omitted).expect("brief");
+        let brief = parse_brief(&omitted).unwrap_or_else(|error| panic!("brief: {error:?}"));
         assert_eq!(
             brief.allowed_tools,
             vec!["read".to_string(), "ls".to_string(), "grep".to_string()]
@@ -3147,7 +3149,7 @@ mod tests {
         );
         let parsed = match parse_brief_with(&brief, &policy) {
             Ok(brief) => brief,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         assert_eq!(
             parsed.allowed_tools,
@@ -3167,7 +3169,7 @@ mod tests {
         );
         let parsed = match parse_brief_with(&brief, &policy) {
             Ok(brief) => brief,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         assert_eq!(parsed.allowed_tools, vec!["read".to_string()]);
     }
@@ -3279,7 +3281,7 @@ mod tests {
             "depends_on": "[]",
             "scope": "[\"README\", \"Cargo.toml\"]"
         }))
-        .expect("string lists");
+        .unwrap_or_else(|error| panic!("string lists: {error:?}"));
         assert_eq!(
             brief.scope,
             vec!["README".to_string(), "Cargo.toml".to_string()]
@@ -3293,7 +3295,7 @@ mod tests {
             "output_format": "paths",
             "definition_of_done": "the path is cited"
         }))
-        .expect("plain scope");
+        .unwrap_or_else(|error| panic!("plain scope: {error:?}"));
         assert_eq!(one.scope, vec!["src/lib.rs".to_string()]);
         let aliased = parse_brief(&serde_json::json!({
             "label": "Project survey",
@@ -3305,7 +3307,7 @@ mod tests {
             "depends_on": "[]",
             "scope": "[\"workspace root\"]"
         }))
-        .expect("prompt and profile");
+        .unwrap_or_else(|error| panic!("prompt and profile: {error:?}"));
         assert_eq!(aliased.role, Role::Explorer);
         assert_eq!(
             aliased.objective,
@@ -3374,14 +3376,14 @@ mod tests {
         let sandbox = std::env::temp_dir().join(format!("harn-wt-{}", unix_now()));
         let root = sandbox.join("repo");
         let _ = fs::remove_dir_all(&sandbox);
-        fs::create_dir_all(&root).expect("dir");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("dir: {error:?}"));
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&["init", "-b", "dev"]);
@@ -3403,18 +3405,27 @@ mod tests {
                 &path,
                 format!("#!/bin/sh\ntouch \"{}/ran-{hook}\"\n", root.display()),
             )
-            .expect("hook");
-            let mut mode = fs::metadata(&path).expect("hook meta").permissions();
+            .unwrap_or_else(|error| panic!("hook: {error:?}"));
+            let mut mode = fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("hook meta: {error:?}"))
+                .permissions();
             std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-            fs::set_permissions(&path, mode).expect("hook mode");
+            fs::set_permissions(&path, mode).unwrap_or_else(|error| panic!("hook mode: {error:?}"));
         }
-        let tree = add_worktree(&root, "task1").expect("worktree");
+        let tree =
+            add_worktree(&root, "task1").unwrap_or_else(|error| panic!("worktree: {error:?}"));
         assert_eq!(
             tree.path.parent(),
-            Some(sandbox.canonicalize().expect("sandbox").as_path())
+            Some(
+                sandbox
+                    .canonicalize()
+                    .unwrap_or_else(|error| panic!("sandbox: {error:?}"))
+                    .as_path()
+            )
         );
         assert!(!root.join(".harn").exists());
-        fs::write(tree.path.join("note.txt"), "hello").expect("write");
+        fs::write(tree.path.join("note.txt"), "hello")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         let commit = Command::new("git")
             .arg("-C")
             .arg(&tree.path)
@@ -3427,7 +3438,7 @@ mod tests {
                 "note.txt",
             ])
             .status()
-            .expect("add");
+            .unwrap_or_else(|error| panic!("add: {error:?}"));
         assert!(commit.success());
         let commit = Command::new("git")
             .arg("-C")
@@ -3444,11 +3455,12 @@ mod tests {
                 "note",
             ])
             .status()
-            .expect("commit");
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
         assert!(commit.success());
-        merge_branch(&root, &tree.branch).expect("merge");
+        merge_branch(&root, &tree.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
         assert_eq!(
-            fs::read_to_string(root.join("note.txt")).expect("note"),
+            fs::read_to_string(root.join("note.txt"))
+                .unwrap_or_else(|error| panic!("note: {error:?}")),
             "hello"
         );
         assert!(!root.join("ran-post-checkout").exists());
@@ -3458,7 +3470,7 @@ mod tests {
             .arg(&root)
             .args(["checkout", "-b", "main"])
             .status()
-            .expect("branch");
+            .unwrap_or_else(|error| panic!("branch: {error:?}"));
         assert!(switched.success());
         let refused = merge_branch(&root, &tree.branch);
         assert!(refused.is_err(), "{refused:?}");
@@ -3466,14 +3478,14 @@ mod tests {
     }
 
     fn init_repo(root: &Path, branch: &str) {
-        fs::create_dir_all(root).expect("dir");
+        fs::create_dir_all(root).unwrap_or_else(|error| panic!("dir: {error:?}"));
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(root)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&["init", "-b", branch]);
@@ -3497,7 +3509,7 @@ mod tests {
             .arg(root)
             .args(args)
             .output()
-            .expect("git");
+            .unwrap_or_else(|error| panic!("git: {error:?}"));
         assert!(output.status.success(), "{args:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
@@ -3510,23 +3522,26 @@ mod tests {
             let _ = fs::remove_dir_all(&sandbox);
             init_repo(&root, protected);
             let before = git_text(&root, &["rev-parse", protected]);
-            let created = ensure_integration_branch(&root, "run1").expect("create");
+            let created = ensure_integration_branch(&root, "run1")
+                .unwrap_or_else(|error| panic!("create: {error:?}"));
             assert_eq!(created.as_deref(), Some("harn/run-run1"));
             assert_eq!(
                 git_text(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
                 "harn/run-run1"
             );
             assert_eq!(git_text(&root, &["rev-parse", protected]), before);
-            let again = ensure_integration_branch(&root, "run1").expect("already switched");
+            let again = ensure_integration_branch(&root, "run1")
+                .unwrap_or_else(|error| panic!("already switched: {error:?}"));
             assert_eq!(again, None);
             let switched = Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args(["checkout", protected])
                 .status()
-                .expect("checkout protected");
+                .unwrap_or_else(|error| panic!("checkout protected: {error:?}"));
             assert!(switched.success());
-            let reused = ensure_integration_branch(&root, "run1").expect("reuse");
+            let reused = ensure_integration_branch(&root, "run1")
+                .unwrap_or_else(|error| panic!("reuse: {error:?}"));
             assert_eq!(reused.as_deref(), Some("harn/run-run1"));
             assert_eq!(
                 git_text(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -3543,7 +3558,8 @@ mod tests {
         let _ = fs::remove_dir_all(&sandbox);
         init_repo(&root, "dev");
         assert_eq!(
-            ensure_integration_branch(&root, "run1").expect("skip"),
+            ensure_integration_branch(&root, "run1")
+                .unwrap_or_else(|error| panic!("skip: {error:?}")),
             None
         );
         assert_eq!(
@@ -3560,24 +3576,24 @@ mod tests {
     fn worktree_add_refuses_a_directory_inside_another_repo() {
         let root = std::env::temp_dir().join(format!("harn-wt-inner-{}", unix_now()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("dir");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("dir: {error:?}"));
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&["init", "-b", "dev"]);
         let inner = root.join("scratch");
-        fs::create_dir_all(&inner).expect("inner");
+        fs::create_dir_all(&inner).unwrap_or_else(|error| panic!("inner: {error:?}"));
         let added = add_worktree(&inner, "task1");
         assert!(matches!(added, Err(ref message) if message.contains("not a git root")));
         assert!(!inner.join(".harn").exists());
         let has_wt = fs::read_dir(&root)
-            .expect("read root")
+            .unwrap_or_else(|error| panic!("read root: {error:?}"))
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().starts_with(".harn-wt-"));
         assert!(!has_wt);
@@ -3586,7 +3602,7 @@ mod tests {
             .arg(&root)
             .args(["worktree", "list", "--porcelain"])
             .output()
-            .expect("list");
+            .unwrap_or_else(|error| panic!("list: {error:?}"));
         let text = String::from_utf8_lossy(&listed.stdout);
         assert!(!text.contains("task1"), "{text}");
         let _ = fs::remove_dir_all(&root);
@@ -3598,19 +3614,19 @@ mod tests {
         let repo = sandbox.join("jig");
         let sibling = sandbox.join("superglue");
         let _ = fs::remove_dir_all(&sandbox);
-        fs::create_dir_all(&repo).expect("repo");
-        fs::create_dir_all(&sibling).expect("sibling");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sibling).unwrap_or_else(|error| panic!("sibling: {error:?}"));
         fs::write(
             sibling.join("Cargo.toml"),
             "[package]\nname = \"superglue\"\n",
         )
-        .expect("sibling cargo");
+        .unwrap_or_else(|error| panic!("sibling cargo: {error:?}"));
         let status = Command::new("git")
             .arg("-C")
             .arg(&repo)
             .args(["init", "-q", "-b", "dev"])
             .status()
-            .expect("init");
+            .unwrap_or_else(|error| panic!("init: {error:?}"));
         assert!(status.success());
         let status = Command::new("git")
             .arg("-C")
@@ -3628,14 +3644,17 @@ mod tests {
                 "base",
             ])
             .status()
-            .expect("commit");
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
         assert!(status.success());
 
-        let tree = add_worktree(&repo, "t1").expect("worktree");
+        let tree = add_worktree(&repo, "t1").unwrap_or_else(|error| panic!("worktree: {error:?}"));
         let via_relative = tree.path.join("../superglue/Cargo.toml").canonicalize();
         assert_eq!(
-            via_relative.expect("relative sibling"),
-            sibling.join("Cargo.toml").canonicalize().expect("canon")
+            via_relative.unwrap_or_else(|error| panic!("relative sibling: {error:?}")),
+            sibling
+                .join("Cargo.toml")
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("canon: {error:?}"))
         );
         assert!(!repo.join(".harn").exists());
         assert!(!read_base(&repo, "t1").is_empty());
@@ -3796,7 +3815,7 @@ mod tests {
                 .as_nanos()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("root: {error:?}"));
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
@@ -3807,11 +3826,18 @@ mod tests {
                 .env("GIT_COMMITTER_NAME", "Harn Test")
                 .env("GIT_COMMITTER_EMAIL", "test@example.com")
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success());
         };
         git(&["init", "-q", "-b", "main"]);
-        git(&["commit", "--allow-empty", "-m", "base"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
         let tree = root.join(".mancer").join("worktrees").join("review1");
         let status = Command::new("git")
             .arg("-C")
@@ -3820,7 +3846,7 @@ mod tests {
             .arg(&tree)
             .arg("HEAD")
             .status()
-            .expect("worktree");
+            .unwrap_or_else(|error| panic!("worktree: {error:?}"));
         assert!(status.success());
         let scope = vec![".mancer/worktrees/review1/note.txt".to_string()];
         let placed = child_place(
@@ -3837,8 +3863,9 @@ mod tests {
         assert_eq!(
             PathBuf::from(&placed.worktree)
                 .canonicalize()
-                .expect("tree"),
-            tree.canonicalize().expect("review")
+                .unwrap_or_else(|error| panic!("tree: {error:?}")),
+            tree.canonicalize()
+                .unwrap_or_else(|error| panic!("review: {error:?}"))
         );
         let shared = child_place(
             &root,
@@ -3891,7 +3918,7 @@ mod tests {
             "output_format": "Diff and tests",
             "definition_of_done": "Tests pass"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         assert!(brief.objective.contains("Fix the review findings."));
         assert!(
             brief
@@ -3908,7 +3935,7 @@ mod tests {
             "output_format": "Notes",
             "definition_of_done": "Done"
         }))
-        .expect("same");
+        .unwrap_or_else(|error| panic!("same: {error:?}"));
         assert_eq!(same.objective, "Read src/lib.rs.");
     }
 
@@ -3961,18 +3988,19 @@ mod tests {
         let sandbox = std::env::temp_dir().join(format!("harn-diff-ctx-{}", unix_now()));
         let repo = sandbox.join("repo");
         let _ = fs::remove_dir_all(&sandbox);
-        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
         let git = |dir: &Path, args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&repo, &["init", "-q", "-b", "dev"]);
-        fs::write(repo.join("lib.rs"), "pub fn one() -> i32 { 1 }\n").expect("write");
+        fs::write(repo.join("lib.rs"), "pub fn one() -> i32 { 1 }\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         git(&repo, &["add", "lib.rs"]);
         git(
             &repo,
@@ -3990,8 +4018,9 @@ mod tests {
             ],
         );
 
-        let tree = add_worktree(&repo, "t1").expect("wt");
-        fs::write(tree.path.join("lib.rs"), "pub fn one() -> i32 { 2 }\n").expect("edit");
+        let tree = add_worktree(&repo, "t1").unwrap_or_else(|error| panic!("wt: {error:?}"));
+        fs::write(tree.path.join("lib.rs"), "pub fn one() -> i32 { 2 }\n")
+            .unwrap_or_else(|error| panic!("edit: {error:?}"));
         git(&tree.path, &["add", "lib.rs"]);
         git(
             &tree.path,
@@ -4030,18 +4059,19 @@ mod tests {
         let sandbox = std::env::temp_dir().join(format!("harn-diff-merged-{}", unix_now()));
         let repo = sandbox.join("repo");
         let _ = fs::remove_dir_all(&sandbox);
-        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
         let git = |dir: &Path, args: &[&str]| {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&repo, &["init", "-q", "-b", "dev"]);
-        fs::write(repo.join("lib.rs"), "pub fn one() -> i32 { 1 }\n").expect("write");
+        fs::write(repo.join("lib.rs"), "pub fn one() -> i32 { 1 }\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         git(&repo, &["add", "lib.rs"]);
         git(
             &repo,
@@ -4059,8 +4089,10 @@ mod tests {
             ],
         );
 
-        let first = add_worktree(&repo, "t1").expect("first worktree");
-        fs::write(first.path.join("lib.rs"), "pub fn one() -> i32 { 2 }\n").expect("edit");
+        let first =
+            add_worktree(&repo, "t1").unwrap_or_else(|error| panic!("first worktree: {error:?}"));
+        fs::write(first.path.join("lib.rs"), "pub fn one() -> i32 { 2 }\n")
+            .unwrap_or_else(|error| panic!("edit: {error:?}"));
         git(&first.path, &["add", "lib.rs"]);
         git(
             &first.path,
@@ -4077,9 +4109,10 @@ mod tests {
                 "change",
             ],
         );
-        merge_branch(&repo, &first.branch).expect("merge");
+        merge_branch(&repo, &first.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
 
-        let later = add_worktree(&repo, "t2").expect("later worktree");
+        let later =
+            add_worktree(&repo, "t2").unwrap_or_else(|error| panic!("later worktree: {error:?}"));
         let rev = branch_diff_context(&repo, &later.branch, Role::Reviewer);
         assert!(rev.contains("Branch diff excerpt."), "{rev}");
         assert!(rev.contains("+pub fn one() -> i32 { 2 }"), "{rev}");
@@ -4250,7 +4283,7 @@ mod tests {
     fn chunk_scope_for_role_allows_missing_safe_implementer_paths_only() {
         let work = std::env::temp_dir().join(format!("harn-missing-scope-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).expect("workspace");
+        std::fs::create_dir_all(&work).unwrap_or_else(|error| panic!("workspace: {error:?}"));
 
         assert!(chunk_scope_for_role(&work, "scripts/", Role::Implementer).is_ok());
         assert!(chunk_scope_for_role(&work, "fixtures/a/", Role::Implementer).is_ok());
@@ -4337,62 +4370,91 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-wt-deps-{stamp}"));
         let repo = root.join("repo");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&repo).expect("repo");
-        let repo = repo.canonicalize().expect("repo");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("repo: {error:?}"));
         let git = |dir: &Path, args: &[&str]| {
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         };
         git(&repo, &["init", "-q", "-b", "dev"]);
         git(&repo, &["config", "user.name", "Harn Test"]);
         git(&repo, &["config", "user.email", "harn@example.com"]);
-        fs::write(repo.join("base.txt"), "base\n").expect("write");
+        fs::write(repo.join("base.txt"), "base\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-q", "-m", "base"]);
+        git(
+            &repo,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
+        );
 
-        let a = add_worktree(&repo, "dep-a").expect("dep-a");
-        fs::write(a.path.join("a.txt"), "from a\n").expect("write a");
+        let a = add_worktree(&repo, "dep-a").unwrap_or_else(|error| panic!("dep-a: {error:?}"));
+        fs::write(a.path.join("a.txt"), "from a\n")
+            .unwrap_or_else(|error| panic!("write a: {error:?}"));
         git(&a.path, &["add", "."]);
-        git(&a.path, &["commit", "-q", "-m", "add a"]);
+        git(
+            &a.path,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "add a"],
+        );
 
-        let b = add_worktree(&repo, "dep-b").expect("dep-b");
-        fs::write(b.path.join("b.txt"), "from b\n").expect("write b");
+        let b = add_worktree(&repo, "dep-b").unwrap_or_else(|error| panic!("dep-b: {error:?}"));
+        fs::write(b.path.join("b.txt"), "from b\n")
+            .unwrap_or_else(|error| panic!("write b: {error:?}"));
         git(&b.path, &["add", "."]);
-        git(&b.path, &["commit", "-q", "-m", "add b"]);
+        git(
+            &b.path,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "add b"],
+        );
 
         let c = add_worktree_with_deps(&repo, "dep-c", &[a.branch.clone(), b.branch.clone()])
-            .expect("dep-c");
+            .unwrap_or_else(|error| panic!("dep-c: {error:?}"));
         assert!(c.path.join("a.txt").exists());
         assert!(c.path.join("b.txt").exists());
         assert!(!a.path.join("b.txt").exists());
         assert!(!b.path.join("a.txt").exists());
 
-        let seeded_head = head_sha(&c.path).expect("seeded head");
+        let seeded_head =
+            head_sha(&c.path).unwrap_or_else(|error| panic!("seeded head: {error:?}"));
         assert_eq!(read_base(&repo, "dep-c"), seeded_head);
 
-        fs::write(c.path.join("c.txt"), "from c\n").expect("write c");
+        fs::write(c.path.join("c.txt"), "from c\n")
+            .unwrap_or_else(|error| panic!("write c: {error:?}"));
         git(&c.path, &["add", "."]);
-        git(&c.path, &["commit", "-q", "-m", "add c"]);
+        git(
+            &c.path,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "add c"],
+        );
         assert_eq!(worktree_diff_base(&repo, &c.branch), seeded_head);
         let ctx = branch_diff_context(&repo, &c.branch, Role::Reviewer);
         assert!(ctx.contains("c.txt"), "{ctx}");
         assert!(!ctx.contains("a.txt"), "{ctx}");
         assert!(!ctx.contains("b.txt"), "{ctx}");
 
-        let conf_a = add_worktree(&repo, "conf-a").expect("conf-a");
-        fs::write(conf_a.path.join("base.txt"), "from conf-a\n").expect("write conf-a");
+        let conf_a =
+            add_worktree(&repo, "conf-a").unwrap_or_else(|error| panic!("conf-a: {error:?}"));
+        fs::write(conf_a.path.join("base.txt"), "from conf-a\n")
+            .unwrap_or_else(|error| panic!("write conf-a: {error:?}"));
         git(&conf_a.path, &["add", "."]);
-        git(&conf_a.path, &["commit", "-q", "-m", "conf-a"]);
+        git(
+            &conf_a.path,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "conf-a"],
+        );
 
-        let conf_b = add_worktree(&repo, "conf-b").expect("conf-b");
-        fs::write(conf_b.path.join("base.txt"), "from conf-b\n").expect("write conf-b");
+        let conf_b =
+            add_worktree(&repo, "conf-b").unwrap_or_else(|error| panic!("conf-b: {error:?}"));
+        fs::write(conf_b.path.join("base.txt"), "from conf-b\n")
+            .unwrap_or_else(|error| panic!("write conf-b: {error:?}"));
         git(&conf_b.path, &["add", "."]);
-        git(&conf_b.path, &["commit", "-q", "-m", "conf-b"]);
+        git(
+            &conf_b.path,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "conf-b"],
+        );
 
         let err = match add_worktree_with_deps(
             &repo,
@@ -4654,21 +4716,34 @@ mod tests {
             }
             parse_brief(&val)
         };
-        assert_eq!(base(None).expect("omitted").worktree, WorktreeMode::Shared);
         assert_eq!(
-            base(Some("")).expect("empty").worktree,
+            base(None)
+                .unwrap_or_else(|error| panic!("omitted: {error:?}"))
+                .worktree,
             WorktreeMode::Shared
         );
         assert_eq!(
-            base(Some("shared")).expect("shared").worktree,
+            base(Some(""))
+                .unwrap_or_else(|error| panic!("empty: {error:?}"))
+                .worktree,
             WorktreeMode::Shared
         );
         assert_eq!(
-            base(Some("isolated")).expect("isolated").worktree,
+            base(Some("shared"))
+                .unwrap_or_else(|error| panic!("shared: {error:?}"))
+                .worktree,
+            WorktreeMode::Shared
+        );
+        assert_eq!(
+            base(Some("isolated"))
+                .unwrap_or_else(|error| panic!("isolated: {error:?}"))
+                .worktree,
             WorktreeMode::Isolated
         );
         assert_eq!(
-            base(Some("auth-flow")).expect("named").worktree,
+            base(Some("auth-flow"))
+                .unwrap_or_else(|error| panic!("named: {error:?}"))
+                .worktree,
             WorktreeMode::Named("auth-flow".to_string())
         );
         assert!(base(Some("../escape")).is_err());

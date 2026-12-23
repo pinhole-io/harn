@@ -394,7 +394,7 @@ mod tests {
         superglue::Client::builder()
             .api_key("test")
             .build()
-            .expect("client")
+            .unwrap_or_else(|error| panic!("client: {error:?}"))
     }
 
     struct ScriptEdit {
@@ -416,7 +416,10 @@ mod tests {
                 .and_then(|test| test.get("evidence"))
                 .and_then(Value::as_str)
             {
-                *self.evidence.lock().expect("evidence") = evidence.to_string();
+                *self
+                    .evidence
+                    .lock()
+                    .unwrap_or_else(|error| panic!("evidence: {error:?}")) = evidence.to_string();
             }
             let attempt = state
                 .get("edit")
@@ -473,8 +476,12 @@ mod tests {
             calls: AtomicUsize::new(0),
             fail_first: Some(0),
         });
-        let graph = code_edit_graph(Arc::clone(&edit) as Arc<dyn GraphCall>, test).unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        let graph = code_edit_graph(Arc::clone(&edit) as Arc<dyn GraphCall>, test)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("draft"));
         assert_eq!(edit.calls.load(Ordering::SeqCst), 1);
     }
@@ -494,12 +501,21 @@ mod tests {
             Arc::clone(&edit) as Arc<dyn GraphCall>,
             Arc::clone(&test) as Arc<dyn GraphCall>,
         )
-        .unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("fixed"));
         assert_eq!(edit.calls.load(Ordering::SeqCst), 2);
         assert_eq!(test.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(edit.evidence.lock().expect("evidence").as_str(), "fail");
+        assert_eq!(
+            edit.evidence
+                .lock()
+                .unwrap_or_else(|error| panic!("evidence: {error:?}"))
+                .as_str(),
+            "fail"
+        );
     }
 
     #[tokio::test]
@@ -513,11 +529,11 @@ mod tests {
             calls: AtomicUsize::new(0),
             fail_first: None,
         });
-        let graph = code_edit_graph(edit, test).unwrap();
+        let graph = code_edit_graph(edit, test).unwrap_or_else(|error| panic!("{error:?}"));
         let run = client()
             .run_graph_traced(&graph, json!({}))
             .await
-            .expect("cap routes to report");
+            .unwrap_or_else(|error| panic!("cap routes to report: {error:?}"));
         assert_eq!(run.value(), &json!("fixed\n\nfail"));
     }
 
@@ -532,8 +548,12 @@ mod tests {
             calls: AtomicUsize::new(0),
             fail_first: None,
         });
-        let graph = code_edit_graph(edit, Arc::clone(&test) as Arc<dyn GraphCall>).unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        let graph = code_edit_graph(edit, Arc::clone(&test) as Arc<dyn GraphCall>)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("draft"));
         assert_eq!(test.calls.load(Ordering::SeqCst), 0);
     }
@@ -557,9 +577,12 @@ mod tests {
             calls: AtomicUsize::new(0),
             fail_first: None,
         });
-        let graph =
-            code_edit_graph(Arc::new(StopEdit), Arc::clone(&test) as Arc<dyn GraphCall>).unwrap();
-        let run = client().run_graph_traced(&graph, json!({})).await.unwrap();
+        let graph = code_edit_graph(Arc::new(StopEdit), Arc::clone(&test) as Arc<dyn GraphCall>)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let run = client()
+            .run_graph_traced(&graph, json!({}))
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(run.value(), &json!("exceeded max tool rounds (8)"));
         assert_eq!(test.calls.load(Ordering::SeqCst), 0);
     }
@@ -580,7 +603,10 @@ mod tests {
                     + 'a,
             >,
         > {
-            let mut guard = self.seen_messages.lock().expect("seen");
+            let mut guard = self
+                .seen_messages
+                .lock()
+                .unwrap_or_else(|error| panic!("seen: {error:?}"));
             let attempt = guard.len() + 1;
             guard.push(request.messages.to_vec());
             drop(guard);
@@ -608,7 +634,10 @@ mod tests {
             &self,
             _arguments: Value,
         ) -> Result<Value, superglue::tools::ToolInvokeError> {
-            let mut guard = self.responses.lock().expect("responses");
+            let mut guard = self
+                .responses
+                .lock()
+                .unwrap_or_else(|error| panic!("responses: {error:?}"));
             Ok(guard
                 .pop_front()
                 .unwrap_or_else(|| json!({"ok": true, "exit_code": 0})))
@@ -633,14 +662,14 @@ mod tests {
                 ])),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         tools
             .register(Arc::new(SequencedTool {
                 name: "shell",
                 responses: std::sync::Mutex::new(shell_responses.into()),
             }))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         let bus = Arc::new(crate::turns::ToolBus::new(Arc::clone(&log), "test"));
         let model = Arc::new(std::sync::Mutex::new("test-model".to_string()));
         let thinking = Arc::new(std::sync::Mutex::new("none".to_string()));
@@ -714,7 +743,10 @@ mod tests {
         };
         assert_eq!(finished.reply.text, "attempt-2");
 
-        let seen = completer.seen_messages.lock().expect("seen");
+        let seen = completer
+            .seen_messages
+            .lock()
+            .unwrap_or_else(|error| panic!("seen: {error:?}"));
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].len(), 1);
         assert_eq!(seen[1].len(), 3);
@@ -759,7 +791,14 @@ mod tests {
             Ok(finished) => finished,
             Err(stop) => panic!("unexpected stop: {}", stop.as_str()),
         };
-        assert_eq!(completer.seen_messages.lock().expect("seen").len(), 2);
+        assert_eq!(
+            completer
+                .seen_messages
+                .lock()
+                .unwrap_or_else(|error| panic!("seen: {error:?}"))
+                .len(),
+            2
+        );
         assert!(finished.reply.text.contains("identical   panic"));
     }
 }

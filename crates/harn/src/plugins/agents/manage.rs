@@ -521,7 +521,7 @@ mod tests {
             .arg(dir)
             .args(args)
             .status()
-            .expect("git");
+            .unwrap_or_else(|error| panic!("git: {error:?}"));
         assert!(status.success(), "{args:?}");
     }
 
@@ -531,8 +531,10 @@ mod tests {
         let sandbox = std::env::temp_dir().join(format!("harn-manage-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&sandbox);
         let root = sandbox.join("repo");
-        fs::create_dir_all(&root).expect("dir");
-        let root = root.canonicalize().expect("canonical");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("dir: {error:?}"));
+        let root = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical: {error:?}"));
         git(&root, &["init", "-q", "-b", "dev"]);
         git(
             &root,
@@ -549,27 +551,35 @@ mod tests {
                 "base",
             ],
         );
-        let tree = add_worktree(&root, "task1").expect("worktree");
+        let tree =
+            add_worktree(&root, "task1").unwrap_or_else(|error| panic!("worktree: {error:?}"));
         assert_eq!(tree.path.parent(), root.parent());
-        fs::write(tree.path.join("note.txt"), "hello").expect("write");
+        fs::write(tree.path.join("note.txt"), "hello")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         let committed =
             commit_worktree(&root, &tree.path, &tree.branch, "harn sub-agent task1", &[])
-                .expect("commit");
+                .unwrap_or_else(|error| panic!("commit: {error:?}"));
         assert!(committed);
-        let listed = list_rows(&root).expect("list");
+        let listed = list_rows(&root).unwrap_or_else(|error| panic!("list: {error:?}"));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].branch, "harn/task1");
         assert!(!listed[0].base_ref.is_empty());
-        let diff = diff_text(&root, &tree.branch, None).expect("diff");
+        let diff =
+            diff_text(&root, &tree.branch, None).unwrap_or_else(|error| panic!("diff: {error:?}"));
         assert!(diff.contains("note.txt"), "{diff}");
-        merge_branch(&root, &tree.branch).expect("merge");
+        merge_branch(&root, &tree.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
         assert_eq!(
-            fs::read_to_string(root.join("note.txt")).expect("note"),
+            fs::read_to_string(root.join("note.txt"))
+                .unwrap_or_else(|error| panic!("note: {error:?}")),
             "hello"
         );
-        remove_task(&root, &tree.branch, false).expect("remove");
+        remove_task(&root, &tree.branch, false).unwrap_or_else(|error| panic!("remove: {error:?}"));
         assert!(!tree.path.exists());
-        assert!(list_rows(&root).expect("list after remove").is_empty());
+        assert!(
+            list_rows(&root)
+                .unwrap_or_else(|error| panic!("list after remove: {error:?}"))
+                .is_empty()
+        );
         assert!(remove_task(&root, "main", false).is_err());
         assert!(remove_task(&root, "harn/../other", false).is_err());
         let _ = fs::remove_dir_all(&sandbox);
@@ -619,9 +629,11 @@ mod tests {
         let repo = sandbox.join("repo");
         let sessions = sandbox.join("sessions");
         let _ = fs::remove_dir_all(&sandbox);
-        fs::create_dir_all(&repo).expect("repo");
-        fs::create_dir_all(&sessions).expect("sessions");
-        let repo = repo.canonicalize().expect("canonical");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical: {error:?}"));
         git(&repo, &["init", "-q", "-b", branch]);
         git(
             &repo,
@@ -672,7 +684,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager"),
+            .unwrap_or_else(|error| panic!("manager: {error:?}")),
         );
         coordinator
             .set_manager(std::sync::Arc::downgrade(&manager))
@@ -685,7 +697,7 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("parent");
+            .unwrap_or_else(|error| panic!("parent: {error:?}"));
         let parent = hub.conversation_id();
         let tool = super::ManageWorktrees::new(std::sync::Arc::clone(&coordinator), parent.clone());
         (sandbox, repo, coordinator, parent, tool, manager)
@@ -705,15 +717,17 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = crate::plugins::agents::swarm::new_run("run-1".to_string(), "fix");
         let mut task = crate::plugins::agents::swarm::new_task(task_id.to_string(), brief);
         task.status = status;
         task.branch = format!("harn/{task_id}");
         run.tasks.push(task);
         let dir = crate::plugins::agents::swarm::run_dir(sessions, parent, "run-1");
-        crate::plugins::agents::swarm::save_run(&dir, &run).expect("save");
-        crate::plugins::agents::swarm::set_open_run(sessions, parent, "run-1").expect("open");
+        crate::plugins::agents::swarm::save_run(&dir, &run)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        crate::plugins::agents::swarm::set_open_run(sessions, parent, "run-1")
+            .unwrap_or_else(|error| panic!("open: {error:?}"));
     }
 
     #[tokio::test]
@@ -728,7 +742,7 @@ mod tests {
         let merged = tool
             .call(serde_json::json!({"action": "merge", "branch": "harn/task-impl"}))
             .await
-            .expect("merge json");
+            .unwrap_or_else(|error| panic!("merge json: {error:?}"));
         assert_eq!(merged["ok"], false);
         assert!(
             merged["error"]
@@ -757,7 +771,7 @@ mod tests {
         let merged = tool
             .call(serde_json::json!({"action": "merge", "branch": "harn/missing"}))
             .await
-            .expect("failed merge stays data");
+            .unwrap_or_else(|error| panic!("failed merge stays data: {error:?}"));
         assert_eq!(merged["ok"], false);
         assert!(merged.get("error").is_some(), "{merged}");
         let _ = fs::remove_dir_all(&sandbox);
@@ -770,8 +784,10 @@ mod tests {
             std::env::temp_dir().join(format!("harn-manage-clean-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&sandbox);
         let root = sandbox.join("repo");
-        fs::create_dir_all(&root).expect("dir");
-        let root = root.canonicalize().expect("canonical");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("dir: {error:?}"));
+        let root = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical: {error:?}"));
         git(&root, &["init", "-q", "-b", "dev"]);
         git(
             &root,
@@ -788,11 +804,17 @@ mod tests {
                 "base",
             ],
         );
-        let clean = add_worktree(&root, "clean1").expect("clean wt");
-        fs::write(clean.path.join("a.txt"), "ok").expect("write");
-        commit_worktree(&root, &clean.path, &clean.branch, "harn: clean", &[]).expect("commit");
-        merge_branch(&root, &clean.branch).expect("merge");
-        assert!(super::cleanup_merged_worktree(&root, &clean.branch).expect("cleanup"));
+        let clean =
+            add_worktree(&root, "clean1").unwrap_or_else(|error| panic!("clean wt: {error:?}"));
+        fs::write(clean.path.join("a.txt"), "ok")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
+        commit_worktree(&root, &clean.path, &clean.branch, "harn: clean", &[])
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
+        merge_branch(&root, &clean.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
+        assert!(
+            super::cleanup_merged_worktree(&root, &clean.branch)
+                .unwrap_or_else(|error| panic!("cleanup: {error:?}"))
+        );
         assert!(!clean.path.exists());
         assert!(!crate::plugins::agents::swarm::branch_exists(
             &root,
@@ -800,12 +822,19 @@ mod tests {
         ));
         assert!(crate::plugins::agents::swarm::read_base(&root, "clean1").is_empty());
 
-        let dirty = add_worktree(&root, "dirty1").expect("dirty wt");
-        fs::write(dirty.path.join("b.txt"), "saved").expect("write");
-        commit_worktree(&root, &dirty.path, &dirty.branch, "harn: dirty", &[]).expect("commit");
-        merge_branch(&root, &dirty.branch).expect("merge");
-        fs::write(dirty.path.join("uncommitted.txt"), "keep").expect("uncommitted");
-        assert!(!super::cleanup_merged_worktree(&root, &dirty.branch).expect("skip dirty"));
+        let dirty =
+            add_worktree(&root, "dirty1").unwrap_or_else(|error| panic!("dirty wt: {error:?}"));
+        fs::write(dirty.path.join("b.txt"), "saved")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
+        commit_worktree(&root, &dirty.path, &dirty.branch, "harn: dirty", &[])
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
+        merge_branch(&root, &dirty.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
+        fs::write(dirty.path.join("uncommitted.txt"), "keep")
+            .unwrap_or_else(|error| panic!("uncommitted: {error:?}"));
+        assert!(
+            !super::cleanup_merged_worktree(&root, &dirty.branch)
+                .unwrap_or_else(|error| panic!("skip dirty: {error:?}"))
+        );
         assert!(dirty.path.exists());
         assert!(crate::plugins::agents::swarm::branch_exists(
             &root,
@@ -822,8 +851,10 @@ mod tests {
             std::env::temp_dir().join(format!("harn-manage-many-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&sandbox);
         let root = sandbox.join("repo");
-        fs::create_dir_all(&root).expect("dir");
-        let root = root.canonicalize().expect("canonical");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("dir: {error:?}"));
+        let root = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical: {error:?}"));
         git(&root, &["init", "-q", "-b", "dev"]);
         git(
             &root,
@@ -840,10 +871,12 @@ mod tests {
                 "base",
             ],
         );
-        let merged = add_worktree(&root, "ok1").expect("ok wt");
-        fs::write(merged.path.join("ok.txt"), "ok").expect("write");
-        commit_worktree(&root, &merged.path, &merged.branch, "harn: ok", &[]).expect("commit");
-        merge_branch(&root, &merged.branch).expect("merge");
+        let merged = add_worktree(&root, "ok1").unwrap_or_else(|error| panic!("ok wt: {error:?}"));
+        fs::write(merged.path.join("ok.txt"), "ok")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
+        commit_worktree(&root, &merged.path, &merged.branch, "harn: ok", &[])
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
+        merge_branch(&root, &merged.branch).unwrap_or_else(|error| panic!("merge: {error:?}"));
 
         let report = super::remove_many(
             &root,
@@ -854,7 +887,7 @@ mod tests {
             ],
             false,
         )
-        .expect("report");
+        .unwrap_or_else(|error| panic!("report: {error:?}"));
         assert_eq!(report.skipped, vec!["harn/never-existed".to_string()]);
         assert_eq!(report.removed, vec![merged.branch]);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);

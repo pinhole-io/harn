@@ -78,16 +78,28 @@ pub(crate) async fn run_prompt(
         return Err(detail(rejected(&ack.error)));
     }
     follow(
-        cx,
-        base_url,
-        choices,
-        session_id,
-        &command_id,
+        Follow {
+            cx,
+            base_url,
+            choices,
+            session_id,
+            command_id: &command_id,
+            elicitation,
+            cancel,
+        },
         stream,
-        elicitation,
-        cancel,
     )
     .await
+}
+
+struct Follow<'a> {
+    cx: &'a Conn,
+    base_url: &'a str,
+    choices: &'a Choices,
+    session_id: &'a str,
+    command_id: &'a str,
+    elicitation: bool,
+    cancel: &'a CancellationToken,
 }
 
 async fn finish_builtin(
@@ -170,28 +182,22 @@ async fn skill_or_submit(
 }
 
 async fn follow(
-    cx: &Conn,
-    base_url: &str,
-    choices: &Choices,
-    session_id: &str,
-    command_id: &str,
+    turn: Follow<'_>,
     mut stream: crate::client::EventStream,
-    elicitation: bool,
-    cancel: &CancellationToken,
 ) -> Result<StopReason, TurnFault> {
     let mut stream_state = StreamState::default();
     let mut pending: JoinSet<Result<(), TurnFault>> = JoinSet::new();
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = turn.cancel.cancelled() => {
                 pending.abort_all();
                 return Ok(StopReason::Cancelled);
             }
             joined = pending.join_next(), if !pending.is_empty() => {
                 match joined {
                     Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(err))) if fault_is_cancel(&err) || cancel.is_cancelled() => {
+                    Some(Ok(Err(err))) if fault_is_cancel(&err) || turn.cancel.is_cancelled() => {
                         pending.abort_all();
                         return Ok(StopReason::Cancelled);
                     }
@@ -220,13 +226,7 @@ async fn follow(
                     return Err(detail("event stream ended"));
                 };
                 let applied = apply_batch(
-                    cx,
-                    base_url,
-                    choices,
-                    session_id,
-                    command_id,
-                    elicitation,
-                    cancel,
+                    &turn,
                     &mut stream_state,
                     &mut pending,
                     batch,
@@ -249,13 +249,7 @@ async fn follow(
 }
 
 async fn apply_batch(
-    cx: &Conn,
-    base_url: &str,
-    choices: &Choices,
-    session_id: &str,
-    command_id: &str,
-    elicitation: bool,
-    cancel: &CancellationToken,
+    turn: &Follow<'_>,
     stream_state: &mut StreamState,
     pending: &mut JoinSet<Result<(), TurnFault>>,
     batch: Vec<v1::AgentEventEnvelope>,
@@ -268,30 +262,31 @@ async fn apply_batch(
             return Err(detail(fault));
         }
         if let Some(Event::SessionChanged(changed)) = event.event.as_ref() {
-            if changed_session_ends_turn(&envelope.conversation_id, changed, session_id) {
+            if changed_session_ends_turn(&envelope.conversation_id, changed, turn.session_id) {
                 return Ok(Some(StopReason::EndTurn));
             }
             continue;
         }
         if let Some(reason) = mapping::stop_reason(&event)
-            && event_command(&event).is_none_or(|id| id == command_id)
+            && event_command(&event).is_none_or(|id| id == turn.command_id)
         {
             if let Some(message) = failure_message(&event) {
                 return Err(detail(message));
             }
-            emit(cx, choices, session_id, &event, stream_state).await?;
+            emit(turn.cx, turn.choices, turn.session_id, &event, stream_state).await?;
             return Ok(Some(reason));
         }
-        if event_command(&event).is_some_and(|id| id != command_id) {
+        if event_command(&event).is_some_and(|id| id != turn.command_id) {
             continue;
         }
         match event.event.as_ref() {
             Some(Event::InputRequest(request)) => {
                 let request = request.clone();
-                let cx = cx.clone();
-                let base_url = base_url.to_string();
-                let session_id = session_id.to_string();
-                let cancel = cancel.clone();
+                let cx = turn.cx.clone();
+                let base_url = turn.base_url.to_string();
+                let session_id = turn.session_id.to_string();
+                let cancel = turn.cancel.clone();
+                let elicitation = turn.elicitation;
                 pending.spawn(async move {
                     editor::answer_input(
                         &cx,
@@ -306,15 +301,15 @@ async fn apply_batch(
             }
             Some(Event::ClientRequest(request)) => {
                 let request = request.clone();
-                let cx = cx.clone();
-                let base_url = base_url.to_string();
-                let session_id = session_id.to_string();
-                let cancel = cancel.clone();
+                let cx = turn.cx.clone();
+                let base_url = turn.base_url.to_string();
+                let session_id = turn.session_id.to_string();
+                let cancel = turn.cancel.clone();
                 pending.spawn(async move {
                     editor::answer_client(&cx, &base_url, &session_id, &request, &cancel).await
                 });
             }
-            _ => emit(cx, choices, session_id, &event, stream_state).await?,
+            _ => emit(turn.cx, turn.choices, turn.session_id, &event, stream_state).await?,
         }
     }
     Ok(None)
@@ -668,6 +663,17 @@ pub(crate) async fn publish_commands(cx: &Conn, base_url: &str, session_id: &str
     ));
 }
 
+fn submit_command(command_id: &str, text: &str, images: Vec<v1::ImageAttachment>) -> v1::UiCommand {
+    command::ui(
+        command_id,
+        v1::ui_command::Command::Submit(v1::Submit {
+            text: text.to_string(),
+            unattended: false,
+            images,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::failure_message;
@@ -694,7 +700,7 @@ mod tests {
                 code: 0,
             })),
         };
-        let message = failure_message(&failed).expect("model error");
+        let message = failure_message(&failed).unwrap_or_else(|| panic!("model error"));
         assert!(message.contains("provider openai"));
         assert!(!message.contains("sk-"));
         let cancelled = v1::AgentEvent {
@@ -799,15 +805,4 @@ mod tests {
             })),
         }
     }
-}
-
-fn submit_command(command_id: &str, text: &str, images: Vec<v1::ImageAttachment>) -> v1::UiCommand {
-    command::ui(
-        command_id,
-        v1::ui_command::Command::Submit(v1::Submit {
-            text: text.to_string(),
-            unattended: false,
-            images,
-        }),
-    )
 }

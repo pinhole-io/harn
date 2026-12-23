@@ -321,10 +321,10 @@ mod tests {
             ..PolicySpec::default()
         };
         let merged =
-            PolicySpec::merge(user, package.clone()).unwrap_or_else(|error| panic!("{error}"));
+            PolicySpec::merge(user, package.clone()).unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(merged.note.as_deref(), Some("user rule"));
         let package_only = PolicySpec::merge(PolicySpec::default(), package)
-            .unwrap_or_else(|error| panic!("{error}"));
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(package_only.note.as_deref(), Some("package rule"));
     }
 }

@@ -37,6 +37,30 @@ fn server_slots(cap: u32) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(cap as usize))
 }
 
+/// Reuse a judge only when it covers this group and does not wait on another implementer.
+fn judge_matches_group(
+    task: &swarm::SwarmTask,
+    group: &[swarm::SwarmTask],
+    run: &swarm::SwarmRun,
+) -> bool {
+    let covers = group.iter().all(|impl_task| {
+        task.brief
+            .depends_on
+            .iter()
+            .any(|dep| names_task(impl_task, dep))
+    });
+    if !covers {
+        return false;
+    }
+    task.brief.depends_on.iter().all(|dep| {
+        run.tasks.iter().all(|other| {
+            !names_task(other, dep)
+                || other.brief.role != Role::Implementer
+                || group.iter().any(|member| member.id == other.id)
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AgentProfile {
@@ -241,6 +265,15 @@ impl Drop for LeadGraphGuard {
         };
         set.remove(&self.parent_id);
     }
+}
+
+/// One named worktree and the implementer tasks that share it.
+struct NamedWaveGroup {
+    worktree: String,
+    branch: String,
+    ids: Vec<String>,
+    scopes: Vec<String>,
+    label: String,
 }
 
 impl AgentCoordinator {
@@ -1348,16 +1381,16 @@ Review them before using them:\n",
             coordinator
                 .update(&record, AgentState::Running, "running", "", "")
                 .await;
-            let report = run_child(
+            let report = run_child(ChildLaunch {
                 runtime,
                 prompt,
-                cancel.clone(),
-                Arc::clone(&coordinator),
-                record.parent_id.clone(),
-                record.id.clone(),
-                coordinator.shutdown.clone(),
+                cancel: cancel.clone(),
+                coordinator: Arc::clone(&coordinator),
+                parent_id: record.parent_id.clone(),
+                agent_id: record.id.clone(),
+                shutdown: coordinator.shutdown.clone(),
                 timeout,
-            )
+            })
             .await;
             let (state, output, error, outcome) = match report.outcome {
                 ChildOutcome::Completed => (
@@ -1496,7 +1529,7 @@ Review them before using them:\n",
             report.last_shell_ok = false;
             report.shell_failures.clear();
             report.text = format!(
-                "{}\nHarn could not commit the worktree: {error}",
+                "{}\nHarn could not commit the worktree: {error:?}",
                 report.text
             );
         }
@@ -1798,7 +1831,7 @@ Review them before using them:\n",
         awaiting_ids: &[String],
     ) -> Vec<String> {
         let workspace = self.conversation_workspace(parent_id).await;
-        let groups: Vec<(String, String, Vec<String>, Vec<String>, String)> = {
+        let groups: Vec<NamedWaveGroup> = {
             let _guard = self.runs.lock().await;
             let Some(run_id) = open_run_id(&self.root, parent_id) else {
                 return awaiting_ids.to_vec();
@@ -1806,7 +1839,7 @@ Review them before using them:\n",
             let Some(run) = load_run(&run_dir(&self.root, parent_id, &run_id)) else {
                 return awaiting_ids.to_vec();
             };
-            let mut grouped: Vec<(String, String, Vec<String>, Vec<String>, String)> = Vec::new();
+            let mut grouped: Vec<NamedWaveGroup> = Vec::new();
             for impl_id in awaiting_ids {
                 let Some(task) = run.tasks.iter().find(|task| {
                     task.id == *impl_id
@@ -1817,24 +1850,24 @@ Review them before using them:\n",
                 }) else {
                     continue;
                 };
-                if let Some((_, _, ids, scopes, _)) = grouped
+                if let Some(group) = grouped
                     .iter_mut()
-                    .find(|(wt, br, _, _, _)| wt == &task.worktree && br == &task.branch)
+                    .find(|group| group.worktree == task.worktree && group.branch == task.branch)
                 {
-                    ids.push(task.id.clone());
-                    for s in &task.brief.scope {
-                        if !scopes.contains(s) {
-                            scopes.push(s.clone());
+                    group.ids.push(task.id.clone());
+                    for scope in &task.brief.scope {
+                        if !group.scopes.contains(scope) {
+                            group.scopes.push(scope.clone());
                         }
                     }
                 } else {
-                    grouped.push((
-                        task.worktree.clone(),
-                        task.branch.clone(),
-                        vec![task.id.clone()],
-                        task.brief.scope.clone(),
-                        task.brief.label.clone(),
-                    ));
+                    grouped.push(NamedWaveGroup {
+                        worktree: task.worktree.clone(),
+                        branch: task.branch.clone(),
+                        ids: vec![task.id.clone()],
+                        scopes: task.brief.scope.clone(),
+                        label: task.brief.label.clone(),
+                    });
                 }
             }
             grouped
@@ -1844,25 +1877,25 @@ Review them before using them:\n",
         }
         let mut failed_ids = HashSet::new();
         let mut failed_errors: Vec<(Vec<String>, String)> = Vec::new();
-        for (worktree, branch, ids, scope, first_label) in groups {
-            let message = if ids.len() == 1 {
-                format!("harn: {first_label}")
+        for group in groups {
+            let message = if group.ids.len() == 1 {
+                format!("harn: {}", group.label)
             } else {
-                format!("harn: {branch} ({} tasks)", ids.len())
+                format!("harn: {} ({} tasks)", group.branch, group.ids.len())
             };
             if let Err(err) = launch::commit_worktree(
                 workspace.clone(),
-                PathBuf::from(&worktree),
-                branch,
+                PathBuf::from(&group.worktree),
+                group.branch,
                 message,
-                scope,
+                group.scopes,
             )
             .await
             {
-                for id in &ids {
+                for id in &group.ids {
                     failed_ids.insert(id.clone());
                 }
-                failed_errors.push((ids, err));
+                failed_errors.push((group.ids, err));
             }
         }
         if !failed_errors.is_empty() {
@@ -1992,12 +2025,7 @@ Review them before using them:\n",
                     .find(|task| {
                         task.brief.role == Role::Tester
                             && !matches!(task.status, TaskStatus::Failed | TaskStatus::Stopped)
-                            && group.iter().all(|impl_task| {
-                                task.brief
-                                    .depends_on
-                                    .iter()
-                                    .any(|dep| names_task(impl_task, dep))
-                            })
+                            && judge_matches_group(task, &group, &run)
                     })
                     .map(|task| task.id.clone());
                 let tester_id = if let Some(id) = existing_tester {
@@ -2041,12 +2069,7 @@ Review them before using them:\n",
                     .find(|task| {
                         task.brief.role == Role::Reviewer
                             && !matches!(task.status, TaskStatus::Failed | TaskStatus::Stopped)
-                            && group.iter().all(|impl_task| {
-                                task.brief
-                                    .depends_on
-                                    .iter()
-                                    .any(|dep| names_task(impl_task, dep))
-                            })
+                            && judge_matches_group(task, &group, &run)
                     })
                     .map(|task| task.id.clone());
                 if let Some(id) = existing_reviewer {
@@ -2408,7 +2431,7 @@ fn valid_parent_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
-async fn run_child(
+struct ChildLaunch {
     runtime: Arc<TurnHub>,
     prompt: String,
     cancel: CancellationToken,
@@ -2417,7 +2440,19 @@ async fn run_child(
     agent_id: String,
     shutdown: CancellationToken,
     timeout: Duration,
-) -> ChildReport {
+}
+
+async fn run_child(launch: ChildLaunch) -> ChildReport {
+    let ChildLaunch {
+        runtime,
+        prompt,
+        cancel,
+        coordinator,
+        parent_id,
+        agent_id,
+        shutdown,
+        timeout,
+    } = launch;
     let command_id = unique_id();
     let mut subscription = runtime.subscribe(0).await;
     let command = v1::UiCommand {
@@ -2859,7 +2894,7 @@ mod tests {
             "dependency": "independent",
             "depends_on": []
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         assert_eq!(
             coordinator.enqueue("parent", vec![brief]).await,
             Err(swarm::CHUNK_SCOPE)
@@ -2878,7 +2913,7 @@ mod tests {
             "dependency": "dependent",
             "depends_on": ["not-ready"]
         }))
-        .expect("brief")
+        .unwrap_or_else(|error| panic!("brief: {error:?}"))
     }
 
     #[tokio::test]
@@ -2896,8 +2931,9 @@ mod tests {
         let mut run = new_run("run".to_string(), "compare");
         run.tasks
             .push(new_task("a".to_string(), explorer_brief("look")));
-        save_run(&run_dir(&root, "parent", "run"), &run).expect("save");
-        set_open_run(&root, "parent", "run").expect("current");
+        save_run(&run_dir(&root, "parent", "run"), &run)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&root, "parent", "run").unwrap_or_else(|error| panic!("current: {error:?}"));
         let chart = coordinator.graph_text("parent").await;
         assert!(chart.contains("n0(\"a · explorer · pending\")"));
         assert!(!chart.contains("Read the crate."));
@@ -2918,32 +2954,34 @@ mod tests {
         let parent = "parent";
         let mut old = new_run("old-run".to_string(), "old request");
         old.status = swarm::RunStatus::Stopped;
-        save_run(&run_dir(&root, parent, "old-run"), &old).expect("save");
-        set_open_run(&root, parent, "old-run").expect("current");
+        save_run(&run_dir(&root, parent, "old-run"), &old)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&root, parent, "old-run").unwrap_or_else(|error| panic!("current: {error:?}"));
 
         let summary = coordinator
             .begin_turn(parent, "turn-1", "review the crate")
             .await
-            .expect("begin");
+            .unwrap_or_else(|error| panic!("begin: {error:?}"));
         assert!(summary.contains("Active"));
-        let run_id = open_run_id(&root, parent).expect("open");
+        let run_id = open_run_id(&root, parent).unwrap_or_else(|| panic!("open"));
         assert_ne!(run_id, "old-run");
-        let run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        let run = load_run(&run_dir(&root, parent, &run_id)).unwrap_or_else(|| panic!("run"));
         assert_eq!(run.status, swarm::RunStatus::Active);
         assert_eq!(run.request, "review the crate");
-        let old = load_run(&run_dir(&root, parent, "old-run")).expect("old");
+        let old = load_run(&run_dir(&root, parent, "old-run")).unwrap_or_else(|| panic!("old"));
         assert_eq!(old.status, swarm::RunStatus::Stopped);
 
         let spawned = coordinator
             .enqueue(parent, vec![explorer_brief("look")])
             .await
-            .expect("spawn");
+            .unwrap_or_else(|error| panic!("spawn: {error:?}"));
         assert_eq!(spawned.len(), 1);
 
-        let mut run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        let mut run = load_run(&run_dir(&root, parent, &run_id)).unwrap_or_else(|| panic!("run"));
         run.status = swarm::RunStatus::Stopped;
         run.report = "Stopped: run step cap.".to_string();
-        save_run(&run_dir(&root, parent, &run_id), &run).expect("stop");
+        save_run(&run_dir(&root, parent, &run_id), &run)
+            .unwrap_or_else(|error| panic!("stop: {error:?}"));
         assert_eq!(
             coordinator
                 .enqueue(parent, vec![explorer_brief("again")])
@@ -2971,16 +3009,17 @@ mod tests {
         let mut task = new_task("git".to_string(), explorer_brief("git"));
         task.status = swarm::TaskStatus::Verified;
         run.tasks.push(task);
-        save_run(&run_dir(&root, parent, "run"), &run).expect("save");
-        set_open_run(&root, parent, "run").expect("current");
+        save_run(&run_dir(&root, parent, "run"), &run)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&root, parent, "run").unwrap_or_else(|error| panic!("current: {error:?}"));
 
         let spawned = coordinator
             .enqueue(parent, vec![explorer_brief("audit")])
             .await
-            .expect("next wave");
+            .unwrap_or_else(|error| panic!("next wave: {error:?}"));
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0]["label"], "audit");
-        let run = load_run(&run_dir(&root, parent, "run")).expect("run");
+        let run = load_run(&run_dir(&root, parent, "run")).unwrap_or_else(|| panic!("run"));
         assert_eq!(run.status, swarm::RunStatus::Active);
         assert_eq!(run.tasks.len(), 2);
         assert_eq!(run.tasks[1].brief.label, "audit");
@@ -3006,8 +3045,9 @@ mod tests {
         failed.status = swarm::TaskStatus::Failed;
         run.tasks.push(live);
         run.tasks.push(failed);
-        save_run(&run_dir(&root, parent, "run"), &run).expect("save");
-        set_open_run(&root, parent, "run").expect("current");
+        save_run(&run_dir(&root, parent, "run"), &run)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&root, parent, "run").unwrap_or_else(|error| panic!("current: {error:?}"));
 
         let spawned = coordinator
             .enqueue(
@@ -3018,11 +3058,11 @@ mod tests {
                 ],
             )
             .await
-            .expect("replacement");
+            .unwrap_or_else(|error| panic!("replacement: {error:?}"));
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0]["label"], "Review diff");
         assert_eq!(spawned[0]["status"], "pending");
-        let run = load_run(&run_dir(&root, parent, "run")).expect("run");
+        let run = load_run(&run_dir(&root, parent, "run")).unwrap_or_else(|| panic!("run"));
         assert_eq!(run.tasks.len(), 3);
         assert_eq!(run.tasks[0].id, "verify");
         assert_eq!(run.tasks[0].status, swarm::TaskStatus::Running);
@@ -3057,7 +3097,7 @@ mod tests {
             updated_at: "0".to_string(),
             delivered: false,
         };
-        save_records(&root, parent, &[record]).expect("save");
+        save_records(&root, parent, &[record]).unwrap_or_else(|error| panic!("save: {error:?}"));
 
         let coordinator = AgentCoordinator::new(root.clone());
         let kept = load_records(&root, parent);
@@ -3085,19 +3125,20 @@ mod tests {
         old.tasks
             .push(new_task("task".to_string(), explorer_brief("look")));
         old.tasks[0].status = swarm::TaskStatus::Failed;
-        save_run(&run_dir(&root, parent, "old-run"), &old).expect("save");
-        set_open_run(&root, parent, "old-run").expect("current");
+        save_run(&run_dir(&root, parent, "old-run"), &old)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&root, parent, "old-run").unwrap_or_else(|error| panic!("current: {error:?}"));
 
         coordinator
             .begin_turn(parent, "turn-2", "review again")
             .await
-            .expect("begin");
-        let run_id = open_run_id(&root, parent).expect("open");
+            .unwrap_or_else(|error| panic!("begin: {error:?}"));
+        let run_id = open_run_id(&root, parent).unwrap_or_else(|| panic!("open"));
         assert_ne!(run_id, "old-run");
-        let run = load_run(&run_dir(&root, parent, &run_id)).expect("run");
+        let run = load_run(&run_dir(&root, parent, &run_id)).unwrap_or_else(|| panic!("run"));
         assert_eq!(run.status, swarm::RunStatus::Active);
         assert!(run.tasks.is_empty());
-        let old = load_run(&run_dir(&root, parent, "old-run")).expect("old");
+        let old = load_run(&run_dir(&root, parent, "old-run")).unwrap_or_else(|| panic!("old"));
         assert_eq!(old.tasks[0].status, swarm::TaskStatus::Failed);
         let _ = fs::remove_dir_all(&root);
     }
@@ -3130,7 +3171,7 @@ mod tests {
         };
         let mut stored = record.clone();
         stored.current_step = "tool: read".to_string();
-        save_records(&root, parent, &[stored]).expect("save");
+        save_records(&root, parent, &[stored]).unwrap_or_else(|error| panic!("save: {error:?}"));
         let coordinator = AgentCoordinator::new(root.clone());
         coordinator
             .finish(&record, AgentState::Completed, "done", "")
@@ -3155,7 +3196,8 @@ mod tests {
             result: String::new(),
             owner: String::new(),
         };
-        let mirrored = parent_tool("parent-cmd", "agent", "Explorer", &tool).expect("mirror");
+        let mirrored = parent_tool("parent-cmd", "agent", "Explorer", &tool)
+            .unwrap_or_else(|| panic!("mirror"));
         assert_eq!(mirrored.command_id, "parent-cmd");
         assert_eq!(mirrored.call_id, "agent-agent-call-3");
         assert_eq!(mirrored.owner, "Explorer");
@@ -3214,11 +3256,15 @@ mod tests {
         let server = std::env::temp_dir().join(format!("harn-ws-server-{stamp}"));
         let client = std::env::temp_dir().join(format!("harn-ws-client-{stamp}"));
         let sessions = std::env::temp_dir().join(format!("harn-ws-sessions-{stamp}"));
-        fs::create_dir_all(&server).expect("server");
-        fs::create_dir_all(&client).expect("client");
-        fs::create_dir_all(&sessions).expect("sessions");
-        let server = server.canonicalize().expect("server path");
-        let client = client.canonicalize().expect("client path");
+        fs::create_dir_all(&server).unwrap_or_else(|error| panic!("server: {error:?}"));
+        fs::create_dir_all(&client).unwrap_or_else(|error| panic!("client: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let server = server
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("server path: {error:?}"));
+        let client = client
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("client path: {error:?}"));
         let coordinator = AgentCoordinator::new(sessions.clone());
         coordinator
             .configure(
@@ -3250,7 +3296,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager");
+            .unwrap_or_else(|error| panic!("manager: {error:?}"));
         let manager = Arc::new(manager);
         coordinator.set_manager(Arc::downgrade(&manager)).await;
         let hub = manager
@@ -3261,11 +3307,16 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("conversation");
+            .unwrap_or_else(|error| panic!("conversation: {error:?}"));
         let found = coordinator
             .conversation_workspace(&hub.conversation_id())
             .await;
-        assert_eq!(found.canonicalize().expect("found"), client);
+        assert_eq!(
+            found
+                .canonicalize()
+                .unwrap_or_else(|error| panic!("found: {error:?}")),
+            client
+        );
         let _ = fs::remove_dir_all(&server);
         let _ = fs::remove_dir_all(&client);
         let _ = fs::remove_dir_all(&sessions);
@@ -3281,16 +3332,16 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(repo.join("src")).expect("src");
-        fs::create_dir_all(&sessions).expect("sessions");
-        fs::write(repo.join("src/a.rs"), "").expect("a");
-        fs::write(repo.join("src/b.rs"), "").expect("b");
+        fs::create_dir_all(repo.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        fs::write(repo.join("src/a.rs"), "").unwrap_or_else(|error| panic!("a: {error:?}"));
+        fs::write(repo.join("src/b.rs"), "").unwrap_or_else(|error| panic!("b: {error:?}"));
         let status = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
             .args(["init", "-q", "-b", "dev"])
             .status()
-            .expect("git");
+            .unwrap_or_else(|error| panic!("git: {error:?}"));
         assert!(status.success());
 
         let coordinator = AgentCoordinator::new(sessions);
@@ -3327,7 +3378,10 @@ mod tests {
                 ],
             )
             .await
-            .expect_err("overlapping scopes in shared workspace must fail");
+            .map_or_else(
+                |error| error,
+                |_| panic!("overlapping scopes in shared workspace must fail"),
+            );
         assert!(err.contains("overlapping scopes"), "{err}");
 
         let err = coordinator
@@ -3347,7 +3401,10 @@ mod tests {
                 ],
             )
             .await
-            .expect_err("overlapping scopes in same named worktree must fail");
+            .map_or_else(
+                |error| error,
+                |_| panic!("overlapping scopes in same named worktree must fail"),
+            );
         assert!(err.contains("overlapping scopes"), "{err}");
 
         let err = coordinator
@@ -3369,12 +3426,15 @@ mod tests {
                 ],
             )
             .await
-            .expect_err("no manager attached in unit test");
+            .map_or_else(
+                |error| error,
+                |_| panic!("no manager attached in unit test"),
+            );
         assert_eq!(err, "agent manager unavailable");
         let saved = coordinator
             .wave_snapshot("parent")
             .await
-            .expect("enqueued run saved");
+            .unwrap_or_else(|| panic!("enqueued run saved"));
         assert_eq!(saved.tasks.len(), 4);
 
         assert!(swarm::scopes_overlap(
@@ -3591,7 +3651,7 @@ mod tests {
                             }),
                         )
                         .await
-                        .expect("spawn implementer");
+                        .unwrap_or_else(|error| panic!("spawn implementer: {error:?}"));
                     return Ok(crate::turns::ModelReply {
                         text: "Spawned Fix val".to_string(),
                         usage: None,
@@ -3624,23 +3684,26 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(repo.join("src")).expect("src");
-        fs::create_dir_all(&sessions).expect("sessions");
-        let repo = repo.canonicalize().expect("repo");
-        fs::write(repo.join("src/lib.rs"), "pub fn val() -> i32 { 0 }\n").expect("write");
+        fs::create_dir_all(repo.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::write(repo.join("src/lib.rs"), "pub fn val() -> i32 { 0 }\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         for args in [
             vec!["init", "-q", "-b", start_branch],
             vec!["config", "user.name", "Harn Test"],
             vec!["config", "user.email", "harn@example.com"],
             vec!["add", "."],
-            vec!["commit", "-q", "-m", "base"],
+            vec!["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"],
         ] {
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(&args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         }
 
@@ -3687,7 +3750,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager");
+            .unwrap_or_else(|error| panic!("manager: {error:?}"));
         let manager = Arc::new(manager);
         coordinator.set_manager(Arc::downgrade(&manager)).await;
 
@@ -3699,7 +3762,7 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("conversation");
+            .unwrap_or_else(|error| panic!("conversation: {error:?}"));
         let mut live = hub.subscribe(0).await.live;
         let outcome = hub
             .handle(harn_protocol::submit_command("cmd-1", "Fix val", "test"))
@@ -3748,18 +3811,19 @@ mod tests {
             "orchestrate mode must skip choose_path"
         );
         assert_eq!(completer.impl_attempts.load(Ordering::SeqCst), 2);
-        let merged = fs::read_to_string(repo.join("src/lib.rs")).expect("merged file");
+        let merged = fs::read_to_string(repo.join("src/lib.rs"))
+            .unwrap_or_else(|error| panic!("merged file: {error:?}"));
         assert!(merged.contains("42"), "{merged}");
         let run = coordinator
             .wave_snapshot(&hub.conversation_id())
             .await
-            .expect("snapshot");
+            .unwrap_or_else(|| panic!("snapshot"));
         assert_eq!(run.merged.len(), 1);
         let impl_task = run
             .tasks
             .iter()
             .find(|t| t.brief.role == Role::Implementer)
-            .expect("impl task");
+            .unwrap_or_else(|| panic!("impl task"));
         assert_eq!(impl_task.retries, 1);
         assert_eq!(impl_task.status, TaskStatus::Verified);
         if start_branch == "main" {
@@ -3768,7 +3832,7 @@ mod tests {
                 .arg(&repo)
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .output()
-                .expect("head");
+                .unwrap_or_else(|error| panic!("head: {error:?}"));
             let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
             assert!(head.starts_with("harn/run-"), "{head}");
             let main_body = std::process::Command::new("git")
@@ -3776,7 +3840,7 @@ mod tests {
                 .arg(&repo)
                 .args(["show", "main:src/lib.rs"])
                 .output()
-                .expect("main file");
+                .unwrap_or_else(|error| panic!("main file: {error:?}"));
             let main_body = String::from_utf8_lossy(&main_body.stdout);
             assert!(main_body.contains('0'), "{main_body}");
             assert!(!main_body.contains("42"), "{main_body}");
@@ -3795,29 +3859,40 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&repo).expect("repo");
-        fs::create_dir_all(&sessions).expect("sessions");
-        let repo = repo.canonicalize().expect("repo");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("repo: {error:?}"));
         for args in [
             vec!["init", "-q", "-b", "dev"],
             vec!["config", "user.name", "Harn Test"],
             vec!["config", "user.email", "harn@example.com"],
-            vec!["commit", "--allow-empty", "-q", "-m", "base"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "base",
+            ],
         ] {
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(&args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         }
-        let tree = swarm::add_worktree(&repo, "impl1").expect("worktree");
+        let tree = swarm::add_worktree(&repo, "impl1")
+            .unwrap_or_else(|error| panic!("worktree: {error:?}"));
         fs::write(
             tree.path.join("fix.rs"),
             "pub fn fixed() -> bool { true }\n",
         )
-        .expect("write");
+        .unwrap_or_else(|error| panic!("write: {error:?}"));
 
         let coordinator = AgentCoordinator::new(sessions.clone());
         coordinator
@@ -3839,15 +3914,15 @@ mod tests {
             "definition_of_done": "Tests pass",
             "worktree": "isolated"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run(run_id.to_string(), "fix");
         let mut task = new_task("impl1".to_string(), brief);
         task.status = TaskStatus::Running;
         task.worktree = tree.path.display().to_string();
         task.branch = tree.branch.clone();
         run.tasks.push(task);
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let report = ChildReport {
             outcome: ChildOutcome::Completed,
@@ -3867,7 +3942,7 @@ mod tests {
         let diff = swarm::branch_diff_context(&repo, &tree.branch, Role::Reviewer);
         assert!(diff.contains("Branch diff excerpt."), "{diff}");
         assert!(diff.contains("+pub fn fixed() -> bool { true }"), "{diff}");
-        let saved = load_run(&dir).expect("reload");
+        let saved = load_run(&dir).unwrap_or_else(|| panic!("reload"));
         assert_eq!(saved.tasks[0].status, TaskStatus::AwaitingVerify);
 
         let _ = fs::remove_dir_all(&root);
@@ -3880,7 +3955,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let sessions = std::env::temp_dir().join(format!("harn-fail-unstarted-{stamp}"));
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
         let coordinator = AgentCoordinator::new(sessions.clone());
         let brief = swarm::parse_brief(&serde_json::json!({
             "label": "implementer",
@@ -3890,13 +3965,13 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run("run-1".to_string(), "fix");
         run.tasks.push(new_task("t1".to_string(), brief));
         let detail = "git worktree add failed: fatal: already exists";
         let err = coordinator
             .fail_unstarted("p1", "run-1", &mut run, &["t1".to_string()], detail)
-            .expect_err("fails");
+            .map_or_else(|error| error, |_| panic!("fails"));
         assert_eq!(err, "git worktree add failed");
         assert_eq!(run.tasks[0].failure, detail);
         let _ = fs::remove_dir_all(&sessions);
@@ -3912,27 +3987,39 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&repo).expect("repo");
-        fs::create_dir_all(&sessions).expect("sessions");
-        let repo = repo.canonicalize().expect("repo");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let repo = repo
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("repo: {error:?}"));
         for args in [
             vec!["init", "-q", "-b", "dev"],
             vec!["config", "user.name", "Harn Test"],
             vec!["config", "user.email", "harn@example.com"],
-            vec!["commit", "--allow-empty", "-q", "-m", "base"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "base",
+            ],
         ] {
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(&args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success(), "{args:?}");
         }
-        let tree = swarm::add_worktree(&repo, "cleanme").expect("worktree");
-        fs::write(tree.path.join("done.txt"), "ok\n").expect("write");
+        let tree = swarm::add_worktree(&repo, "cleanme")
+            .unwrap_or_else(|error| panic!("worktree: {error:?}"));
+        fs::write(tree.path.join("done.txt"), "ok\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         super::super::commit::commit_worktree(&repo, &tree.path, &tree.branch, "harn: done", &[])
-            .expect("commit");
+            .unwrap_or_else(|error| panic!("commit: {error:?}"));
 
         let coordinator = AgentCoordinator::new(sessions.clone());
         coordinator
@@ -3967,7 +4054,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager"),
+            .unwrap_or_else(|error| panic!("manager: {error:?}")),
         );
         coordinator.set_manager(Arc::downgrade(&manager)).await;
         let hub = manager
@@ -3978,7 +4065,7 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("parent");
+            .unwrap_or_else(|error| panic!("parent: {error:?}"));
         let parent = hub.conversation_id();
         let dir = run_dir(&sessions, &parent, "run-1");
         let brief = swarm::parse_brief(&serde_json::json!({
@@ -3989,20 +4076,20 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run("run-1".to_string(), "fix");
         let mut task = new_task("cleanme".to_string(), brief);
         task.status = TaskStatus::Verified;
         task.worktree = tree.path.display().to_string();
         task.branch = tree.branch.clone();
         run.tasks.push(task);
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, &parent, "run-1").expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, &parent, "run-1").unwrap_or_else(|error| panic!("open: {error:?}"));
 
         coordinator
             .merge_verified(&parent, "run-1", &tree.branch)
             .await
-            .expect("merge");
+            .unwrap_or_else(|error| panic!("merge: {error:?}"));
         assert!(!tree.path.exists());
         assert!(!swarm::branch_exists(&repo, &tree.branch));
         assert!(swarm::read_base(&repo, "cleanme").is_empty());
@@ -4041,7 +4128,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-stop-drain-{stamp}"));
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         let parent = "parent-stop";
@@ -4064,7 +4151,8 @@ mod tests {
             updated_at: now,
             delivered: false,
         };
-        save_records(&sessions, parent, &[record.clone()]).expect("records");
+        save_records(&sessions, parent, std::slice::from_ref(&record))
+            .unwrap_or_else(|error| panic!("records: {error:?}"));
 
         let cancel_token = CancellationToken::new();
         coordinator.active.lock().await.insert(
@@ -4082,7 +4170,7 @@ mod tests {
             "output_format": "Report",
             "definition_of_done": "Exit 0"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run(run_id.to_string(), "test");
         let mut task = new_task("t-sib".to_string(), brief);
         task.status = TaskStatus::Running;
@@ -4097,13 +4185,14 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Done"
         }))
-        .expect("impl brief");
+        .unwrap_or_else(|error| panic!("impl brief: {error:?}"));
         let done_rec = AgentRecord {
             id: "agent-already-returned".to_string(),
             state: AgentState::Running,
             ..record.clone()
         };
-        save_records(&sessions, parent, &[record.clone(), done_rec.clone()]).expect("records");
+        save_records(&sessions, parent, &[record.clone(), done_rec.clone()])
+            .unwrap_or_else(|error| panic!("records: {error:?}"));
         let mut done_task = new_task("t-done".to_string(), impl_brief);
         done_task.status = TaskStatus::AwaitingVerify;
         done_task.agent_id = done_rec.id.clone();
@@ -4111,8 +4200,9 @@ mod tests {
 
         run.status = swarm::RunStatus::Stopped;
         run.report = "Stopped: retry cap.".to_string();
-        save_run(&dir, &run).expect("save run");
-        set_open_run(&sessions, parent, run_id).expect("open run");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save run: {error:?}"));
+        set_open_run(&sessions, parent, run_id)
+            .unwrap_or_else(|error| panic!("open run: {error:?}"));
 
         assert_eq!(
             coordinator.active_run_agent_ids(parent, &run),
@@ -4133,10 +4223,12 @@ mod tests {
         let settled = coordinator
             .wait_until_settled(parent, &["t-sib".to_string()], &wait_cancel)
             .await
-            .expect("settled");
+            .unwrap_or_else(|error| panic!("settled: {error:?}"));
         assert!(settled.is_some());
         assert!(cancel_token.is_cancelled());
-        finisher.await.expect("finisher");
+        finisher
+            .await
+            .unwrap_or_else(|error| panic!("finisher: {error:?}"));
         let saved = load_records(&sessions, parent);
         assert_eq!(saved[0].state, AgentState::Cancelled);
         assert_eq!(saved[1].state, AgentState::Running);
@@ -4153,7 +4245,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-stage-settle-{stamp}"));
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
 
         let coordinator = AgentCoordinator::new(sessions.clone());
         let parent = "parent-stage";
@@ -4168,7 +4260,7 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Done"
         }))
-        .expect("a");
+        .unwrap_or_else(|error| panic!("a: {error:?}"));
         let b_brief = swarm::parse_brief(&serde_json::json!({
             "label": "b",
             "role": "implementer",
@@ -4177,7 +4269,7 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Done"
         }))
-        .expect("b");
+        .unwrap_or_else(|error| panic!("b: {error:?}"));
         let c_brief = swarm::parse_brief(&serde_json::json!({
             "label": "c",
             "role": "implementer",
@@ -4188,7 +4280,7 @@ mod tests {
             "dependency": "dependent",
             "depends_on": ["a", "b"]
         }))
-        .expect("c");
+        .unwrap_or_else(|error| panic!("c: {error:?}"));
         let mut run = new_run(run_id.to_string(), "fanin");
         let mut a = new_task("a".to_string(), a_brief);
         a.status = TaskStatus::AwaitingVerify;
@@ -4213,8 +4305,8 @@ mod tests {
             vec!["harn/a".to_string(), "harn/b".to_string()]
         );
 
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let wait_cancel = CancellationToken::new();
         let settled = tokio::time::timeout(
@@ -4226,8 +4318,10 @@ mod tests {
             ),
         )
         .await
-        .expect("stage should settle without waiting on blocked dependent")
-        .expect("ok");
+        .unwrap_or_else(|error| {
+            panic!("stage should settle without waiting on blocked dependent: {error:?}")
+        })
+        .unwrap_or_else(|error| panic!("ok: {error:?}"));
         assert!(settled.is_some());
 
         let _ = fs::remove_dir_all(&root);
@@ -4242,7 +4336,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-seq-judges-{stamp}"));
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         let parent = "parent-seq";
@@ -4257,30 +4351,30 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run(run_id.to_string(), "docs");
         let mut impl_task = new_task("impl1".to_string(), impl_brief);
         impl_task.status = TaskStatus::AwaitingVerify;
         impl_task.branch = "harn/impl1".to_string();
         impl_task.worktree = "/tmp/wt-impl1".to_string();
         run.tasks.push(impl_task);
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let _ = coordinator
             .ensure_auto_judges(parent, &["impl1".to_string()])
             .await;
-        let mut run = load_run(&dir).expect("load");
+        let mut run = load_run(&dir).unwrap_or_else(|| panic!("load"));
         let tester_idx = run
             .tasks
             .iter()
             .position(|task| task.brief.role == Role::Tester)
-            .expect("tester");
+            .unwrap_or_else(|| panic!("tester"));
         let reviewer_idx = run
             .tasks
             .iter()
             .position(|task| task.brief.role == Role::Reviewer)
-            .expect("reviewer");
+            .unwrap_or_else(|| panic!("reviewer"));
         let tester_id = run.tasks[tester_idx].id.clone();
 
         assert_eq!(run.tasks[tester_idx].brief.depends_on, vec!["impl1"]);
@@ -4380,7 +4474,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-child-metrics-{stamp}"));
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         let initial =
@@ -4414,7 +4508,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager"),
+            .unwrap_or_else(|error| panic!("manager: {error:?}")),
         );
         let hub = manager
             .create_with_client(
@@ -4424,17 +4518,17 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("hub");
-        let report = run_child(
-            hub,
-            "run probes".to_string(),
-            CancellationToken::new(),
-            Arc::clone(&coordinator),
-            "parent-m".to_string(),
-            "agent-m".to_string(),
-            CancellationToken::new(),
-            Duration::from_secs(5),
-        )
+            .unwrap_or_else(|error| panic!("hub: {error:?}"));
+        let report = run_child(ChildLaunch {
+            runtime: hub,
+            prompt: "run probes".to_string(),
+            cancel: CancellationToken::new(),
+            coordinator: Arc::clone(&coordinator),
+            parent_id: "parent-m".to_string(),
+            agent_id: "agent-m".to_string(),
+            shutdown: CancellationToken::new(),
+            timeout: Duration::from_secs(5),
+        })
         .await;
         assert_eq!(report.outcome, ChildOutcome::Failed);
         assert!(report.steps >= 2, "steps={}", report.steps);
@@ -4462,7 +4556,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-group-judges-{stamp}"));
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&sessions).expect("sessions");
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         let parent = "parent-grp";
@@ -4479,7 +4573,7 @@ mod tests {
                 "definition_of_done": "Tests pass",
                 "worktree": worktree
             }))
-            .expect("brief")
+            .unwrap_or_else(|error| panic!("brief: {error:?}"))
         };
         let mut run = new_run(run_id.to_string(), "group test");
         let mut s1 = new_task("s1".to_string(), mk_brief("Shared A", "src/a.rs", "shared"));
@@ -4495,8 +4589,8 @@ mod tests {
         i2.branch = "harn/i2".to_string();
         i2.worktree = "/tmp/wt-i2".to_string();
         run.tasks = vec![s1, s2, i1, i2];
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let _ = coordinator
             .ensure_auto_judges(
@@ -4509,7 +4603,7 @@ mod tests {
                 ],
             )
             .await;
-        let run = load_run(&dir).expect("load");
+        let run = load_run(&dir).unwrap_or_else(|| panic!("load"));
         let testers: Vec<_> = run
             .tasks
             .iter()
@@ -4526,12 +4620,12 @@ mod tests {
         let shared_tester = testers
             .iter()
             .find(|t| t.brief.depends_on.contains(&"s1".to_string()))
-            .expect("shared tester");
+            .unwrap_or_else(|| panic!("shared tester"));
         assert!(shared_tester.brief.depends_on.contains(&"s2".to_string()));
         let shared_reviewer = reviewers
             .iter()
             .find(|t| t.brief.depends_on.contains(&"s1".to_string()))
-            .expect("shared reviewer");
+            .unwrap_or_else(|| panic!("shared reviewer"));
         assert!(shared_reviewer.brief.depends_on.contains(&"s2".to_string()));
         assert!(shared_reviewer.brief.depends_on.contains(&shared_tester.id));
         let _ = fs::remove_dir_all(&root);
@@ -4547,31 +4641,37 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(repo.join("src")).expect("repo");
-        fs::create_dir_all(&sessions).expect("sessions");
-        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").expect("a");
-        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").expect("b");
+        fs::create_dir_all(repo.join("src")).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n")
+            .unwrap_or_else(|error| panic!("a: {error:?}"));
+        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n")
+            .unwrap_or_else(|error| panic!("b: {error:?}"));
         for args in [
             vec!["init", "-b", "main"],
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Test"],
             vec!["add", "."],
-            vec!["commit", "-m", "init"],
+            vec!["-c", "commit.gpgsign=false", "commit", "-m", "init"],
         ] {
             let status = std::process::Command::new("git")
                 .current_dir(&repo)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success());
         }
 
-        let wt1 = swarm::add_worktree_with_deps(&repo, "auth", &[]).expect("add auth");
-        let wt2 = swarm::add_worktree_with_deps(&repo, "auth", &[]).expect("reuse auth");
+        let wt1 = swarm::add_worktree_with_deps(&repo, "auth", &[])
+            .unwrap_or_else(|error| panic!("add auth: {error:?}"));
+        let wt2 = swarm::add_worktree_with_deps(&repo, "auth", &[])
+            .unwrap_or_else(|error| panic!("reuse auth: {error:?}"));
         assert_eq!(wt1.path, wt2.path);
         assert_eq!(wt1.branch, "harn/auth");
-        fs::write(wt1.path.join("src/a.rs"), "pub fn a() { let _ = 1; }\n").expect("edit a");
-        fs::write(wt1.path.join("src/b.rs"), "pub fn b() { let _ = 2; }\n").expect("edit b");
+        fs::write(wt1.path.join("src/a.rs"), "pub fn a() { let _ = 1; }\n")
+            .unwrap_or_else(|error| panic!("edit a: {error:?}"));
+        fs::write(wt1.path.join("src/b.rs"), "pub fn b() { let _ = 2; }\n")
+            .unwrap_or_else(|error| panic!("edit b: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         coordinator
@@ -4594,7 +4694,7 @@ mod tests {
                 "definition_of_done": "Done",
                 "worktree": "auth"
             }))
-            .expect("brief")
+            .unwrap_or_else(|error| panic!("brief: {error:?}"))
         };
         let mut run = new_run(run_id.to_string(), "auth");
         let mut t1 = new_task("n1".to_string(), mk_named("Auth A", "src/a.rs"));
@@ -4606,8 +4706,8 @@ mod tests {
         t2.worktree = wt1.path.display().to_string();
         t2.branch = wt1.branch.clone();
         run.tasks = vec![t1, t2];
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let ready = coordinator
             .commit_named_wave_worktrees(parent, &["n1".to_string(), "n2".to_string()])
@@ -4617,17 +4717,17 @@ mod tests {
             .current_dir(&wt1.path)
             .args(["log", "--oneline", "main..HEAD"])
             .output()
-            .expect("log");
+            .unwrap_or_else(|error| panic!("log: {error:?}"));
         let commits: Vec<_> = String::from_utf8_lossy(&log_out.stdout)
             .lines()
             .map(str::to_string)
             .collect();
         assert_eq!(commits.len(), 1, "expected 1 wave commit: {commits:?}");
 
-        let mut run = load_run(&dir).expect("load");
+        let mut run = load_run(&dir).unwrap_or_else(|| panic!("load"));
         run.tasks[0].status = TaskStatus::Verified;
         run.tasks[1].status = TaskStatus::Verified;
-        save_run(&dir, &run).expect("save");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
         let outcome = coordinator
             .integrate_wave(parent, &["n1".to_string(), "n2".to_string()])
             .await;
@@ -4646,24 +4746,24 @@ mod tests {
         let repo = root.join("repo");
         let sessions = root.join("sessions");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&repo).expect("repo");
-        fs::create_dir_all(&sessions).expect("sessions");
-        fs::write(repo.join("app.txt"), "v1\n").expect("app");
+        fs::create_dir_all(&repo).unwrap_or_else(|error| panic!("repo: {error:?}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        fs::write(repo.join("app.txt"), "v1\n").unwrap_or_else(|error| panic!("app: {error:?}"));
         for args in [
             vec!["init", "-b", "main"],
             vec!["config", "user.email", "test@example.com"],
             vec!["config", "user.name", "Test"],
             vec!["add", "."],
-            vec!["commit", "-m", "init"],
+            vec!["-c", "commit.gpgsign=false", "commit", "-m", "init"],
         ] {
             let status = std::process::Command::new("git")
                 .current_dir(&repo)
                 .args(args)
                 .status()
-                .expect("git");
+                .unwrap_or_else(|error| panic!("git: {error:?}"));
             assert!(status.success());
         }
-        fs::write(repo.join("app.txt"), "v2\n").expect("modify");
+        fs::write(repo.join("app.txt"), "v2\n").unwrap_or_else(|error| panic!("modify: {error:?}"));
 
         let coordinator = Arc::new(AgentCoordinator::new(sessions.clone()));
         coordinator
@@ -4684,13 +4784,13 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Done"
         }))
-        .expect("brief");
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut run = new_run(run_id.to_string(), "shared");
         let mut t1 = new_task("s1".to_string(), brief);
         t1.status = TaskStatus::Verified;
         run.tasks = vec![t1];
-        save_run(&dir, &run).expect("save");
-        set_open_run(&sessions, parent, run_id).expect("open");
+        save_run(&dir, &run).unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(&sessions, parent, run_id).unwrap_or_else(|error| panic!("open: {error:?}"));
 
         let outcome = coordinator
             .integrate_wave(parent, &["s1".to_string()])
@@ -4707,7 +4807,7 @@ mod tests {
             .current_dir(&repo)
             .args(["rev-list", "--count", "HEAD"])
             .output()
-            .expect("rev-list");
+            .unwrap_or_else(|error| panic!("rev-list: {error:?}"));
         assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "1");
         let _ = fs::remove_dir_all(&root);
     }

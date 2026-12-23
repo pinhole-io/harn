@@ -953,7 +953,7 @@ mod tests {
             true,
             phase,
         )
-        .expect("plan");
+        .unwrap_or_else(|| panic!("plan"));
         assert_eq!(committed.entries.len(), 1);
         assert_eq!(committed.entries[0].content, "Add the route");
         assert_eq!(
@@ -964,8 +964,8 @@ mod tests {
             committed.entries[0].status,
             agent_client_protocol::v1::schema::PlanEntryStatus::Pending
         );
-        let cleared =
-            plan_from_result("plan", r#"{"action":"delete"}"#, "", true, phase).expect("clear");
+        let cleared = plan_from_result("plan", r#"{"action":"delete"}"#, "", true, phase)
+            .unwrap_or_else(|| panic!("clear"));
         assert!(cleared.entries.is_empty());
         assert!(
             plan_from_result(

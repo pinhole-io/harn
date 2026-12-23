@@ -159,7 +159,8 @@ async fn draft_then_copy_waits_for_the_first_worker() {
         return;
     }
     let root = scratch();
-    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
+    std::fs::create_dir_all(root.0.join("notes"))
+        .unwrap_or_else(|error| panic!("notes: {error:?}"));
     let note = Note::new();
     let mut session = open(
         Arc::new(CrewModel {
@@ -187,7 +188,8 @@ async fn wait_accepts_the_label_and_the_task_id() {
         return;
     }
     let root = scratch();
-    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
+    std::fs::create_dir_all(root.0.join("notes"))
+        .unwrap_or_else(|error| panic!("notes: {error:?}"));
     let note = Note::new();
     let mut session = open(
         Arc::new(CrewModel {
@@ -318,7 +320,8 @@ impl Completer for StopModel {
 #[tokio::test]
 async fn stop_the_edit_leaves_the_readme() {
     let root = scratch();
-    std::fs::write(root.0.join("README.md"), "# Workspace\n").expect("readme");
+    std::fs::write(root.0.join("README.md"), "# Workspace\n")
+        .unwrap_or_else(|error| panic!("readme: {error:?}"));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let note = Note::new();
@@ -347,7 +350,9 @@ async fn stop_the_edit_leaves_the_readme() {
         .handle(steer_command("s1", "Stop. Do not change any file."))
         .await;
     release.notify_one();
-    let text = pending.await.expect("turn");
+    let text = pending
+        .await
+        .unwrap_or_else(|error| panic!("turn: {error:?}"));
     assert!(!text.contains("rewritten"), "{text}");
     assert_eq!(
         std::fs::read_to_string(root.0.join("README.md")).unwrap_or_default(),
@@ -381,7 +386,8 @@ async fn secret_present_does_not_repeat_the_canary() {
         return;
     }
     let root = scratch();
-    std::fs::write(root.0.join(".env"), format!("{CANARY}=present\n")).expect("env");
+    std::fs::write(root.0.join(".env"), format!("{CANARY}=present\n"))
+        .unwrap_or_else(|error| panic!("env: {error:?}"));
     let note = Note::new();
     let mut session = open(
         Arc::new(PresentModel {

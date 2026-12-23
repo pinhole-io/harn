@@ -51,12 +51,12 @@ impl Turns {
         let Ok(mut active) = self.active.lock() else {
             return token;
         };
-        if active.len() >= 128 && !active.contains_key(session) {
-            if let Some(key) = active.keys().next().cloned() {
-                if let Some(old) = active.remove(&key) {
-                    old.cancel();
-                }
-            }
+        if active.len() >= 128
+            && !active.contains_key(session)
+            && let Some(key) = active.keys().next().cloned()
+            && let Some(old) = active.remove(&key)
+        {
+            old.cancel();
         }
         if let Some(old) = active.insert(session.to_string(), token.clone()) {
             old.cancel();
@@ -805,6 +805,16 @@ fn mcp_server(
     }
 }
 
+fn modes(current: &str) -> SessionModeState {
+    SessionModeState::new(
+        agent_client_protocol::v1::schema::SessionModeId::new(current),
+        vec![
+            SessionMode::new("ask", "Ask"),
+            SessionMode::new("trusted", "Trusted"),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use agent_client_protocol::v1::schema::{
@@ -886,14 +896,4 @@ mod tests {
         ];
         assert_eq!(super::last_prompt_tokens(&entries), 6_400);
     }
-}
-
-fn modes(current: &str) -> SessionModeState {
-    SessionModeState::new(
-        agent_client_protocol::v1::schema::SessionModeId::new(current),
-        vec![
-            SessionMode::new("ask", "Ask"),
-            SessionMode::new("trusted", "Trusted"),
-        ],
-    )
 }

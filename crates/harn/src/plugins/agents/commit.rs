@@ -109,7 +109,7 @@ pub(crate) fn commit_worktree(
     if !regular.is_empty() {
         let list: Vec<u8> = regular
             .iter()
-            .flat_map(|(path, _)| path.bytes().chain([b'\n']))
+            .flat_map(|(path, _)| path.bytes().chain(*b"\n"))
             .collect();
         let ids = text(
             cmd().args(["hash-object", "-w", "--no-filters", "--stdin-paths"]),
@@ -508,10 +508,10 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "Harn Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
             .output()
-            .expect("git");
+            .unwrap_or_else(|error| panic!("git: {error:?}"));
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8(output.stdout)
-            .expect("utf8")
+            .unwrap_or_else(|error| panic!("utf8: {error:?}"))
             .trim()
             .to_string()
     }
@@ -525,24 +525,33 @@ mod tests {
             .join(format!("harn-commit-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&sandbox);
         let root = sandbox.join("repo");
-        fs::create_dir_all(&root).expect("repo dir");
-        let sandbox_canon = sandbox.canonicalize().expect("canonical sandbox");
-        let root = root.canonicalize().expect("canonical");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("repo dir: {error:?}"));
+        let sandbox_canon = sandbox
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical sandbox: {error:?}"));
+        let root = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical: {error:?}"));
         let repo = Repo(sandbox_canon);
         let _ = &repo;
         git(&root, &["init", "-q", "-b", "dev"]);
-        fs::write(root.join("keep.txt"), "one\n").expect("keep");
-        fs::write(root.join("drop.txt"), "gone\n").expect("drop");
+        fs::write(root.join("keep.txt"), "one\n").unwrap_or_else(|error| panic!("keep: {error:?}"));
+        fs::write(root.join("drop.txt"), "gone\n")
+            .unwrap_or_else(|error| panic!("drop: {error:?}"));
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "base"]);
-        let tree = add_worktree(&root, "t1").expect("worktree").path;
+        let tree = add_worktree(&root, "t1")
+            .unwrap_or_else(|error| panic!("worktree: {error:?}"))
+            .path;
         (repo, tree)
     }
 
     fn mark_executable(path: &Path) {
-        let mut mode = fs::metadata(path).expect("meta").permissions();
+        let mut mode = fs::metadata(path)
+            .unwrap_or_else(|error| panic!("meta: {error:?}"))
+            .permissions();
         mode.set_mode(0o755);
-        fs::set_permissions(path, mode).expect("mode");
+        fs::set_permissions(path, mode).unwrap_or_else(|error| panic!("mode: {error:?}"));
     }
 
     #[test]
@@ -550,13 +559,16 @@ mod tests {
         let (sandbox, tree) = repo();
         let repo_dir = sandbox.0.join("repo");
         let dev = git(&repo_dir, &["rev-parse", "dev"]);
-        fs::write(tree.join("keep.txt"), "two\n").expect("edit");
-        fs::remove_file(tree.join("drop.txt")).expect("delete");
-        fs::create_dir_all(tree.join("notes")).expect("notes");
-        fs::write(tree.join("notes/release.md"), "shipped\n").expect("new");
-        fs::write(tree.join("run.sh"), "#!/bin/sh\n").expect("script");
+        fs::write(tree.join("keep.txt"), "two\n").unwrap_or_else(|error| panic!("edit: {error:?}"));
+        fs::remove_file(tree.join("drop.txt")).unwrap_or_else(|error| panic!("delete: {error:?}"));
+        fs::create_dir_all(tree.join("notes")).unwrap_or_else(|error| panic!("notes: {error:?}"));
+        fs::write(tree.join("notes/release.md"), "shipped\n")
+            .unwrap_or_else(|error| panic!("new: {error:?}"));
+        fs::write(tree.join("run.sh"), "#!/bin/sh\n")
+            .unwrap_or_else(|error| panic!("script: {error:?}"));
         mark_executable(&tree.join("run.sh"));
-        std::os::unix::fs::symlink("keep.txt", tree.join("link")).expect("symlink");
+        std::os::unix::fs::symlink("keep.txt", tree.join("link"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
         assert_eq!(
             commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task", &[]),
             Ok(true)
@@ -596,18 +608,19 @@ mod tests {
         let script = format!("#!/bin/sh\ntouch \"{}\"\ncat\n", marker.display());
         for hook in ["pre-commit", "post-commit", "reference-transaction"] {
             let path = repo_dir.join(".git/hooks").join(hook);
-            fs::write(&path, &script).expect("hook");
+            fs::write(&path, &script).unwrap_or_else(|error| panic!("hook: {error:?}"));
             mark_executable(&path);
         }
         let filter = repo_dir.join("filter.sh");
-        fs::write(&filter, &script).expect("filter");
+        fs::write(&filter, &script).unwrap_or_else(|error| panic!("filter: {error:?}"));
         mark_executable(&filter);
         git(
             &repo_dir,
             &["config", "filter.evil.clean", &filter.display().to_string()],
         );
-        fs::write(tree.join(".gitattributes"), "* filter=evil\n").expect("attributes");
-        fs::write(tree.join("new.txt"), "raw\n").expect("new");
+        fs::write(tree.join(".gitattributes"), "* filter=evil\n")
+            .unwrap_or_else(|error| panic!("attributes: {error:?}"));
+        fs::write(tree.join("new.txt"), "raw\n").unwrap_or_else(|error| panic!("new: {error:?}"));
         assert_eq!(
             commit_worktree(&repo_dir, &tree, "harn/t1", "harn: task", &[]),
             Ok(true)
@@ -621,9 +634,9 @@ mod tests {
         let (sandbox, tree) = repo();
         let repo_dir = sandbox.0.join("repo");
         let sibling = sandbox.0.join("superglue");
-        fs::create_dir_all(&sibling).expect("sibling");
-        fs::write(sibling.join("x.txt"), "x\n").expect("x");
-        fs::write(tree.join("new.txt"), "x\n").expect("new");
+        fs::create_dir_all(&sibling).unwrap_or_else(|error| panic!("sibling: {error:?}"));
+        fs::write(sibling.join("x.txt"), "x\n").unwrap_or_else(|error| panic!("x: {error:?}"));
+        fs::write(tree.join("new.txt"), "x\n").unwrap_or_else(|error| panic!("new: {error:?}"));
         assert!(commit_worktree(&repo_dir, &repo_dir, "harn/t1", "m", &[]).is_err());
         assert!(commit_worktree(&repo_dir, &sibling, "harn/t1", "m", &[]).is_err());
         assert!(commit_worktree(&repo_dir, &tree, "dev", "m", &[]).is_err());
@@ -639,7 +652,8 @@ mod tests {
         let (sandbox, tree) = repo();
         let repo_dir = sandbox.0.join("repo");
         git(&tree, &["init", "-q", "inner"]);
-        fs::write(tree.join("inner/file.txt"), "x\n").expect("inner file");
+        fs::write(tree.join("inner/file.txt"), "x\n")
+            .unwrap_or_else(|error| panic!("inner file: {error:?}"));
         assert!(commit_worktree(&repo_dir, &tree, "harn/t1", "m", &[]).is_err());
     }
 
@@ -655,9 +669,10 @@ mod tests {
             .arg(&tree)
             .arg("HEAD")
             .status()
-            .expect("worktree");
+            .unwrap_or_else(|error| panic!("worktree: {error:?}"));
         assert!(status.success());
-        fs::write(tree.join("note.txt"), "hello\n").expect("note");
+        fs::write(tree.join("note.txt"), "hello\n")
+            .unwrap_or_else(|error| panic!("note: {error:?}"));
         assert_eq!(
             commit_worktree(&repo_dir, &tree, "mancer/review1", "note", &[]),
             Ok(true)
@@ -676,14 +691,21 @@ mod tests {
         let base = git(&repo_dir, &["rev-parse", "harn/t1"]);
         let scope = vec!["allowed.txt".to_string()];
 
-        fs::write(tree.join("allowed.txt"), "good\n").expect("allowed");
-        fs::write(tree.join("keep.txt"), "poisoned\n").expect("poison");
-        fs::remove_file(tree.join("drop.txt")).expect("delete tracked");
-        fs::write(tree.join("stray.tmp"), "junk\n").expect("untracked");
-        std::os::unix::fs::symlink("allowed.txt", tree.join("stray_link")).expect("symlink");
+        fs::write(tree.join("allowed.txt"), "good\n")
+            .unwrap_or_else(|error| panic!("allowed: {error:?}"));
+        fs::write(tree.join("keep.txt"), "poisoned\n")
+            .unwrap_or_else(|error| panic!("poison: {error:?}"));
+        fs::remove_file(tree.join("drop.txt"))
+            .unwrap_or_else(|error| panic!("delete tracked: {error:?}"));
+        fs::write(tree.join("stray.tmp"), "junk\n")
+            .unwrap_or_else(|error| panic!("untracked: {error:?}"));
+        std::os::unix::fs::symlink("allowed.txt", tree.join("stray_link"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
 
-        let err = commit_worktree(&repo_dir, &tree, "harn/t1", "harn: scoped", &scope)
-            .expect_err("out-of-scope edits must fail commit");
+        let err = commit_worktree(&repo_dir, &tree, "harn/t1", "harn: scoped", &scope).map_or_else(
+            |error| error,
+            |_| panic!("out-of-scope edits must fail commit"),
+        );
         assert!(
             err.contains("out-of-scope changes reverted to HEAD"),
             "{err}"
@@ -693,12 +715,19 @@ mod tests {
         assert!(err.contains("stray.tmp"), "{err}");
         assert!(err.contains("stray_link"), "{err}");
         assert_eq!(git(&repo_dir, &["rev-parse", "harn/t1"]), base);
-        assert_eq!(fs::read_to_string(tree.join("keep.txt")).unwrap(), "one\n");
-        assert_eq!(fs::read_to_string(tree.join("drop.txt")).unwrap(), "gone\n");
+        assert_eq!(
+            fs::read_to_string(tree.join("keep.txt")).unwrap_or_else(|error| panic!("{error:?}")),
+            "one\n"
+        );
+        assert_eq!(
+            fs::read_to_string(tree.join("drop.txt")).unwrap_or_else(|error| panic!("{error:?}")),
+            "gone\n"
+        );
         assert!(!tree.join("stray.tmp").exists());
         assert!(!tree.join("stray_link").exists());
         assert_eq!(
-            fs::read_to_string(tree.join("allowed.txt")).unwrap(),
+            fs::read_to_string(tree.join("allowed.txt"))
+                .unwrap_or_else(|error| panic!("{error:?}")),
             "good\n"
         );
 
@@ -718,7 +747,7 @@ mod tests {
             super::git(&tree).args(["rev-parse", "--verify", "refs/heads/does-not-exist"]),
             None,
         )
-        .expect_err("missing ref fails");
+        .map_or_else(|error| error, |_| panic!("missing ref fails"));
         assert!(err.starts_with("git rev-parse failed: "), "{err}");
         assert!(err.contains("Needed a single revision"), "{err}");
     }

@@ -177,9 +177,12 @@ mod tests {
     #[test]
     fn missing_parents_stay_inside_the_root() {
         let root = std::env::temp_dir().join(format!("harn-path-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("root");
-        let resolved = resolve(&root, "notes/release/checklist.md").expect("path");
-        let root = root.canonicalize().expect("canonical root");
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("root: {error:?}"));
+        let resolved = resolve(&root, "notes/release/checklist.md")
+            .unwrap_or_else(|error| panic!("path: {error:?}"));
+        let root = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical root: {error:?}"));
         assert!(resolved.starts_with(&root), "{resolved:?}");
         assert!(
             resolved.ends_with("notes/release/checklist.md"),
@@ -192,9 +195,12 @@ mod tests {
     #[test]
     fn a_change_inside_git_metadata_is_refused() {
         let root = std::env::temp_dir().join(format!("harn-path-git-{}", std::process::id()));
-        std::fs::create_dir_all(root.join(".git/hooks")).expect("git dir");
-        std::fs::create_dir_all(root.join("vendor/lib/.git")).expect("nested git dir");
-        std::os::unix::fs::symlink(".git/hooks", root.join("hooks-link")).expect("symlink");
+        std::fs::create_dir_all(root.join(".git/hooks"))
+            .unwrap_or_else(|error| panic!("git dir: {error:?}"));
+        std::fs::create_dir_all(root.join("vendor/lib/.git"))
+            .unwrap_or_else(|error| panic!("nested git dir: {error:?}"));
+        std::os::unix::fs::symlink(".git/hooks", root.join("hooks-link"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
         for raw in [
             ".git/config",
             ".git/hooks/post-merge",
@@ -217,12 +223,16 @@ mod tests {
     fn contain_follows_a_symlink_and_keeps_an_absolute_path_inside() {
         let root = std::env::temp_dir().join(format!("harn-contain-{}", std::process::id()));
         let outside = std::env::temp_dir().join(format!("harn-contain-out-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("inside")).expect("root");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
-        let root_canon = root.canonicalize().expect("canonical root");
+        std::fs::create_dir_all(root.join("inside"))
+            .unwrap_or_else(|error| panic!("root: {error:?}"));
+        std::fs::create_dir_all(&outside).unwrap_or_else(|error| panic!("outside: {error:?}"));
+        std::os::unix::fs::symlink(&outside, root.join("escape"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
+        let root_canon = root
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical root: {error:?}"));
         let inside = root_canon.join("inside");
-        assert!(contain(&root, inside.to_str().expect("utf8")).is_ok());
+        assert!(contain(&root, inside.to_str().unwrap_or_else(|| panic!("utf8"))).is_ok());
         assert!(contain(&root, "inside/note.txt").is_ok());
         assert!(contain(&root, "escape").is_err());
         assert!(contain(&root, "escape/secret").is_err());

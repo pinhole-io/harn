@@ -1031,11 +1031,11 @@ mod tests {
     fn trusting() -> harn_lua::Permissions {
         let spec = match harn_lua::PermissionSpec::preset("trusting") {
             Ok(spec) => spec,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         match harn_lua::Permissions::compile(&spec) {
             Ok(permissions) => permissions,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         }
     }
 
@@ -1070,7 +1070,7 @@ mod tests {
     async fn lua_deny_beats_skip_approvals() {
         let mut spec = match harn_lua::PermissionSpec::preset("trusting") {
             Ok(spec) => spec,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         spec.rules.push(harn_lua::RuleSpec {
             tool: "shell".to_string(),
@@ -1081,7 +1081,7 @@ mod tests {
         });
         let permissions = match harn_lua::Permissions::compile(&spec) {
             Ok(permissions) => permissions,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         let policy = ApprovalPolicy::with_rules(Path::new("."), Vec::new())
             .skipping_approvals()

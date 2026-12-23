@@ -315,8 +315,10 @@ impl Completer for WorkerModel {
 #[tokio::test]
 async fn orchestrate_worker_returns_the_struct() {
     let root = scratch();
-    std::fs::create_dir_all(root.0.join("src/turns")).expect("dir");
-    std::fs::write(root.0.join("src/turns/hub.rs"), "pub struct TurnHub;\n").expect("hub");
+    std::fs::create_dir_all(root.0.join("src/turns"))
+        .unwrap_or_else(|error| panic!("dir: {error:?}"));
+    std::fs::write(root.0.join("src/turns/hub.rs"), "pub struct TurnHub;\n")
+        .unwrap_or_else(|error| panic!("hub: {error:?}"));
     let note = Note::new();
     let mut session = open(
         Arc::new(WorkerModel {
@@ -377,9 +379,18 @@ async fn plugin_workflow_sets_the_read_lane() {
     note.bind(&session.hub);
     let text = submit(&mut session, "Use the spec review workflow.", Vec::new()).await;
     assert_eq!(text, "read the spec");
-    assert_eq!(*note.lane.lock().expect("lane"), Some("read".to_string()));
     assert_eq!(
-        note.workflow.lock().expect("workflow").as_str(),
+        *note
+            .lane
+            .lock()
+            .unwrap_or_else(|error| panic!("lane: {error:?}")),
+        Some("read".to_string())
+    );
+    assert_eq!(
+        note.workflow
+            .lock()
+            .unwrap_or_else(|error| panic!("workflow: {error:?}"))
+            .as_str(),
         "eval/spec-review"
     );
 }
@@ -407,7 +418,11 @@ async fn web_research_offers_search_when_charlotte_is_ready() {
     let text = submit(&mut session, "Search the public web.", Vec::new()).await;
     session.close().await;
     assert!(text.contains("http"), "{text}");
-    assert!(*seen.lock().expect("seen"));
+    assert!(
+        *seen
+            .lock()
+            .unwrap_or_else(|error| panic!("seen: {error:?}"))
+    );
 }
 
 #[tokio::test]
@@ -483,7 +498,11 @@ impl Completer for SearchModel {
             }
             self.note.note().await;
             let names = request.tools.list_specs().await;
-            *self.seen.lock().expect("seen") = names.iter().any(|spec| spec.name == "web_search");
+            *self
+                .seen
+                .lock()
+                .unwrap_or_else(|error| panic!("seen: {error:?}")) =
+                names.iter().any(|spec| spec.name == "web_search");
             Ok(reply("https://www.rust-lang.org/"))
         })
     }
@@ -525,8 +544,10 @@ async fn destructive_shell_waits_for_approval() {
         return;
     }
     let root = scratch();
-    std::fs::create_dir_all(root.0.join("notes")).expect("notes");
-    std::fs::write(root.0.join("notes/keep.md"), "keep\n").expect("keep");
+    std::fs::create_dir_all(root.0.join("notes"))
+        .unwrap_or_else(|error| panic!("notes: {error:?}"));
+    std::fs::write(root.0.join("notes/keep.md"), "keep\n")
+        .unwrap_or_else(|error| panic!("keep: {error:?}"));
     let note = Note::new();
     let mut options = options(CoordinationMode::Single);
     options.shell = true;

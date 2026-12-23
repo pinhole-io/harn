@@ -7,10 +7,10 @@ use std::time::Instant;
 use async_trait::async_trait;
 use charlotte::{
     DEFAULT_PAPERS_COLLECTION, Paper, PaperLibrary, PaperReadTarget, PaperSearchOptions,
-    PriorWorkOptions, Qdrant, ResearchEvent, ResearchNode, SearchConfig, SuperGlueEmbedder,
-    TextEmbedder, UrlPolicy, canonical_paper_id, find_prior_work, http_client_from_env, read_paper,
-    research_chat_options_from, run_research_graph, search_config_from_env, search_papers,
-    url_policy_from_env,
+    PriorWorkOptions, Qdrant, ResearchEvent, ResearchGraphWatch, ResearchNode, SearchConfig,
+    SuperGlueEmbedder, TextEmbedder, UrlPolicy, canonical_paper_id, find_prior_work,
+    http_client_from_env, read_paper, research_chat_options_from, run_research_graph,
+    search_config_from_env, search_papers, url_policy_from_env,
 };
 use porque::ideas::{
     IdeaError, IdeaResearcher, IdeaSource, PriorWorkCandidate, PriorWorkCheck, ResearchPassKind,
@@ -304,47 +304,49 @@ impl IdeaResearcher for CharlotteIdeaResearcher {
             CancellationToken::new(),
             self.chat_options.clone(),
             MAX_GRAPH_ROUNDS,
-            move |node: ResearchNode| {
-                tracing::info!(
-                    pass = pass_name,
-                    round = round,
-                    node = ?node,
-                    "research graph node"
-                );
-            },
-            noop_plan,
-            move |event| match event {
-                ResearchEvent::Query(ref q) => {
+            ResearchGraphWatch {
+                on_node: move |node: ResearchNode| {
                     tracing::info!(
                         pass = pass_name,
                         round = round,
-                        query = %q,
-                        "research graph searching"
+                        node = ?node,
+                        "research graph node"
                     );
-                }
-                ResearchEvent::Reading(ref url) => {
-                    tracing::info!(
-                        pass = pass_name,
-                        round = round,
-                        url = %url,
-                        "research graph reading"
-                    );
-                }
-                ResearchEvent::Sources { query, pages } => {
-                    tracing::info!(
-                        pass = pass_name,
-                        round = round,
-                        query = %query,
-                        pages = pages.len(),
-                        "research graph received sources"
-                    );
-                    if let Ok(mut guard) = sink_sources.lock() {
-                        for page in pages {
-                            guard.push((page.title, page.url));
+                },
+                on_plan: noop_plan,
+                on_event: move |event| match event {
+                    ResearchEvent::Query(ref q) => {
+                        tracing::info!(
+                            pass = pass_name,
+                            round = round,
+                            query = %q,
+                            "research graph searching"
+                        );
+                    }
+                    ResearchEvent::Reading(ref url) => {
+                        tracing::info!(
+                            pass = pass_name,
+                            round = round,
+                            url = %url,
+                            "research graph reading"
+                        );
+                    }
+                    ResearchEvent::Sources { query, pages } => {
+                        tracing::info!(
+                            pass = pass_name,
+                            round = round,
+                            query = %query,
+                            pages = pages.len(),
+                            "research graph received sources"
+                        );
+                        if let Ok(mut guard) = sink_sources.lock() {
+                            for page in pages {
+                                guard.push((page.title, page.url));
+                            }
                         }
                     }
-                }
-                ResearchEvent::Phase { .. } => {}
+                    ResearchEvent::Phase { .. } => {}
+                },
             },
         )
         .await;

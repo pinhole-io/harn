@@ -270,7 +270,7 @@ mod tests {
             assert_eq!(
                 creds
                     .key_for(provider)
-                    .expect("gateway key")
+                    .unwrap_or_else(|error| panic!("gateway key: {error:?}"))
                     .expose_secret(),
                 "sgw-test"
             );

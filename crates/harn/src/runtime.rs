@@ -1083,7 +1083,7 @@ fn window_plugins(ids: &[String], known: &[&str]) -> Vec<String> {
 
 fn known_ids(ids: &[String], known: &[&str]) -> Vec<String> {
     ids.iter()
-        .filter(|id| known.iter().any(|name| *name == id.as_str()))
+        .filter(|id| known.contains(&id.as_str()))
         .cloned()
         .collect()
 }
@@ -1094,7 +1094,7 @@ fn known_plugin_settings(
 ) -> crate::turns::PluginSettings {
     settings
         .iter()
-        .filter(|(id, _)| known.iter().any(|name| *name == id.as_str()))
+        .filter(|(id, _)| known.contains(&id.as_str()))
         .map(|(id, values)| (id.clone(), values.clone()))
         .collect()
 }

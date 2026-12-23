@@ -352,8 +352,11 @@ mod tests {
                 },
             )
             .await
-            .expect("answer");
-        let answer = waiting.await.expect("join").expect("request");
+            .unwrap_or_else(|error| panic!("answer: {error:?}"));
+        let answer = waiting
+            .await
+            .unwrap_or_else(|error| panic!("join: {error:?}"))
+            .unwrap_or_else(|error| panic!("request: {error:?}"));
         assert_eq!(answer.text, "hello");
     }
 

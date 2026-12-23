@@ -24,7 +24,7 @@ impl TurnPlugin for Fetch {
 
     fn tool_registrations(&self) -> Vec<PluginTool> {
         let mut registration = PluginTool::new(Arc::new(FetchTool));
-        registration.approval_resource = Some(Arc::new(|arguments| fetch_resource(arguments)));
+        registration.approval_resource = Some(Arc::new(fetch_resource));
         registration.approval_detail = Some("This tool fetches a remote URL.");
         registration.skip_approvals_allowed = false;
         registration.exact_unattended_rule = true;

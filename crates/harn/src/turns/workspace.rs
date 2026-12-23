@@ -72,7 +72,7 @@ mod tests {
     fn an_existing_directory_is_canonical() {
         let path = std::env::temp_dir();
         let raw = path.to_string_lossy();
-        let canon = validate_workspace(&raw).expect("temp dir");
+        let canon = validate_workspace(&raw).unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         assert!(canon.is_absolute());
         assert!(canon.parent().is_some());
     }

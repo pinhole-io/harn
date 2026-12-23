@@ -19,7 +19,7 @@ fn dir(label: &str) -> PathBuf {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
     path
 }
 
@@ -44,7 +44,7 @@ fn context(id: &str, workspace: PathBuf) -> RuntimePluginContext {
 #[tokio::test]
 async fn before_model_applies_middleware_and_a_lua_conversation_skips_dispatch() {
     let root = dir("hook");
-    fs::create_dir_all(root.join("middleware")).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(root.join("middleware")).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         root.join("middleware/note.lua"),
         r#"
@@ -57,8 +57,8 @@ return harn.middleware({
 })
 "#,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
-    fs::create_dir_all(root.join("automations")).unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    fs::create_dir_all(root.join("automations")).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         root.join("automations/after.lua"),
         r#"
@@ -67,7 +67,7 @@ harn.on("turn.completed", { name = "after", rate = "10s" }, function(ctx)
 end)
 "#,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     let dispatcher = DispatcherCoordinator::new(root.join("jobs"));
     if let Err(error) = dispatcher.start(std::sync::Weak::new()).await {
         panic!("{}", error.message());
@@ -144,8 +144,8 @@ end)
 #[tokio::test]
 async fn before_tool_can_reject_and_a_blocked_tool_dispatches() {
     let root = dir("tool");
-    fs::create_dir_all(root.join("middleware")).unwrap_or_else(|error| panic!("{error}"));
-    fs::create_dir_all(root.join("automations")).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(root.join("middleware")).unwrap_or_else(|error| panic!("{error:?}"));
+    fs::create_dir_all(root.join("automations")).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         root.join("middleware/gate.lua"),
         r#"
@@ -158,7 +158,7 @@ return harn.middleware({
 })
 "#,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         root.join("automations/blocked.lua"),
         r#"
@@ -167,7 +167,7 @@ harn.on("tool.blocked", { name = "blocked", rate = "10s" }, function(ctx)
 end)
 "#,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     let dispatcher = DispatcherCoordinator::new(root.join("jobs"));
     if let Err(error) = dispatcher.start(std::sync::Weak::new()).await {
         panic!("{}", error.message());
@@ -223,7 +223,7 @@ end)
 #[tokio::test]
 async fn a_lua_tool_is_registered_and_returns_its_value() {
     let root = dir("registered-tool");
-    fs::create_dir_all(root.join("tools")).unwrap_or_else(|error| panic!("{error}"));
+    fs::create_dir_all(root.join("tools")).unwrap_or_else(|error| panic!("{error:?}"));
     fs::write(
         root.join("tools/note.lua"),
         r#"
@@ -238,7 +238,7 @@ harn.tool({
 })
 "#,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
     let dispatcher = DispatcherCoordinator::new(root.join("jobs"));
     if let Err(error) = dispatcher.start(std::sync::Weak::new()).await {
         panic!("{}", error.message());
@@ -271,7 +271,7 @@ harn.tool({
         .await
     {
         Ok(value) => value,
-        Err(error) => panic!("{error}"),
+        Err(error) => panic!("{error:?}"),
     };
     assert_eq!(value["text"], "hi");
     plugin.shutdown().await;

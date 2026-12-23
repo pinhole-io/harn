@@ -298,9 +298,7 @@ fn parse_skill_tier_query(query: Option<&str>) -> Option<crate::prompting::Skill
         if pair.is_empty() {
             continue;
         }
-        let Some((key, value)) = pair.split_once('=') else {
-            return None;
-        };
+        let (key, value) = pair.split_once('=')?;
         if key != "tier" {
             continue;
         }

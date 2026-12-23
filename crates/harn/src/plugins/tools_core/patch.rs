@@ -840,7 +840,7 @@ mod tests {
 ";
         let ops = match parse(document) {
             Ok(ops) => ops,
-            Err(error) => panic!("{error}"),
+            Err(error) => panic!("{error:?}"),
         };
         assert_eq!(ops.len(), 3);
         match &ops[0] {
@@ -876,7 +876,7 @@ mod tests {
 +there
 *** End Patch
 ";
-        let ops = parse(document).expect("parse");
+        let ops = parse(document).unwrap_or_else(|error| panic!("parse: {error:?}"));
         match &ops[0] {
             Op::Update { hunks, .. } => {
                 assert_eq!(hunks[0].change_context, None);
@@ -898,7 +898,7 @@ mod tests {
 +there
 *** End Patch
 ";
-        let ops = parse(document).expect("parse");
+        let ops = parse(document).unwrap_or_else(|error| panic!("parse: {error:?}"));
         match &ops[0] {
             Op::Update { hunks, .. } => {
                 assert_eq!(hunks[0].change_context, None);
@@ -916,7 +916,8 @@ mod tests {
             new_lines: vec!["    z".to_string()],
             is_end_of_file: false,
         };
-        let out = apply_hunks("class Foo\n    a\n    b\n", &[hunk], "x.php").expect("apply");
+        let out = apply_hunks("class Foo\n    a\n    b\n", &[hunk], "x.php")
+            .unwrap_or_else(|error| panic!("apply: {error:?}"));
         assert_eq!(out, "class Foo\n    z\n    b\n");
     }
 
@@ -928,7 +929,8 @@ mod tests {
             new_lines: vec!["alpha".to_string(), "gamma".to_string()],
             is_end_of_file: false,
         };
-        let exact = apply_hunks("alpha\nbeta\n", &[hunk], "note.txt").expect("exact");
+        let exact = apply_hunks("alpha\nbeta\n", &[hunk], "note.txt")
+            .unwrap_or_else(|error| panic!("exact: {error:?}"));
         assert_eq!(exact, "alpha\ngamma\n");
 
         let soft = Hunk {
@@ -937,7 +939,8 @@ mod tests {
             new_lines: vec!["alpha".to_string(), "gamma".to_string()],
             is_end_of_file: false,
         };
-        let trimmed = apply_hunks("alpha  \nbeta\t\n", &[soft], "note.txt").expect("trim");
+        let trimmed = apply_hunks("alpha  \nbeta\t\n", &[soft], "note.txt")
+            .unwrap_or_else(|error| panic!("trim: {error:?}"));
         assert_eq!(trimmed, "alpha\ngamma\n");
     }
 
@@ -949,7 +952,8 @@ mod tests {
             new_lines: vec!["b".to_string()],
             is_end_of_file: false,
         };
-        let out = apply_hunks("a\nx\na\n", &[hunk], "note.txt").expect("first");
+        let out = apply_hunks("a\nx\na\n", &[hunk], "note.txt")
+            .unwrap_or_else(|error| panic!("first: {error:?}"));
         assert_eq!(out, "b\nx\na\n");
     }
 
@@ -965,7 +969,7 @@ mod tests {
 *** End Patch
 ```
 ";
-        let paths = header_paths(document).expect("paths");
+        let paths = header_paths(document).unwrap_or_else(|error| panic!("paths: {error:?}"));
         assert_eq!(paths, vec!["a.php".to_string()]);
     }
 
@@ -973,7 +977,7 @@ mod tests {
     fn header_paths_list_files() {
         let paths =
             header_paths("*** Begin Patch\n*** Update File: a.php\n@@\n-a\n+b\n*** End Patch\n")
-                .expect("paths");
+                .unwrap_or_else(|error| panic!("paths: {error:?}"));
         assert_eq!(paths, vec!["a.php".to_string()]);
     }
 
@@ -985,7 +989,8 @@ mod tests {
             new_lines: vec!["x".to_string()],
             is_end_of_file: false,
         };
-        let error = apply_hunks("a\n", &[hunk], "note.txt").expect_err("miss");
+        let error =
+            apply_hunks("a\n", &[hunk], "note.txt").map_or_else(|error| error, |_| panic!("miss"));
         assert!(
             error.contains("did not match; expected 'missing'"),
             "{error}"
@@ -1000,7 +1005,7 @@ mod tests {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&path).expect("root");
+            std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("root: {error:?}"));
             Self(path)
         }
     }
@@ -1014,7 +1019,8 @@ mod tests {
     #[tokio::test]
     async fn plan_rejects_a_duplicate_target() {
         let root = TempDir::new("harn-patch-dup");
-        std::fs::write(root.0.join("note.txt"), "a\n").expect("fixture");
+        std::fs::write(root.0.join("note.txt"), "a\n")
+            .unwrap_or_else(|error| panic!("fixture: {error:?}"));
         let document = "\
 *** Begin Patch
 *** Update File: note.txt
@@ -1033,10 +1039,11 @@ mod tests {
             harn_sandbox::SandboxType::Off,
         )
         .await
-        .expect_err("duplicate");
+        .map_or_else(|error| error, |_| panic!("duplicate"));
         assert_eq!(error, "duplicate path");
         assert_eq!(
-            std::fs::read_to_string(root.0.join("note.txt")).expect("read"),
+            std::fs::read_to_string(root.0.join("note.txt"))
+                .unwrap_or_else(|error| panic!("read: {error:?}")),
             "a\n"
         );
     }
@@ -1056,10 +1063,11 @@ mod tests {
             harn_sandbox::SandboxType::Off,
         )
         .await
-        .expect("apply");
+        .unwrap_or_else(|error| panic!("apply: {error:?}"));
         assert_eq!(value.get("ok").and_then(|ok| ok.as_bool()), Some(true));
         assert_eq!(
-            std::fs::read_to_string(root.0.join("nested/dir/note.txt")).expect("read"),
+            std::fs::read_to_string(root.0.join("nested/dir/note.txt"))
+                .unwrap_or_else(|error| panic!("read: {error:?}")),
             "hello\n"
         );
     }
@@ -1069,17 +1077,27 @@ mod tests {
         let root = TempDir::new("harn-patch-parent");
         let outside = TempDir::new("harn-patch-outside");
         let nested = root.0.join("nested/dir/note.txt");
-        write_host(&root.0, &nested, "hello\n", true).expect("create");
-        assert_eq!(std::fs::read_to_string(&nested).expect("read"), "hello\n");
+        write_host(&root.0, &nested, "hello\n", true)
+            .unwrap_or_else(|error| panic!("create: {error:?}"));
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap_or_else(|error| panic!("read: {error:?}")),
+            "hello\n"
+        );
 
         let secret = outside.0.join("nested/secret.txt");
-        let outside_error = write_host(&root.0, &secret, "nope\n", true).expect_err("outside");
+        let outside_error = write_host(&root.0, &secret, "nope\n", true)
+            .map_or_else(|error| error, |_| panic!("outside"));
         assert_eq!(outside_error, "path rejected");
         assert!(!outside.0.join("nested").exists());
 
-        let name = outside.0.file_name().expect("name").to_os_string();
+        let name = outside
+            .0
+            .file_name()
+            .unwrap_or_else(|| panic!("name"))
+            .to_os_string();
         let sneaky = root.0.join("..").join(name).join("made").join("file.txt");
-        let escape_error = write_host(&root.0, &sneaky, "nope\n", true).expect_err("escape");
+        let escape_error = write_host(&root.0, &sneaky, "nope\n", true)
+            .map_or_else(|error| error, |_| panic!("escape"));
         assert_eq!(escape_error, "path rejected");
         assert!(!outside.0.join("made").exists());
         assert!(!sneaky.exists());

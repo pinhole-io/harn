@@ -68,8 +68,14 @@ impl Note {
             return;
         };
         if let Some(state) = hub.run_state.lock().await.as_ref() {
-            *self.lane.lock().expect("lane") = Some(state.lane.clone());
-            *self.workflow.lock().expect("workflow") = state.workflow_id.clone();
+            *self
+                .lane
+                .lock()
+                .unwrap_or_else(|error| panic!("lane: {error:?}")) = Some(state.lane.clone());
+            *self
+                .workflow
+                .lock()
+                .unwrap_or_else(|error| panic!("workflow: {error:?}")) = state.workflow_id.clone();
         }
     }
 }
@@ -186,13 +192,13 @@ impl Drop for SkillGuard {
 }
 
 fn write_add_crate(root: &Path, body: &str) {
-    std::fs::create_dir_all(root.join("src")).expect("src");
+    std::fs::create_dir_all(root.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
     std::fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"eval_add\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
-    .expect("toml");
-    std::fs::write(root.join("src/lib.rs"), body).expect("lib");
+    .unwrap_or_else(|error| panic!("toml: {error:?}"));
+    std::fs::write(root.join("src/lib.rs"), body).unwrap_or_else(|error| panic!("lib: {error:?}"));
 }
 
 const FAILING_ADD: &str = "\

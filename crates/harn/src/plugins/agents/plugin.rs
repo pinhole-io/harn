@@ -813,8 +813,10 @@ mod tests {
     #[tokio::test]
     async fn orchestrate_schema_requires_a_brief_on_spawn() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
-        let mut limits = crate::config::SwarmLimits::default();
-        limits.max_parallel_agents = 16;
+        let limits = crate::config::SwarmLimits {
+            max_parallel_agents: 16,
+            ..crate::config::SwarmLimits::default()
+        };
         coordinator
             .configure(
                 crate::config::CoordinationMode::Orchestrate,
@@ -827,12 +829,12 @@ mod tests {
         let schema = spec.parameters_schema;
         let task_required = schema["properties"]["tasks"]["items"]["required"]
             .as_array()
-            .expect("task required");
+            .unwrap_or_else(|| panic!("task required"));
         assert!(task_required.iter().any(|item| item == "dependency"));
         assert!(!task_required.iter().any(|item| item == "role"));
         let role_description = schema["properties"]["role"]["description"]
             .as_str()
-            .expect("role description");
+            .unwrap_or_else(|| panic!("role description"));
         assert!(role_description.contains(
             "Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
         ));
@@ -840,12 +842,12 @@ mod tests {
         assert!(schema.get("allOf").is_none());
         assert!(schema.get("oneOf").is_none());
         assert_eq!(schema["type"], "object");
-        let description = spec.description.expect("description");
+        let description = spec.description.unwrap_or_else(|| panic!("description"));
         assert!(description.contains("objective"));
         assert!(description.contains("depends_on"));
         let scope = schema["properties"]["scope"]["description"]
             .as_str()
-            .expect("scope description");
+            .unwrap_or_else(|| panic!("scope description"));
         assert!(scope.contains("Existing file or directory"));
         assert!(scope.contains("sentence"));
         assert!(description.contains("one to 16"));
@@ -885,9 +887,12 @@ mod tests {
         let spec = tool.spec();
         let actions = spec.parameters_schema["properties"]["action"]["enum"]
             .as_array()
-            .expect("enum");
+            .unwrap_or_else(|| panic!("enum"));
         assert!(actions.iter().any(|item| item == "graph"));
-        let value = tool.call(json!({"action": "graph"})).await.expect("graph");
+        let value = tool
+            .call(json!({"action": "graph"}))
+            .await
+            .unwrap_or_else(|error| panic!("graph: {error:?}"));
         assert_eq!(value["mermaid"], "flowchart TD");
     }
 
@@ -929,7 +934,7 @@ mod tests {
             "label": "Inventory",
             "prompt": "Map the files."
         });
-        let tasks = spawn_tasks(&arguments, 16).expect("spawn");
+        let tasks = spawn_tasks(&arguments, 16).unwrap_or_else(|error| panic!("spawn: {error:?}"));
         assert_eq!(tasks[0].profile, AgentProfile::Generic);
     }
 
@@ -980,7 +985,7 @@ mod tests {
         let error = tool
             .call(json!({"action": "wait"}))
             .await
-            .expect_err("wait");
+            .map_or_else(|error| error, |_| panic!("wait"));
         assert!(
             error
                 .to_string()
@@ -1006,7 +1011,7 @@ mod tests {
     fn agents_registration_returns_handler_errors_to_the_model() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
         let plugin = Agents::new(coordinator);
-        let runtime = TurnPlugin::for_runtime(&plugin, "aa").expect("runtime");
+        let runtime = TurnPlugin::for_runtime(&plugin, "aa").unwrap_or_else(|| panic!("runtime"));
         let registrations = runtime.tool_registrations();
         assert_eq!(registrations.len(), 2);
         assert!(
@@ -1019,15 +1024,17 @@ mod tests {
     #[test]
     fn wait_accepts_id_or_ids_array_or_json_string() {
         assert_eq!(
-            agent_ids(&json!({"id": "agent-1"})).expect("id"),
+            agent_ids(&json!({"id": "agent-1"})).unwrap_or_else(|error| panic!("id: {error:?}")),
             vec!["agent-1".to_string()]
         );
         assert_eq!(
-            agent_ids(&json!({"ids": ["a", "b", "c"]})).expect("ids"),
+            agent_ids(&json!({"ids": ["a", "b", "c"]}))
+                .unwrap_or_else(|error| panic!("ids: {error:?}")),
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
         assert_eq!(
-            agent_ids(&json!({"ids": "[\"a\", \"b\"]"})).expect("ids string"),
+            agent_ids(&json!({"ids": "[\"a\", \"b\"]"}))
+                .unwrap_or_else(|error| panic!("ids string: {error:?}")),
             vec!["a".to_string(), "b".to_string()]
         );
         assert!(agent_ids(&json!({})).is_err());
@@ -1074,7 +1081,7 @@ mod tests {
             16,
             &harn_lua::PolicySpec::default(),
         )
-        .expect("stringified tasks");
+        .unwrap_or_else(|error| panic!("stringified tasks: {error:?}"));
         assert_eq!(briefs.len(), 1);
         assert_eq!(briefs[0].label, "project-survey");
         assert_eq!(briefs[0].scope, vec!["README".to_string()]);
@@ -1083,7 +1090,7 @@ mod tests {
             16,
             &harn_lua::PolicySpec::default(),
         )
-        .expect_err("prose tasks");
+        .map_or_else(|error| error, |_| panic!("prose tasks"));
         assert!(err.to_string().contains("tasks must be an array"));
     }
 
@@ -1159,7 +1166,7 @@ mod tests {
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
         }))
-        .expect("impl brief");
+        .unwrap_or_else(|error| panic!("impl brief: {error:?}"));
         let mut impl_task = super::super::swarm::new_task("task-impl".to_string(), impl_brief);
         impl_task.status = super::super::swarm::TaskStatus::AwaitingVerify;
         impl_task.agent_id = "agent-impl".to_string();
@@ -1173,7 +1180,7 @@ mod tests {
             "output_format": "Verdict",
             "definition_of_done": "Verdict posted"
         }))
-        .expect("rev brief");
+        .unwrap_or_else(|error| panic!("rev brief: {error:?}"));
         let mut rev_task = super::super::swarm::new_task("task-rev".to_string(), rev_brief);
         rev_task.status = super::super::swarm::TaskStatus::Verified;
         rev_task.agent_id = "agent-rev".to_string();
@@ -1181,8 +1188,10 @@ mod tests {
         run.tasks.push(impl_task);
         run.tasks.push(rev_task);
         let dir = super::super::swarm::run_dir(&root, parent, "run-1");
-        super::super::swarm::save_run(&dir, &run).expect("save run");
-        super::super::swarm::set_open_run(&root, parent, "run-1").expect("set open run");
+        super::super::swarm::save_run(&dir, &run)
+            .unwrap_or_else(|error| panic!("save run: {error:?}"));
+        super::super::swarm::set_open_run(&root, parent, "run-1")
+            .unwrap_or_else(|error| panic!("set open run: {error:?}"));
         super::super::coordinator::seed_records_for_test(
             &root,
             parent,
@@ -1191,13 +1200,13 @@ mod tests {
                 completed_record(parent, "agent-rev", "Review fixes"),
             ],
         )
-        .expect("seed records");
+        .unwrap_or_else(|error| panic!("seed records: {error:?}"));
 
         let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
         let waited = tool
             .call(json!({"action": "wait", "id": "agent-impl"}))
             .await
-            .expect("wait");
+            .unwrap_or_else(|error| panic!("wait: {error:?}"));
         assert_eq!(waited["task_status"], "awaiting_verify");
         assert_eq!(waited["branch"], "harn/task-impl");
         assert_eq!(waited["merged"], false);
@@ -1205,7 +1214,7 @@ mod tests {
         let rev_status = tool
             .call(json!({"action": "status", "id": "agent-rev"}))
             .await
-            .expect("status rev");
+            .unwrap_or_else(|error| panic!("status rev: {error:?}"));
         assert!(rev_status.get("finished").is_none(), "{rev_status}");
         assert_eq!(rev_status["task_status"], "verified");
         assert_eq!(rev_status["branch"], "");
@@ -1214,7 +1223,7 @@ mod tests {
         let impl_status = tool
             .call(json!({"action": "status", "id": "agent-impl"}))
             .await
-            .expect("status impl");
+            .unwrap_or_else(|error| panic!("status impl: {error:?}"));
         assert!(impl_status.get("finished").is_none(), "{impl_status}");
         assert_eq!(impl_status["task_status"], "awaiting_verify");
         assert_eq!(impl_status["branch"], "harn/task-impl");
@@ -1223,23 +1232,24 @@ mod tests {
         let repeat_status = tool
             .call(json!({"action": "status", "id": "agent-impl"}))
             .await
-            .expect("repeat status");
+            .unwrap_or_else(|error| panic!("repeat status: {error:?}"));
         assert_eq!(repeat_status["finished"], true);
 
         run.merged.push("harn/task-impl".to_string());
-        super::super::swarm::save_run(&dir, &run).expect("save merged");
+        super::super::swarm::save_run(&dir, &run)
+            .unwrap_or_else(|error| panic!("save merged: {error:?}"));
 
         let list_tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
         let listed = list_tool
             .call(json!({"action": "list"}))
             .await
-            .expect("list");
-        let items = listed.as_array().expect("list array");
+            .unwrap_or_else(|error| panic!("list: {error:?}"));
+        let items = listed.as_array().unwrap_or_else(|| panic!("list array"));
         assert_eq!(items.len(), 2);
         let listed_impl = items
             .iter()
             .find(|item| item["id"] == "agent-impl")
-            .expect("listed impl");
+            .unwrap_or_else(|| panic!("listed impl"));
         assert_eq!(listed_impl["task_status"], "awaiting_verify");
         assert_eq!(listed_impl["branch"], "harn/task-impl");
         assert_eq!(listed_impl["merged"], true);
@@ -1267,7 +1277,8 @@ mod tests {
         let mut running = completed_record(parent, "agent-run", "Implement");
         running.state = super::super::coordinator::AgentState::Running;
         running.result.clear();
-        super::super::coordinator::seed_records_for_test(&root, parent, &[running]).expect("seed");
+        super::super::coordinator::seed_records_for_test(&root, parent, &[running])
+            .unwrap_or_else(|error| panic!("seed: {error:?}"));
         let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
 
         let guard = coordinator.enter_lead_graph(parent);
@@ -1276,17 +1287,20 @@ mod tests {
             tool.call(json!({"action": "wait", "id": "agent-run"})),
         )
         .await
-        .expect("wait must not block")
-        .expect("wait");
+        .unwrap_or_else(|error| panic!("wait must not block: {error:?}"))
+        .unwrap_or_else(|error| panic!("wait: {error:?}"));
         assert_eq!(waited["handoff"], true);
         assert_eq!(waited["ok"], true);
-        let listed = tool.call(json!({"action": "list"})).await.expect("list");
+        let listed = tool
+            .call(json!({"action": "list"}))
+            .await
+            .unwrap_or_else(|error| panic!("list: {error:?}"));
         assert!(listed.is_array(), "{listed}");
         assert_eq!(listed[0]["id"], "agent-run");
         let status = tool
             .call(json!({"action": "status", "id": "agent-run"}))
             .await
-            .expect("status");
+            .unwrap_or_else(|error| panic!("status: {error:?}"));
         assert_eq!(status["id"], "agent-run");
         drop(guard);
 
@@ -1295,11 +1309,11 @@ mod tests {
             parent,
             &[completed_record(parent, "agent-run", "Implement")],
         )
-        .expect("seed done");
+        .unwrap_or_else(|error| panic!("seed done: {error:?}"));
         let finished = tool
             .call(json!({"action": "wait", "id": "agent-run"}))
             .await
-            .expect("blocking wait");
+            .unwrap_or_else(|error| panic!("blocking wait: {error:?}"));
         assert_eq!(finished["id"], "agent-run");
         assert!(finished.get("handoff").is_none(), "{finished}");
         let _ = std::fs::remove_dir_all(&root);
@@ -1327,12 +1341,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("harn-agents-review-closed-{stamp}"));
         let workspace = root.join("repo");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&workspace).expect("repo");
+        std::fs::create_dir_all(&workspace).unwrap_or_else(|error| panic!("repo: {error:?}"));
         let git = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&workspace)
             .status()
-            .expect("git init");
+            .unwrap_or_else(|error| panic!("git init: {error:?}"));
         assert!(git.success());
         let coordinator = AgentCoordinator::new(root.clone());
         coordinator
@@ -1345,15 +1359,17 @@ mod tests {
         let parent = "parent";
         let mut run = super::super::swarm::new_run("run-1".to_string(), "review");
         let brief = super::super::swarm::parse_brief(&review_brief("runtime-review", "reviewer"))
-            .expect("brief");
+            .unwrap_or_else(|error| panic!("brief: {error:?}"));
         let mut task = super::super::swarm::new_task("task-rev".to_string(), brief);
         task.status = super::super::swarm::TaskStatus::Verified;
         task.result = "found a defect\nverdict: reject".to_string();
         run.tasks.push(task);
         run.status = super::super::swarm::RunStatus::Done;
         let dir = super::super::swarm::run_dir(&root, parent, "run-1");
-        super::super::swarm::save_run(&dir, &run).expect("save run");
-        super::super::swarm::set_open_run(&root, parent, "run-1").expect("set open run");
+        super::super::swarm::save_run(&dir, &run)
+            .unwrap_or_else(|error| panic!("save run: {error:?}"));
+        super::super::swarm::set_open_run(&root, parent, "run-1")
+            .unwrap_or_else(|error| panic!("set open run: {error:?}"));
         coordinator
             .close_review_wave(parent, &["task-rev".to_string()])
             .await;
@@ -1366,7 +1382,7 @@ mod tests {
                 "tasks": [review_brief("second-review", "reviewer")]
             }))
             .await
-            .expect("structured refusal");
+            .unwrap_or_else(|error| panic!("structured refusal: {error:?}"));
         assert_eq!(refused["ok"], false);
         assert_eq!(
             refused["error"],
@@ -1382,7 +1398,7 @@ mod tests {
                 "tasks": [implementer]
             }))
             .await
-            .expect("implementer spawn");
+            .unwrap_or_else(|error| panic!("implementer spawn: {error:?}"));
         assert!(spawned["agents"].is_array(), "{spawned}");
         assert!(!coordinator.review_closed(parent));
         let _ = std::fs::remove_dir_all(&root);
@@ -1398,9 +1414,11 @@ mod tests {
         let sessions = std::env::temp_dir().join(format!("harn-agents-reset-sess-{stamp}"));
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&sessions);
-        std::fs::create_dir_all(&workspace).expect("ws");
-        std::fs::create_dir_all(&sessions).expect("sessions");
-        let workspace = workspace.canonicalize().expect("ws path");
+        std::fs::create_dir_all(&workspace).unwrap_or_else(|error| panic!("ws: {error:?}"));
+        std::fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("ws path: {error:?}"));
 
         let coordinator = AgentCoordinator::new(sessions.clone());
         coordinator
@@ -1433,7 +1451,7 @@ mod tests {
                 delegate_client: false,
             })
             .await
-            .expect("manager"),
+            .unwrap_or_else(|error| panic!("manager: {error:?}")),
         );
         coordinator.set_manager(Arc::downgrade(&manager)).await;
         let hub = manager
@@ -1444,7 +1462,7 @@ mod tests {
                 crate::turns::ClientOffer::default(),
             )
             .await
-            .expect("parent");
+            .unwrap_or_else(|error| panic!("parent: {error:?}"));
         let tool = AgentsTool::new(Arc::clone(&coordinator), hub.conversation_id());
 
         let first = tool
@@ -1455,15 +1473,21 @@ mod tests {
                 "prompt": "Check files."
             }))
             .await
-            .expect("spawn first");
+            .unwrap_or_else(|error| panic!("spawn first: {error:?}"));
         let first_id = first["agents"][0]["id"]
             .as_str()
-            .expect("first id")
+            .unwrap_or_else(|| panic!("first id"))
             .to_string();
 
-        let listed = tool.call(json!({"action": "list"})).await.expect("list 1");
+        let listed = tool
+            .call(json!({"action": "list"}))
+            .await
+            .unwrap_or_else(|error| panic!("list 1: {error:?}"));
         assert!(listed.is_array(), "{listed}");
-        let repeat = tool.call(json!({"action": "list"})).await.expect("list 2");
+        let repeat = tool
+            .call(json!({"action": "list"}))
+            .await
+            .unwrap_or_else(|error| panic!("list 2: {error:?}"));
         assert_eq!(repeat["finished"], true);
 
         tool.call(json!({
@@ -1473,18 +1497,18 @@ mod tests {
             "prompt": "Check more."
         }))
         .await
-        .expect("spawn second");
+        .unwrap_or_else(|error| panic!("spawn second: {error:?}"));
         assert!(!tool.told.load(Ordering::Acquire));
         let after_spawn = tool
             .call(json!({"action": "list"}))
             .await
-            .expect("list after spawn");
+            .unwrap_or_else(|error| panic!("list after spawn: {error:?}"));
         assert!(after_spawn.is_array(), "{after_spawn}");
 
         let repeat_again = tool
             .call(json!({"action": "list"}))
             .await
-            .expect("list repeat again");
+            .unwrap_or_else(|error| panic!("list repeat again: {error:?}"));
         assert_eq!(repeat_again["finished"], true);
 
         tool.call(json!({
@@ -1493,12 +1517,12 @@ mod tests {
             "prompt": "Check again."
         }))
         .await
-        .expect("resume");
+        .unwrap_or_else(|error| panic!("resume: {error:?}"));
         assert!(!tool.told.load(Ordering::Acquire));
         let after_resume = tool
             .call(json!({"action": "list"}))
             .await
-            .expect("list after resume");
+            .unwrap_or_else(|error| panic!("list after resume: {error:?}"));
         assert!(after_resume.is_array(), "{after_resume}");
 
         let _ = std::fs::remove_dir_all(&workspace);

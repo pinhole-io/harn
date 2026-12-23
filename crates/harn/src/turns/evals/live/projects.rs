@@ -101,26 +101,33 @@ pub fn clamp(n: i32, low: i32, high: i32) -> i32 {\n\
 }\n";
 
 const PAIR_LIB: &str = "\
-mod pair;\n\
-pub use pair::{format_pair, parse_pair};\n\
+mod pair;\n";
+
+const PAIR_STUB: &str = "\
+// parse_pair and format_pair are not implemented yet.\n\
 \n\
 #[cfg(test)]\n\
 mod tests {\n\
-    use super::{format_pair, parse_pair};\n\
-\n\
     #[test]\n\
-    fn round_trip() {\n\
-        assert_eq!(parse_pair(\"2,3\"), Some((2, 3)));\n\
-        assert_eq!(format_pair(2, 3), \"2,3\");\n\
+    fn not_implemented() {\n\
+        panic!(\"not implemented\");\n\
     }\n\
 }\n";
-
-const PAIR_STUB: &str = "// parse_pair and format_pair are not implemented yet.\n";
 
 pub(in crate::turns::evals) const PAIR_PARSE: &str = "\
 pub fn parse_pair(text: &str) -> Option<(i32, i32)> {\n\
     let (left, right) = text.split_once(',')?;\n\
     Some((left.trim().parse().ok()?, right.trim().parse().ok()?))\n\
+}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    use super::parse_pair;\n\
+\n\
+    #[test]\n\
+    fn parses() {\n\
+        assert_eq!(parse_pair(\"2,3\"), Some((2, 3)));\n\
+    }\n\
 }\n";
 
 pub(in crate::turns::evals) const PAIR_BOTH: &str = "\
@@ -133,6 +140,17 @@ pub fn format_pair(left: i32, right: i32) -> String {\n\
     let text = format!(\"{left},{right}\");\n\
     let _ = parse_pair(&text);\n\
     text\n\
+}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    use super::{format_pair, parse_pair};\n\
+\n\
+    #[test]\n\
+    fn round_trip() {\n\
+        assert_eq!(parse_pair(\"2,3\"), Some((2, 3)));\n\
+        assert_eq!(format_pair(2, 3), \"2,3\");\n\
+    }\n\
 }\n";
 
 pub(super) fn push(rows: &mut Vec<Case>) {
@@ -177,7 +195,8 @@ pub(in crate::turns::evals) fn write_ops(root: &Path) {
 }
 
 pub(in crate::turns::evals) fn write_clamp(root: &Path) {
-    std::fs::write(root.join("SPEC.md"), CLAMP_SPEC).expect("clamp spec");
+    std::fs::write(root.join("SPEC.md"), CLAMP_SPEC)
+        .unwrap_or_else(|error| panic!("clamp spec: {error:?}"));
     write_crate(root, CLAMP_LIB, "src/clamp.rs", CLAMP_STUB);
     commit_tree(root);
 }
@@ -215,12 +234,15 @@ fn project(
 }
 
 fn write_crate(root: &Path, lib: &str, extra: &str, body: &str) {
-    std::fs::create_dir_all(root.join("src")).expect("src");
-    std::fs::write(root.join("Cargo.toml"), CARGO_TOML).expect("cargo toml");
-    std::fs::write(root.join("Cargo.lock"), CARGO_LOCK).expect("cargo lock");
-    std::fs::write(root.join(".gitignore"), "target/\n").expect("gitignore");
-    std::fs::write(root.join("src/lib.rs"), lib).expect("lib");
-    std::fs::write(root.join(extra), body).expect("extra");
+    std::fs::create_dir_all(root.join("src")).unwrap_or_else(|error| panic!("src: {error:?}"));
+    std::fs::write(root.join("Cargo.toml"), CARGO_TOML)
+        .unwrap_or_else(|error| panic!("cargo toml: {error:?}"));
+    std::fs::write(root.join("Cargo.lock"), CARGO_LOCK)
+        .unwrap_or_else(|error| panic!("cargo lock: {error:?}"));
+    std::fs::write(root.join(".gitignore"), "target/\n")
+        .unwrap_or_else(|error| panic!("gitignore: {error:?}"));
+    std::fs::write(root.join("src/lib.rs"), lib).unwrap_or_else(|error| panic!("lib: {error:?}"));
+    std::fs::write(root.join(extra), body).unwrap_or_else(|error| panic!("extra: {error:?}"));
 }
 
 pub(in crate::turns::evals) fn commit_tree(root: &Path) {
@@ -238,6 +260,6 @@ fn git(root: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_NAME", "Harn Eval")
         .env("GIT_COMMITTER_EMAIL", "eval@example.com")
         .status()
-        .expect("git");
+        .unwrap_or_else(|error| panic!("git: {error:?}"));
     assert!(status.success(), "git {args:?}");
 }

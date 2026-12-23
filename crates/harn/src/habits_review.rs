@@ -134,21 +134,21 @@ impl Tool for ProposeTool {
         let id = super::field_str(&arguments, "id");
         let body = super::field_str(&arguments, "body");
         let evidence = Evidence {
-            agent: super::clip_chars(&super::field_str(&arguments, "agent"), 32),
-            thread: super::clip_chars(&super::field_str(&arguments, "thread"), 64),
-            quote: super::clip_quote(&super::field_str(&arguments, "quote")),
+            agent: super::clip_chars(super::field_str(&arguments, "agent"), 32),
+            thread: super::clip_chars(super::field_str(&arguments, "thread"), 64),
+            quote: super::clip_quote(super::field_str(&arguments, "quote")),
         };
         let home = behavior::home();
         let result = if kind == "skill" {
             super::store_skill(
                 &home,
                 id,
-                &super::field_str(&arguments, "description"),
+                super::field_str(&arguments, "description"),
                 body,
                 &evidence,
             )
         } else if kind == "behavior" {
-            super::store_behavior(&home, id, &super::field_str(&arguments, "file"), body).and_then(
+            super::store_behavior(&home, id, super::field_str(&arguments, "file"), body).and_then(
                 |()| {
                     let proposal =
                         behavior::proposal_dir(&home, id).map_err(|error| error.to_string())?;

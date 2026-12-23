@@ -945,7 +945,8 @@ password = "password-ref"
     fn write_content_stays_redacted() {
         let arguments = serde_json::json!({"path": "note.txt", "content": "secret body"});
         let logged: serde_json::Value =
-            serde_json::from_str(&argument_json("write", &arguments, None)).expect("json");
+            serde_json::from_str(&argument_json("write", &arguments, None))
+                .unwrap_or_else(|error| panic!("json: {error:?}"));
         assert_eq!(
             logged.get("path").and_then(serde_json::Value::as_str),
             Some("note.txt")
@@ -996,11 +997,13 @@ password = "password-ref"
     #[tokio::test]
     async fn registry_preserves_plugin_retry_policy() {
         let plugins: Vec<Arc<dyn TurnPlugin>> = vec![Arc::new(SkipPolicy)];
-        let registry = registry_from(&plugins, test_bus()).await.expect("registry");
+        let registry = registry_from(&plugins, test_bus())
+            .await
+            .unwrap_or_else(|error| panic!("registry: {error:?}"));
         let (_, policy) = registry
             .resolve_invocation("fail")
             .await
-            .expect("registered tool");
+            .unwrap_or_else(|error| panic!("registered tool: {error:?}"));
         assert_eq!(policy.on_error, superglue::tools::OnToolError::Skip);
     }
 
@@ -1318,7 +1321,9 @@ password = "password-ref"
         let value = gated
             .call(serde_json::json!({"patch": "oops"}))
             .await
-            .expect("malformed patch should return tool output instead of aborting");
+            .unwrap_or_else(|error| {
+                panic!("malformed patch should return tool output instead of aborting: {error:?}")
+            });
         assert_eq!(value.get("ok"), Some(&serde_json::json!(false)));
         let error = value
             .get("error")
@@ -1331,9 +1336,11 @@ password = "password-ref"
         let mut phases = Vec::new();
         for event in events {
             let mut decoder = harn_protocol::FrameDecoder::new();
-            let payloads = decoder.push(&event.frame).expect("frame");
-            let envelope =
-                harn_protocol::decode_message::<v1::AgentEventEnvelope>(&payloads[0]).expect("env");
+            let payloads = decoder
+                .push(&event.frame)
+                .unwrap_or_else(|error| panic!("frame: {error:?}"));
+            let envelope = harn_protocol::decode_message::<v1::AgentEventEnvelope>(&payloads[0])
+                .unwrap_or_else(|error| panic!("env: {error:?}"));
             if let Some(v1::agent_event::Event::Tool(tool)) =
                 envelope.event.as_ref().and_then(|body| body.event.as_ref())
             {

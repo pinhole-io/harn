@@ -142,7 +142,7 @@ pub(super) fn scratch() -> Scratch {
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         ));
-    std::fs::create_dir_all(&path).expect("eval scratch");
+    std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("eval scratch: {error:?}"));
     Scratch(path)
 }
 
@@ -315,27 +315,27 @@ pub(super) async fn open(
             }
         };
         Some(
-            wire_manager(
+            wire_manager(ManagerWire {
                 root,
                 coordinator,
-                plugins.clone(),
-                Arc::clone(&completer),
-                Arc::clone(&model_name),
-                Arc::clone(&thinking),
-                policy.clone(),
-                options.max_tool_rounds,
-                options.tool_loop_rounds,
-                options.coordination,
-            )
+                plugins: plugins.clone(),
+                completer: Arc::clone(&completer),
+                model: Arc::clone(&model_name),
+                thinking: Arc::clone(&thinking),
+                policy: policy.clone(),
+                max_tool_rounds: options.max_tool_rounds,
+                tool_loop_rounds: options.tool_loop_rounds,
+                coordination: options.coordination,
+            })
             .await,
         )
     } else {
         None
     };
-    if let (Some(dispatcher), Some(manager)) = (&dispatcher, &manager) {
-        if let Err(error) = dispatcher.start(Arc::downgrade(manager)).await {
-            panic!("dispatcher: {}", error.message());
-        }
+    if let (Some(dispatcher), Some(manager)) = (&dispatcher, &manager)
+        && let Err(error) = dispatcher.start(Arc::downgrade(manager)).await
+    {
+        panic!("dispatcher: {}", error.message());
     }
     let skip_approvals = matches!(options.approvals, ApprovalMode::Skip);
     let hub = Arc::new(TurnHub::new_with_session(TurnHubConfig {
@@ -434,13 +434,13 @@ async fn started_charlotte(
     let mut registry = PluginRegistry::new();
     registry
         .register(Arc::clone(&metadata) as Arc<dyn TurnPlugin>)
-        .expect("charlotte metadata");
+        .unwrap_or_else(|error| panic!("charlotte metadata: {error:?}"));
     let resolved = registry
         .resolve_settings(&PluginSettings::new())
-        .expect("charlotte settings");
+        .unwrap_or_else(|error| panic!("charlotte settings: {error:?}"));
     let settings = resolved
         .get(crate::plugins::charlotte::ID)
-        .expect("charlotte settings");
+        .unwrap_or_else(|| panic!("charlotte settings"));
     let started = crate::plugins::charlotte::Charlotte::start(settings)
         .await
         .unwrap_or_else(|reason| panic!("charlotte: {reason}"));
@@ -492,8 +492,8 @@ async fn registry(
     }
 }
 
-async fn wire_manager(
-    root: &Path,
+struct ManagerWire<'a> {
+    root: &'a Path,
     coordinator: Arc<AgentCoordinator>,
     plugins: Vec<Arc<dyn TurnPlugin>>,
     completer: Arc<dyn Completer>,
@@ -503,9 +503,23 @@ async fn wire_manager(
     max_tool_rounds: u32,
     tool_loop_rounds: u32,
     coordination: CoordinationMode,
-) -> Arc<ConversationManager> {
+}
+
+async fn wire_manager(wire: ManagerWire<'_>) -> Arc<ConversationManager> {
+    let ManagerWire {
+        root,
+        coordinator,
+        plugins,
+        completer,
+        model,
+        thinking,
+        policy,
+        max_tool_rounds,
+        tool_loop_rounds,
+        coordination,
+    } = wire;
     let sessions = root.join("sessions");
-    std::fs::create_dir_all(&sessions).expect("session root");
+    std::fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("session root: {error:?}"));
     let initial = crate::plugins::sessions::Conversation::disk(&sessions, &root.to_string_lossy());
     let manager = ConversationManager::new(ConversationManagerConfig {
         root: sessions,
@@ -527,7 +541,7 @@ async fn wire_manager(
         delegate_client: false,
     })
     .await
-    .expect("eval manager");
+    .unwrap_or_else(|error| panic!("eval manager: {error:?}"));
     let manager = Arc::new(manager);
     coordinator.set_manager(Arc::downgrade(&manager)).await;
     manager

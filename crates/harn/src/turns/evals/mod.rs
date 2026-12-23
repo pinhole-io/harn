@@ -298,7 +298,7 @@ async fn behavior_edit_applies_after_turns_evals() {
 })
 "#;
     harn_lua::write_behavior(&proposal.0, "roles.lua", role)
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
     harn_lua::store_failure(
         &proposal.0,
         &harn_lua::FailureRecord {
@@ -309,8 +309,8 @@ async fn behavior_edit_applies_after_turns_evals() {
             file: "roles.lua".to_string(),
         },
     )
-    .unwrap_or_else(|error| panic!("{error}"));
-    let view = harn_lua::read_proposer(&proposal.0).unwrap_or_else(|error| panic!("{error}"));
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    let view = harn_lua::read_proposer(&proposal.0).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(view.file, "roles.lua");
     assert!(!view.action.contains(ANSWER));
     assert!(!view.source.contains(ANSWER));
@@ -318,8 +318,8 @@ async fn behavior_edit_applies_after_turns_evals() {
         panic!("accept ran before the suite");
     };
     assert_eq!(blocked.to_string(), "turns/evals has not passed");
-    harn_lua::record_eval(&proposal.0, true).unwrap_or_else(|error| panic!("{error}"));
-    harn_lua::accept_behavior(&lua_dir.0, &proposal.0).unwrap_or_else(|error| panic!("{error}"));
+    harn_lua::record_eval(&proposal.0, true).unwrap_or_else(|error| panic!("{error:?}"));
+    harn_lua::accept_behavior(&lua_dir.0, &proposal.0).unwrap_or_else(|error| panic!("{error:?}"));
     assert!(lua_dir.0.join("behavior/roles.lua").is_file());
     stamp_env_proposal();
 }
@@ -332,8 +332,8 @@ fn stamp_env_proposal() {
         return;
     }
     let path = crate::behavior::proposal_dir(&crate::behavior::home(), &id)
-        .unwrap_or_else(|error| panic!("{error}"));
-    crate::behavior::record_eval(&path, true).unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    crate::behavior::record_eval(&path, true).unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 #[tokio::test]

@@ -268,16 +268,13 @@ pub(crate) async fn mention_paths_under(root: &std::path::Path) -> Vec<String> {
             Err(_) => Vec::new(),
         }
     } else {
-        match tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             collect_mentions(&root, &root, 0, MENTION_MAX_DEPTH, &mut out);
             out
         })
         .await
-        {
-            Ok(paths) => paths,
-            Err(_) => Vec::new(),
-        }
+        .unwrap_or_default()
     }
 }
 

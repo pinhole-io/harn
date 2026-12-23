@@ -498,7 +498,7 @@ mod tests {
         superglue::Client::builder()
             .api_key("test")
             .build()
-            .expect("client")
+            .unwrap_or_else(|error| panic!("client: {error:?}"))
     }
 
     struct ScriptDraft {
@@ -565,7 +565,8 @@ mod tests {
     }
 
     fn graph(draft: Arc<ScriptDraft>, step: Arc<ScriptStep>) -> superglue::graph::Graph {
-        plan_route_graph(draft, step, Arc::new(ScriptFinish)).expect("plan graph")
+        plan_route_graph(draft, step, Arc::new(ScriptFinish))
+            .unwrap_or_else(|error| panic!("plan graph: {error:?}"))
     }
 
     #[tokio::test]
@@ -581,7 +582,7 @@ mod tests {
         let run = client()
             .run_graph_traced(&graph(Arc::clone(&draft), step), json!({}))
             .await
-            .expect("finish");
+            .unwrap_or_else(|error| panic!("finish: {error:?}"));
         assert_eq!(run.value(), &json!("shipped\n\nPlan summary:\n"));
         assert_eq!(draft.calls.load(Ordering::SeqCst), 1);
     }
@@ -598,11 +599,11 @@ mod tests {
             Arc::clone(&step) as Arc<dyn GraphCall>,
             Arc::new(ReasonFinish),
         )
-        .expect("plan graph");
+        .unwrap_or_else(|error| panic!("plan graph: {error:?}"));
         let run = client()
             .run_graph_traced(&graph, json!({}))
             .await
-            .expect("finish");
+            .unwrap_or_else(|error| panic!("finish: {error:?}"));
         assert_eq!(run.value(), &json!("exceeded max tool rounds"));
         assert_eq!(step.calls.load(Ordering::SeqCst), 0);
     }
@@ -650,7 +651,7 @@ mod tests {
         let run = client()
             .run_graph_traced(&graph(Arc::clone(&draft), Arc::clone(&step)), json!({}))
             .await
-            .expect("replan");
+            .unwrap_or_else(|error| panic!("replan: {error:?}"));
         assert_eq!(run.value(), &json!("replanned\n\nPlan summary:\n"));
         assert_eq!(draft.calls.load(Ordering::SeqCst), 2);
         assert_eq!(step.calls.load(Ordering::SeqCst), 2);
@@ -669,7 +670,7 @@ mod tests {
         let run = client()
             .run_graph_traced(&graph(draft, Arc::clone(&step)), json!({}))
             .await
-            .expect("continue");
+            .unwrap_or_else(|error| panic!("continue: {error:?}"));
         assert_eq!(run.value(), &json!("next\n\nPlan summary:\n"));
         assert_eq!(step.calls.load(Ordering::SeqCst), 2);
     }
@@ -687,7 +688,7 @@ mod tests {
         let run = client()
             .run_graph_traced(&graph(draft, step), json!({}))
             .await
-            .expect("escalate");
+            .unwrap_or_else(|error| panic!("escalate: {error:?}"));
         let Value::String(text) = run.value() else {
             panic!("answer must be text");
         };
@@ -708,11 +709,11 @@ mod tests {
             Arc::clone(&step) as Arc<dyn GraphCall>,
             Arc::new(ScriptFinish),
         )
-        .expect("plan graph");
+        .unwrap_or_else(|error| panic!("plan graph: {error:?}"));
         let run = client()
             .run_graph_traced(&graph, json!({}))
             .await
-            .expect("cap routes to finish");
+            .unwrap_or_else(|error| panic!("cap routes to finish: {error:?}"));
         assert_eq!(
             run.value(),
             &json!(format!("{PLAN_VISIT_CAP}\n\nPlan summary:\n"))

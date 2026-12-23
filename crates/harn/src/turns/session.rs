@@ -441,7 +441,7 @@ pub(super) async fn commit_session(
         finished: std::sync::Arc::clone(&finished),
     };
     let write_session = std::sync::Arc::clone(session);
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let result = crate::plugins::sessions::apply_pending_disk(pending);
         if let Ok(mut guard) = lock_session(&write_session) {
             if result.is_err() {
@@ -453,8 +453,7 @@ pub(super) async fn commit_session(
         result
     })
     .await
-    .unwrap_or(Err(crate::plugins::sessions::SessionError::Store));
-    result
+    .unwrap_or(Err(crate::plugins::sessions::SessionError::Store))
 }
 
 pub(super) fn lock_session(

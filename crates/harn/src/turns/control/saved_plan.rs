@@ -230,7 +230,7 @@ mod tests {
         tools
             .register_with_policy(tool, notepad::plan_tool_retry_policy())
             .await
-            .expect("register plan");
+            .unwrap_or_else(|error| panic!("register plan: {error:?}"));
         let saved = match save_drafted_plan(
             &tools,
             "Close the session hole",
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(saved.task_refs.len(), 3);
         set_status(&tools, &saved.public_id, "active")
             .await
-            .expect("mark active");
+            .unwrap_or_else(|error| panic!("mark active: {error:?}"));
         mark_task(
             &tools,
             Some(saved.public_id.as_str()),
@@ -258,7 +258,8 @@ mod tests {
             "completed",
         )
         .await;
-        let stored = std::fs::read_to_string(path.join("registry.json")).expect("registry");
+        let stored = std::fs::read_to_string(path.join("registry.json"))
+            .unwrap_or_else(|error| panic!("registry: {error:?}"));
         assert!(stored.contains(&saved.public_id), "{stored}");
         assert!(stored.contains("\"completed\""), "{stored}");
         let _ = std::fs::remove_dir_all(path);

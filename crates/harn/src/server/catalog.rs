@@ -583,7 +583,7 @@ mod tests {
         };
         assert_eq!(resolved.kind, CatalogKind::OpenAi);
         assert_eq!(resolved.url, "https://api.openai.com/v1/models");
-        let key = resolved.key.expect("openai key");
+        let key = resolved.key.unwrap_or_else(|| panic!("openai key"));
         assert_eq!(key.expose_secret(), "sk-test");
     }
 
@@ -620,7 +620,7 @@ mod tests {
         };
         assert_eq!(resolved.kind, CatalogKind::Gateway);
         assert_eq!(resolved.url, "https://origin.example/v1/models");
-        let key = resolved.key.expect("gateway key");
+        let key = resolved.key.unwrap_or_else(|| panic!("gateway key"));
         assert_eq!(key.expose_secret(), "sgw-test");
     }
 

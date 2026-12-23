@@ -1,12 +1,14 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use serde_json::json;
 use superglue::tools::Tool;
+use tokio::sync::Mutex;
 
 use super::plugin::SkillTool;
+use crate::prompting::PathOverride;
 
-fn env_lock() -> &'static Mutex<()> {
+fn path_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -16,55 +18,19 @@ fn scratch(name: &str) -> PathBuf {
         .join("../../target/harn-sandbox/skill-tool")
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("scratch: {error:?}"));
     dir
-}
-
-struct EnvGuard {
-    home: Option<String>,
-    workspace: Option<String>,
-}
-
-impl EnvGuard {
-    fn set(home: &std::path::Path, workspace: &std::path::Path) -> Self {
-        let guard = Self {
-            home: std::env::var("HARN_HOME").ok(),
-            workspace: std::env::var("HARN_WORKSPACE").ok(),
-        };
-        // SAFETY: tests hold `env_lock` for the full call.
-        unsafe {
-            std::env::set_var("HARN_HOME", home);
-            std::env::set_var("HARN_WORKSPACE", workspace);
-        }
-        guard
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold `env_lock` for the full call.
-        unsafe {
-            match &self.home {
-                Some(value) => std::env::set_var("HARN_HOME", value),
-                None => std::env::remove_var("HARN_HOME"),
-            }
-            match &self.workspace {
-                Some(value) => std::env::set_var("HARN_WORKSPACE", value),
-                None => std::env::remove_var("HARN_WORKSPACE"),
-            }
-        }
-    }
 }
 
 #[tokio::test]
 async fn upsert_list_get_and_delete_round_trip() {
-    let _lock = env_lock().lock().expect("env lock");
+    let _lock = path_lock().lock().await;
     let root = scratch("round-trip");
     let home = root.join("home");
     let workspace = root.join("work");
-    std::fs::create_dir_all(&home).expect("home");
-    std::fs::create_dir_all(&workspace).expect("workspace");
-    let _env = EnvGuard::set(&home, &workspace);
+    std::fs::create_dir_all(&home).unwrap_or_else(|error| panic!("home: {error:?}"));
+    std::fs::create_dir_all(&workspace).unwrap_or_else(|error| panic!("workspace: {error:?}"));
+    let _paths = PathOverride::set(&home, &workspace);
     let tool = SkillTool;
 
     let saved = tool
@@ -76,13 +42,18 @@ async fn upsert_list_get_and_delete_round_trip() {
             "body": "Trace the bug."
         }))
         .await
-        .expect("upsert");
+        .unwrap_or_else(|error| panic!("upsert: {error:?}"));
     assert_eq!(saved["ok"], true);
     assert_eq!(saved["id"], "debug");
     assert_eq!(saved["tier"], "project");
 
-    let listed = tool.call(json!({ "action": "list" })).await.expect("list");
-    let skills = listed["skills"].as_array().expect("skills array");
+    let listed = tool
+        .call(json!({ "action": "list" }))
+        .await
+        .unwrap_or_else(|error| panic!("list: {error:?}"));
+    let skills = listed["skills"]
+        .as_array()
+        .unwrap_or_else(|| panic!("skills array"));
     assert_eq!(skills.len(), 1);
     assert_eq!(skills[0]["id"], "debug");
     assert_eq!(skills[0]["description"], "Local debug");
@@ -92,7 +63,7 @@ async fn upsert_list_get_and_delete_round_trip() {
     let detail = tool
         .call(json!({ "action": "get", "id": "debug" }))
         .await
-        .expect("get");
+        .unwrap_or_else(|error| panic!("get: {error:?}"));
     assert_eq!(detail["body"], "Trace the bug.");
     assert_eq!(detail["tier"], "project");
 
@@ -103,13 +74,14 @@ async fn upsert_list_get_and_delete_round_trip() {
             "tier": "project"
         }))
         .await
-        .expect("delete");
+        .unwrap_or_else(|error| panic!("delete: {error:?}"));
     assert_eq!(deleted["ok"], true);
 
     let err = tool
         .call(json!({ "action": "get", "id": "debug" }))
         .await
-        .expect_err("missing after delete");
+        .err()
+        .unwrap_or_else(|| panic!("missing after delete"));
     assert!(err.to_string().contains("skill not found"));
 }
 
@@ -123,7 +95,8 @@ async fn upsert_without_tier_and_delete_without_id_fail() {
             "body": "Body."
         }))
         .await
-        .expect_err("tier required");
+        .err()
+        .unwrap_or_else(|| panic!("tier required"));
     assert!(missing_tier.to_string().contains("tier is required"));
 
     let missing_id = tool
@@ -132,19 +105,20 @@ async fn upsert_without_tier_and_delete_without_id_fail() {
             "tier": "user"
         }))
         .await
-        .expect_err("id required");
+        .err()
+        .unwrap_or_else(|| panic!("id required"));
     assert!(missing_id.to_string().contains("id is required"));
 }
 
 #[tokio::test]
 async fn catalog_note_lists_upserted_skill() {
-    let _lock = env_lock().lock().expect("env lock");
+    let _lock = path_lock().lock().await;
     let root = scratch("catalog-note");
     let home = root.join("home");
     let workspace = root.join("work");
-    std::fs::create_dir_all(&home).expect("home");
-    std::fs::create_dir_all(&workspace).expect("workspace");
-    let _env = EnvGuard::set(&home, &workspace);
+    std::fs::create_dir_all(&home).unwrap_or_else(|error| panic!("home: {error:?}"));
+    std::fs::create_dir_all(&workspace).unwrap_or_else(|error| panic!("workspace: {error:?}"));
+    let _paths = PathOverride::set(&home, &workspace);
     let tool = SkillTool;
     tool.call(json!({
         "action": "upsert",
@@ -154,7 +128,7 @@ async fn catalog_note_lists_upserted_skill() {
         "body": "Reply as a pirate."
     }))
     .await
-    .expect("upsert");
+    .unwrap_or_else(|error| panic!("upsert: {error:?}"));
     let note = super::plugin::catalog_note();
     assert!(note.contains("pirate-story"));
     assert!(note.contains("project"));

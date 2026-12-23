@@ -12,9 +12,11 @@ const README: &str = "# Workspace\n";
 
 pub(super) fn write_callers(root: &std::path::Path) {
     let hub = root.join("src/turns");
-    std::fs::write(hub.join("plan_graph.rs"), PLAN_GRAPH).expect("plan graph");
-    std::fs::write(hub.join("code_graph.rs"), CODE_GRAPH).expect("code graph");
-    std::fs::write(hub.join("other.rs"), OTHER).expect("other");
+    std::fs::write(hub.join("plan_graph.rs"), PLAN_GRAPH)
+        .unwrap_or_else(|error| panic!("plan graph: {error:?}"));
+    std::fs::write(hub.join("code_graph.rs"), CODE_GRAPH)
+        .unwrap_or_else(|error| panic!("code graph: {error:?}"));
+    std::fs::write(hub.join("other.rs"), OTHER).unwrap_or_else(|error| panic!("other: {error:?}"));
 }
 
 pub(super) fn push(rows: &mut Vec<Case>) {
