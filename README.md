@@ -28,11 +28,13 @@ Keep provider keys in the environment. Leave them out of `config.toml`, logs, an
 | [`crates/harn-tui`](crates/harn-tui) | OpenTUI client (Bun) |
 | [`proto/harn.proto`](proto/harn.proto) | Wire schema, package `harn.v1` |
 
-The Rust workspace members are `harn`, `harn-protocol`, and `harn-sandbox`. The TUI is a separate Bun package.
+The Rust workspace members are `harn`, `harn-protocol`, `harn-sandbox`, and `harn-lua`. The TUI is a separate Bun package.
 
 ## Requirements
 
-- Rust `1.94` (`rust-toolchain.toml` pins the channel)
+- Rust `1.100.1` (`rust-toolchain.toml` pins the channel)
+- `sccache` on `PATH`
+- `mold` on Linux
 - This repo at `projects/harnv2`, next to `projects/superglue` and `projects/sandy`
 - `bwrap` on the host (file tools fail closed without it)
 - A provider key for the selected model (the default model needs `OPENAI_API_KEY`)
