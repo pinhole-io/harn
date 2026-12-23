@@ -674,12 +674,21 @@ Add `ideas` after `porque` in `plugins`:
 plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "ideas", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
 ```
 
-- `ideas_start` starts a deep run asynchronously and returns a `run_id`.
-- `ideas_read` returns run status, progress counts, queries, and stored ideas.
-- `ideas_outcome` records `confirmed` or `dismissed` on one idea.
+| Tool | Parameters | Purpose |
+| --- | --- | --- |
+| `ideas_start` | `topic` (required string, 1–500 chars) | Start a deep run asynchronously and return `run_id` |
+| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run's stage, counts, queries, and ideas, or list recent runs |
+| `ideas_outcome` | `idea_id` (required UUID), `outcome` (`confirmed`, `dismissed`, `tested_ok`, `tested_failed`), `note` (optional string) | Record user feedback or confirmation on one idea |
+
 - Code tests run through `harn_sandbox::start_background` with no network, a clean environment, and one temporary directory.
 - `ideas_start` (`ideas://start`) and `ideas_outcome` (`ideas://outcome/<outcome>`) require explicit approval; `skip_approvals` does not bypass them.
 - Real embeddings (`embedder_kind = "openai"` and `OPENAI_API_KEY`) are required.
+
+To run the live 3-topic blind comparison against a single-prompt baseline:
+
+```bash
+CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS=1 cargo test -p harn --features ideas --test ideas_blind_eval -- --ignored --nocapture
+```
 
 ## User input
 
