@@ -660,6 +660,27 @@ Selecting or creating another conversation closes the previous headed context an
 
 Server shutdown closes conversation contexts before it closes the browser host.
 
+## Ideas engine
+
+The optional `ideas` feature enables `porque` and `charlotte/library` together. It provides shared `CharlotteIdeaResearcher` and `BubblewrapIdeaTester` adapters plus the `ideas` plugin (`ideas_start`, `ideas_read`, `ideas_outcome`).
+
+```bash
+cargo run -p harn --features ideas -- server
+```
+
+Add `ideas` after `porque` in `plugins`:
+
+```toml
+plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "ideas", "keel", "user-input", "processes", "agents", "dispatcher", "lua"]
+```
+
+- `ideas_start` starts a deep run asynchronously and returns a `run_id`.
+- `ideas_read` returns run status, progress counts, queries, and stored ideas.
+- `ideas_outcome` records `confirmed` or `dismissed` on one idea.
+- Code tests run through `harn_sandbox::start_background` with no network, a clean environment, and one temporary directory.
+- `ideas_start` (`ideas://start`) and `ideas_outcome` (`ideas://outcome/<outcome>`) require explicit approval; `skip_approvals` does not bypass them.
+- Real embeddings (`embedder_kind = "openai"` and `OPENAI_API_KEY`) are required.
+
 ## User input
 
 The `user-input` plugin adds the model-callable `ask_user` tool. It is enabled by default with the other built-in plugins:

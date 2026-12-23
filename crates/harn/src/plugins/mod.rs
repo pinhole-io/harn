@@ -6,6 +6,8 @@ pub(crate) mod charlotte;
 pub(crate) mod coding;
 pub(crate) mod dispatcher;
 pub(crate) mod fetch;
+#[cfg(feature = "ideas")]
+pub(crate) mod ideas;
 #[cfg(feature = "keel")]
 pub(crate) mod keel;
 pub(crate) mod lua;

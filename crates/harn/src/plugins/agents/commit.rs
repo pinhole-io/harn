@@ -274,8 +274,7 @@ fn head_entry(cmd: &impl Fn() -> Command, path: &str) -> Result<Option<(String, 
         if record.is_empty() {
             continue;
         }
-        let line =
-            std::str::from_utf8(record).map_err(|_| "git ls-tree output is not UTF-8")?;
+        let line = std::str::from_utf8(record).map_err(|_| "git ls-tree output is not UTF-8")?;
         let Some((meta, entry_path)) = line.split_once('\t') else {
             return Err("git ls-tree output is malformed".to_string());
         };
@@ -293,9 +292,7 @@ fn head_entry(cmd: &impl Fn() -> Command, path: &str) -> Result<Option<(String, 
             return Err("git ls-tree object id is missing".to_string());
         };
         if kind != "blob" {
-            return Err(format!(
-                "cannot revert out-of-scope non-file entry: {path}"
-            ));
+            return Err(format!("cannot revert out-of-scope non-file entry: {path}"));
         }
         return Ok(Some((mode.to_string(), oid.to_string())));
     }
@@ -687,7 +684,10 @@ mod tests {
 
         let err = commit_worktree(&repo_dir, &tree, "harn/t1", "harn: scoped", &scope)
             .expect_err("out-of-scope edits must fail commit");
-        assert!(err.contains("out-of-scope changes reverted to HEAD"), "{err}");
+        assert!(
+            err.contains("out-of-scope changes reverted to HEAD"),
+            "{err}"
+        );
         assert!(err.contains("keep.txt"), "{err}");
         assert!(err.contains("drop.txt"), "{err}");
         assert!(err.contains("stray.tmp"), "{err}");

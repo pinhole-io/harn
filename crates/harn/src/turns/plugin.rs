@@ -764,6 +764,10 @@ fn builtins(context: &PluginContext) -> Vec<Arc<dyn TurnPlugin>> {
     plugins.push(Arc::new(crate::plugins::porque::Porque::new(
         context.porque.clone(),
     )));
+    #[cfg(feature = "ideas")]
+    plugins.push(Arc::new(crate::plugins::ideas::IdeasPlugin::new(
+        context.porque.clone(),
+    )));
     #[cfg(feature = "charlotte")]
     plugins.push(Arc::clone(&context.charlotte) as Arc<dyn TurnPlugin>);
     #[cfg(feature = "keel")]
@@ -1071,6 +1075,8 @@ mod tests {
         let mut expected = vec!["tools-core", "fetch", "plan", "skills", "sessions"];
         #[cfg(feature = "porque")]
         expected.push("porque");
+        #[cfg(feature = "ideas")]
+        expected.push("ideas");
         #[cfg(feature = "charlotte")]
         expected.push("charlotte");
         #[cfg(feature = "keel")]

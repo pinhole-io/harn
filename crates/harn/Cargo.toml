@@ -12,6 +12,7 @@ default = ["keel"]
 porque = ["dep:porque", "dep:uuid"]
 charlotte = ["dep:charlotte", "dep:lockbox"]
 keel = ["dep:keel"]
+ideas = ["porque", "charlotte", "charlotte/library"]
 
 [lints]
 workspace = true
@@ -47,7 +48,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-uuid = { version = "1", features = ["v5"], optional = true }
+uuid = { version = "1", features = ["v4", "v5"], optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1"

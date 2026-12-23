@@ -10,6 +10,8 @@ mod config;
 /// Example clients that use Harn.
 pub mod examples;
 pub mod habits;
+#[cfg(feature = "ideas")]
+pub mod ideas;
 mod plan_wire;
 mod plugins;
 mod prompting;

@@ -1281,7 +1281,10 @@ password = "password-ref"
                 .with_description("named hit tool")
         }
 
-        async fn call(&self, _arguments: serde_json::Value) -> Result<serde_json::Value, ToolInvokeError> {
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, ToolInvokeError> {
             self.hits.fetch_add(1, Ordering::SeqCst);
             Ok(serde_json::json!({"ok": true}))
         }

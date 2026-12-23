@@ -1454,7 +1454,9 @@ Review them before using them:\n",
             return;
         }
         for branch in recorded.branches {
-            let _ = self.merge_verified(parent_id, &recorded.run_id, &branch).await;
+            let _ = self
+                .merge_verified(parent_id, &recorded.run_id, &branch)
+                .await;
         }
         let _ = self.start_ready(parent_id, &recorded.run_id).await;
     }
@@ -1759,9 +1761,7 @@ Review them before using them:\n",
                     if !active.is_empty() {
                         self.cancel_and_drain_agents(parent_id, &active, STOP_DRAIN_TIMEOUT)
                             .await;
-                        return Ok(Some(
-                            self.wave_snapshot(parent_id).await.unwrap_or(run),
-                        ));
+                        return Ok(Some(self.wave_snapshot(parent_id).await.unwrap_or(run)));
                     }
                     return Ok(Some(run));
                 }
@@ -1874,8 +1874,7 @@ Review them before using them:\n",
                         for id in ids {
                             if let Some(task) = run.tasks.iter_mut().find(|task| task.id == *id) {
                                 task.status = TaskStatus::Failed;
-                                task.failure =
-                                    format!("Harn could not commit the worktree: {err}");
+                                task.failure = format!("Harn could not commit the worktree: {err}");
                                 let _ = append_log(
                                     &dir,
                                     &format!(
@@ -2286,19 +2285,19 @@ Review them before using them:\n",
         let summary = {
             let _guard = self.lock_records();
             let mut records = load_records(&self.root, &record.parent_id);
-            let summary = if let Some(current) = records.iter_mut().find(|item| item.id == record.id)
-            {
-                current.state = state;
-                if !step.is_empty() {
-                    current.current_step = bounded(step, 160);
-                }
-                current.result = result.to_string();
-                current.error = bounded(error, 512);
-                current.updated_at = timestamp();
-                Some(proto_summary(current))
-            } else {
-                None
-            };
+            let summary =
+                if let Some(current) = records.iter_mut().find(|item| item.id == record.id) {
+                    current.state = state;
+                    if !step.is_empty() {
+                        current.current_step = bounded(step, 160);
+                    }
+                    current.result = result.to_string();
+                    current.error = bounded(error, 512);
+                    current.updated_at = timestamp();
+                    Some(proto_summary(current))
+                } else {
+                    None
+                };
             if summary.is_some() {
                 let _ = save_records(&self.root, &record.parent_id, &records);
             }
@@ -4320,10 +4319,7 @@ mod tests {
             >,
         > {
             Box::pin(async move {
-                let _ = request
-                    .tools
-                    .invoke("probe", serde_json::json!({}))
-                    .await;
+                let _ = request.tools.invoke("probe", serde_json::json!({})).await;
                 let _ = request
                     .tools
                     .invoke("blocked_probe", serde_json::json!({}))
@@ -4442,7 +4438,11 @@ mod tests {
         .await;
         assert_eq!(report.outcome, ChildOutcome::Failed);
         assert!(report.steps >= 2, "steps={}", report.steps);
-        assert!(report.tools.contains(&"probe".to_string()), "{:?}", report.tools);
+        assert!(
+            report.tools.contains(&"probe".to_string()),
+            "{:?}",
+            report.tools
+        );
         assert!(
             report.tools.contains(&"blocked_probe".to_string()),
             "{:?}",
@@ -4533,12 +4533,7 @@ mod tests {
             .find(|t| t.brief.depends_on.contains(&"s1".to_string()))
             .expect("shared reviewer");
         assert!(shared_reviewer.brief.depends_on.contains(&"s2".to_string()));
-        assert!(
-            shared_reviewer
-                .brief
-                .depends_on
-                .contains(&shared_tester.id)
-        );
+        assert!(shared_reviewer.brief.depends_on.contains(&shared_tester.id));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4697,7 +4692,9 @@ mod tests {
         save_run(&dir, &run).expect("save");
         set_open_run(&sessions, parent, run_id).expect("open");
 
-        let outcome = coordinator.integrate_wave(parent, &["s1".to_string()]).await;
+        let outcome = coordinator
+            .integrate_wave(parent, &["s1".to_string()])
+            .await;
         assert!(outcome.merged.is_empty());
         assert!(outcome.unapproved.is_empty());
         assert!(outcome.integration_branch.is_none());

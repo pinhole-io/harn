@@ -188,46 +188,55 @@ pub(crate) async fn boot_with_model(boot: ModelBoot<'_>) -> Result<AppState, Ser
     #[cfg(not(feature = "charlotte"))]
     let _ = &resolved_settings;
     #[cfg(feature = "porque")]
-    if plugin_ids
-        .iter()
-        .any(|plugin| plugin == crate::plugins::porque::ID)
     {
-        let stack = porque::local_stack::ensure().await;
-        warn_local_stack(&stack);
-        if let porque::local_stack::ServiceState::Unavailable { detail } = &stack.postgres {
-            return Err(ServeError::PluginStart {
-                plugin: crate::plugins::porque::ID,
-                reason: detail.clone(),
-            });
+        let mut needs_porque = plugin_ids
+            .iter()
+            .any(|plugin| plugin == crate::plugins::porque::ID);
+        #[cfg(feature = "ideas")]
+        if plugin_ids
+            .iter()
+            .any(|plugin| plugin == crate::plugins::ideas::ID)
+        {
+            needs_porque = true;
         }
-        let overrides = crate::plugins::porque::external_agent_overrides(&resolved_settings)
-            .map_err(|reason| ServeError::Plugins(reason.to_string()))?;
-        let config = porque::config::PorqueConfig::from_env_for_external_agent_with(overrides)
-            .map_err(|error| {
+        if needs_porque {
+            let stack = porque::local_stack::ensure().await;
+            warn_local_stack(&stack);
+            if let porque::local_stack::ServiceState::Unavailable { detail } = &stack.postgres {
+                return Err(ServeError::PluginStart {
+                    plugin: crate::plugins::porque::ID,
+                    reason: detail.clone(),
+                });
+            }
+            let overrides = crate::plugins::porque::external_agent_overrides(&resolved_settings)
+                .map_err(|reason| ServeError::Plugins(reason.to_string()))?;
+            let config = porque::config::PorqueConfig::from_env_for_external_agent_with(overrides)
+                .map_err(|error| {
+                    let error = crate::fault::safe_error(&error);
+                    tracing::warn!(
+                        plugin = crate::plugins::porque::ID,
+                        %error,
+                        "porque configuration failed"
+                    );
+                    ServeError::PluginStart {
+                        plugin: crate::plugins::porque::ID,
+                        reason: error,
+                    }
+                })?;
+            let porque = porque::AppState::build(config).await.map_err(|error| {
                 let error = crate::fault::safe_error(&error);
                 tracing::warn!(
                     plugin = crate::plugins::porque::ID,
                     %error,
-                    "porque configuration failed"
+                    "porque startup failed"
                 );
                 ServeError::PluginStart {
                     plugin: crate::plugins::porque::ID,
                     reason: error,
                 }
             })?;
-        let porque = porque::AppState::build(config).await.map_err(|error| {
-            let error = crate::fault::safe_error(&error);
-            tracing::warn!(
-                plugin = crate::plugins::porque::ID,
-                %error,
-                "porque startup failed"
-            );
-            ServeError::PluginStart {
-                plugin: crate::plugins::porque::ID,
-                reason: error,
-            }
-        })?;
-        context.porque = Some(Arc::new(porque));
+            context.porque = Some(Arc::new(porque));
+        }
     }
     #[cfg(feature = "charlotte")]
     if plugin_ids

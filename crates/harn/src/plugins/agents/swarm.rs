@@ -1437,11 +1437,7 @@ fn failure_fingerprint(failure: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    primary
-        .to_lowercase()
-        .chars()
-        .take(160)
-        .collect()
+    primary.to_lowercase().chars().take(160).collect()
 }
 
 fn repeated_failure_report(failure: &str) -> String {
@@ -1536,9 +1532,11 @@ fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &SwarmLimits
             *status == TaskStatus::Failed
                 || (*status == TaskStatus::Stopped && failure.trim() != "cancelled")
         });
-        let judge_submit_rejected = judges.iter().find(|(_, status, failure, steps, tokens, _)| {
-            *status == TaskStatus::Failed && is_submit_rejection(*steps, *tokens, failure)
-        });
+        let judge_submit_rejected = judges
+            .iter()
+            .find(|(_, status, failure, steps, tokens, _)| {
+                *status == TaskStatus::Failed && is_submit_rejection(*steps, *tokens, failure)
+            });
         let multi_impl_failure = judges.iter().any(|(_, status, failure, _, _, covered)| {
             *covered > 1
                 && (*status == TaskStatus::Failed
@@ -1548,7 +1546,8 @@ fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &SwarmLimits
         let judge_running = judges
             .iter()
             .any(|(_, status, _, _, _, _)| *status == TaskStatus::Running);
-        let submit_reject_msg = judge_submit_rejected.map(|(_, _, failure, _, _, _)| failure.clone());
+        let submit_reject_msg =
+            judge_submit_rejected.map(|(_, _, failure, _, _, _)| failure.clone());
         let Some(task) = run.tasks.iter_mut().find(|task| task.id == id) else {
             continue;
         };
@@ -1966,7 +1965,9 @@ pub(crate) fn add_worktree_with_deps(
                     .is_ok_and(|check| check.status.success());
                 if in_merge {
                     let _ = host_git(&path).args(["merge", "--abort"]).status();
-                    Some(format!("dependency merge conflict with {dep}; merge aborted"))
+                    Some(format!(
+                        "dependency merge conflict with {dep}; merge aborted"
+                    ))
                 } else {
                     Some(git_error_message(
                         &format!("dependency merge failed for {dep}"),
@@ -4225,7 +4226,11 @@ mod tests {
             "{}",
             run.tasks[0].failure
         );
-        assert!(!run.tasks[0].failure.contains(dump), "{}", run.tasks[0].failure);
+        assert!(
+            !run.tasks[0].failure.contains(dump),
+            "{}",
+            run.tasks[0].failure
+        );
     }
 
     #[test]
@@ -4455,14 +4460,8 @@ mod tests {
             "src/a/file.rs",
             &["src/a".to_string()]
         ));
-        assert!(!super::path_in_scope(
-            "src/ab.rs",
-            &["src/a".to_string()]
-        ));
-        assert!(!super::path_in_scope(
-            "../outside.txt",
-            &[".".to_string()]
-        ));
+        assert!(!super::path_in_scope("src/ab.rs", &["src/a".to_string()]));
+        assert!(!super::path_in_scope("../outside.txt", &[".".to_string()]));
         assert!(!super::path_in_scope(
             "anything.txt",
             &["../escape".to_string()]
@@ -4517,24 +4516,12 @@ mod tests {
             ..SwarmLimits::default()
         };
         let mut run = new_run("run-deps".to_string(), "fix");
-        run.tasks.push(task(
-            "a",
-            Role::Implementer,
-            Dependency::Independent,
-            &[],
-        ));
-        run.tasks.push(task(
-            "b",
-            Role::Implementer,
-            Dependency::Dependent,
-            &["a"],
-        ));
-        run.tasks.push(task(
-            "c",
-            Role::Implementer,
-            Dependency::Independent,
-            &[],
-        ));
+        run.tasks
+            .push(task("a", Role::Implementer, Dependency::Independent, &[]));
+        run.tasks
+            .push(task("b", Role::Implementer, Dependency::Dependent, &["a"]));
+        run.tasks
+            .push(task("c", Role::Implementer, Dependency::Independent, &[]));
         let fail = ChildReport {
             outcome: ChildOutcome::Failed,
             text: "compile error".to_string(),
@@ -4567,18 +4554,10 @@ mod tests {
             ..SwarmLimits::default()
         };
         let mut run = new_run("run".to_string(), "fix");
-        run.tasks.push(task(
-            "a",
-            Role::Implementer,
-            Dependency::Independent,
-            &[],
-        ));
-        run.tasks.push(task(
-            "b",
-            Role::Implementer,
-            Dependency::Independent,
-            &[],
-        ));
+        run.tasks
+            .push(task("a", Role::Implementer, Dependency::Independent, &[]));
+        run.tasks
+            .push(task("b", Role::Implementer, Dependency::Independent, &[]));
         run.tasks[0].status = TaskStatus::Running;
         run.tasks[1].status = TaskStatus::Running;
         let failed = ChildReport {
@@ -4676,7 +4655,10 @@ mod tests {
             parse_brief(&val)
         };
         assert_eq!(base(None).expect("omitted").worktree, WorktreeMode::Shared);
-        assert_eq!(base(Some("")).expect("empty").worktree, WorktreeMode::Shared);
+        assert_eq!(
+            base(Some("")).expect("empty").worktree,
+            WorktreeMode::Shared
+        );
         assert_eq!(
             base(Some("shared")).expect("shared").worktree,
             WorktreeMode::Shared
