@@ -16,8 +16,8 @@ pub(crate) use super::execution::ToolRoundLimit;
 pub(crate) use driver::catalog;
 pub(crate) use driver::{TurnDriver, drivers_for};
 pub(crate) use machine::{
-    CODE_LANE_NO_SHELL, CODE_LANE_PROMPT, DecideAction, GateOutcome, decide, intersect_tools,
-    step_prompt, synthesize_plan, with_step_user, with_workflow_prompt,
+    CODE_LANE_NO_SHELL, CODE_LANE_PROMPT, DecideAction, GateOutcome, client_tool, decide,
+    intersect_tools, step_prompt, synthesize_plan, with_step_user, with_workflow_prompt,
 };
 pub(crate) use machine::{FailureTracker, LoopLane};
 pub(crate) use saved_plan::{mark_task, set_status};

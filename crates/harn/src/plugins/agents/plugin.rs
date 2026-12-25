@@ -14,12 +14,17 @@ use crate::prompting::{PromptContext, PromptSlot, PromptSlots};
 use crate::turns::{Hook, PluginSpec, PluginTool, TurnError, TurnPlugin};
 
 const AGENTS_DESCRIPTION_REST: &str = "\
-Do not send both forms. \
-In orchestrate mode a brief is required: `role`, `objective`, `scope`, \
-`output_format`, `definition_of_done`, `dependency`, and `depends_on`. \
+`prompt` is the task. `objective` may replace `prompt`. \
+Optional fields are `scope`, `context`, `worktree`, and `depends_on`. \
+Omit `scope` to use the workspace root. \
+`context` holds plan steps, file paths, or prior findings the child needs. \
+Harn attaches the original user request to the child prompt. \
 Omit `allowed_tools` to use the role list. \
 Roles are `generic`, `explorer`, `implementer`, `tester`, and `reviewer`. \
 Omit `role` for generic. \
+`worktree` on one child is the top-level field. \
+On a `tasks` spawn, set `worktree` on each task. A task that omits `worktree` uses the top-level `worktree`. \
+Omit `worktree` or set `shared` to edit the current workspace. \
 `log` returns the append-only run timeline. \
 `graph` returns `{mermaid}` for the task dependency flowchart. \
 Explorer is read-only: `read`, `ls`, and `grep`. \
@@ -38,16 +43,24 @@ fn agents_description(cap: usize, orchestrate: bool) -> String {
     let lead = if orchestrate {
         "Manage durable background sub-agents. \
 You coordinate. You do not read, edit, search, run commands, or look up the web. \
-Spawn a child for that work. "
+Client MCP tools stay on this lead. Call them yourself. \
+A child has no desk tools. Spawn a child for workspace, shell, or web work. "
     } else {
         "Manage durable background sub-agents. \
 Spawn a child only for a chunk of work. Do the rest of the turn yourself. "
     };
-    format!(
-        "{lead}\
-Spawn with `tasks` (one to {cap} briefs) or with singular `label`, `profile`, and `prompt`. \
-{AGENTS_DESCRIPTION_REST}"
-    )
+    let spawn = if orchestrate {
+        format!(
+            "Spawn one child with `label`, `role`, and `prompt`. \
+Use `tasks` (one to {cap}) only to start several children. \
+Each child needs `label` and `prompt`. "
+        )
+    } else {
+        format!(
+            "Spawn with `tasks` (one to {cap}) or with singular `label`, `profile`, and `prompt`. "
+        )
+    };
+    format!("{lead}{spawn}{AGENTS_DESCRIPTION_REST}")
 }
 
 pub(crate) struct Agents {
@@ -470,9 +483,27 @@ fn swarm_briefs(
         ]);
     };
     let tasks = bounded_tasks(tasks, cap)?;
+    let parent_worktree = arguments.get("worktree").cloned();
     tasks
         .iter()
-        .map(|task| super::swarm::parse_brief_with(task, policy).map_err(invalid))
+        .map(|task| {
+            let owned;
+            let brief = if task.get("worktree").is_none() {
+                if let Some(worktree) = parent_worktree.as_ref() {
+                    let mut copy = task.clone();
+                    if let Some(object) = copy.as_object_mut() {
+                        object.insert("worktree".to_string(), worktree.clone());
+                    }
+                    owned = copy;
+                    &owned
+                } else {
+                    task
+                }
+            } else {
+                task
+            };
+            super::swarm::parse_brief_with(brief, policy).map_err(invalid)
+        })
         .collect()
 }
 
@@ -654,7 +685,12 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
                 "enum": ["generic", "explorer"],
                 "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
             },
-            "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "description": "The task for this child. Required on spawn unless `objective` is set."
+            },
             "tasks": {
                 "type": "array",
                 "minItems": 1,
@@ -674,7 +710,12 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
                             "enum": ["generic", "explorer"],
                             "description": "Omit this for generic. Explorer is read-only: read, ls, and grep. Generic uses workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules."
                         },
-                        "prompt": {"type": "string", "minLength": 1, "maxLength": 16384}
+                        "prompt": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16384,
+                            "description": "The task for this child. Required unless `objective` is set."
+                        }
                     },
                     "required": ["label"]
                 }
@@ -687,18 +728,6 @@ fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
         &mut schema["properties"]["tasks"]["items"]["properties"],
         &brief,
     );
-    if orchestrate {
-        let required = json!([
-            "label",
-            "objective",
-            "scope",
-            "output_format",
-            "definition_of_done",
-            "dependency",
-            "depends_on"
-        ]);
-        schema["properties"]["tasks"]["items"]["required"] = required;
-    }
     schema
 }
 
@@ -721,7 +750,18 @@ fn brief_fields() -> Value {
             "enum": ["generic", "explorer", "implementer", "tester", "reviewer"],
             "description": role_description()
         },
-        "objective": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "objective": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Optional. Use this or `prompt` for the task."
+        },
+        "context": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Plan steps, known file paths, constraints, and prior findings this child needs. Do not paste the full parent transcript."
+        },
         "scope": {
             "type": "array",
             "minItems": 1,
@@ -752,7 +792,7 @@ fn brief_fields() -> Value {
         "worktree": {
             "type": "string",
             "maxLength": 64,
-            "description": "Optional workspace mode for implementers. Omit or use \"shared\" to edit the current workspace directly with no auto-commit. Use a feature slug (e.g. \"auth\") so tasks for one feature share one harn/<slug> worktree. Use \"isolated\" for a dedicated harn/<task_id> worktree."
+            "description": "Workspace mode for an implementer. On a singular spawn, set this field. On a tasks spawn, set it on each task; a task that omits it uses the top-level worktree. Omit or use \"shared\" to edit the current workspace with no auto-commit. Use a feature slug (e.g. \"auth\") so tasks for one feature share one harn/<slug> worktree. Use \"isolated\" for a dedicated harn/<task_id> worktree."
         }
     })
 }
@@ -811,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orchestrate_schema_requires_a_brief_on_spawn() {
+    async fn orchestrate_schema_accepts_a_short_spawn() {
         let coordinator = AgentCoordinator::new(std::env::temp_dir());
         let limits = crate::config::SwarmLimits {
             max_parallel_agents: 16,
@@ -830,7 +870,7 @@ mod tests {
         let task_required = schema["properties"]["tasks"]["items"]["required"]
             .as_array()
             .unwrap_or_else(|| panic!("task required"));
-        assert!(task_required.iter().any(|item| item == "dependency"));
+        assert_eq!(task_required, &vec![json!("label")]);
         assert!(!task_required.iter().any(|item| item == "role"));
         let role_description = schema["properties"]["role"]["description"]
             .as_str()
@@ -843,8 +883,12 @@ mod tests {
         assert!(schema.get("oneOf").is_none());
         assert_eq!(schema["type"], "object");
         let description = spec.description.unwrap_or_else(|| panic!("description"));
-        assert!(description.contains("objective"));
-        assert!(description.contains("depends_on"));
+        assert!(description.contains("`label`, `role`, and `prompt`"));
+        assert!(!description.contains("brief is required"));
+        assert_eq!(
+            schema["properties"]["tasks"]["items"]["required"],
+            json!(["label"])
+        );
         let scope = schema["properties"]["scope"]["description"]
             .as_str()
             .unwrap_or_else(|| panic!("scope description"));
@@ -869,7 +913,9 @@ mod tests {
         assert!(text.contains("Do the rest of the turn yourself."));
         assert!(text.contains(&format!("one to {cap}")));
         let orchestrate = agents_description(cap, true);
-        assert!(orchestrate.contains("Spawn a child for that work."));
+        assert!(orchestrate.contains("Spawn a child for workspace, shell, or web work."));
+        assert!(orchestrate.contains("Client MCP tools stay on this lead. Call them yourself."));
+        assert!(orchestrate.contains("A child has no desk tools."));
         assert!(
             orchestrate
                 .contains("You do not read, edit, search, run commands, or look up the web.")
@@ -1075,7 +1121,7 @@ mod tests {
 
     #[test]
     fn spawn_accepts_tasks_as_a_json_string() {
-        let tasks = r#"[{"label":"project-survey","role":"explorer","objective":"Identify the project.","scope":["README"],"output_format":"Markdown","definition_of_done":"The report names the project.","dependency":"independent","depends_on":[]}]"#;
+        let tasks = r#"[{"label":"project-survey","role":"explorer","objective":"Identify the project.","context":"Read README and name the project.","scope":["README"],"output_format":"Markdown","definition_of_done":"The report names the project.","dependency":"independent","depends_on":[]}]"#;
         let briefs = swarm_briefs(
             &json!({"action": "spawn", "tasks": tasks}),
             16,
@@ -1092,6 +1138,47 @@ mod tests {
         )
         .map_or_else(|error| error, |_| panic!("prose tasks"));
         assert!(err.to_string().contains("tasks must be an array"));
+    }
+
+    #[test]
+    fn a_task_without_worktree_uses_the_top_level_worktree() {
+        let task = json!({
+            "label": "api",
+            "role": "implementer",
+            "objective": "Add the route.",
+            "context": "The route is missing.",
+            "scope": ["src"],
+            "output_format": "Markdown",
+            "definition_of_done": "The route exists.",
+            "dependency": "independent",
+            "depends_on": []
+        });
+        let briefs = swarm_briefs(
+            &json!({"action": "spawn", "worktree": "auth", "tasks": [task.clone()]}),
+            16,
+            &harn_lua::PolicySpec::default(),
+        )
+        .unwrap_or_else(|error| panic!("inherited worktree: {error:?}"));
+        assert_eq!(
+            briefs[0].worktree,
+            crate::plugins::agents::swarm::WorktreeMode::Named("auth".to_string())
+        );
+        let mut own = task;
+        own["worktree"] = json!("isolated");
+        let briefs = swarm_briefs(
+            &json!({"action": "spawn", "worktree": "auth", "tasks": [own]}),
+            16,
+            &harn_lua::PolicySpec::default(),
+        )
+        .unwrap_or_else(|error| panic!("task worktree: {error:?}"));
+        assert_eq!(
+            briefs[0].worktree,
+            crate::plugins::agents::swarm::WorktreeMode::Isolated
+        );
+        let description = agents_description(16, true);
+        assert!(
+            description.contains("A task that omits `worktree` uses the top-level `worktree`.")
+        );
     }
 
     fn completed_record(
@@ -1162,6 +1249,7 @@ mod tests {
             "label": "Implement fixes",
             "role": "implementer",
             "objective": "Fix it.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
@@ -1176,6 +1264,7 @@ mod tests {
             "label": "Review fixes",
             "role": "reviewer",
             "objective": "Review it.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Verdict",
             "definition_of_done": "Verdict posted"
@@ -1324,6 +1413,7 @@ mod tests {
             "label": label,
             "role": role,
             "objective": "Review the crate.",
+            "context": "Review the crate and end with a verdict.",
             "scope": ["."],
             "output_format": "findings",
             "definition_of_done": "the review ends with a verdict",

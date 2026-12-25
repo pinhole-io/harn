@@ -40,7 +40,11 @@ impl Tool for ManageWorktrees {
 A task branch is `harn/<task>`. \
 `list` and `diff` are read-only. \
 `merge` and `remove` wait for approval. Push stays denied. \
-`remove_group` removes every task worktree in one swarm run."
+`remove_group` removes every task worktree in one swarm run. \
+`diff`, `merge`, and `remove` require `branch`. `list` ignores `branch`. \
+`base_ref` applies only to `diff`. Omit it to use the recorded base, then HEAD. \
+`force` applies only to `remove` and `remove_group`. Omit it to refuse an unmerged branch. \
+`group_id` applies only to `list` and `remove_group`. Omit it for the open run."
                     .to_string(),
             ),
             static_tool: false,
@@ -54,19 +58,19 @@ A task branch is `harn/<task>`. \
                     },
                     "branch": {
                         "type": "string",
-                        "description": "Task branch `harn/<task>` for diff, merge, or remove."
+                        "description": "Required for diff, merge, and remove. Task branch `harn/<task>`. Ignored by list and remove_group."
                     },
                     "base_ref": {
                         "type": "string",
-                        "description": "Diff base. Omit this to use the recorded base, then HEAD."
+                        "description": "Diff only. Omit this to use the recorded base, then HEAD. Ignored by every other action."
                     },
                     "group_id": {
                         "type": "string",
-                        "description": "Swarm run id for remove_group. Omit this for the open run."
+                        "description": "List and remove_group only. Swarm run id. Omit this for the open run. Ignored by diff, merge, and remove."
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Delete an unmerged branch. Omit this to refuse an unmerged branch."
+                        "description": "Remove and remove_group only. True deletes an unmerged branch. Omit or false to refuse an unmerged branch. Ignored by list, diff, and merge."
                     }
                 },
                 "required": ["action"]
@@ -526,6 +530,22 @@ mod tests {
     }
 
     #[test]
+    fn the_worktree_schema_names_which_action_uses_each_field() {
+        let coordinator =
+            crate::plugins::agents::coordinator::AgentCoordinator::new(std::env::temp_dir());
+        let tool = super::ManageWorktrees::new(coordinator, "aa".to_string());
+        let spec = tool.spec();
+        let description = spec.description.unwrap_or_default();
+        assert!(description.contains("`base_ref` applies only to `diff`."));
+        assert!(description.contains("`force` applies only to `remove` and `remove_group`."));
+        let schema = spec.parameters_schema;
+        let force = schema["properties"]["force"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(force.contains("Ignored by list, diff, and merge."));
+    }
+
+    #[test]
     fn a_task_worktree_can_be_committed_diffed_merged_and_removed() {
         let n = AtomicU64::new(1).fetch_add(1, Ordering::Relaxed);
         let sandbox = std::env::temp_dir().join(format!("harn-manage-{}-{n}", std::process::id()));
@@ -713,6 +733,7 @@ mod tests {
             "label": "Implement",
             "role": "implementer",
             "objective": "Change a file.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Diff",
             "definition_of_done": "Tests pass"

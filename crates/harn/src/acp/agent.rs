@@ -18,7 +18,7 @@ use agent_client_protocol::v1::schema::{
     SessionId, SessionInfo, SessionListCapabilities, SessionMode, SessionModeState,
     SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse, UsageUpdate,
+    SetSessionModeResponse,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use harn_protocol::v1::{self, session_entry::Body};
@@ -517,7 +517,7 @@ async fn create_session(
     bridge.choices.store_mode(&id, "ask");
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     let options = bridge.choices.session_options(&id).await;
-    publish_usage(bridge, cx, &id, 0).await;
+    publish_usage(bridge, cx, &id, LastCallUsage::default()).await;
     Ok(NewSessionResponse::new(SessionId::new(id.clone()))
         .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(options))
@@ -557,8 +557,14 @@ async fn load_session(
         .map_err(AcpError::Protocol)?;
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
+    let leaf_id = snapshot
+        .transcript
+        .as_ref()
+        .map(|transcript| transcript.leaf_id.as_str())
+        .unwrap_or("");
+    bridge.choices.restore(&id, entries, leaf_id).await;
     let options = bridge.choices.session_options(&id).await;
-    publish_usage(bridge, cx, &id, last_prompt_tokens(entries)).await;
+    publish_usage(bridge, cx, &id, last_call_usage(entries)).await;
     Ok(LoadSessionResponse::new()
         .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(options))
@@ -575,7 +581,7 @@ async fn resume_session(
     crate::client::attach_conversation_client(&bridge.base_url, &id, &body)
         .await
         .map_err(AcpError::Client)?;
-    let mut used = 0u64;
+    let mut last = LastCallUsage::default();
     if let Ok(snapshot) = crate::client::fetch_conversation(&bridge.base_url, &id).await {
         if snapshot
             .summary
@@ -585,18 +591,27 @@ async fn resume_session(
             bridge.choices.mark_titled(&id);
         }
         if let Some(transcript) = snapshot.transcript.as_ref() {
-            used = last_prompt_tokens(&transcript.entries);
+            last = last_call_usage(&transcript.entries);
+            bridge
+                .choices
+                .restore(&id, &transcript.entries, &transcript.leaf_id)
+                .await;
         }
     }
     turn::publish_commands(cx, &bridge.base_url, &id).await;
     let options = bridge.choices.session_options(&id).await;
-    publish_usage(bridge, cx, &id, used).await;
+    publish_usage(bridge, cx, &id, last).await;
     Ok(ResumeSessionResponse::new()
         .modes(modes(bridge.choices.mode_name(&id)))
         .config_options(options))
 }
 
-async fn publish_usage(bridge: &Bridge, cx: &ConnectionTo<Client>, session_id: &str, used: u64) {
+async fn publish_usage(
+    bridge: &Bridge,
+    cx: &ConnectionTo<Client>,
+    session_id: &str,
+    last: LastCallUsage,
+) {
     let Some(size) = bridge.choices.context_window(session_id).await else {
         return;
     };
@@ -605,19 +620,37 @@ async fn publish_usage(bridge: &Bridge, cx: &ConnectionTo<Client>, session_id: &
     }
     let _ = cx.send_notification(SessionNotification::new(
         SessionId::new(session_id),
-        SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
+        SessionUpdate::UsageUpdate(super::mapping::usage_update(
+            last.used,
+            size,
+            last.prompt,
+            last.cached,
+        )),
     ));
 }
 
-fn last_prompt_tokens(entries: &[v1::SessionEntry]) -> u64 {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LastCallUsage {
+    used: u64,
+    prompt: Option<u32>,
+    cached: Option<u32>,
+}
+
+fn last_call_usage(entries: &[v1::SessionEntry]) -> LastCallUsage {
     entries
         .iter()
         .rev()
         .find_map(|entry| match entry.body.as_ref() {
-            Some(Body::Assistant(assistant)) => assistant.prompt_tokens.map(u64::from),
+            Some(Body::Assistant(assistant)) => {
+                assistant.prompt_tokens.map(|prompt| LastCallUsage {
+                    used: u64::from(prompt),
+                    prompt: Some(prompt),
+                    cached: assistant.cached_tokens,
+                })
+            }
             _ => None,
         })
-        .unwrap_or(0)
+        .unwrap_or_default()
 }
 
 async fn delete_session(
@@ -866,8 +899,8 @@ mod tests {
     }
 
     #[test]
-    fn last_prompt_tokens_returns_newest_assistant_usage() {
-        assert_eq!(super::last_prompt_tokens(&[]), 0);
+    fn last_call_usage_returns_newest_assistant_usage() {
+        assert_eq!(super::last_call_usage(&[]), super::LastCallUsage::default());
         let entries = vec![
             harn_protocol::v1::SessionEntry {
                 id: "1".to_string(),
@@ -877,6 +910,7 @@ mod tests {
                     harn_protocol::v1::SessionAssistant {
                         text: "first".to_string(),
                         prompt_tokens: Some(1_200),
+                        cached_tokens: Some(800),
                         ..Default::default()
                     },
                 )),
@@ -889,11 +923,19 @@ mod tests {
                     harn_protocol::v1::SessionAssistant {
                         text: "second".to_string(),
                         prompt_tokens: Some(6_400),
+                        cached_tokens: Some(5_100),
                         ..Default::default()
                     },
                 )),
             },
         ];
-        assert_eq!(super::last_prompt_tokens(&entries), 6_400);
+        assert_eq!(
+            super::last_call_usage(&entries),
+            super::LastCallUsage {
+                used: 6_400,
+                prompt: Some(6_400),
+                cached: Some(5_100),
+            }
+        );
     }
 }

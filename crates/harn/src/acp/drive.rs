@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{Channel, Client};
 use tokio::net::TcpListener;
@@ -138,6 +139,148 @@ async fn bridge_runs_a_prompt_with_permission_cancel_and_load() {
     }
     assert!(saw_tool.load(Ordering::SeqCst), "tool call update missing");
     assert!(saw_replay.load(Ordering::SeqCst), "replay missing");
+}
+
+#[tokio::test]
+async fn a_reopened_session_keeps_the_saved_model() {
+    let started = Arc::new(Notify::new());
+    let (base, stop) = serve(Arc::clone(&started)).await;
+    let cwd = std::env::temp_dir();
+
+    let (first_id, saved) = acp_session(&base, cwd.clone(), |cx, cwd| async move {
+        cx.send_request(InitializeRequest::new(
+            agent_client_protocol::schema::ProtocolVersion::V1,
+        ))
+        .block_task()
+        .await?;
+        let first = cx
+            .send_request(NewSessionRequest::new(cwd.clone()))
+            .block_task()
+            .await?;
+        let models = model_values(first.config_options.as_deref().unwrap_or(&[]));
+        let saved = pick_model(&models, 1, "openai:saved-thread");
+        let other = pick_other(&models, &saved, "openai:other-thread");
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            first.session_id.clone(),
+            "model",
+            saved.as_str(),
+        ))
+        .block_task()
+        .await?;
+        let second = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            second.session_id,
+            "model",
+            other.as_str(),
+        ))
+        .block_task()
+        .await?;
+        Ok((first.session_id, saved))
+    })
+    .await;
+
+    let loaded = acp_session(&base, cwd.clone(), {
+        let first_id = first_id.clone();
+        move |cx, cwd| async move {
+            cx.send_request(InitializeRequest::new(
+                agent_client_protocol::schema::ProtocolVersion::V1,
+            ))
+            .block_task()
+            .await?;
+            cx.send_request(LoadSessionRequest::new(first_id, cwd))
+                .block_task()
+                .await
+        }
+    })
+    .await;
+
+    let current = current_model(loaded.config_options.as_deref().unwrap_or(&[]));
+    let _ = stop.send(());
+    assert_eq!(current, saved, "reopened session lost the saved model");
+}
+
+async fn acp_session<T, F, Fut>(base: &str, cwd: std::path::PathBuf, run: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce(
+            agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+            std::path::PathBuf,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = Result<T, agent_client_protocol::Error>> + Send,
+{
+    let (agent_io, client_io) = Channel::duplex();
+    let agent_base = base.to_string();
+    let agent_task = tokio::spawn(async move { agent::serve(agent_base, agent_io).await });
+    let result = Client
+        .v1()
+        .connect_with(client_io, {
+            let cwd = cwd.clone();
+            async move |cx| run(cx, cwd).await
+        })
+        .await;
+    agent_task.abort();
+    match result {
+        Ok(value) => value,
+        Err(err) => panic!("acp session: {err}"),
+    }
+}
+
+fn model_values(options: &[SessionConfigOption]) -> Vec<String> {
+    options
+        .iter()
+        .find(|option| option.id.0.as_ref() == "model")
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => Some(select_values(&select.options)),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn current_model(options: &[SessionConfigOption]) -> String {
+    options
+        .iter()
+        .find(|option| option.id.0.as_ref() == "model")
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => Some(select.current_value.0.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn select_values(options: &SessionConfigSelectOptions) -> Vec<String> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(values) => values
+            .iter()
+            .map(|value| value.value.0.to_string())
+            .collect(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .map(|value| value.value.0.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn pick_model(models: &[String], index: usize, fallback: &str) -> String {
+    models
+        .get(index)
+        .cloned()
+        .or_else(|| models.first().cloned())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn pick_other(models: &[String], saved: &str, fallback: &str) -> String {
+    models
+        .iter()
+        .find(|model| model.as_str() != saved)
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 async fn serve(started: Arc<Notify>) -> (String, tokio::sync::oneshot::Sender<()>) {

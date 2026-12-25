@@ -94,6 +94,10 @@ fn user_text(request: &CompletionRequest<'_>) -> String {
     parts.join("\n")
 }
 
+async fn has_tool(request: &CompletionRequest<'_>, name: &str) -> bool {
+    request.tools.resolve_invocation(name).await.is_ok()
+}
+
 fn last_user(request: &CompletionRequest<'_>) -> String {
     request
         .messages

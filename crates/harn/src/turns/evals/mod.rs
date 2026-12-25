@@ -181,6 +181,7 @@ impl Completer for EvalModel {
                                 "tasks": [{
                                     "label": "note",
                                     "objective": "Write the note",
+                                    "context": "Write notes from README.md.",
                                     "scope": ["README.md"],
                                     "output_format": "Markdown",
                                     "definition_of_done": "The note exists",
@@ -479,6 +480,77 @@ async fn orchestrate_lead_records_the_hub_cap() {
     assert!(
         tools.iter().any(|name| name == "agents"),
         "the lead can spawn a child: {tools:?}"
+    );
+}
+
+struct NamedTool(&'static str);
+
+#[async_trait::async_trait]
+impl superglue::tools::Tool for NamedTool {
+    fn spec(&self) -> superglue::tools::ToolSpec {
+        superglue::tools::ToolSpec::new(self.0, serde_json::json!({}))
+    }
+
+    async fn call(
+        &self,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn orchestrate_lead_keeps_client_mcp_tools() {
+    let model = EvalModel::new("tool_loop", Script::Reply(LEAD_REPLY));
+    let scratch = scratch();
+    let mut session = open_eval(
+        model.clone(),
+        CoordinationMode::Orchestrate,
+        &scratch.0,
+        HUB_CAP,
+        WORKFLOW_ROUNDS,
+    )
+    .await;
+    model.bind(&session.hub);
+    for name in ["mancer_services", "mcp__other__ping"] {
+        session
+            .hub
+            .tools
+            .register(Arc::new(NamedTool(name)))
+            .await
+            .unwrap_or_else(|error| panic!("register {name}: {error:?}"));
+        session
+            .hub
+            .unattended_tools
+            .register(Arc::new(NamedTool(name)))
+            .await
+            .unwrap_or_else(|error| panic!("register unattended {name}: {error:?}"));
+    }
+    let hub = &session.hub;
+    let live = &mut session.live;
+    let ack = ack_of(
+        hub.handle(submit_command("c1", "Check the lead desk tools.", "cli"))
+            .await,
+    );
+    assert!(ack.accepted, "{}", ack.error);
+    let text = assistant_text(&wait_kind(live, "assistant").await);
+    assert_eq!(text, LEAD_REPLY);
+    let tools = model.tools.lock().await.clone();
+    assert!(
+        tools.iter().any(|name| name == "mancer_services"),
+        "the lead keeps desk tools: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|name| name == "mcp__other__ping"),
+        "the lead keeps other client MCP tools: {tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|name| name == "read"),
+        "the lead has no workspace tools: {tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|name| name == "shell"),
+        "the lead has no shell: {tools:?}"
     );
 }
 

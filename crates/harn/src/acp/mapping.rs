@@ -6,13 +6,38 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, Diff, EmbeddedResourceResource, PermissionOption, PermissionOptionKind, Plan,
     PlanEntry, PlanEntryPriority, PlanEntryStatus, StopReason, TextContent, ToolCall,
     ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    ToolKind, UsageUpdate,
 };
 #[cfg(test)]
 use agent_client_protocol::v1::schema::{EmbeddedResource, ResourceLink, TextResourceContents};
 use harn_protocol::v1::{self, agent_event::Event};
 
 pub(crate) const SOURCE: &str = "acp";
+/// ACP `_meta` key for last-call prompt cache counts.
+pub(crate) const HARN_USAGE_META: &str = "harn";
+
+/// Build a usage update. Last-call cache counts go in `_meta.harn` when present.
+pub(crate) fn usage_update(
+    used: u64,
+    size: u64,
+    prompt_tokens: Option<u32>,
+    cached_tokens: Option<u32>,
+) -> UsageUpdate {
+    let mut update = UsageUpdate::new(used, size);
+    let mut harn = serde_json::Map::new();
+    if let Some(prompt) = prompt_tokens {
+        harn.insert("promptTokens".into(), serde_json::json!(prompt));
+    }
+    if let Some(cached) = cached_tokens {
+        harn.insert("cachedTokens".into(), serde_json::json!(cached));
+    }
+    if !harn.is_empty() {
+        let mut meta = serde_json::Map::new();
+        meta.insert(HARN_USAGE_META.into(), serde_json::Value::Object(harn));
+        update = update.meta(meta);
+    }
+    update
+}
 
 /// Permission choices for one approval question.
 pub(crate) fn approval_options() -> Vec<PermissionOption> {
@@ -670,13 +695,40 @@ fn resource_link(name: impl Into<String>, uri: impl Into<String>) -> ContentBloc
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_from_option, approval_options, plan_from_result, prompt_parts, slash_command,
-        stop_reason, tool_kind, tool_update,
+        HARN_USAGE_META, approval_from_option, approval_options, plan_from_result, prompt_parts,
+        slash_command, stop_reason, tool_kind, tool_update, usage_update,
     };
     use agent_client_protocol::v1::schema::{
         ContentBlock, StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolKind,
     };
     use harn_protocol::v1;
+
+    #[test]
+    fn usage_update_puts_last_call_cache_in_meta() {
+        let update = usage_update(16_950, 1_000_000, Some(16_950), Some(15_104));
+        assert_eq!(update.used, 16_950);
+        assert_eq!(update.size, 1_000_000);
+        let Some(meta) = update.meta else {
+            panic!("cache meta");
+        };
+        let Some(harn) = meta
+            .get(HARN_USAGE_META)
+            .and_then(|value| value.as_object())
+        else {
+            panic!("harn usage object");
+        };
+        assert_eq!(
+            harn.get("promptTokens").and_then(|value| value.as_u64()),
+            Some(16_950)
+        );
+        assert_eq!(
+            harn.get("cachedTokens").and_then(|value| value.as_u64()),
+            Some(15_104)
+        );
+
+        let bare = usage_update(0, 200_000, None, None);
+        assert!(bare.meta.is_none());
+    }
 
     #[test]
     fn approval_options_cover_once_and_session() {

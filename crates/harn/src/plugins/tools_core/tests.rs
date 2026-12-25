@@ -589,3 +589,17 @@ async fn shell_host_refuses_a_root_wipe() {
     assert_error(&wiped, "destructive command");
     assert_eq!(read_fixture(&marker), "kept");
 }
+
+#[tokio::test]
+async fn shell_host_refuses_an_unquoted_expansion_as_opaque() {
+    let dir = temp_dir();
+    let tool = FileTool {
+        root: Arc::new(dir.0.clone()),
+        kind: Kind::Shell,
+        sandbox: harn_sandbox::SandboxType::Host,
+        host_bins: harn_sandbox::HostBins::none(),
+        client: None,
+    };
+    let refused = call(&tool, serde_json::json!({"command": "echo $HOME"})).await;
+    assert_error(&refused, "opaque command");
+}

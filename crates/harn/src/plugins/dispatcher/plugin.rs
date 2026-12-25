@@ -139,15 +139,7 @@ impl Tool for DispatchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "dispatch".to_string(),
-            description: Some(
-                "Start a request in a new conversation now or on a durable schedule. \
-Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
-Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
-An interval requires max_runs or until_ms. timezone is valid only with rrule. \
-wake_at_ms is the start time; omit it to start now. \
-A one-shot that starts now returns after that conversation finishes."
-                    .to_string(),
-            ),
+            description: Some(DISPATCH_DESCRIPTION.to_string()),
             static_tool: false,
             parameters_schema: dispatch_schema(),
         }
@@ -242,6 +234,17 @@ list rejects id. pause, resume, and cancel require the dispatch id."
     }
 }
 
+const DISPATCH_DESCRIPTION: &str = "\
+Start a request in a new conversation now or on a durable schedule. \
+Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
+Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
+An interval requires max_runs or until_ms. timezone is valid only with rrule. \
+Omit wake_at_ms to start at the current time. \
+Omit wake_at_ms, interval_ms, and rrule to start one run now. \
+Set wake_at_ms alone for one run at that time. \
+Set wake_at_ms with interval_ms or rrule to start the repeat at that time. \
+A one-shot that starts now returns after that conversation finishes.";
+
 fn dispatch_schema() -> Value {
     json!({
         "type": "object",
@@ -258,7 +261,7 @@ fn dispatch_schema() -> Value {
             "wake_at_ms": {
                 "type": ["integer", "null"],
                 "minimum": 0,
-                "description": "Start time in milliseconds. Omit to start now."
+                "description": "Start time in milliseconds. Omit to start now. Alone, this schedules one run. With interval_ms or rrule, this is the first run of the repeat."
             },
             "interval_ms": {
                 "type": ["integer", "null"],
@@ -293,4 +296,25 @@ fn dispatch_schema() -> Value {
 
 fn invalid(message: &str) -> ToolInvokeError {
     ToolInvokeError::handler(message, Some("dispatcher".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DISPATCH_DESCRIPTION, dispatch_schema};
+
+    #[test]
+    fn dispatch_schema_states_omitted_and_combined_time_fields() {
+        assert!(
+            DISPATCH_DESCRIPTION
+                .contains("Omit wake_at_ms, interval_ms, and rrule to start one run now.")
+        );
+        assert!(DISPATCH_DESCRIPTION.contains(
+            "Set wake_at_ms with interval_ms or rrule to start the repeat at that time."
+        ));
+        let schema = dispatch_schema();
+        let wake = schema["properties"]["wake_at_ms"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(wake.contains("With interval_ms or rrule"));
+    }
 }

@@ -105,6 +105,10 @@ pub struct ContextUsage {
     pub used: u64,
     /// Total model context window capacity in tokens.
     pub size: u64,
+    /// Last-call prompt tokens. Absent when the provider sent no usage.
+    pub prompt: Option<u64>,
+    /// Last-call cached prompt tokens. Absent when unknown.
+    pub cached: Option<u64>,
 }
 
 /// Returns the model context window capacity in tokens for `model`.
@@ -130,6 +134,10 @@ pub enum TurnTrace {
         used: u64,
         /// Total context window capacity in tokens.
         size: u64,
+        /// Last-call prompt tokens. Absent when the provider sent no usage.
+        prompt: Option<u64>,
+        /// Last-call cached prompt tokens. Absent when unknown.
+        cached: Option<u64>,
     },
 }
 
@@ -727,6 +735,8 @@ impl Session {
                         on_trace(TurnTrace::Usage {
                             used: u64::from(used),
                             size,
+                            prompt: Some(u64::from(used)),
+                            cached: reply.cached_tokens.map(u64::from),
                         });
                     }
                 }
@@ -900,11 +910,21 @@ fn snapshot_context_usage(snapshot: &v1::SessionSnapshot, model: &str) -> Option
     if size == 0 {
         return None;
     }
-    let used = last_prompt_tokens(snapshot).map(u64::from).unwrap_or(0);
-    Some(ContextUsage { used, size })
+    let last = last_call_usage(snapshot);
+    Some(ContextUsage {
+        used: last.prompt.map(u64::from).unwrap_or(0),
+        size,
+        prompt: last.prompt.map(u64::from),
+        cached: last.cached.map(u64::from),
+    })
 }
 
-fn last_prompt_tokens(snapshot: &v1::SessionSnapshot) -> Option<u32> {
+struct LastCallUsage {
+    prompt: Option<u32>,
+    cached: Option<u32>,
+}
+
+fn last_call_usage(snapshot: &v1::SessionSnapshot) -> LastCallUsage {
     let mut by_id = std::collections::HashMap::new();
     for entry in &snapshot.entries {
         by_id.insert(entry.id.as_str(), entry);
@@ -916,14 +936,20 @@ fn last_prompt_tokens(snapshot: &v1::SessionSnapshot) -> Option<u32> {
             break;
         };
         if let Some(v1::session_entry::Body::Assistant(reply)) = entry.body.as_ref()
-            && let Some(tokens) = reply.prompt_tokens
+            && reply.prompt_tokens.is_some()
         {
-            return Some(tokens);
+            return LastCallUsage {
+                prompt: reply.prompt_tokens,
+                cached: reply.cached_tokens,
+            };
         }
         cursor = entry.parent_id.as_str();
         guard += 1;
     }
-    None
+    LastCallUsage {
+        prompt: None,
+        cached: None,
+    }
 }
 
 fn lines_from(snapshot: &v1::SessionSnapshot) -> Vec<ThreadLine> {
@@ -1527,7 +1553,7 @@ mod tests {
             ..Default::default()
         };
         let initial = snapshot_context_usage(&empty, "openai:gpt-5.4");
-        assert!(initial.is_some_and(|u| u.used == 0 && u.size > 0));
+        assert!(initial.is_some_and(|u| u.used == 0 && u.size > 0 && u.cached.is_none()));
 
         let branched = v1::SessionSnapshot {
             id: "branched".to_string(),
@@ -1550,6 +1576,7 @@ mod tests {
                     body: Some(v1::session_entry::Body::Assistant(v1::SessionAssistant {
                         text: "active".to_string(),
                         prompt_tokens: Some(9_500),
+                        cached_tokens: Some(7_200),
                         ..Default::default()
                     })),
                 },
@@ -1567,6 +1594,8 @@ mod tests {
             ..Default::default()
         };
         let active = snapshot_context_usage(&branched, "openai:gpt-5.4");
-        assert!(active.is_some_and(|u| u.used == 9_500 && u.size > 9_500));
+        assert!(active.is_some_and(|u| {
+            u.used == 9_500 && u.size > 9_500 && u.prompt == Some(9_500) && u.cached == Some(7_200)
+        }));
     }
 }

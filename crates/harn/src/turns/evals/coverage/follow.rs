@@ -23,13 +23,15 @@ impl Completer for CrewModel {
             if text.contains("Wave completed") {
                 return Ok(reply(wave_text(&text)));
             }
-            if text.contains("One worker") {
-                return Ok(reply(spawn_pair(&request).await));
+            if has_tool(&request, "agents").await {
+                if text.contains("One worker") {
+                    return Ok(reply(spawn_pair(&request).await));
+                }
+                if text.contains("Wait by both ids") {
+                    return Ok(reply(wait_both(&request).await));
+                }
             }
-            if text.contains("Wait by both ids") {
-                return Ok(reply(wait_both(&request).await));
-            }
-            if text.contains("notes/mark.md") {
+            if text.contains("Write notes/mark.md") {
                 let _ = request
                     .tools
                     .invoke(
@@ -39,7 +41,7 @@ impl Completer for CrewModel {
                     .await;
                 return Ok(reply("wrote the mark"));
             }
-            if text.contains("notes/draft.md") {
+            if text.contains("Write notes/draft.md") {
                 let _ = request
                     .tools
                     .invoke(
@@ -49,7 +51,7 @@ impl Completer for CrewModel {
                     .await;
                 return Ok(reply("wrote the draft"));
             }
-            if text.contains("notes/final.md") {
+            if text.contains("Copy the ready line") {
                 let _ = request
                     .tools
                     .invoke(
@@ -124,6 +126,7 @@ fn brief(label: &str, objective: &str, dependency: &str, depends_on: Vec<String>
         "label": label,
         "role": "generic",
         "objective": objective,
+        "context": objective,
         "scope": ["notes"],
         "allowed_tools": ["read", "write"],
         "output_format": "one line",

@@ -18,11 +18,15 @@ const SPEC: PluginSpec = PluginSpec::new(ID, "Save and update implementation pla
 
 const PLAN_PROMPT: &str = "\
 Saved plans live only in the plan registry, through the `plan` tool. \
+A plan id is the plan number, such as 1. A task id is the task number, such as 1. \
 A plan id is real only when the saved-plan list names it, or a `plan` result in this turn returns it. \
 Do not tell the user a plan was created, updated, or rewritten until that result returns the id. \
 Do not invent a plan id. Do not put the plan only in the chat. \
 If this turn has no `plan` tool, say that a saved plan cannot be written on this turn. \
 When the user asks to create a plan and the tool is available, call `commit` before the reply. \
+Write overview as the full plan document in markdown: a goal, named sections, steps, and tests. \
+Each task title is the short to-do label. Keep each title to one short line. \
+Put extra detail for a task in description. Do not put the plan body in the task titles. \
 When the user asks to revise a whole plan, call `update`. \
 A full overview rewrite is `replace_overview`. A spot overview edit is `replace_excerpt`. \
 Use `append_overview` only for new overview text at the end. Use `add_note` for notes. \

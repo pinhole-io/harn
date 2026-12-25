@@ -117,7 +117,7 @@ fn shell_description(
         harn_sandbox::SandboxType::Host => {
             "Run one shell command that must exit, as the server user in the workspace root. \
 The process inherits the server environment. Stops at 30 seconds. \
-Stdout and stderr each stop at 256 KiB. A destructive command waits for approval. \
+Stdout and stderr each stop at 256 KiB. A refused command does not run. \
 A process that stays up is process_start."
         }
         harn_sandbox::SandboxType::Bubblewrap | harn_sandbox::SandboxType::Off

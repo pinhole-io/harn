@@ -537,6 +537,7 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
         );
     }
     // Redact file bodies, patches, prompts, and request headers before the log.
+    // An ask_user prompt is the question the user already sees, so it stays.
     for key in [
         "content",
         "old_string",
@@ -546,6 +547,9 @@ fn logged_arguments(name: &str, arguments: &serde_json::Value) -> serde_json::Va
         "body",
         "headers",
     ] {
+        if name == "ask_user" && key == "prompt" {
+            continue;
+        }
         if logged_object.contains_key(key) {
             logged_object.insert(
                 key.to_string(),
@@ -907,6 +911,18 @@ password = "password-ref"
         assert!(!logged.contains("supersecret"));
         assert!(!logged.contains("ada@example.com"));
         assert!(logged.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn ask_user_arguments_keep_the_question() {
+        let arguments = serde_json::json!({
+            "kind": "select",
+            "prompt": "Pick a color",
+            "options": [{"value": "green", "label": "Green"}]
+        });
+        let logged = argument_json("ask_user", &arguments, None);
+        assert!(logged.contains("Pick a color"), "{logged}");
+        assert!(!logged.contains("[REDACTED]"), "{logged}");
     }
 
     #[test]

@@ -286,7 +286,7 @@ impl Completer for WorkerModel {
             if text.contains("Wave completed") {
                 return Ok(reply(text));
             }
-            if !text.contains("EVAL_SPAWN") {
+            if !has_tool(&request, "agents").await || !text.contains("EVAL_SPAWN") {
                 return Ok(reply("pub struct TurnHub"));
             }
             let spawned = request
@@ -299,6 +299,7 @@ impl Completer for WorkerModel {
                             "label": "hub",
                             "role": "explorer",
                             "objective": "Report the struct in src/turns/hub.rs",
+                            "context": "Read src/turns/hub.rs and name the struct.",
                             "scope": ["src/turns/hub.rs"],
                             "output_format": "one line",
                             "definition_of_done": "the struct name is present",

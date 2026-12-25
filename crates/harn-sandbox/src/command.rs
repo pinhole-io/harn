@@ -133,7 +133,7 @@ fn check_script(cwd: &Path, command: &str, depth: usize) -> Result<(), SandboxEr
         return refused();
     }
     if opaque_shell(command) {
-        return refused();
+        return Err(SandboxError::OpaqueCommand);
     }
     let parsed = parse(command);
     for words in &parsed.commands {
@@ -359,7 +359,7 @@ fn nested_shell(cwd: &Path, inv: &Invocation, depth: usize) -> Result<(), Sandbo
                 return refused();
             };
             if script.contains('$') || script.contains('`') {
-                return refused();
+                return Err(SandboxError::OpaqueCommand);
             }
             check_script(cwd, script, depth + 1)
         }
@@ -829,6 +829,21 @@ mod tests {
         }
     }
 
+    fn refused_opaque(cwd: &Path, command: &str) {
+        match check_command(cwd, command) {
+            Ok(()) => panic!("allowed {command}"),
+            Err(err) => assert_eq!(err.to_string(), "opaque command"),
+        }
+    }
+
+    #[test]
+    fn refuses_an_unquoted_expansion_as_opaque() {
+        let dir = temp_dir();
+        refused_opaque(&dir.0, "echo $HOME");
+        refused_opaque(&dir.0, "ps aux | grep `whoami`");
+        refused_opaque(&dir.0, "echo $(pwd)");
+    }
+
     fn allowed(cwd: &Path, command: &str) {
         match check_command(cwd, command) {
             Ok(()) => {}
@@ -860,7 +875,7 @@ mod tests {
         refused(cwd, "find . -delete");
         refused(cwd, "find -delete");
         refused(cwd, "cd / && rm -rf tmp");
-        refused(cwd, "echo $(rm -rf /)");
+        refused_opaque(cwd, "echo $(rm -rf /)");
         refused(cwd, "sh -c 'rm -rf /'");
         refused(cwd, "eval 'rm -rf /'");
         refused(cwd, "rm /etc/passwd");

@@ -156,7 +156,9 @@ pub(crate) const GENERIC: AgentSpec = child!(
     "generic tools are workspace tools except agents, manage_worktrees, ask_user, dispatch, and schedules",
     "You are a Generic child agent. Complete only the assigned task. \
 Use the workspace tools within their approval policy. Do not spawn child agents \
-and do not ask the user; return a bounded result for the parent."
+and do not ask the user; return a bounded result for the parent. \
+If a shell command hits a syntax error or sandbox-guard refusal, recover and rerun with a safe command. \
+Avoid heredocs and unquoted `$`, `(`, `)`, `{`, `}` expansions so the sandbox guard does not refuse commands."
 );
 
 pub(crate) const IMPLEMENTER: AgentSpec = child!(
@@ -172,7 +174,9 @@ pub(crate) const IMPLEMENTER: AgentSpec = child!(
 and the brief scope. Run the relevant build and tests in this worktree before \
 finishing. Harn commits your changes on this branch when you finish, \
 so do not run `git commit`. Do not merge. Do not push. \
-Do not treat your own summary as success."
+Do not treat your own summary as success. \
+If a shell command hits a syntax error or sandbox-guard refusal, recover and rerun with a safe command. \
+Avoid heredocs and unquoted `$`, `(`, `)`, `{`, `}` expansions so the sandbox guard does not refuse commands."
 );
 
 pub(crate) const TESTER: AgentSpec = child!(
@@ -243,5 +247,8 @@ mod tests {
             assert_eq!(spec.max_tool_rounds, RoundBudget::SwarmSteps);
             assert!(!spec.drivers.contains(&"code"));
         }
+        assert!(GENERIC.prompt.contains("sandbox-guard refusal"));
+        assert!(IMPLEMENTER.prompt.contains("sandbox-guard refusal"));
+        assert!(TESTER.prompt.contains("sandbox-guard refusal"));
     }
 }

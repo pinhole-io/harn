@@ -193,6 +193,8 @@ async fn plan_plugin_adds_stable_prompt() {
             block.contains("`update`")
                 && block.contains("`delete`")
                 && block.contains("until `update_task` and `set_status` return")
+                && block.contains("Each task title is the short to-do label")
+                && block.contains("Write overview as the full plan document in markdown")
         }),
         "stable prompt missing update/delete guidance: {:?}",
         blocks.cached

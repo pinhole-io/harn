@@ -13,11 +13,25 @@ use tokio::sync::Mutex;
 use super::coordinator::{AgentCoordinator, IntegrateOutcome};
 use super::swarm::{RunStatus, SwarmRun, TaskStatus};
 use crate::plugins::coding::host_client;
-use crate::turns::control::{FailureTracker, ToolRoundLimit, intersect_tools};
+use crate::turns::control::{FailureTracker, ToolRoundLimit, client_tool, intersect_tools};
 use crate::turns::{
     Finished, Job, ModelReply, PromptBlocks, TURN_CANCELLED, TokenCounts, TurnHub, TurnMessage,
     TurnPrep, TurnRole, TurnStop,
 };
+
+/// Coordination tools, plus any client MCP tool already on the parent session.
+async fn lead_registry(source: &superglue::tools::ToolRegistry) -> superglue::tools::ToolRegistry {
+    let dest = intersect_tools(source, super::orchestrate::LEAD_TOOLS).await;
+    for spec in source.list_specs().await {
+        if !client_tool(&spec.name) {
+            continue;
+        }
+        if let Ok((tool, policy)) = source.resolve_invocation(&spec.name).await {
+            let _ = dest.register_with_policy(tool, policy).await;
+        }
+    }
+    dest
+}
 
 const LEAD_VISITS: u32 = 12;
 const WAVE_VISITS: u32 = 12;
@@ -222,7 +236,7 @@ impl GraphCall for LeadNode {
         } else {
             &self.ctx.hub.tools
         };
-        let tools = intersect_tools(source, super::orchestrate::LEAD_TOOLS).await;
+        let tools = lead_registry(source).await;
         let current_prep = self.ctx.prep.lock().await.clone();
         let tracker = Arc::new(Mutex::new(FailureTracker::default()));
         let job = Job {
@@ -751,7 +765,58 @@ mod tests {
     use serde_json::{Value, json};
     use superglue::graph::{GraphCall, GraphError};
 
-    use super::build_orchestrate_graph;
+    use super::{build_orchestrate_graph, lead_registry};
+
+    struct NamedTool(&'static str);
+
+    #[async_trait]
+    impl superglue::tools::Tool for NamedTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec::new(self.0, serde_json::json!({}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrate_lead_keeps_client_mcp_tools() {
+        let source = superglue::tools::ToolRegistry::new();
+        for name in [
+            "agents",
+            "plan",
+            "read",
+            "shell",
+            "mancer_services",
+            "mcp__other__ping",
+        ] {
+            source
+                .register(std::sync::Arc::new(NamedTool(name)))
+                .await
+                .unwrap_or_else(|error| panic!("register: {error:?}"));
+        }
+        let kept = lead_registry(&source).await;
+        let mut names = kept
+            .list_specs()
+            .await
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "agents".to_string(),
+                "mancer_services".to_string(),
+                "mcp__other__ping".to_string(),
+                "plan".to_string(),
+            ]
+        );
+    }
 
     fn client() -> superglue::Client {
         superglue::Client::builder()

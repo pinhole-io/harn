@@ -28,10 +28,10 @@ impl Completer for BranchModel {
             if text.contains("Wave completed") {
                 return Ok(reply(wave_text(&text)));
             }
-            if text.contains(SHIP) {
+            if has_tool(&request, "agents").await && text.contains(SHIP) {
                 return Ok(reply(spawn_branch(&request).await));
             }
-            if text.contains("Write notes/release.md") {
+            if text.contains("You are the Implementer") && text.contains("Write notes/release.md") {
                 let wrote = request
                     .tools
                     .invoke(
@@ -44,7 +44,7 @@ impl Completer for BranchModel {
                     Err(error) => error.to_string(),
                 }));
             }
-            if text.contains("Read notes/release.md") {
+            if text.contains("You are the Reviewer") && text.contains("Read notes/release.md") {
                 let read = request
                     .tools
                     .invoke("read", json!({"path": "notes/release.md"}))
@@ -55,7 +55,7 @@ impl Completer for BranchModel {
                 }
                 return Ok(reply("verdict: accept"));
             }
-            if text.contains("Run git status") {
+            if text.contains("You are the Tester") && text.contains("Run git status") {
                 let status = request
                     .tools
                     .invoke("shell", json!({"command": "git status"}))
@@ -127,6 +127,7 @@ fn brief(
         "label": label,
         "role": role,
         "objective": objective,
+        "context": objective,
         "scope": ["notes"],
         "output_format": "one line",
         "definition_of_done": "the line shipped is on the branch",

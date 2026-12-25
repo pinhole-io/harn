@@ -31,59 +31,57 @@ impl Completer for ProjectModel {
             if text.contains("Wave completed") {
                 return Ok(reply(wave_text(&text)));
             }
-            if text.contains("Fix the add bug on a branch") {
-                return Ok(reply(spawn_ops(&request).await));
+            if has_tool(&request, "agents").await {
+                if text.contains("Fix the add bug on a branch") {
+                    return Ok(reply(spawn_ops(&request).await));
+                }
+                if text.contains("Implement clamp from the spec on a branch") {
+                    return Ok(reply(spawn_clamp(&request).await));
+                }
+                if text.contains("Add parse_pair and format_pair on a branch") {
+                    return Ok(reply(spawn_pair(&request).await));
+                }
             }
-            if text.contains("Implement clamp from the spec on a branch") {
-                return Ok(reply(spawn_clamp(&request).await));
+            let task = task_text(&text);
+            if text.contains("You are the Implementer") && task.contains("Replace a - b with a + b")
+            {
+                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
             }
-            if text.contains("Add parse_pair and format_pair on a branch") {
-                return Ok(reply(spawn_pair(&request).await));
+            if text.contains("You are the Implementer")
+                && task.contains("adds fn clamp in src/clamp.rs")
+            {
+                return Ok(reply(write_file(&request, "src/clamp.rs", CLAMP_FIX).await));
             }
-            if text.contains("Run cargo test --offline")
-                || text.contains("Run the relevant build and test checks")
+            if text.contains("You are the Implementer") && task.contains("adds fn format_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_BOTH).await));
+            }
+            if text.contains("You are the Implementer") && task.contains("adds fn parse_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_PARSE).await));
+            }
+            if text.contains("You are the Tester")
+                && (task.contains("Run cargo test --offline")
+                    || task.contains("Run the relevant build and test checks"))
             {
                 return Ok(reply(run_tests(&request).await));
             }
-            if text.contains("reads src/ops.rs")
-                || (text.contains("Review the") && text.contains("src/ops.rs"))
-            {
+            if text.contains("You are the Reviewer") && task.contains("src/ops.rs") {
                 return Ok(reply(accept_when(&request, "src/ops.rs", &["a + b"]).await));
             }
-            if text.contains("reads src/clamp.rs")
-                || (text.contains("Review the") && text.contains("src/clamp.rs"))
-            {
+            if text.contains("You are the Reviewer") && task.contains("src/clamp.rs") {
                 return Ok(reply(
                     accept_when(&request, "src/clamp.rs", &["fn clamp"]).await,
                 ));
             }
-            if text.contains("reads src/pair.rs")
-                || (text.contains("Review the") && text.contains("src/pair.rs"))
-            {
-                let needles: &[&str] = if text.contains("both functions")
-                    || text.contains("adds fn format_pair")
-                    || text.contains("fn format_pair")
+            if text.contains("You are the Reviewer") && task.contains("src/pair.rs") {
+                let needles: &[&str] = if task.contains("both functions")
+                    || task.contains("adds fn format_pair")
+                    || task.contains("fn format_pair")
                 {
                     &["fn parse_pair", "fn format_pair"]
                 } else {
                     &["fn parse_pair"]
                 };
                 return Ok(reply(accept_when(&request, "src/pair.rs", needles).await));
-            }
-            if text.contains("You are the Implementer") && text.contains("Replace a - b with a + b")
-            {
-                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
-            }
-            if text.contains("You are the Implementer")
-                && text.contains("adds fn clamp in src/clamp.rs")
-            {
-                return Ok(reply(write_file(&request, "src/clamp.rs", CLAMP_FIX).await));
-            }
-            if text.contains("You are the Implementer") && text.contains("adds fn parse_pair") {
-                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_PARSE).await));
-            }
-            if text.contains("You are the Implementer") && text.contains("adds fn format_pair") {
-                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_BOTH).await));
             }
             Ok(reply("unused"))
         })
@@ -238,6 +236,14 @@ fn wave_text(text: &str) -> String {
         .unwrap_or_else(|| text.to_string())
 }
 
+/// Child prompts now include the original user request. Match the brief, not that request.
+fn task_text(text: &str) -> &str {
+    text.split("Objective:")
+        .nth(1)
+        .map(str::trim)
+        .unwrap_or(text)
+}
+
 fn brief(
     label: &str,
     role: &str,
@@ -249,6 +255,7 @@ fn brief(
         "label": label,
         "role": role,
         "objective": objective,
+        "context": objective,
         "scope": ["src"],
         "output_format": "one line",
         "definition_of_done": "the worktree has the change and cargo test passes",
@@ -447,20 +454,11 @@ impl Completer for RetryModel {
             if text.contains("Wave completed") {
                 return Ok(reply(wave_text(&text)));
             }
-            if text.contains("Fix the add bug on a branch") {
+            if has_tool(&request, "agents").await && text.contains("Fix the add bug on a branch") {
                 return Ok(reply(spawn_then_retry(&request).await));
             }
-            if text.contains("Run cargo test --offline")
-                || text.contains("Run the relevant build and test checks")
-            {
-                return Ok(reply(run_tests(&request).await));
-            }
-            if text.contains("reads src/ops.rs")
-                || (text.contains("Review the") && text.contains("src/ops.rs"))
-            {
-                return Ok(reply(judge_ops(&request).await));
-            }
-            if text.contains("You are the Implementer") && text.contains("Replace a - b with a + b")
+            let task = task_text(&text);
+            if text.contains("You are the Implementer") && task.contains("Replace a - b with a + b")
             {
                 let body = if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
                     OPS_TIMES
@@ -468,6 +466,15 @@ impl Completer for RetryModel {
                     OPS_FIX
                 };
                 return Ok(reply(write_file(&request, "src/ops.rs", body).await));
+            }
+            if text.contains("You are the Tester")
+                && (task.contains("Run cargo test --offline")
+                    || task.contains("Run the relevant build and test checks"))
+            {
+                return Ok(reply(run_tests(&request).await));
+            }
+            if text.contains("You are the Reviewer") && task.contains("src/ops.rs") {
+                return Ok(reply(judge_ops(&request).await));
             }
             Ok(reply("unused"))
         })

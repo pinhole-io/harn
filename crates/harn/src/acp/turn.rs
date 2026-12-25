@@ -7,7 +7,7 @@ use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AvailableCommand, AvailableCommandsUpdate, ContentChunk, MessageId, SessionInfoUpdate,
-    SessionNotification, SessionUpdate, StopReason, ToolCall, ToolKind, UsageUpdate,
+    SessionNotification, SessionUpdate, StopReason, ToolCall, ToolKind,
 };
 use harn_protocol::v1::{self, agent_event::Event};
 use prost::Message;
@@ -572,9 +572,11 @@ async fn usage_updates(
     let Some(size) = choices.context_window(session_id).await else {
         return Vec::new();
     };
-    vec![SessionUpdate::UsageUpdate(UsageUpdate::new(
+    vec![SessionUpdate::UsageUpdate(mapping::usage_update(
         u64::from(used),
         size,
+        Some(used),
+        assistant.cached_tokens,
     ))]
 }
 

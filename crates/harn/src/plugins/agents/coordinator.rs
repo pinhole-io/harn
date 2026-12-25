@@ -37,6 +37,11 @@ fn server_slots(cap: u32) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(cap as usize))
 }
 
+fn clip_judge_context(objectives: &str) -> String {
+    let text = format!("Original objectives:\n{objectives}");
+    text.chars().take(2_048).collect()
+}
+
 /// Reuse a judge only when it covers this group and does not wait on another implementer.
 fn judge_matches_group(
     task: &swarm::SwarmTask,
@@ -1323,6 +1328,8 @@ Review them before using them:\n",
             "refusing a protected branch" => "refusing a protected branch",
             "worktree base cannot be saved" => "worktree base cannot be saved",
             "run base cannot be saved" => "run base cannot be saved",
+            "repository has no commits" => "repository has no commits",
+            "git could not read HEAD" => "git could not read HEAD",
             _ => {
                 tracing::warn!(
                     parent = parent_id,
@@ -2044,6 +2051,7 @@ Review them before using them:\n",
                         label,
                         role: Role::Tester,
                         objective,
+                        context: clip_judge_context(&objectives),
                         scope: group_scope.clone(),
                         allowed_tools: Vec::new(),
                         output_format: "Command results, short summary, and final line `verdict: accept` or `verdict: reject`".to_string(),
@@ -2093,6 +2101,7 @@ Review them before using them:\n",
                         label,
                         role: Role::Reviewer,
                         objective,
+                        context: clip_judge_context(&objectives),
                         scope: group_scope,
                         allowed_tools: Vec::new(),
                         output_format: "Review findings ending with `verdict: accept` or `verdict: reject`".to_string(),
@@ -2888,6 +2897,7 @@ mod tests {
             "label": "Clarify request",
             "role": "generic",
             "objective": "Assess the user message.",
+            "context": "Use the known task facts.",
             "scope": ["Interpret only the user input and conversation context"],
             "output_format": "One line",
             "definition_of_done": "The assessment is present.",
@@ -2906,6 +2916,7 @@ mod tests {
             "label": label,
             "role": "explorer",
             "objective": "Read the crate.",
+            "context": "Use the known task facts.",
             "scope": ["src/lib.rs"],
             "allowed_tools": ["read"],
             "output_format": "paths",
@@ -3360,6 +3371,7 @@ mod tests {
             label: label.to_string(),
             role: Role::Implementer,
             objective: "Edit file.".to_string(),
+            context: "Edit only the named file.".to_string(),
             scope: vec![scope.to_string()],
             allowed_tools: Vec::new(),
             output_format: "summary".to_string(),
@@ -3635,20 +3647,21 @@ mod tests {
                         .invoke(
                             "agents",
                             serde_json::json!({
-                                "action": "spawn",
-                                "tasks": [{
-                                    "label": "Fix val",
-                                    "role": "implementer",
-                                    "objective": "Change val to 42 in src/lib.rs.",
-                                    "scope": ["src/lib.rs"],
-                                    "allowed_tools": [],
-                                    "output_format": "summary",
-                                    "definition_of_done": "val returns 42",
-                                    "dependency": "independent",
-                                    "depends_on": [],
-                                    "worktree": "isolated"
-                                }]
-                            }),
+                                                "action": "spawn",
+                                                "tasks": [{
+                                                    "label": "Fix val",
+                                                    "role": "implementer",
+                                                    "objective": "Change val to 42 in src/lib.rs.",
+                            "context": "Use the known task facts.",
+                                                    "scope": ["src/lib.rs"],
+                                                    "allowed_tools": [],
+                                                    "output_format": "summary",
+                                                    "definition_of_done": "val returns 42",
+                                                    "dependency": "independent",
+                                                    "depends_on": [],
+                                                    "worktree": "isolated"
+                                                }]
+                                            }),
                         )
                         .await
                         .unwrap_or_else(|error| panic!("spawn implementer: {error:?}"));
@@ -3909,6 +3922,7 @@ mod tests {
             "label": "implementer",
             "role": "implementer",
             "objective": "Fix it.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Diff",
             "definition_of_done": "Tests pass",
@@ -3961,6 +3975,7 @@ mod tests {
             "label": "implementer",
             "role": "implementer",
             "objective": "Fix it.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
@@ -3974,6 +3989,41 @@ mod tests {
             .map_or_else(|error| error, |_| panic!("fails"));
         assert_eq!(err, "git worktree add failed");
         assert_eq!(run.tasks[0].failure, detail);
+        let _ = fs::remove_dir_all(&sessions);
+    }
+
+    #[test]
+    fn fail_unstarted_returns_repository_has_no_commits() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sessions = std::env::temp_dir().join(format!("harn-fail-unborn-{stamp}"));
+        fs::create_dir_all(&sessions).unwrap_or_else(|error| panic!("sessions: {error:?}"));
+        let coordinator = AgentCoordinator::new(sessions.clone());
+        let brief = swarm::parse_brief(&serde_json::json!({
+            "label": "implementer",
+            "role": "implementer",
+            "objective": "Fix it.",
+            "context": "Use the known task facts.",
+            "scope": ["."],
+            "output_format": "Diff",
+            "definition_of_done": "Tests pass"
+        }))
+        .unwrap_or_else(|error| panic!("brief: {error:?}"));
+        let mut run = new_run("run-1".to_string(), "fix");
+        run.tasks.push(new_task("t1".to_string(), brief));
+        let err = coordinator
+            .fail_unstarted(
+                "p1",
+                "run-1",
+                &mut run,
+                &["t1".to_string()],
+                "repository has no commits",
+            )
+            .map_or_else(|error| error, |_| panic!("fails"));
+        assert_eq!(err, "repository has no commits");
+        assert_eq!(run.tasks[0].failure, "repository has no commits");
         let _ = fs::remove_dir_all(&sessions);
     }
 
@@ -4072,6 +4122,7 @@ mod tests {
             "label": "implementer",
             "role": "implementer",
             "objective": "Fix it.",
+            "context": "Use the known task facts.",
             "scope": ["."],
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
@@ -4166,6 +4217,7 @@ mod tests {
             "label": "Verify engine",
             "role": "tester",
             "objective": "Run tests",
+            "context": "Use the known task facts.",
             "scope": ["tests"],
             "output_format": "Report",
             "definition_of_done": "Exit 0"
@@ -4181,6 +4233,7 @@ mod tests {
             "label": "Engineering core",
             "role": "implementer",
             "objective": "Implement",
+            "context": "Use the known task facts.",
             "scope": ["src"],
             "output_format": "Diff",
             "definition_of_done": "Done"
@@ -4256,6 +4309,7 @@ mod tests {
             "label": "a",
             "role": "implementer",
             "objective": "Task a",
+            "context": "Use the known task facts.",
             "scope": ["a"],
             "output_format": "Diff",
             "definition_of_done": "Done"
@@ -4265,6 +4319,7 @@ mod tests {
             "label": "b",
             "role": "implementer",
             "objective": "Task b",
+            "context": "Use the known task facts.",
             "scope": ["b"],
             "output_format": "Diff",
             "definition_of_done": "Done"
@@ -4274,6 +4329,7 @@ mod tests {
             "label": "c",
             "role": "implementer",
             "objective": "Task c",
+            "context": "Use the known task facts.",
             "scope": ["c"],
             "output_format": "Diff",
             "definition_of_done": "Done",
@@ -4347,6 +4403,7 @@ mod tests {
             "label": "README updates",
             "role": "implementer",
             "objective": "Update README",
+            "context": "Use the known task facts.",
             "scope": ["README.md"],
             "output_format": "Diff",
             "definition_of_done": "Tests pass"
@@ -4568,6 +4625,7 @@ mod tests {
                 "label": label,
                 "role": "implementer",
                 "objective": format!("Edit {scope}"),
+            "context": "Use the known task facts.",
                 "scope": [scope],
                 "output_format": "Diff",
                 "definition_of_done": "Tests pass",
@@ -4689,6 +4747,7 @@ mod tests {
                 "label": label,
                 "role": "implementer",
                 "objective": "Edit",
+            "context": "Use the known task facts.",
                 "scope": [scope],
                 "output_format": "Diff",
                 "definition_of_done": "Done",
@@ -4780,6 +4839,7 @@ mod tests {
             "label": "Edit app",
             "role": "implementer",
             "objective": "Update app.txt",
+            "context": "Use the known task facts.",
             "scope": ["app.txt"],
             "output_format": "Diff",
             "definition_of_done": "Done"

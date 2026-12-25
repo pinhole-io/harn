@@ -1401,4 +1401,101 @@ mod tests {
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&sandbox);
     }
+
+    struct NamedTool(&'static str);
+
+    #[async_trait::async_trait]
+    impl superglue::tools::Tool for NamedTool {
+        fn spec(&self) -> superglue::tools::ToolSpec {
+            superglue::tools::ToolSpec::new(self.0, serde_json::json!({}))
+        }
+
+        async fn call(
+            &self,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, superglue::tools::ToolInvokeError> {
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_runtime_does_not_receive_parent_client_mcp_tools() {
+        let sandbox = std::env::temp_dir().join(format!("harn-mgr-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let root = sandbox.join("sessions");
+        let cwd = sandbox.join("workspace");
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("root: {error:?}"));
+        std::fs::create_dir_all(&cwd).unwrap_or_else(|error| panic!("cwd: {error:?}"));
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        let initial = super::session_handle(crate::plugins::sessions::Conversation::disk(
+            &root, &cwd_text,
+        ));
+        let manager = super::ConversationManager::new(super::ConversationManagerConfig {
+            root: root.clone(),
+            cwd: cwd_text.clone(),
+            completer: std::sync::Arc::new(NoopCompleter),
+            plugins: Vec::new(),
+            model: std::sync::Arc::new(std::sync::Mutex::new("test-model".to_string())),
+            thinking: std::sync::Arc::new(std::sync::Mutex::new("none".to_string())),
+            initial: Some(initial),
+            approval_policy: std::sync::Arc::new(crate::turns::ApprovalPolicy::safe(&cwd)),
+            agent_coordinator: None,
+            max_tool_rounds: 8,
+            tool_loop_rounds: 8,
+            host_bins: harn_sandbox::HostBins::none(),
+            shell_host: false,
+            context_windows: crate::turns::ContextWindows::default(),
+            coordination: crate::config::CoordinationMode::Orchestrate,
+            swarm: crate::config::SwarmLimits::default(),
+            delegate_client: false,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("manager: {error:?}"));
+        let parent = manager
+            .create_with_client(
+                crate::plugins::sessions::ConversationVisibility::User,
+                crate::plugins::sessions::ConversationOrigin::User,
+                Some(cwd.clone()),
+                crate::turns::ClientOffer::default(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("parent: {error:?}"));
+        parent
+            .tools
+            .register(std::sync::Arc::new(NamedTool("mancer_services")))
+            .await
+            .unwrap_or_else(|error| panic!("parent tool: {error:?}"));
+        let parent_names = parent
+            .tools
+            .list_specs()
+            .await
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(
+            parent_names.iter().any(|name| name == "mancer_services"),
+            "{parent_names:?}"
+        );
+        let (_child_id, child) = manager
+            .create_agent(
+                &crate::plugins::coding::GENERIC,
+                Some(cwd.clone()),
+                Some(cwd.clone()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("child: {error:?}"));
+        let child_names = child
+            .tools
+            .list_specs()
+            .await
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(
+            !child_names.iter().any(|name| name == "mancer_services"),
+            "{child_names:?}"
+        );
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
 }

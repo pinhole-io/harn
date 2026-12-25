@@ -1,6 +1,6 @@
 //! Model and thinking options for one ACP connection.
 //!
-//! The selected values live for this process. A new process starts from the server default.
+//! A live process remembers the last choice. A load restores the transcript choice.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use agent_client_protocol::v1::schema::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
 };
+use harn_protocol::v1::{self, session_entry::Body};
 
 const MAX_TRACKED_SESSIONS: usize = 128;
 
@@ -115,6 +116,25 @@ impl Choices {
         }
         let fallback = crate::runtime::context_window(&model);
         (fallback > 0).then_some(fallback)
+    }
+
+    /// Seed this session from the saved transcript before the picker is built.
+    pub(super) async fn restore(&self, session: &str, entries: &[v1::SessionEntry], leaf_id: &str) {
+        let (model, thinking) = saved_choice(entries, leaf_id);
+        if model.is_none() && thinking.is_none() {
+            return;
+        }
+        let mut choice = match self.remembered(session) {
+            Some(choice) => choice,
+            None => server_choice(&self.base_url).await,
+        };
+        if let Some(model) = model {
+            choice.model = model;
+        }
+        if let Some(thinking) = thinking {
+            choice.thinking = thinking;
+        }
+        self.remember(session, choice);
     }
 
     pub(super) async fn session_options(&self, session: &str) -> Vec<SessionConfigOption> {
@@ -252,45 +272,49 @@ fn advertise(list: &harn_protocol::v1::ModelList, preferred: &Choice) -> Adverti
         .iter()
         .filter(|model| chat_model(model))
         .collect();
-    let Some(current) = models
-        .iter()
-        .copied()
-        .find(|model| model.id == preferred.model)
-        .or_else(|| models.first().copied())
-    else {
+    let current_id = if !preferred.model.is_empty() {
+        preferred.model.clone()
+    } else if let Some(model) = models.first().copied() {
+        model.id.clone()
+    } else {
         return Advertised {
             options: Vec::new(),
             choice: preferred.clone(),
         };
     };
-    let ids = models
+    let current = models.iter().copied().find(|model| model.id == current_id);
+    let mut ids = models
         .iter()
         .map(|model| model.id.clone())
         .collect::<Vec<_>>();
+    if !ids.iter().any(|id| id == &current_id) {
+        ids.insert(0, current_id.clone());
+    }
     let mut options = vec![
-        SessionConfigOption::select("model", "Model", current.id.clone(), select_values(&ids))
+        SessionConfigOption::select("model", "Model", current_id.clone(), select_values(&ids))
             .category(SessionConfigOptionCategory::Model),
     ];
-    let thinking = if current
-        .reasoning_levels
-        .iter()
-        .any(|level| level == &preferred.thinking)
-    {
+    let levels = current
+        .map(|model| model.reasoning_levels.clone())
+        .unwrap_or_else(|| {
+            if preferred.thinking.is_empty() {
+                Vec::new()
+            } else {
+                vec![preferred.thinking.clone()]
+            }
+        });
+    let thinking = if levels.iter().any(|level| level == &preferred.thinking) {
         preferred.thinking.clone()
     } else {
-        current
-            .reasoning_levels
-            .first()
-            .cloned()
-            .unwrap_or_default()
+        levels.first().cloned().unwrap_or_default()
     };
-    if !current.reasoning_levels.is_empty() {
+    if !levels.is_empty() {
         options.push(
             SessionConfigOption::select(
                 "thinking",
                 "Thinking",
                 thinking.clone(),
-                select_values(&current.reasoning_levels),
+                select_values(&levels),
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
         );
@@ -298,10 +322,61 @@ fn advertise(list: &harn_protocol::v1::ModelList, preferred: &Choice) -> Adverti
     Advertised {
         options,
         choice: Choice {
-            model: current.id.clone(),
+            model: current_id,
             thinking,
             mode: preferred.mode,
         },
+    }
+}
+
+/// Last model and thinking on the active leaf path.
+fn saved_choice(entries: &[v1::SessionEntry], leaf_id: &str) -> (Option<String>, Option<String>) {
+    let path = leaf_path(entries, leaf_id);
+    let mut model = None;
+    let mut thinking = None;
+    for entry in path {
+        match entry.body.as_ref() {
+            Some(Body::ModelChange(change)) if !change.model.is_empty() => {
+                model = Some(change.model.clone());
+            }
+            Some(Body::ThinkingChange(change)) if !change.thinking_level.is_empty() => {
+                thinking = Some(change.thinking_level.clone());
+            }
+            _ => {}
+        }
+    }
+    (model, thinking)
+}
+
+fn leaf_path<'a>(entries: &'a [v1::SessionEntry], leaf_id: &str) -> Vec<&'a v1::SessionEntry> {
+    if leaf_id.is_empty() {
+        return entries.iter().collect();
+    }
+    let by_id: HashMap<&str, &v1::SessionEntry> = entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let mut path = Vec::new();
+    let mut current = leaf_id;
+    let mut seen = HashSet::new();
+    while let Some(entry) = by_id.get(current) {
+        if !seen.insert(entry.id.as_str()) {
+            break;
+        }
+        path.push(*entry);
+        if entry.parent_id.is_empty() {
+            break;
+        }
+        current = entry.parent_id.as_str();
+        if path.len() > entries.len() {
+            break;
+        }
+    }
+    path.reverse();
+    if path.is_empty() {
+        entries.iter().collect()
+    } else {
+        path
     }
 }
 
@@ -326,6 +401,82 @@ mod tests {
             context_tokens: 0,
             reasoning_levels: vec!["none".to_string(), "low".to_string()],
             embedding,
+        }
+    }
+
+    #[test]
+    fn a_saved_model_missing_from_the_catalog_stays_selected() {
+        let list = harn_protocol::v1::ModelList {
+            models: Vec::new(),
+            details: vec![info("groq:llama", false), info("deepseek:chat", false)],
+        };
+        let selected = advertise(
+            &list,
+            &Choice {
+                model: "openai:saved-thread".to_string(),
+                thinking: "low".to_string(),
+                mode: harn_protocol::v1::SessionMode::Ask as i32,
+            },
+        );
+        assert_eq!(selected.choice.model, "openai:saved-thread");
+        assert_eq!(selected.choice.thinking, "low");
+    }
+
+    #[test]
+    fn saved_choice_reads_the_leaf_path() {
+        let entries = vec![
+            entry(
+                "1",
+                "",
+                harn_protocol::v1::session_entry::Body::ModelChange(
+                    harn_protocol::v1::SessionModelChange {
+                        model: "openai:old".to_string(),
+                    },
+                ),
+            ),
+            entry(
+                "2",
+                "1",
+                harn_protocol::v1::session_entry::Body::ThinkingChange(
+                    harn_protocol::v1::SessionThinkingChange {
+                        thinking_level: "high".to_string(),
+                    },
+                ),
+            ),
+            entry(
+                "3",
+                "2",
+                harn_protocol::v1::session_entry::Body::ModelChange(
+                    harn_protocol::v1::SessionModelChange {
+                        model: "openai:saved-thread".to_string(),
+                    },
+                ),
+            ),
+            entry(
+                "4",
+                "1",
+                harn_protocol::v1::session_entry::Body::ModelChange(
+                    harn_protocol::v1::SessionModelChange {
+                        model: "openai:other-branch".to_string(),
+                    },
+                ),
+            ),
+        ];
+        let (model, thinking) = super::saved_choice(&entries, "3");
+        assert_eq!(model.as_deref(), Some("openai:saved-thread"));
+        assert_eq!(thinking.as_deref(), Some("high"));
+    }
+
+    fn entry(
+        id: &str,
+        parent_id: &str,
+        body: harn_protocol::v1::session_entry::Body,
+    ) -> harn_protocol::v1::SessionEntry {
+        harn_protocol::v1::SessionEntry {
+            id: id.to_string(),
+            parent_id: parent_id.to_string(),
+            timestamp: String::new(),
+            body: Some(body),
         }
     }
 

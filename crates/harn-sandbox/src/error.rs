@@ -21,6 +21,9 @@ pub enum SandboxError {
     /// The command would wipe `/` or leave the workspace.
     #[error("destructive command")]
     DestructiveCommand,
+    /// The command uses an unquoted expansion the guard cannot inspect.
+    #[error("opaque command")]
+    OpaqueCommand,
     /// `git push` is not a tool the sandbox runs.
     #[error("git push is denied")]
     GitPushDenied,

@@ -53,15 +53,22 @@ async fn command_for_input(
             approval_answer(cx, session_id, request).await?
         }
         Some(v1::input_request::Question::Boolean(_)) => {
-            choice_answer(cx, session_id, request, &["true", "false"]).await?
+            choice_answer(cx, session_id, request, &[("true", "Yes"), ("false", "No")]).await?
         }
         Some(v1::input_request::Question::Select(select)) => {
-            let values = select
+            let options = select
                 .options
                 .iter()
-                .map(|option| option.value.as_str())
+                .map(|option| {
+                    let label = if option.label.trim().is_empty() {
+                        option.value.as_str()
+                    } else {
+                        option.label.as_str()
+                    };
+                    (option.value.as_str(), label)
+                })
                 .collect::<Vec<_>>();
-            choice_answer(cx, session_id, request, &values).await?
+            choice_answer(cx, session_id, request, &options).await?
         }
         Some(v1::input_request::Question::Text(_)) if elicitation => {
             text_answer(cx, session_id, request).await?
@@ -119,14 +126,14 @@ async fn choice_answer(
     cx: &Conn,
     session_id: &str,
     request: &v1::InputRequest,
-    values: &[&str],
+    choices: &[(&str, &str)],
 ) -> Result<v1::UiCommand, String> {
-    let options = values
+    let options = choices
         .iter()
-        .map(|value| {
+        .map(|(value, label)| {
             PermissionOption::new(
                 (*value).to_string(),
-                (*value).to_string(),
+                (*label).to_string(),
                 agent_client_protocol::v1::schema::PermissionOptionKind::AllowOnce,
             )
         })

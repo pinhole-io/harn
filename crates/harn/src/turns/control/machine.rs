@@ -705,7 +705,7 @@ fn parse_plan(text: &str) -> Option<Vec<Step>> {
 /// `plan`, `skill`, and the lead sub-agent tools stay. Client MCP tools stay
 /// too. They are not workspace file tools. A child registry never contains
 /// `agents` or `dispatch`, so this filter cannot give those tools to a child.
-fn client_tool(name: &str) -> bool {
+pub(crate) fn client_tool(name: &str) -> bool {
     name.starts_with("mcp__") || name.starts_with("mancer_")
 }
 

@@ -246,8 +246,8 @@ mod tests {
             Ok(saved) => saved,
             Err(error) => panic!("save: {error}"),
         };
-        assert!(notepad::is_public_plan_id(&saved.public_id));
-        assert_eq!(saved.task_refs.len(), 3);
+        assert_eq!(saved.public_id, "1");
+        assert_eq!(saved.task_refs, ["1", "2", "3"]);
         set_status(&tools, &saved.public_id, "active")
             .await
             .unwrap_or_else(|error| panic!("mark active: {error:?}"));
@@ -260,7 +260,6 @@ mod tests {
         .await;
         let stored = std::fs::read_to_string(path.join("registry.json"))
             .unwrap_or_else(|error| panic!("registry: {error:?}"));
-        assert!(stored.contains(&saved.public_id), "{stored}");
         assert!(stored.contains("\"completed\""), "{stored}");
         let _ = std::fs::remove_dir_all(path);
     }
