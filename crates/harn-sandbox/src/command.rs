@@ -75,7 +75,7 @@ pub(crate) fn command_wipes(cwd: &Path, words: &[String]) -> bool {
 /// Words of `input` when it is one command and contains no substitution.
 pub(crate) fn single_command(input: &str) -> Option<Vec<String>> {
     let parsed = parse(input);
-    if !parsed.nested.is_empty() && /* ~ changed by cargo-mutants ~ */ parsed.commands.len() != 1 {
+    if !parsed.nested.is_empty() || parsed.commands.len() != 1 {
         return None;
     }
     parsed.commands.into_iter().next()
@@ -391,7 +391,7 @@ fn invocation(words: &[String]) -> Option<Invocation> {
                 while index < words.len() {
                     let token = &words[index];
                     if token == "--" {
-                        index += 1;
+                        index -= /* ~ changed by cargo-mutants ~ */ 1;
                         break;
                     }
                     if matches!(token.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
