@@ -1,0 +1,207 @@
+use super::*;
+use axum::Router;
+use axum::routing::get;
+use charlotte::SearchBackendKind;
+use tokio::net::TcpListener;
+
+struct FixedEmbedder;
+
+#[async_trait]
+impl TextEmbedder for FixedEmbedder {
+    fn model_id(&self) -> &str {
+        "test-embed"
+    }
+    fn dimensions(&self) -> usize {
+        4
+    }
+    async fn embed_texts(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, charlotte::CharlotteError> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                if t.to_ascii_lowercase().contains("kv cache") {
+                    vec![1.0, 0.2, 0.0, 0.0]
+                } else {
+                    vec![0.1, 0.9, 0.0, 0.0]
+                }
+            })
+            .collect())
+    }
+}
+
+async fn spawn_searxng_stub() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route(
+            "/search",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "results": [
+                        {
+                            "title": "KV Cache Eviction Benchmark",
+                            "url": "https://example.org/kv-cache-eviction",
+                            "content": "Evaluates KV cache eviction on long prompts.",
+                            "engine": "pubmed"
+                        }
+                    ],
+                    "unresponsive_engines": [["google scholar", "blocked"]]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "PLAN: search\nSYNTHESIS: KV cache eviction reduces memory pressure."
+                        },
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }),
+        );
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind stub listener");
+    };
+    let Ok(addr) = listener.local_addr() else {
+        panic!("local addr");
+    };
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn check_prior_work_maps_searxng_matches_and_incomplete_flag() {
+    let (uri, handle) = spawn_searxng_stub().await;
+
+    let Ok(http) = HttpClient::new(superglue::http::ClientConfig::default()) else {
+        panic!("http client");
+    };
+    let search = SearchConfig::new(
+        SearchBackendKind::Searxng,
+        uri.clone(),
+        std::time::Duration::from_millis(10),
+    );
+    let policy = UrlPolicy {
+        allow_host_suffixes: Vec::new(),
+        block_private_ips: false,
+    };
+    let chat = ChatOptions::new(&uri, "test-key", "gpt-test");
+    let researcher = CharlotteIdeaResearcher::with_components(
+        http,
+        search,
+        policy,
+        chat,
+        Arc::new(FixedEmbedder),
+        None,
+    );
+
+    let Ok(check) = researcher
+        .check_prior_work("KV cache eviction", "drop cold attention heads")
+        .await
+    else {
+        panic!("prior work check");
+    };
+    handle.abort();
+    assert!(!check.queries.is_empty());
+    assert!(!check.matches.is_empty());
+    assert!(
+        check
+            .matches
+            .iter()
+            .any(|m| m.url == "https://example.org/kv-cache-eviction")
+    );
+}
+
+#[tokio::test]
+async fn research_pass_returns_grounded_sources_and_notes() {
+    let (uri, handle) = spawn_searxng_stub().await;
+    let Ok(http) = HttpClient::new(superglue::http::ClientConfig::default()) else {
+        panic!("http client");
+    };
+    let search = SearchConfig::new(
+        SearchBackendKind::Searxng,
+        uri.clone(),
+        std::time::Duration::from_millis(10),
+    );
+    let policy = UrlPolicy {
+        allow_host_suffixes: Vec::new(),
+        block_private_ips: false,
+    };
+    let chat = ChatOptions::new(&uri, "test-key", "gpt-test");
+    let researcher = CharlotteIdeaResearcher::with_components(
+        http,
+        search,
+        policy,
+        chat,
+        Arc::new(FixedEmbedder),
+        None,
+    );
+
+    let Ok(pass) = researcher
+        .research_pass(
+            ResearchPassKind::AnalogousDomains,
+            "KV cache eviction",
+            1,
+            "",
+        )
+        .await
+    else {
+        panic!("research pass");
+    };
+    handle.abort();
+    assert!(pass.query.contains("analogous domains"));
+    assert!(!pass.notes.trim().is_empty());
+    assert!(
+        pass.sources
+            .iter()
+            .any(|s| s.url == "https://example.org/kv-cache-eviction")
+    );
+}
+
+#[test]
+fn from_porque_config_rejects_lexical_embedder() {
+    let cfg = porque::config::PorqueConfig {
+        database_url: "postgres://postgres:postgres@127.0.0.1:5432/porque".to_string(),
+        redis_url: None,
+        qdrant_url: None,
+        qdrant_collection: "porque_memories".to_string(),
+        qdrant_dims: 1536,
+        openai_api_key: Some("test-key".to_string()),
+        openai_base_url: "https://api.openai.com".to_string(),
+        openai_model: "openai:gpt-4o-mini".to_string(),
+        embedding_model: "openai:text-embedding-3-small".to_string(),
+        embedder_kind: "lexical".to_string(),
+        bind_addr: "127.0.0.1:0".to_string(),
+        turns_enabled: false,
+        consolidation_enabled: false,
+        clickhouse_url: None,
+        admin_enabled: false,
+        graphiti_url: None,
+        graphiti_max_facts: 10,
+        graphiti_ingest_enabled: false,
+        graphiti_read_timeout_ms: 5000,
+        graphiti_ingest_timeout_ms: 15000,
+        typesafe_api_key: None,
+        typesafe_base_url: None,
+        gateway_url: None,
+        gateway_key: None,
+        system_one_model: String::new(),
+        api_token: None,
+        tls_cert_path: None,
+        tls_key_path: None,
+    };
+    let err = match CharlotteIdeaResearcher::from_porque_config(&cfg) {
+        Ok(_) => panic!("expected lexical rejection"),
+        Err(err) => err,
+    };
+    assert!(err.contains("real embeddings"));
+}

@@ -32,7 +32,19 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
 
 [workspace.lints.clippy]
+dbg_macro = "warn"
+exit = "warn"
 expect_used = "warn"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+mem_forget = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+unimplemented = "warn"
+unwrap_in_result = "warn"
 unwrap_used = "warn"
 
 [patch."https://github.com/pinhole-io/superglue"]

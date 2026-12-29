@@ -5,13 +5,13 @@ on:
     branches: [main]
     paths: &mutated
       - crates/harn-protocol/src/frame.rs
-      - crates/harn-sandbox/src/command.rs
-      - crates/harn-lua/src/permissions.rs
+      - crates/harn-sandbox/src/command/**
+      - crates/harn-lua/src/permissions/**
       - crates/harn/src/plugins/tools_core/path.rs
-      - crates/harn/src/plugins/sessions/store/format.rs
-      - crates/harn/src/utilities/redact.rs
-      - crates/harn-lua/src/tests.rs
-      - crates/harn-sandbox/src/docker.rs
+      - crates/harn/src/plugins/sessions/store/format/**
+      - crates/harn/src/utilities/redact/**
+      - crates/harn-lua/src/tests/**
+      - crates/harn-sandbox/src/docker/**
       - crates/harn-sandbox/src/lib.rs
       - .cargo/mutants.toml
       - .github/workflows/mutants.yml

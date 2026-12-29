@@ -896,6 +896,7 @@ A second `submit` is rejected only within that conversation.
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+bash scripts/check-max-lines.sh
 cargo test --workspace --locked
 ```
 

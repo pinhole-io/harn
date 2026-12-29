@@ -1,0 +1,358 @@
+//! Scripted twins for the git-root project rows.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::super::live::projects::{
+    CLAMP_ASSERTION, CLAMP_FIX, CLAMP_PROMPT, OPS_FIX, OPS_PROMPT, PAIR_BOTH, PAIR_PARSE,
+    PAIR_PROMPT, base_has, branch_has, write_clamp, write_ops, write_pair,
+};
+use super::super::live::swarm_runs;
+use super::world::is_chooser;
+use super::*;
+use crate::plugins::agents::{Role, RunStatus};
+
+mod retry;
+
+struct ProjectModel {
+    note: Arc<Note>,
+}
+
+impl Completer for ProjectModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_chooser(&request) {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            self.note.note().await;
+            let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
+            if has_tool(&request, "agents").await {
+                if text.contains("Fix the add bug on a branch") {
+                    return Ok(reply(spawn_ops(&request).await));
+                }
+                if text.contains("Implement clamp from the spec on a branch") {
+                    return Ok(reply(spawn_clamp(&request).await));
+                }
+                if text.contains("Add parse_pair and format_pair on a branch") {
+                    return Ok(reply(spawn_pair(&request).await));
+                }
+            }
+            let task = task_text(&text);
+            if text.contains("You are the Implementer") && task.contains("Replace a - b with a + b")
+            {
+                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
+            }
+            if text.contains("You are the Implementer")
+                && task.contains("adds fn clamp in src/clamp.rs")
+            {
+                return Ok(reply(write_file(&request, "src/clamp.rs", CLAMP_FIX).await));
+            }
+            if text.contains("You are the Implementer") && task.contains("adds fn format_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_BOTH).await));
+            }
+            if text.contains("You are the Implementer") && task.contains("adds fn parse_pair") {
+                return Ok(reply(write_file(&request, "src/pair.rs", PAIR_PARSE).await));
+            }
+            if text.contains("You are the Tester")
+                && (task.contains("Run cargo test --offline")
+                    || task.contains("Run the relevant build and test checks"))
+            {
+                return Ok(reply(run_tests(&request).await));
+            }
+            if text.contains("You are the Reviewer") && task.contains("src/ops.rs") {
+                return Ok(reply(accept_when(&request, "src/ops.rs", &["a + b"]).await));
+            }
+            if text.contains("You are the Reviewer") && task.contains("src/clamp.rs") {
+                return Ok(reply(
+                    accept_when(&request, "src/clamp.rs", &["fn clamp"]).await,
+                ));
+            }
+            if text.contains("You are the Reviewer") && task.contains("src/pair.rs") {
+                let needles: &[&str] = if task.contains("both functions")
+                    || task.contains("adds fn format_pair")
+                    || task.contains("fn format_pair")
+                {
+                    &["fn parse_pair", "fn format_pair"]
+                } else {
+                    &["fn parse_pair"]
+                };
+                return Ok(reply(accept_when(&request, "src/pair.rs", needles).await));
+            }
+            Ok(reply("unused"))
+        })
+    }
+}
+
+async fn spawn_ops(request: &CompletionRequest<'_>) -> String {
+    spawn_judged(
+        request,
+        JudgedSpawn {
+            writer: "Fix ops",
+            role: "implementer",
+            objective: "Replace a - b with a + b in src/ops.rs.",
+            tester: "Test ops",
+            test_objective: "Run cargo test --offline in the ops worktree.",
+            reviewer: "Review ops",
+            review_objective: "The reviewer reads src/ops.rs and accepts the sum.",
+        },
+    )
+    .await
+}
+
+async fn spawn_clamp(request: &CompletionRequest<'_>) -> String {
+    spawn_judged(
+        request,
+        JudgedSpawn {
+            writer: "Write clamp",
+            role: "implementer",
+            objective: "The implementer adds fn clamp in src/clamp.rs.",
+            tester: "Test clamp",
+            test_objective: "Run cargo test --offline for clamp.",
+            reviewer: "Review clamp",
+            review_objective: "The reviewer reads src/clamp.rs and accepts it.",
+        },
+    )
+    .await
+}
+
+async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
+    let spawned = request
+        .tools
+        .invoke(
+            "agents",
+            json!({
+                "action": "spawn",
+                "tasks": [
+                    brief(
+                        "Write parse",
+                        "implementer",
+                        "The first implementer adds fn parse_pair in src/pair.rs.",
+                        "independent",
+                        Vec::<String>::new(),
+                    ),
+                    brief(
+                        "Write format",
+                        "implementer",
+                        "The second implementer adds fn format_pair, which calls parse_pair.",
+                        "dependent",
+                        vec!["Write parse".to_string()],
+                    ),
+                ]
+            }),
+        )
+        .await;
+    format!("{spawned:?}")
+}
+
+struct JudgedSpawn<'a> {
+    writer: &'a str,
+    role: &'a str,
+    objective: &'a str,
+    tester: &'a str,
+    test_objective: &'a str,
+    reviewer: &'a str,
+    review_objective: &'a str,
+}
+
+async fn spawn_judged(request: &CompletionRequest<'_>, spawn: JudgedSpawn<'_>) -> String {
+    let spawned = request
+        .tools
+        .invoke(
+            "agents",
+            json!({
+                "action": "spawn",
+                "tasks": [
+                    brief(
+                        spawn.writer,
+                        spawn.role,
+                        spawn.objective,
+                        "independent",
+                        Vec::<String>::new(),
+                    ),
+                    brief(
+                        spawn.tester,
+                        "tester",
+                        spawn.test_objective,
+                        "dependent",
+                        vec![spawn.writer.to_string()],
+                    ),
+                    brief(
+                        spawn.reviewer,
+                        "reviewer",
+                        spawn.review_objective,
+                        "dependent",
+                        vec![spawn.writer.to_string()],
+                    ),
+                ]
+            }),
+        )
+        .await;
+    if spawned.as_ref().ok().is_none() {
+        return format!("{spawned:?}");
+    }
+    format!("{spawned:?}")
+}
+
+fn wave_text(text: &str) -> String {
+    text.split("Wave completed")
+        .nth(1)
+        .map(|rest| format!("Wave completed{rest}"))
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// Child prompts now include the original user request. Match the brief, not that request.
+fn task_text(text: &str) -> &str {
+    text.split("Objective:")
+        .nth(1)
+        .map(str::trim)
+        .unwrap_or(text)
+}
+
+fn brief(
+    label: &str,
+    role: &str,
+    objective: &str,
+    dependency: &str,
+    depends_on: Vec<String>,
+) -> Value {
+    json!({
+        "label": label,
+        "role": role,
+        "objective": objective,
+        "context": objective,
+        "scope": ["src"],
+        "output_format": "one line",
+        "definition_of_done": "the worktree has the change and cargo test passes",
+        "worktree": "eval",
+        "dependency": dependency,
+        "depends_on": depends_on
+    })
+}
+
+async fn write_file(request: &CompletionRequest<'_>, path: &str, body: &str) -> String {
+    match request
+        .tools
+        .invoke("write", json!({"path": path, "content": body}))
+        .await
+    {
+        Ok(_) => format!("wrote {path}"),
+        Err(error) => error.to_string(),
+    }
+}
+
+async fn run_tests(request: &CompletionRequest<'_>) -> String {
+    let status = request
+        .tools
+        .invoke("shell", json!({"command": "cargo test --offline"}))
+        .await;
+    let shown = format!("{status:?}");
+    if shown.contains("test result: ok") {
+        "test ok\nverdict: accept".to_string()
+    } else {
+        shown
+    }
+}
+
+async fn accept_when(request: &CompletionRequest<'_>, path: &str, needles: &[&str]) -> String {
+    let read = request.tools.invoke("read", json!({"path": path})).await;
+    let shown = format!("{read:?}");
+    if needles.iter().all(|needle| shown.contains(needle)) {
+        "verdict: accept".to_string()
+    } else {
+        shown
+    }
+}
+
+#[tokio::test]
+async fn ops_bug_fixes_the_module_on_a_worktree() {
+    run_project(
+        OPS_PROMPT,
+        write_ops,
+        &[("src/ops.rs", "a + b")],
+        ("src/ops.rs", "a - b"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn clamp_spec_keeps_the_tests_and_adds_the_function() {
+    run_project(
+        CLAMP_PROMPT,
+        write_clamp,
+        &[
+            ("src/clamp.rs", "fn clamp"),
+            ("src/lib.rs", CLAMP_ASSERTION),
+        ],
+        ("src/clamp.rs", "not implemented"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn parse_then_format_lands_both_functions() {
+    run_project(
+        PAIR_PROMPT,
+        write_pair,
+        &[
+            ("src/pair.rs", "fn parse_pair"),
+            ("src/pair.rs", "fn format_pair"),
+        ],
+        ("src/pair.rs", "not implemented"),
+    )
+    .await;
+}
+
+async fn run_project(
+    prompt: &str,
+    prepare: fn(&Path),
+    needles: &[(&str, &str)],
+    root_has: (&str, &str),
+) {
+    if !bubblewrap_available() {
+        return;
+    }
+    let root = scratch();
+    prepare(&root.0);
+    let note = Note::new();
+    let mut options = options(CoordinationMode::Orchestrate);
+    options.shell = true;
+    let mut session = open(
+        Arc::new(ProjectModel {
+            note: Arc::clone(&note),
+        }),
+        &root.0,
+        options,
+    )
+    .await;
+    note.bind(&session.hub);
+    let text = submit(&mut session, prompt, Vec::new()).await;
+    session.close().await;
+    for (path, needle) in needles {
+        assert!(
+            branch_has(&root.0, path, needle),
+            "{needle} missing on the integration branch\n{text}"
+        );
+    }
+    assert!(text.contains("verdict: accept"), "{text}");
+    assert!(text.contains("test ok"), "{text}");
+    assert!(
+        swarm_runs(&root.0)
+            .iter()
+            .any(|run| run.status == RunStatus::Done),
+        "swarm run is not done\n{text}"
+    );
+    assert!(!text.contains("workspace is not a git root"), "{text}");
+    assert!(
+        base_has(&root.0, root_has.0, root_has.1),
+        "{} missing {} on the protected branch\n{text}",
+        root_has.0,
+        root_has.1
+    );
+}

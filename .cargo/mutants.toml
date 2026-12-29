@@ -1,10 +1,10 @@
 examine_globs = [
     "crates/harn-protocol/src/frame.rs",
-    "crates/harn-sandbox/src/command.rs",
-    "crates/harn-lua/src/permissions.rs",
+    "crates/harn-sandbox/src/command/**/*.rs",
+    "crates/harn-lua/src/permissions/**/*.rs",
     "crates/harn/src/plugins/tools_core/path.rs",
-    "crates/harn/src/plugins/sessions/store/format.rs",
-    "crates/harn/src/utilities/redact.rs",
+    "crates/harn/src/plugins/sessions/store/format/**/*.rs",
+    "crates/harn/src/utilities/redact/**/*.rs",
 ]
 # Equivalent mutants. A listed change cannot alter observable behavior.
 exclude_re = [
@@ -19,69 +19,69 @@ exclude_re = [
     # Capacity shrink does not change decoded payloads.
     'frame\.rs:81:',
     # Nested git push is visible only inside one quoted substitution. Depth stays below the limit.
-    'command\.rs:25:.* replace > with == in push_script',
-    'command\.rs:25:.* replace > with >= in push_script',
-    'command\.rs:40:.* replace \+ with \* in push_script',
+    'command/mod\.rs:33:.* replace > with == in push_script',
+    'command/mod\.rs:33:.* replace > with >= in push_script',
+    'command/mod\.rs:48:.* replace \+ with \* in push_script',
     # canonicalize still rejects cwd, a non-file, and a path outside cwd.
-    'command\.rs:98:.* replace \|\| with && in workspace_file',
+    'command/mod\.rs:106:.* replace \|\| with && in workspace_file',
     # ask_nested_shell still asks for eval.
-    'command\.rs:211:.* delete match arm "eval" in ask_program',
+    'command/mod\.rs:219:.* delete match arm "eval" in ask_program',
     # ask_program still asks for eval.
-    'command\.rs:308:.* delete match arm "eval" in ask_nested_shell',
+    'command/mod\.rs:316:.* delete match arm "eval" in ask_nested_shell',
     # ask_script still asks when opaque_shell sees `$` or a backtick.
-    'command\.rs:316:.* replace \|\| with && in ask_nested_shell',
+    'command/mod\.rs:324:.* replace \|\| with && in ask_nested_shell',
     # check_script still refuses when opaque_shell sees `$` or a backtick.
-    'command\.rs:361:.* replace \|\| with && in nested_shell',
+    'command/invocation_substitution\.rs:18:.* replace \|\| with && in nested_shell',
     # `-` and flag operands classify as Inside, so wipe and outside-write results stay the same.
-    'command\.rs:519:.* replace != with == in operands',
+    'command/wipe\.rs:61:.* replace != with == in operands',
     # locate maps `/` and `//` to `/`, and classify then returns Root.
-    'command\.rs:539:.* replace \|\| with && in classify',
+    'command/wipe\.rs:73:.* replace \|\| with && in classify',
     # classify maps an empty prefix and `.` to Here.
-    'command\.rs:564:.* replace \|\| with && in classify_glob',
+    'command/wipe\.rs:98:.* replace \|\| with && in classify_glob',
     # Every hit_at result advances the scan index, so these guards cannot reject a hit.
-    'redact\.rs:71:.* replace match guard end > index with true in redact_command',
-    'redact\.rs:71:.* replace > with >= in redact_command',
-    'redact\.rs:75:.* replace match guard keep >= index && end > keep with true in redact_command',
-    'redact\.rs:75:.* replace && with \|\| in redact_command',
-    'redact\.rs:75:.* replace > with >= in redact_command',
-    'redact\.rs:80:.* replace match guard resume > index with true in redact_command',
-    'redact\.rs:80:.* replace > with >= in redact_command',
+    'redact/mod\.rs:90:.* replace match guard end > index with true in redact_command',
+    'redact/mod\.rs:90:.* replace > with >= in redact_command',
+    'redact/mod\.rs:94:.* replace match guard keep >= index && end > keep with true in redact_command',
+    'redact/mod\.rs:94:.* replace && with \|\| in redact_command',
+    'redact/mod\.rs:94:.* replace > with >= in redact_command',
+    'redact/mod\.rs:99:.* replace match guard resume > index with true in redact_command',
+    'redact/mod\.rs:99:.* replace > with >= in redact_command',
     # Resume copies the same bytes that the fallback copies one character at a time.
-    'redact\.rs:80:.* replace match guard resume > index with false in redact_command',
-    'redact\.rs:80:.* replace > with == in redact_command',
-    'redact\.rs:80:.* replace > with < in redact_command',
+    'redact/mod\.rs:99:.* replace match guard resume > index with false in redact_command',
+    'redact/mod\.rs:99:.* replace > with == in redact_command',
+    'redact/mod\.rs:99:.* replace > with < in redact_command',
     # The scheme loop already accepts the first alphabetic byte.
-    'redact\.rs:137:.* replace \+= with \*= in url_userinfo',
+    'redact/mod\.rs:156:.* replace \+= with \*= in url_userinfo',
     # The glued `-u` walk still ends at the same byte, and raw is sliced from start+2.
-    'redact\.rs:196:.* replace == with != in short_user_flag',
-    'redact\.rs:197:.* replace \+= with -= in short_user_flag',
-    'redact\.rs:197:.* replace \+= with \*= in short_user_flag',
+    'redact/mod\.rs:215:.* replace == with != in short_user_flag',
+    'redact/mod\.rs:216:.* replace \+= with -= in short_user_flag',
+    'redact/mod\.rs:216:.* replace \+= with \*= in short_user_flag',
     # A literal value always ends after value_start.
-    'redact\.rs:431:.* replace match guard end > value_start with true in assignment_from',
-    'redact\.rs:431:.* replace > with >= in assignment_from',
-    'redact\.rs:438:.* replace > with >= in assignment_from',
-    'redact\.rs:439:.* replace > with >= in assignment_from',
-    'redact\.rs:478:.* replace match guard end > value_start with true in flag_value',
-    'redact\.rs:478:.* replace > with >= in flag_value',
-    'redact\.rs:490:.* replace match guard end > value_start with true in flag_value',
-    'redact\.rs:490:.* replace > with >= in flag_value',
+    'redact/phone_flag\.rs:32:.* replace match guard end > value_start with true in assignment_from',
+    'redact/phone_flag\.rs:32:.* replace > with >= in assignment_from',
+    'redact/phone_flag\.rs:39:.* replace > with >= in assignment_from',
+    'redact/phone_flag\.rs:40:.* replace > with >= in assignment_from',
+    'redact/phone_flag\.rs:74:.* replace match guard end > value_start with true in flag_value',
+    'redact/phone_flag\.rs:74:.* replace > with >= in flag_value',
+    'redact/phone_flag\.rs:86:.* replace match guard end > value_start with true in flag_value',
+    'redact/phone_flag\.rs:86:.* replace > with >= in flag_value',
     # ident_end still walks the same bytes when the first step stays on start.
-    'redact\.rs:770:.* replace \+ with \* in ident_end',
+    'redact/end\.rs:101:.* replace \+ with \* in ident_end',
     # A glued `--envNAME` fails name_boundary later, so the early reject is redundant.
-    'redact\.rs:232:.* replace \|\| with && in env_flag',
+    'redact/mod\.rs:251:.* replace \|\| with && in env_flag',
     # env_name_eq still walks the same bytes when the first step stays on start.
-    'redact\.rs:561:.* replace \+ with \* in env_name_eq',
+    'redact/phone_flag\.rs:157:.* replace \+ with \* in env_name_eq',
     # After the `${` check, starting on `$` still advances onto `{`.
-    'redact\.rs:617:.* replace \+ with \* in braced_end',
+    'redact/end\.rs:23:.* replace \+ with \* in braced_end',
     # A trailing backslash still ends at bytes.len() when the escape is skipped or taken.
-    'redact\.rs:620:.* replace match guard index \+ 1 < bytes\.len\(\) with true in braced_end',
-    'redact\.rs:620:.* replace < with <= in braced_end',
-    'redact\.rs:620:28: replace \+ with - in braced_end',
-    'redact\.rs:620:28: replace \+ with \* in braced_end',
+    'redact/end\.rs:26:.* replace match guard index \+ 1 < bytes\.len\(\) with true in braced_end',
+    'redact/end\.rs:26:.* replace < with <= in braced_end',
+    'redact/end\.rs:26:28: replace \+ with - in braced_end',
+    'redact/end\.rs:26:28: replace \+ with \* in braced_end',
     # A trailing backslash still ends at bytes.len() when the escape is skipped or taken.
-    'redact\.rs:642:.* replace < with <= in quoted_end',
-    'redact\.rs:642:60: replace \+ with - in quoted_end',
-    'redact\.rs:642:60: replace \+ with \* in quoted_end',
+    'redact/end\.rs:48:.* replace < with <= in quoted_end',
+    'redact/end\.rs:48:60: replace \+ with - in quoted_end',
+    'redact/end\.rs:48:60: replace \+ with \* in quoted_end',
 ]
 profile = "mutants"
 additional_cargo_args = ["--locked", "--lib"]
