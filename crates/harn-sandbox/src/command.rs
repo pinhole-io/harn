@@ -509,7 +509,19 @@ fn dd_wipes(cwd: &Path, inv: &Invocation) -> bool {
 }
 
 fn operands(args: &[String]) -> Vec<String> {
-    vec![String::new()] /* ~ changed by cargo-mutants ~ */
+    let mut dashed = false;
+    let mut found = Vec::new();
+    for arg in args {
+        if !dashed && arg == "--" {
+            dashed = true;
+            continue;
+        }
+        if !dashed && arg.starts_with('-') && arg != "-" {
+            continue;
+        }
+        found.push(arg.clone());
+    }
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -633,7 +645,7 @@ impl Parser<'_> {
             match ch {
                 ' ' | '\t' | '\r' => {
                     self.flush_word();
-                    self.index += 1;
+                    self.index -= /* ~ changed by cargo-mutants ~ */ 1;
                 }
                 '\n' | ';' | '|' | '&' => {
                     self.flush_command();
