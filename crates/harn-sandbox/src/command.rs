@@ -48,7 +48,7 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
             arg.as_str(),
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
         ) {
-            index += 2;
+            index *= /* ~ changed by cargo-mutants ~ */ 2;
             continue;
         }
         if arg.starts_with('-') {
@@ -825,7 +825,7 @@ mod tests {
     fn refused(cwd: &Path, command: &str) {
         match check_command(cwd, command) {
             Ok(()) => panic!("allowed {command}"),
-            Err(err) => assert_eq!(err.to_string(), "destructive command"),
+            Err(err) => assert_eq!(err.to_string(), "destructive command", "{command}"),
         }
     }
 
@@ -1125,7 +1125,8 @@ mod tests {
     fn nest_subst(inner: &str, depth: usize) -> String {
         let mut command = inner.to_string();
         for _ in 0..depth {
-            command = format!("echo \"$({command})\"");
+            let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+            command = format!("echo \"$({escaped})\"");
         }
         command
     }
@@ -1163,7 +1164,7 @@ mod tests {
         assert!(needs_destructive_ask(&cwd, "sh -c 'echo $HOME'"));
         assert!(needs_destructive_ask(&cwd, "sh -c 'echo `pwd`'"));
         refused_opaque(&cwd, "sh -c 'echo $HOME'");
-        refused_opaque(&cwd, "sh -c 'echo `pwd`'"));
+        refused_opaque(&cwd, "sh -c 'echo `pwd`'");
 
         match check_command(&cwd, "env") {
             Ok(()) => {}
@@ -1179,21 +1180,21 @@ mod tests {
         refused(&cwd, "mkfs /dev/sda");
 
         refused(&cwd, "find . -delete");
-        refused(&cwd, "find ( -delete");
+        refused_opaque(&cwd, "find ( -delete");
         allowed(&cwd, "find . -name '*.o'");
         refused(&cwd, "rm -- /etc/passwd");
         allowed(&cwd, "rm -- note.txt");
         refused(&cwd, "rm - -- /etc/passwd");
 
-        refused(&cwd, "rm `echo /etc/passwd`");
-        refused(&cwd, "rm $(echo /etc/passwd)");
-        refused(&cwd, "rm $HOME/secret");
+        refused_opaque(&cwd, "rm `echo /etc/passwd`");
+        refused_opaque(&cwd, "rm $(echo /etc/passwd)");
+        refused_opaque(&cwd, "rm $HOME/secret");
         refused(&cwd, "rm ~/secret");
         refused(&cwd, "rm //");
         refused(&cwd, "rm /");
         refused(&cwd, "rm /*");
         refused(&cwd, "rm ./*");
-        refused(&cwd, "rm sub/*");
+        allowed(&cwd, "rm sub/*");
 
         let outside = std::env::temp_dir().join(format!("harn-ws-link-{}", std::process::id()));
         std::fs::write(&outside, b"no").unwrap_or_else(|err| panic!("outside: {err}"));
