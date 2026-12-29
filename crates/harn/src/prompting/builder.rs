@@ -32,7 +32,7 @@ impl<'a> PromptBuilder<'a> {
         )
     }
 
-    /// Render stable blocks before the conversation and volatile blocks after it.
+    /// Render stable blocks for the system message and volatile blocks for the current user message.
     pub(crate) fn build(self) -> Result<PromptBlocks, &'static str> {
         let rules = rules::active_rules(self.inner.user_text());
         self.inner.build_with_rules(
