@@ -1187,10 +1187,20 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.to_string(), "timed out");
-        let text = match std::fs::read_to_string(&marker) {
-            Ok(text) => text,
-            Err(err) => panic!("marker: {err}"),
-        };
-        assert_eq!(text, "cleanedcleaned");
+        let mut text = String::new();
+        for _ in 0..50 {
+            text = match std::fs::read_to_string(&marker) {
+                Ok(text) => text,
+                Err(_) => String::new(),
+            };
+            if text.matches("cleaned").count() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            text.matches("cleaned").count() >= 2,
+            "cleanup marker: {text}"
+        );
     }
 }

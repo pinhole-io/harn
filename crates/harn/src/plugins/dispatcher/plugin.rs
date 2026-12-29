@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
 use super::coordinator::DispatcherCoordinator;
-use super::job::{DispatchRequest, valid_id};
+use super::job::{DispatchRequest, MAX_DELAY_MS, valid_id};
 use crate::turns::{
     PluginRouter, PluginSpec, PluginTool, RuntimePluginContext, StartedRuntime, TurnError,
     TurnPlugin,
@@ -146,15 +146,44 @@ impl Tool for DispatchTool {
     }
 
     async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
-        let request: DispatchRequest =
-            serde_json::from_value(arguments).map_err(|_| invalid("invalid dispatch input"))?;
+        let request = tool_request(arguments)?;
         let view = self
             .coordinator
-            .dispatch(request)
+            .dispatch_from_tool(request)
             .await
             .map_err(|error| invalid(error.message()))?;
         serde_json::to_value(view).map_err(|_| invalid("dispatch result unavailable"))
     }
+}
+
+const MAX_WAKE_AT_BYTES: usize = 64;
+
+/// Map the tool fields onto a [`DispatchRequest`]. The tool takes `wake_at` in place of `wake_at_ms`.
+fn tool_request(arguments: Value) -> Result<DispatchRequest, ToolInvokeError> {
+    let Value::Object(mut fields) = arguments else {
+        return Err(invalid("invalid dispatch input"));
+    };
+    if fields.contains_key("wake_at_ms") {
+        return Err(invalid("use delay_ms or wake_at in place of wake_at_ms"));
+    }
+    let wake_at = fields.remove("wake_at");
+    let mut request: DispatchRequest = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| invalid("invalid dispatch input"))?;
+    request.wake_at_ms = match wake_at {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(parse_wake_at(&text)?),
+        Some(_) => return Err(invalid("invalid wake_at")),
+    };
+    Ok(request)
+}
+
+fn parse_wake_at(text: &str) -> Result<u64, ToolInvokeError> {
+    let refused = || invalid("wake_at must be an RFC 3339 time with an offset");
+    if text.len() > MAX_WAKE_AT_BYTES {
+        return Err(refused());
+    }
+    let at: jiff::Timestamp = text.parse().map_err(|_| refused())?;
+    u64::try_from(at.as_millisecond()).map_err(|_| refused())
 }
 
 struct SchedulesTool {
@@ -239,10 +268,11 @@ Start a request in a new conversation now or on a durable schedule. \
 Use one stable id for idempotency. That id is the schedule id for the schedules tool. \
 Omit interval_ms and rrule for one run. Send one of them for a repeat, never both. \
 An interval requires max_runs or until_ms. timezone is valid only with rrule. \
-Omit wake_at_ms to start at the current time. \
-Omit wake_at_ms, interval_ms, and rrule to start one run now. \
-Set wake_at_ms alone for one run at that time. \
-Set wake_at_ms with interval_ms or rrule to start the repeat at that time. \
+When the user names a delay, such as in one minute, set delay_ms. \
+When the user names a clock time, set wake_at in RFC 3339 with a UTC offset. \
+Omit delay_ms, wake_at, interval_ms, and rrule to start one run now. \
+Set only delay_ms or only wake_at for one run later. \
+Set delay_ms or wake_at with interval_ms or rrule to start the repeat at that time. \
 A one-shot that starts now returns after that conversation finishes.";
 
 fn dispatch_schema() -> Value {
@@ -258,10 +288,16 @@ fn dispatch_schema() -> Value {
             },
             "name": {"type": ["string", "null"], "maxLength": 128},
             "prompt": {"type": "string", "minLength": 1, "maxLength": 16384},
-            "wake_at_ms": {
+            "delay_ms": {
                 "type": ["integer", "null"],
-                "minimum": 0,
-                "description": "Start time in milliseconds. Omit to start now. Alone, this schedules one run. With interval_ms or rrule, this is the first run of the repeat."
+                "minimum": 1,
+                "maximum": MAX_DELAY_MS,
+                "description": "Delay from now in milliseconds. Use 60000 for one minute. With interval_ms or rrule, this sets the first run of the repeat. Do not combine with wake_at."
+            },
+            "wake_at": {
+                "type": ["string", "null"],
+                "maxLength": MAX_WAKE_AT_BYTES,
+                "description": "Future start time in RFC 3339 with a UTC offset, such as 2027-01-15T09:00:00-08:00. With interval_ms or rrule, this is the first run of the repeat. Do not combine with delay_ms."
             },
             "interval_ms": {
                 "type": ["integer", "null"],
@@ -306,15 +342,18 @@ mod tests {
     fn dispatch_schema_states_omitted_and_combined_time_fields() {
         assert!(
             DISPATCH_DESCRIPTION
-                .contains("Omit wake_at_ms, interval_ms, and rrule to start one run now.")
+                .contains("Omit delay_ms, wake_at, interval_ms, and rrule to start one run now.")
         );
         assert!(DISPATCH_DESCRIPTION.contains(
-            "Set wake_at_ms with interval_ms or rrule to start the repeat at that time."
+            "Set delay_ms or wake_at with interval_ms or rrule to start the repeat at that time."
         ));
         let schema = dispatch_schema();
-        let wake = schema["properties"]["wake_at_ms"]["description"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(wake.contains("With interval_ms or rrule"));
+        for field in ["delay_ms", "wake_at"] {
+            let text = schema["properties"][field]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(text.contains("With interval_ms or rrule"), "{field}");
+        }
+        assert!(schema["properties"].get("wake_at_ms").is_none());
     }
 }

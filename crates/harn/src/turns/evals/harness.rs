@@ -42,6 +42,9 @@ pub(super) enum ApprovalMode {
     Skip,
     /// Ask before a write plan step. Tool calls stay allow-all.
     Ask,
+    /// Ask before `write`, `apply_patch`, and `delete`. A host `shell` asks only
+    /// before a destructive command. Other tool calls stay allowed.
+    FileWrites,
     /// Ask, and use this policy for tool calls.
     Policy(ApprovalPolicy),
 }
@@ -93,7 +96,7 @@ pub(super) struct EvalSession {
     pub(super) skipped: Option<&'static str>,
     _manager: Option<Arc<ConversationManager>>,
     pub(super) processes: Option<Arc<Processes>>,
-    dispatcher: Option<Arc<DispatcherCoordinator>>,
+    pub(super) dispatcher: Option<Arc<DispatcherCoordinator>>,
     /// Started Charlotte owner. The runtime plugin does not close the browser host.
     charlotte: Option<Arc<dyn TurnPlugin>>,
 }
@@ -276,6 +279,7 @@ pub(super) async fn open(
     let policy = match &options.approvals {
         ApprovalMode::Policy(policy) => policy.clone(),
         ApprovalMode::Skip | ApprovalMode::Ask => ApprovalPolicy::allow_all(root),
+        ApprovalMode::FileWrites => file_write_policy(root),
     };
     let tools = registry(
         &plugins,
@@ -378,6 +382,25 @@ pub(super) async fn open(
         dispatcher,
         charlotte,
     }
+}
+
+fn file_write_policy(root: &Path) -> ApprovalPolicy {
+    use crate::turns::approval::{PolicyDecision, Rule};
+    let rule = |tool: &str, decision| Rule {
+        tool: tool.to_string(),
+        resource: "*".to_string(),
+        decision,
+    };
+    // The last matching rule wins, so the write rules follow the allow-all rule.
+    ApprovalPolicy::with_rules(
+        root,
+        vec![
+            rule("*", PolicyDecision::Allow),
+            rule("write", PolicyDecision::Ask),
+            rule("apply_patch", PolicyDecision::Ask),
+            rule("delete", PolicyDecision::Ask),
+        ],
+    )
 }
 
 fn plugin_list(

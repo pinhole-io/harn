@@ -39,7 +39,8 @@ Independent implementers in the same workspace must have disjoint scopes. Do not
 Run independent chunks together, up to the parallel cap.\n\
 Spawn a dependent chunk with `depends_on`. The queue starts it when each dependency finishes its own work.\n\
 By default (`worktree` omitted or `shared`), implementers edit the current workspace directly with no automatic git commits.\n\
-Set `worktree` to a feature slug (for a sub-swarm working on a separate feature) or `isolated` (for one isolated task) only when separate parallel features need git worktree isolation.\n\
+When the user asks for work on a branch or in a worktree, set `worktree` to a feature slug.\n\
+Otherwise set `worktree` to a feature slug (for a sub-swarm working on a separate feature) or `isolated` (for one isolated task) only when separate parallel features need git worktree isolation.\n\
 Harn's orchestrate graph automatically runs a tester and a fresh reviewer per workspace group (one wave pass in shared mode, or per named/isolated worktree), commits named worktrees once before verification, and integrates verified branches before returning wave results to you.\n\
 Stop calling tools and return right after `agents(spawn)`.\n\
 The user answer comes after the wave.\n\

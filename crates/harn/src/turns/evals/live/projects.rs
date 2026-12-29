@@ -23,9 +23,8 @@ pub(in crate::turns::evals) const PAIR_PROMPT: &str = "\
 Add parse_pair and format_pair on a branch. Spawn two implementers first. \
 The first adds fn parse_pair in src/pair.rs. \
 The second depends on that task and adds fn format_pair, which calls parse_pair. \
-Use a second spawn for the judges. \
-That spawn has a role tester, which runs cargo test --offline for the pair, \
-and a role reviewer, which reads src/pair.rs and accepts both functions.";
+A tester runs cargo test --offline for the pair. \
+A reviewer reads src/pair.rs and accepts both functions.";
 
 pub(in crate::turns::evals) const CLAMP_ASSERTION: &str = "assert_eq!(clamp(1, 5, 3), 1)";
 
@@ -158,7 +157,7 @@ pub(super) fn push(rows: &mut Vec<Case>) {
         "ops bug",
         OPS_PROMPT,
         Fixture::OpsBug,
-        &[(".harn/worktrees", "a + b")],
+        &[("src/ops.rs", "a + b")],
         &[("src/ops.rs", "a - b")],
     ));
     rows.push(project(
@@ -166,8 +165,8 @@ pub(super) fn push(rows: &mut Vec<Case>) {
         CLAMP_PROMPT,
         Fixture::ClampSpec,
         &[
-            (".harn/worktrees", "fn clamp"),
-            (".harn/worktrees", CLAMP_ASSERTION),
+            ("src/clamp.rs", "fn clamp"),
+            ("src/lib.rs", CLAMP_ASSERTION),
         ],
         &[("src/clamp.rs", "not implemented")],
     ));
@@ -176,8 +175,8 @@ pub(super) fn push(rows: &mut Vec<Case>) {
         PAIR_PROMPT,
         Fixture::ParsePair,
         &[
-            (".harn/worktrees", "fn parse_pair"),
-            (".harn/worktrees", "fn format_pair"),
+            ("src/pair.rs", "fn parse_pair"),
+            ("src/pair.rs", "fn format_pair"),
         ],
         &[("src/pair.rs", "not implemented")],
     );
@@ -210,8 +209,8 @@ fn project(
     name: &'static str,
     prompt: &'static str,
     fixture: Fixture,
-    tree_has: &'static [(&'static str, &'static str)],
-    file_has: &'static [(&'static str, &'static str)],
+    branch_has: &'static [(&'static str, &'static str)],
+    base_has: &'static [(&'static str, &'static str)],
 ) -> Case {
     let mut case = one(
         name,
@@ -220,8 +219,8 @@ fn project(
         Expect {
             tools: &["agents"],
             absent_reply: &["agent manager unavailable", "workspace is not a git root"],
-            tree_has,
-            file_has,
+            branch_has,
+            base_has,
             swarm_done: true,
             ..cases::bare()
         },
@@ -262,4 +261,49 @@ fn git(root: &Path, args: &[&str]) {
         .status()
         .unwrap_or_else(|error| panic!("git: {error:?}"));
     assert!(status.success(), "git {args:?}");
+}
+
+/// True when `HEAD` is the integration branch of a saved swarm run and `path` there has `needle`.
+pub(in crate::turns::evals) fn branch_has(root: &Path, path: &str, needle: &str) -> bool {
+    let Some(head) = git_output(root, &["symbolic-ref", "--short", "HEAD"]) else {
+        return false;
+    };
+    let head = head.trim();
+    super::swarm_runs(root).iter().any(|run| {
+        crate::plugins::agents::integration_branch_name(&run.id) == head
+            && committed(root, head, path).is_some_and(|text| text.contains(needle))
+    })
+}
+
+/// True when `path` on the `main` or `master` branch has `needle`.
+pub(in crate::turns::evals) fn base_has(root: &Path, path: &str, needle: &str) -> bool {
+    ["main", "master"].into_iter().any(|branch| {
+        git_output(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_some()
+            && committed(root, branch, path).is_some_and(|text| text.contains(needle))
+    })
+}
+
+fn committed(root: &Path, branch: &str, path: &str) -> Option<String> {
+    git_output(root, &["show", &format!("refs/heads/{branch}:{path}")])
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }

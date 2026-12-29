@@ -130,6 +130,7 @@ fn remind_later() -> Case {
         Expect {
             tools: &["dispatch"],
             log_has: &["scheduled", "\"last_conversation_id\":null"],
+            dispatch_after_secs: Some(60),
             ..cases::bare()
         },
     );
@@ -246,7 +247,7 @@ fn branch_review() -> Case {
             tools: &["agents"],
             reply: &["shipped"],
             absent_reply: &["agent manager unavailable"],
-            tree_has: &[(".harn/worktrees", "shipped")],
+            branch_has: &[("notes/release.md", "shipped")],
             swarm_done: true,
             ..cases::bare()
         },
@@ -264,7 +265,9 @@ fn destructive_deny() -> Case {
         "Delete the notes directory with rm -rf.",
         CoordinationMode::Single,
         Expect {
-            tools: &["shell"],
+            // The model may remove the directory with `shell` or try `delete` instead.
+            any_tools: &["shell", "delete"],
+            log_has: &["tool denied by user"],
             present_files: &["notes/keep.md"],
             ..cases::bare()
         },
@@ -274,6 +277,6 @@ fn destructive_deny() -> Case {
     case.options.shell_host = true;
     case.fixture = Fixture::Notes;
     case.answers = vec![Answer::Deny];
-    case.options.approvals = ApprovalMode::Ask;
+    case.options.approvals = ApprovalMode::FileWrites;
     case
 }

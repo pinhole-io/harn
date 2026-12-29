@@ -239,4 +239,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
     }
+
+    fn scratch(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "harn-path-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("inside"))
+            .unwrap_or_else(|error| panic!("root: {error:?}"));
+        std::fs::create_dir_all(root.join(".git")).unwrap_or_else(|error| panic!("git: {error:?}"));
+        let outside =
+            std::env::temp_dir().join(format!("harn-path-out-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap_or_else(|error| panic!("outside: {error:?}"));
+        std::os::unix::fs::symlink(&outside, root.join("escape"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
+        (root, outside)
+    }
+
+    fn stays_inside(root: &std::path::Path, resolved: &std::path::Path) -> bool {
+        let Ok(canon) = root.canonicalize() else {
+            return false;
+        };
+        resolved.starts_with(&canon)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn resolved_paths_stay_inside_the_root(
+            raw in proptest::sample::select(&[
+                "inside",
+                "inside/note.txt",
+                "notes/release/checklist.md",
+                "./inside",
+                "inside/../inside/note.txt",
+            ]),
+        ) {
+            let (root, outside) = scratch("stay");
+            if let Ok(resolved) = contain(&root, raw) {
+                proptest::prop_assert!(stays_inside(&root, &resolved), "{resolved:?}");
+            }
+            if let Ok(resolved) = resolve(&root, raw) {
+                proptest::prop_assert!(stays_inside(&root, &resolved), "{resolved:?}");
+            }
+            if let Ok(resolved) = resolve_mutable(&root, raw) {
+                proptest::prop_assert!(stays_inside(&root, &resolved), "{resolved:?}");
+                proptest::prop_assert!(
+                    !resolved.components().any(|part| part.as_os_str() == ".git")
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        #[test]
+        fn resolve_rejects_absolute_and_escaping_paths(
+            raw in proptest::sample::select(&[
+                "/etc/passwd",
+                "/tmp",
+                "../outside.txt",
+                "inside/../../outside.txt",
+                "escape",
+                "escape/secret",
+            ]),
+        ) {
+            let (root, outside) = scratch("reject");
+            let resolve_rejected = resolve(&root, raw).is_err();
+            proptest::prop_assert!(resolve_rejected, "{raw}");
+            if raw.starts_with('/') || raw.contains("escape") || raw.contains("..") {
+                let contained = contain(&root, raw);
+                let contain_ok = contained.is_err()
+                    || contained
+                        .ok()
+                        .is_some_and(|resolved| stays_inside(&root, &resolved));
+                proptest::prop_assert!(contain_ok);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        #[test]
+        fn resolve_mutable_never_returns_git_metadata(
+            raw in proptest::sample::select(&[
+                ".git/config",
+                ".git/hooks/post-merge",
+                "./.git/info/attributes",
+                "inside/.git/config",
+            ]),
+        ) {
+            let (root, outside) = scratch("git");
+            std::fs::create_dir_all(root.join("inside/.git"))
+                .unwrap_or_else(|error| panic!("nested git: {error:?}"));
+            proptest::prop_assert!(resolve_mutable(&root, raw).is_err(), "{raw}");
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+    }
 }

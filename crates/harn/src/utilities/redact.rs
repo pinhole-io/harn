@@ -942,4 +942,45 @@ mod tests {
             "echo [REDACTED]"
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn redact_accepts_arbitrary_unicode(command in "\\PC{0,120}") {
+            let redacted = redact_command(&command);
+            proptest::prop_assert!(redacted.is_char_boundary(0) || redacted.is_empty());
+            let _ = redacted;
+        }
+
+        #[test]
+        fn a_generated_secret_is_removed(
+            secret in "[A-Za-z0-9]{12,24}",
+            form in 0u8..5,
+        ) {
+            let command = match form {
+                0 => format!("export API_KEY={secret} git status"),
+                1 => format!("curl --password {secret} https://example.com"),
+                2 => format!("curl https://user:{secret}@example.com/a"),
+                3 => format!("echo sk-{secret}{secret}"),
+                _ => format!("curl -H 'Authorization: Bearer {secret}'"),
+            };
+            let redacted = redact_command(&command);
+            proptest::prop_assert!(
+                !redacted.contains(&secret),
+                "{command} -> {redacted}"
+            );
+        }
+
+        #[test]
+        fn ordinary_command_text_is_unchanged(
+            word in proptest::sample::select(&[
+                "git status",
+                "ls --color=auto",
+                "echo hello",
+                "cargo test",
+                "grep -e pattern file",
+            ]),
+        ) {
+            proptest::prop_assert_eq!(redact_command(word), word);
+        }
+    }
 }

@@ -209,6 +209,7 @@ pub(crate) async fn registry_from_selected(
                 exact_unattended_rule: registration.exact_unattended_rule,
                 audit_arguments: registration.audit_arguments,
                 audit_result: registration.audit_result,
+                logged_result: registration.logged_result,
             });
             if registry
                 .register_with_policy(gated, registration.retry_policy)
@@ -234,6 +235,7 @@ struct GatedTool {
     exact_unattended_rule: bool,
     audit_arguments: Option<AuditArgumentProjector>,
     audit_result: Option<AuditResultProjector>,
+    logged_result: Option<AuditResultProjector>,
 }
 
 #[async_trait::async_trait]
@@ -448,6 +450,10 @@ impl GatedTool {
         } else {
             logged_arguments(name, request)
         };
+        let output = match &self.logged_result {
+            Some(project) => bound_result(&project(request, result)),
+            None => bound_result(result),
+        };
         let command_id = self.bus.command().await;
         self.bus
             .enqueue_tool(ToolPiece {
@@ -457,7 +463,7 @@ impl GatedTool {
                 error: error.to_string(),
                 arguments: bound_json(&logged),
                 call_id: call_id.to_string(),
-                result: bound_result(result),
+                result: output,
             })
             .await;
         let notice = ToolNotice {
@@ -1196,6 +1202,7 @@ password = "password-ref"
             exact_unattended_rule: true,
             audit_arguments: None,
             audit_result: None,
+            logged_result: None,
         };
 
         assert!(
@@ -1240,6 +1247,7 @@ password = "password-ref"
                 |arguments| serde_json::json!({"credential": arguments["credential"]}),
             )),
             audit_result: None,
+            logged_result: None,
         };
 
         assert!(
@@ -1332,6 +1340,7 @@ password = "password-ref"
             exact_unattended_rule: false,
             audit_arguments: None,
             audit_result: None,
+            logged_result: None,
         };
 
         let value = gated

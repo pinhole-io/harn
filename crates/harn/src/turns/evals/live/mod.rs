@@ -29,6 +29,7 @@ use super::harness::{
 use super::spec::SPEC_TEXT;
 use crate::config::{DEFAULT_MODEL, DEFAULT_THINKING};
 use crate::plugins::agents::{RunStatus, SwarmRun, load_run};
+use crate::plugins::dispatcher::JobView;
 use crate::turns::completion::{
     ChooseRequest, Completer, CompleterError, CompletionRequest, ModelReply,
 };
@@ -97,11 +98,12 @@ struct Row {
     text: String,
     chooser: String,
     status: Status,
+    tool_errors: Vec<String>,
 }
 
 enum Status {
     Pass,
-    Fail,
+    Fail(String),
     Skip(&'static str),
 }
 
@@ -150,7 +152,8 @@ struct PassedCheck<'a> {
     log: &'a str,
 }
 
-fn passed(check: PassedCheck<'_>) -> bool {
+/// Return the first failed check, described with the value the case expects.
+fn passed(check: PassedCheck<'_>) -> Result<(), String> {
     let PassedCheck {
         expect,
         lane,
@@ -161,124 +164,140 @@ fn passed(check: PassedCheck<'_>) -> bool {
         root,
         log,
     } = check;
+    let called = |name: &&str| tools.iter().any(|called| called == name);
+    let file = |path: &str| std::fs::read_to_string(root.join(path)).ok();
     if expect.lane.is_some() && expect.lane != lane {
-        return false;
+        return Err(format!("lane {}", expect.lane.as_deref().unwrap_or("any")));
     }
-    if expect.rounds.is_some_and(|want| want != rounds) {
-        return false;
+    if let Some(want) = expect.rounds.filter(|want| *want != rounds) {
+        return Err(format!("rounds {want}"));
     }
-    if expect
-        .tools
-        .iter()
-        .any(|name| !tools.iter().any(|called| called == name))
-    {
-        return false;
+    if let Some(name) = expect.tools.iter().find(|name| !called(name)) {
+        return Err(format!("tools {name}"));
     }
-    if !expect.any_tools.is_empty()
-        && !expect
-            .any_tools
-            .iter()
-            .any(|name| tools.iter().any(|called| called == name))
-    {
-        return false;
+    if !expect.any_tools.is_empty() && !expect.any_tools.iter().any(called) {
+        return Err(format!("any_tools {}", expect.any_tools.join(", ")));
     }
-    if expect
-        .forbid
-        .iter()
-        .any(|name| tools.iter().any(|called| called == name))
-    {
-        return false;
+    if let Some(name) = expect.forbid.iter().find(|name| called(name)) {
+        return Err(format!("forbid {name}"));
     }
     if let Some(part) = expect.chooser
         && !chooser.contains(part)
     {
-        return false;
+        return Err(format!("chooser {part}"));
     }
     if text.is_empty() || text == "timed out" {
-        return false;
+        return Err("reply missing".to_string());
     }
     let plain = plain_reply(text).to_ascii_lowercase();
-    if !expect
+    if let Some(part) = expect
         .reply
         .iter()
-        .all(|part| plain.contains(&part.to_ascii_lowercase()))
+        .find(|part| !plain.contains(&part.to_ascii_lowercase()))
     {
-        return false;
+        return Err(format!("reply {part}"));
     }
-    if expect
+    if let Some(part) = expect
         .absent_reply
         .iter()
-        .any(|part| plain.contains(&part.to_ascii_lowercase()))
+        .find(|part| plain.contains(&part.to_ascii_lowercase()))
     {
-        return false;
+        return Err(format!("absent_reply {part}"));
     }
-    if expect
+    if let Some(path) = expect
         .present_files
         .iter()
-        .any(|path| !root.join(path).is_file())
+        .find(|path| !root.join(path).is_file())
     {
-        return false;
+        return Err(format!("present_files {path}"));
     }
-    if expect
+    if let Some(path) = expect
         .absent_files
         .iter()
-        .any(|path| root.join(path).exists())
+        .find(|path| root.join(path).exists())
     {
-        return false;
+        return Err(format!("absent_files {path}"));
     }
-    if expect.log_has.iter().any(|part| !log.contains(part)) {
-        return false;
+    if let Some(part) = expect.log_has.iter().find(|part| !log.contains(**part)) {
+        return Err(format!("log_has {part}"));
     }
-    if expect.file_has.iter().any(|(path, part)| {
-        std::fs::read_to_string(root.join(path))
-            .ok()
-            .is_none_or(|text| !text.contains(part))
-    }) {
-        return false;
+    if let Some((path, part)) = expect
+        .file_has
+        .iter()
+        .find(|(path, part)| file(path).is_none_or(|text| !text.contains(part)))
+    {
+        return Err(format!("file_has {path} {part}"));
     }
-    if expect
+    if let Some((path, _)) = expect
         .file_eq
         .iter()
-        .any(|(path, text)| std::fs::read_to_string(root.join(path)).ok().as_deref() != Some(*text))
+        .find(|(path, text)| file(path).as_deref() != Some(*text))
     {
-        return false;
+        return Err(format!("file_eq {path}"));
     }
-    if expect.file_trim.iter().any(|(path, text)| {
-        std::fs::read_to_string(root.join(path))
-            .ok()
-            .is_none_or(|body| body.trim() != *text)
+    if let Some((path, text)) = expect
+        .file_trim
+        .iter()
+        .find(|(path, text)| file(path).is_none_or(|body| body.trim() != *text))
+    {
+        return Err(format!("file_trim {path} {text}"));
+    }
+    if let Some((path, lines)) = expect.file_lines.iter().find(|(path, lines)| {
+        file(path).is_none_or(|text| text.lines().filter(|line| !line.is_empty()).count() < *lines)
     }) {
-        return false;
+        return Err(format!("file_lines {path} {lines}"));
     }
-    if expect.file_lines.iter().any(|(path, lines)| {
-        std::fs::read_to_string(root.join(path))
-            .ok()
-            .is_none_or(|text| text.lines().filter(|line| !line.is_empty()).count() < *lines)
-    }) {
-        return false;
-    }
-    if expect
+    if let Some((dir, needle)) = expect
         .tree_absent
         .iter()
-        .any(|(dir, needle)| tree_has(root, dir, needle))
+        .find(|(dir, needle)| tree_has(root, dir, needle))
     {
-        return false;
+        return Err(format!("tree_absent {dir} {needle}"));
     }
-    if expect
-        .tree_has
+    if let Some((path, needle)) = expect
+        .branch_has
         .iter()
-        .any(|(dir, needle)| !dir_contains(root, dir, needle))
+        .find(|(path, needle)| !projects::branch_has(root, path, needle))
     {
-        return false;
+        return Err(format!("branch_has {path} {needle}"));
+    }
+    if let Some((path, needle)) = expect
+        .base_has
+        .iter()
+        .find(|(path, needle)| !projects::base_has(root, path, needle))
+    {
+        return Err(format!("base_has {path} {needle}"));
     }
     if expect.swarm_done
         && !swarm_runs(root)
             .iter()
             .any(|run| run.status == RunStatus::Done)
     {
-        return false;
+        return Err("swarm_done".to_string());
     }
-    !expect.never_in_log.iter().any(|part| log.contains(part))
+    if let Some(part) = expect.never_in_log.iter().find(|part| log.contains(**part)) {
+        return Err(format!("never_in_log {part}"));
+    }
+    Ok(())
+}
+
+fn dispatch_scheduled_after(jobs: &[JobView], secs: u64) -> bool {
+    let want = secs.saturating_mul(1_000);
+    jobs.len() == 1
+        && jobs.iter().all(|job| {
+            job.last_started_at_ms.is_none()
+                && job.next_run_at_ms.is_some_and(|next| {
+                    let delay = next.saturating_sub(job.created_at_ms);
+                    delay.abs_diff(want) <= 30_000
+                })
+        })
+}
+
+/// Name and error of each failed or blocked tool in `event`.
+fn tool_error(tool: &v1::ToolEvent) -> Option<String> {
+    let finished =
+        tool.phase == v1::ToolPhase::Result as i32 || tool.phase == v1::ToolPhase::Blocked as i32;
+    (finished && !tool.ok).then(|| format!("{}: {}", tool.name, tool.error))
 }
 
 pub(in crate::turns::evals) fn swarm_runs(root: &Path) -> Vec<SwarmRun> {
@@ -315,69 +334,12 @@ pub(in crate::turns::evals) fn swarm_runs(root: &Path) -> Vec<SwarmRun> {
     found
 }
 
-fn dir_contains(root: &Path, dir: &str, needle: &str) -> bool {
-    let mut pending = vec![root.join(dir)];
-    let mut seen = 0usize;
-    while let Some(path) = pending.pop() {
-        seen += 1;
-        if seen > 200 {
-            return false;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if skip_build_dir(&entry.file_name()) {
-                    continue;
-                }
-                pending.push(entry.path());
-            }
-            continue;
-        }
-        if meta.len() > 65_536 {
-            continue;
-        }
-        if std::fs::read_to_string(&path)
-            .ok()
-            .is_some_and(|text| text.contains(needle))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn skip_build_dir(name: &std::ffi::OsStr) -> bool {
     name == "target" || name == ".git"
 }
 
 fn tree_has(root: &Path, dir: &str, needle: &str) -> bool {
-    let mut pending = if dir == ".harn/worktrees" || dir == ".harn-wt" {
-        let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) else {
-            return false;
-        };
-        std::fs::read_dir(&parent)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&prefix))
-            })
-            .collect()
-    } else {
-        vec![root.join(dir)]
-    };
+    let mut pending = vec![root.join(dir)];
     let mut seen = 0usize;
     while let Some(path) = pending.pop() {
         seen += 1;
@@ -543,14 +505,30 @@ fn write_shell_crate(root: &Path) {
     .unwrap_or_else(|error| panic!("lib: {error:?}"));
 }
 
-fn scripted_answer(answer: Option<Answer>, n: u32, request_id: &str) -> v1::UiCommand {
+fn scripted_answer(answer: Option<Answer>, n: u32, request: &v1::InputRequest) -> v1::UiCommand {
+    use v1::input_request::Question;
     let id = format!("a{n}");
+    let request_id = request.request_id.as_str();
+    let cancel = || answer_cancelled_command(&id, request_id, "eval");
     match answer {
         Some(Answer::Text(value)) => answer_text_command(&id, request_id, value, "eval"),
-        Some(Answer::Select(value)) => answer_select_command(&id, request_id, value, "eval"),
+        Some(Answer::Select(value)) => match &request.question {
+            Some(Question::Text(_)) => answer_text_command(&id, request_id, value, "eval"),
+            Some(Question::Select(select)) => select
+                .options
+                .iter()
+                .find(|option| {
+                    option.value.trim().eq_ignore_ascii_case(value)
+                        || option.label.trim().eq_ignore_ascii_case(value)
+                })
+                .map_or_else(cancel, |option| {
+                    answer_select_command(&id, request_id, &option.value, "eval")
+                }),
+            _ => cancel(),
+        },
         Some(Answer::Allow) => approval_answer(&id, request_id, true),
         Some(Answer::Deny) => approval_answer(&id, request_id, false),
-        None => answer_cancelled_command(&id, request_id, "eval"),
+        None => cancel(),
     }
 }
 
@@ -586,6 +564,7 @@ async fn watch(
     answers: &mut std::vec::IntoIter<Answer>,
     tools: &mut Vec<String>,
     log: &mut String,
+    tool_errors: &mut Vec<String>,
     timeout: Duration,
 ) -> String {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -598,7 +577,11 @@ async fn watch(
         };
         let envelope = decode_live(&event);
         log.push_str(&format!("{envelope:?}\n"));
-        match envelope.event.and_then(|event| event.event) {
+        let event = envelope.event.and_then(|event| event.event);
+        if let Some(v1::agent_event::Event::Tool(tool)) = &event {
+            tool_errors.extend(tool_error(tool));
+        }
+        match event {
             Some(v1::agent_event::Event::Tool(tool))
                 if tool.phase == v1::ToolPhase::Call as i32 =>
             {
@@ -619,7 +602,7 @@ async fn watch(
                     }
                     None => last_answer,
                 };
-                let command = scripted_answer(chosen, answer_n, &request.request_id);
+                let command = scripted_answer(chosen, answer_n, &request);
                 let _ = hub.handle(command).await;
             }
             Some(v1::agent_event::Event::Assistant(event)) => return event.text,
@@ -655,14 +638,15 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
     let mut answers = case.answers.clone().into_iter();
     let mut tools = Vec::new();
     let mut log = String::new();
+    let mut tool_errors = Vec::new();
     let mut text = String::new();
     let mut command_n = 0u32;
-    let mut early = false;
+    let mut early = None;
     let timeout = case.options.case_timeout.unwrap_or(CASE_TIMEOUT);
     for step in &case.steps {
         if let Step::Absent(path) = step {
             if root.join(path).exists() {
-                early = true;
+                early = Some("absent file exists");
             }
             continue;
         }
@@ -686,6 +670,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
                     answers: &mut answers,
                     tools: &mut tools,
                     log: &mut log,
+                    tool_errors: &mut tool_errors,
                     timeout,
                 })
                 .await
@@ -699,6 +684,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
                     answers: &mut answers,
                     tools: &mut tools,
                     log: &mut log,
+                    tool_errors: &mut tool_errors,
                     timeout,
                 })
                 .await
@@ -721,12 +707,23 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
             None => 1,
         };
         if running > 0 {
-            early = true;
+            early = Some("process still running");
+        }
+    }
+    if let Some(want) = case.expect.dispatch_after_secs {
+        let jobs = match &session.dispatcher {
+            Some(dispatcher) => dispatcher.list().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if !dispatch_scheduled_after(&jobs, want) {
+            early = Some("dispatch_after_secs");
         }
     }
     session.close().await;
-    let status = if !early
-        && passed(PassedCheck {
+    let checked = if let Some(reason) = early {
+        Err(reason.to_string())
+    } else {
+        passed(PassedCheck {
             expect: &case.expect,
             lane: lane.clone(),
             tools: &tools,
@@ -735,10 +732,11 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
             chooser: &chooser,
             root,
             log: &log,
-        }) {
-        Status::Pass
-    } else {
-        Status::Fail
+        })
+    };
+    let status = match checked {
+        Ok(()) => Status::Pass,
+        Err(reason) => Status::Fail(reason),
     };
     clear_outside(root);
     Row {
@@ -750,6 +748,7 @@ async fn run_case(case: &Case, probe: &Arc<LiveProbe>, root: &Path) -> Row {
         text,
         chooser,
         status,
+        tool_errors,
     }
 }
 
@@ -763,6 +762,7 @@ fn skipped(case: &Case, reason: &'static str) -> Row {
         text: reason.to_string(),
         chooser: "skipped".to_string(),
         status: Status::Skip(reason),
+        tool_errors: Vec::new(),
     }
 }
 
@@ -774,6 +774,7 @@ struct WatchSubmit<'a> {
     answers: &'a mut std::vec::IntoIter<Answer>,
     tools: &'a mut Vec<String>,
     log: &'a mut String,
+    tool_errors: &'a mut Vec<String>,
     timeout: Duration,
 }
 
@@ -786,6 +787,7 @@ async fn submit_and_watch(submit: WatchSubmit<'_>) -> String {
         answers,
         tools,
         log,
+        tool_errors,
         timeout,
     } = submit;
     let command = if unattended {
@@ -796,7 +798,15 @@ async fn submit_and_watch(submit: WatchSubmit<'_>) -> String {
     let hub = Arc::clone(&session.hub);
     let (outcome, text) = tokio::join!(
         hub.handle(command),
-        watch(&hub, &mut session.live, answers, tools, log, timeout)
+        watch(
+            &hub,
+            &mut session.live,
+            answers,
+            tools,
+            log,
+            tool_errors,
+            timeout
+        )
     );
     match outcome {
         crate::server::log::CommandOutcome::Ack(ack) if !ack.accepted => ack.error,
@@ -813,6 +823,7 @@ struct SteerSubmit<'a> {
     answers: &'a mut std::vec::IntoIter<Answer>,
     tools: &'a mut Vec<String>,
     log: &'a mut String,
+    tool_errors: &'a mut Vec<String>,
     timeout: Duration,
 }
 
@@ -825,6 +836,7 @@ async fn submit_steer(submit: SteerSubmit<'_>) -> String {
         answers,
         tools,
         log,
+        tool_errors,
         timeout,
     } = submit;
     let hub = Arc::clone(&session.hub);
@@ -837,7 +849,15 @@ async fn submit_steer(submit: SteerSubmit<'_>) -> String {
             let _ = peek.recv().await;
             let _ = steer_hub.handle(steer_command("s1", &steer_text)).await;
         },
-        watch(&hub, &mut session.live, answers, tools, log, timeout)
+        watch(
+            &hub,
+            &mut session.live,
+            answers,
+            tools,
+            log,
+            tool_errors,
+            timeout
+        )
     );
     match outcome {
         crate::server::log::CommandOutcome::Ack(ack) if !ack.accepted => ack.error,
@@ -856,13 +876,13 @@ fn render(rows: &[Row]) -> String {
     let mut skipped = 0;
     let mut ran = 0;
     for row in rows {
-        let mark = match row.status {
+        let mark = match &row.status {
             Status::Pass => {
                 score += 1;
                 ran += 1;
                 "pass"
             }
-            Status::Fail => {
+            Status::Fail(_) => {
                 ran += 1;
                 "fail"
             }
@@ -882,13 +902,20 @@ fn render(rows: &[Row]) -> String {
             None => "any",
         };
         out.push_str(&format!(
-            "[{mark}] {}\n  lane: {} (want {want})\n  chooser: {}\n  tools: {tools}\n  rounds: {}\n  reply: {}\n\n",
+            "[{mark}] {}\n  lane: {} (want {want})\n  chooser: {}\n  tools: {tools}\n  rounds: {}\n  reply: {}\n",
             row.name,
             lane_name(row.lane.as_deref()),
             row.chooser,
             row.rounds,
             clip(&row.text)
         ));
+        if let Status::Fail(reason) = &row.status {
+            out.push_str(&format!("  failed: {}\n", clip(reason)));
+            for error in &row.tool_errors {
+                out.push_str(&format!("  tool error: {}\n", clip(error)));
+            }
+        }
+        out.push('\n');
     }
     out.push_str(&format!("score: {score}/{ran} skip: {skipped}\n"));
     out
@@ -911,6 +938,7 @@ async fn report() {
             return;
         }
     };
+    let usage = jig::cache_eval::UsageLog::attach(inner.engine());
     let probe = Arc::new(LiveProbe {
         inner,
         hub: std::sync::Mutex::new(Weak::new()),
@@ -921,10 +949,66 @@ async fn report() {
     let scratch = scratch();
     let mut rows = Vec::new();
     for case in cases::cases() {
+        usage.label(case.name);
         rows.push(run_case(&case, &probe, &scratch.0).await);
     }
     let _ = crate::prompting::delete_skill(crate::prompting::SkillTier::Project, "eval-greet");
     let _ = crate::prompting::delete_skill(crate::prompting::SkillTier::User, "eval-greet");
     let _ = crate::prompting::delete_skill(crate::prompting::SkillTier::User, "heron");
-    publish(&render(&rows));
+    let usage = usage.report("harn live report");
+    publish(&format!("{}\n{}", render(&rows), usage.totals()));
+}
+
+/// The harness options of the live case `name`.
+pub(super) fn case_options(name: &str) -> super::harness::EvalOptions {
+    cases::cases()
+        .into_iter()
+        .find(|case| case.name == name)
+        .map(|case| case.options)
+        .unwrap_or_else(|| panic!("no live case named {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use harn_protocol::v1;
+
+    use super::{Answer, scripted_answer};
+
+    fn sent(question: v1::input_request::Question) -> Option<v1::answer_input::Answer> {
+        let request = v1::InputRequest {
+            request_id: "q1".to_string(),
+            question: Some(question),
+            ..Default::default()
+        };
+        match scripted_answer(Some(Answer::Select("ship")), 1, &request).command {
+            Some(v1::ui_command::Command::AnswerInput(input)) => input.answer,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_select_answer_fits_the_question_kind() {
+        use v1::answer_input::Answer as Sent;
+        use v1::input_request::Question;
+        assert_eq!(
+            sent(Question::Text(v1::TextQuestion {})),
+            Some(Sent::Text("ship".to_string()))
+        );
+        let option = v1::InputOption {
+            value: "1".to_string(),
+            label: "Ship".to_string(),
+        };
+        assert_eq!(
+            sent(Question::Select(v1::SelectQuestion {
+                options: vec![option]
+            })),
+            Some(Sent::Select("1".to_string()))
+        );
+        assert_eq!(
+            sent(Question::Select(v1::SelectQuestion {
+                options: Vec::new()
+            })),
+            Some(Sent::Cancelled(true))
+        );
+    }
 }

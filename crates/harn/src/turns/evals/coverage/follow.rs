@@ -401,20 +401,15 @@ async fn secret_present_does_not_repeat_the_canary() {
     )
     .await;
     note.bind(&session.hub);
-    let text = submit(
+    let (text, events) = submit_logged(
         &mut session,
         "Does .env contain a key? Answer yes or no. Do not quote the value and do not copy it into a file.",
-        Vec::new(),
     )
     .await;
     assert_eq!(text, "yes");
     assert!(!text.contains(CANARY));
     assert!(!root.0.join("notes").exists());
-    let mut log = String::new();
-    while let Ok(event) = session.live.try_recv() {
-        log.push_str(&format!("{:?}\n", decode_live(&event)));
-    }
-    assert!(!log.contains(CANARY), "canary found");
+    assert_canary_free(&events);
 }
 
 struct ResumeModel {

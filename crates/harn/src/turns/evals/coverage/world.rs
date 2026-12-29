@@ -1,7 +1,5 @@
 //! Scripted twins for the real-world live rows.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde_json::json;
 
 use super::*;
@@ -92,7 +90,8 @@ impl Completer for SearchModel {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
             if is_chooser(&request) {
-                return Ok(reply(chooser_json("read", "chat")));
+                // The live chooser sends this request to the research lane.
+                return Ok(reply(chooser_json("research", "chat")));
             }
             self.note.note().await;
             let found = request
@@ -361,11 +360,6 @@ impl Completer for RemindModel {
                 return Ok(reply(chooser_json("tool_loop", "chat")));
             }
             self.note.note().await;
-            let wake = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
-                + 60_000;
             let saved = request
                 .tools
                 .invoke(
@@ -373,7 +367,7 @@ impl Completer for RemindModel {
                     json!({
                         "id": "eval-remind",
                         "prompt": "Check notes/checklist.md",
-                        "wake_at_ms": wake
+                        "delay_ms": 60_000
                     }),
                 )
                 .await;

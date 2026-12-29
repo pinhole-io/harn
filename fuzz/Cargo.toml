@@ -1,0 +1,43 @@
+[package]
+name = "harn-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+fuzzkit = { git = "https://github.com/pinhole-io/fuzzkit", rev = "ece69b7cfb0f96dcc7d7f7d93b1fd9c4e280d44b" }
+harn-lua = { path = "../crates/harn-lua" }
+harn-protocol = { path = "../crates/harn-protocol" }
+harn-sandbox = { path = "../crates/harn-sandbox" }
+libfuzzer-sys = "0.4"
+
+# Keep the fuzz package out of the parent workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_decoder"
+path = "fuzz_targets/frame_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check_command"
+path = "fuzz_targets/check_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "permissions"
+path = "fuzz_targets/permissions.rs"
+test = false
+doc = false
+bench = false

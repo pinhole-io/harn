@@ -77,6 +77,7 @@ fn error_response(error: DispatchError) -> Response {
         | DispatchError::InvalidName
         | DispatchError::InvalidPrompt
         | DispatchError::InvalidSchedule
+        | DispatchError::PastWake
         | DispatchError::InvalidTimezone
         | DispatchError::InvalidRRule
         | DispatchError::UnboundedRRule

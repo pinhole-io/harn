@@ -1,0 +1,39 @@
+examine_globs = [
+    "crates/harn-protocol/src/frame.rs",
+    "crates/harn-sandbox/src/command.rs",
+    "crates/harn-lua/src/permissions.rs",
+    "crates/harn/src/plugins/tools_core/path.rs",
+    "crates/harn/src/plugins/sessions/store/format.rs",
+    "crates/harn/src/utilities/redact.rs",
+]
+# Equivalent mutants. A listed change cannot alter observable behavior.
+exclude_re = [
+    # An empty chunk with a short or incomplete buffer returns no frame either way.
+    'frame\.rs:55:.* replace >= with < in FrameDecoder::push',
+    # When the buffer already holds the prefix or the frame, the fill takes zero bytes.
+    'frame\.rs:56:.* replace < with <= in FrameDecoder::push',
+    'frame\.rs:70:.* replace < with <= in FrameDecoder::push',
+    # Extra bytes move from `chunk` into `buf`. The loop still emits the same payloads.
+    'frame\.rs:57:.* replace - with \+ in FrameDecoder::push',
+    'frame\.rs:71:.* replace - with \+ in FrameDecoder::push',
+    # Capacity shrink does not change decoded payloads.
+    'frame\.rs:81:',
+    # Nested git push is visible only inside one quoted substitution. Depth stays below the limit.
+    'command\.rs:25:.* replace > with == in push_script',
+    'command\.rs:25:.* replace > with >= in push_script',
+    'command\.rs:40:.* replace \+ with \* in push_script',
+]
+profile = "mutants"
+additional_cargo_args = ["--locked", "--lib"]
+# Run only the tests that cover the examined files.
+additional_cargo_test_args = [
+    "--",
+    "frame::tests",
+    "command::tests",
+    "docker::tests",
+    "permissions::tests",
+    "config_and_permissions_load_from_config_lua",
+    "plugins::tools_core::path::tests",
+    "plugins::sessions::store::format::tests",
+    "utilities::redact::tests",
+]

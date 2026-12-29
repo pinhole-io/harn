@@ -1024,10 +1024,55 @@ pub(crate) fn ready_ids(run: &SwarmRun, max_parallel: u32) -> Vec<String> {
     let slots = (max_parallel as usize).saturating_sub(running);
     run.tasks
         .iter()
-        .filter(|task| task.status == TaskStatus::Pending && deps_met(run, task))
+        .filter(|task| {
+            task.status == TaskStatus::Pending
+                && deps_met(run, task)
+                && !waits_for_named_siblings(run, task)
+        })
         .take(slots)
         .map(|task| task.id.clone())
         .collect()
+}
+
+/// The named worktree that an unfinished judge inspects, when it has one.
+pub(crate) fn judged_named_mode<'a>(
+    run: &'a SwarmRun,
+    judge: &SwarmTask,
+) -> Option<&'a WorktreeMode> {
+    if !is_judge(judge.brief.role) {
+        return None;
+    }
+    run.tasks
+        .iter()
+        .find(|task| {
+            task.brief.role.spec().awaits_verify
+                && task.status == TaskStatus::AwaitingVerify
+                && matches!(task.brief.worktree, WorktreeMode::Named(_))
+                && judge
+                    .brief
+                    .depends_on
+                    .iter()
+                    .any(|dep| names_task(task, dep))
+        })
+        .map(|task| &task.brief.worktree)
+}
+
+/// True while another implementer still writes to the named worktree `mode`.
+pub(crate) fn named_writer_active(run: &SwarmRun, mode: &WorktreeMode) -> bool {
+    run.tasks.iter().any(|task| {
+        task.brief.role.spec().awaits_verify
+            && task.brief.worktree == *mode
+            && match task.status {
+                TaskStatus::Running => true,
+                TaskStatus::Pending => deps_met(run, task),
+                _ => false,
+            }
+    })
+}
+
+/// A judge of a named worktree starts only after every writer in it finishes.
+fn waits_for_named_siblings(run: &SwarmRun, task: &SwarmTask) -> bool {
+    judged_named_mode(run, task).is_some_and(|mode| named_writer_active(run, mode))
 }
 
 /// Mermaid flowchart of task dependencies.
@@ -1257,7 +1302,7 @@ pub(crate) fn apply_report(
     GateEffect::Continue
 }
 
-fn is_judge(role: Role) -> bool {
+pub(super) fn is_judge(role: Role) -> bool {
     matches!(
         role.spec().done_check,
         DoneCheck::ShellOk | DoneCheck::VerdictAccept
@@ -1656,7 +1701,7 @@ fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &SwarmLimits
     reset_judges(run);
 }
 
-fn fail_dependents_of_failed_tasks(run: &mut SwarmRun) {
+pub(super) fn fail_dependents_of_failed_tasks(run: &mut SwarmRun) {
     loop {
         let failed_sources: Vec<(String, String, String)> = run
             .tasks

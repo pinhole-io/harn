@@ -26,10 +26,19 @@ const READ_TOOLS: &[&str] = &[
 const READ_PROMPT: &str = "Inspect the workspace with read-only tools. Do not edit files, run commands, \
 or fetch network resources. Cite the paths you used. Do not claim you changed a file.";
 
-const RESEARCH_TOOLS: &[&str] = &["read", "ls", "fetch", "web_search", "agentic_crawl", "plan"];
+const RESEARCH_TOOLS: &[&str] = &[
+    "read",
+    "ls",
+    "grep",
+    "fetch",
+    "web_search",
+    "agentic_crawl",
+    "plan",
+];
 
 const RESEARCH_NOTE: &str = "\
 This turn is research. Use read and lookup tools only. \
+Use `grep` to find text across workspace files. \
 For public-web research, call `web_search` on this turn. \
 Use `agentic_crawl` on a result URL. `agentic_crawl` opens the headed browser. \
 Do not spawn agents for that search. \

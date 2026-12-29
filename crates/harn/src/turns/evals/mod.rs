@@ -3,6 +3,7 @@
 //! The scripted cases do not call a provider. `live` runs the same prompts
 //! through the configured model and writes a report.
 
+mod cache;
 mod coverage;
 mod harness;
 mod live;

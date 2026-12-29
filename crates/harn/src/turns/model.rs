@@ -49,6 +49,8 @@ pub(crate) struct SuperGlueCompleter {
     inner: jig::SuperGlueCompleter,
     #[cfg(test)]
     model: Arc<std::sync::Mutex<String>>,
+    #[cfg(test)]
+    pinned: Option<superglue::providers::ProviderCredentials>,
 }
 
 impl SuperGlueCompleter {
@@ -69,7 +71,33 @@ impl SuperGlueCompleter {
             inner,
             #[cfg(test)]
             model,
+            #[cfg(test)]
+            pinned: None,
         })
+    }
+
+    /// Keep `credentials` for every call in an eval.
+    #[cfg(test)]
+    pub(crate) fn pin_credentials(
+        &mut self,
+        credentials: superglue::providers::ProviderCredentials,
+    ) {
+        self.pinned = Some(credentials);
+    }
+
+    /// The `jig` completer, for the cache eval observers.
+    #[cfg(test)]
+    pub(crate) fn engine(&self) -> &jig::SuperGlueCompleter {
+        &self.inner
+    }
+
+    fn refresh_credentials(&self) {
+        #[cfg(test)]
+        if let Some(pinned) = &self.pinned {
+            self.inner.set_credentials(pinned.clone());
+            return;
+        }
+        self.inner.set_credentials(provider_credentials());
     }
 
     /// Name copied at the start of the next completion.
@@ -85,7 +113,7 @@ impl Completer for SuperGlueCompleter {
         request: CompletionRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
-            self.inner.set_credentials(provider_credentials());
+            self.refresh_credentials();
             let CompletionRequest {
                 prompt,
                 messages,
@@ -158,7 +186,7 @@ impl Completer for SuperGlueCompleter {
         request: ChooseRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<ChooserPick, CompleterError>> + Send + 'a>> {
         Box::pin(async move {
-            self.inner.set_credentials(provider_credentials());
+            self.refresh_credentials();
             EngineCompleter::choose(
                 &self.inner,
                 jig::ChooseRequest {

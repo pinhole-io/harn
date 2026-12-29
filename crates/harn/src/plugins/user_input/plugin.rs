@@ -87,6 +87,8 @@ impl Tool for AskUser {
         )
         .with_description(
             "Ask the user one bounded text, boolean, or single-choice question and wait for the answer. \
+When the user asks you to let them decide during this turn, call this tool. \
+Do not guess that answer or act on it before the user replies. \
 options is required for select only. default is a boolean and applies only to boolean.",
         )
     }

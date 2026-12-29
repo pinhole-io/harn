@@ -13,6 +13,7 @@ const LEN_PREFIX: usize = 4;
 pub struct FrameDecoder {
     buf: Vec<u8>,
     failed: bool,
+    pending_error: Option<ProtocolError>,
 }
 
 impl FrameDecoder {
@@ -21,11 +22,15 @@ impl FrameDecoder {
         Self {
             buf: Vec::new(),
             failed: false,
+            pending_error: None,
         }
     }
 
     /// Reject a stream that ended inside a frame.
     pub fn finish(&mut self) -> Result<(), ProtocolError> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
+        }
         if self.failed || !self.buf.is_empty() {
             self.failed = true;
             return Err(ProtocolError::InvalidFrame);
@@ -37,7 +42,12 @@ impl FrameDecoder {
     ///
     /// The returned payloads do not include the length prefix.
     /// A frame error poisons the decoder. Later calls keep failing.
+    /// Frames completed before the error are returned first. The next call
+    /// reports the error.
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        if let Some(err) = self.pending_error.take() {
+            return Err(err);
+        }
         if self.failed {
             return Err(ProtocolError::InvalidFrame);
         }
@@ -54,8 +64,7 @@ impl FrameDecoder {
             }
             let len = prefix_len(&self.buf)?;
             if len > MAX_FRAME_LEN {
-                self.fail();
-                return Err(ProtocolError::FrameTooLarge);
+                return self.fail_after(frames, ProtocolError::FrameTooLarge);
             }
             let frame_len = LEN_PREFIX + len;
             if self.buf.len() < frame_len {
@@ -80,6 +89,20 @@ impl FrameDecoder {
     fn fail(&mut self) {
         self.failed = true;
         self.buf.clear();
+    }
+
+    fn fail_after(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+        err: ProtocolError,
+    ) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        self.fail();
+        if frames.is_empty() {
+            Err(err)
+        } else {
+            self.pending_error = Some(err);
+            Ok(frames)
+        }
     }
 }
 
@@ -133,7 +156,9 @@ pub enum ProtocolError {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameDecoder, MAX_FRAME_LEN, ProtocolError, encode_frame};
+    use super::{
+        FrameDecoder, LEN_PREFIX, MAX_FRAME_LEN, ProtocolError, decode_message, encode_frame,
+    };
     use crate::v1::ServerInfo;
     use prost::Message;
 
@@ -230,6 +255,37 @@ mod tests {
     }
 
     #[test]
+    fn frames_before_an_oversize_length_are_kept() {
+        let mut stream = match encode_frame(&ServerInfo::default()) {
+            Ok(frame) => frame,
+            Err(err) => panic!("encode failed: {err}"),
+        };
+        stream.extend_from_slice(&(MAX_FRAME_LEN as u32 + 1).to_le_bytes());
+        let mut whole = FrameDecoder::new();
+        let whole_payloads = match whole.push(&stream) {
+            Ok(payloads) => payloads,
+            Err(err) => panic!("whole push dropped a complete frame: {err}"),
+        };
+        assert_eq!(whole_payloads.len(), 1);
+        let err = match whole.push(&[]) {
+            Ok(_) => panic!("oversize frame was accepted"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ProtocolError::FrameTooLarge));
+
+        let mut split = FrameDecoder::new();
+        let mut split_payloads = Vec::new();
+        for chunk in stream.chunks(1) {
+            match split.push(chunk) {
+                Ok(payloads) => split_payloads.extend(payloads),
+                Err(ProtocolError::FrameTooLarge) => break,
+                Err(err) => panic!("split push failed: {err}"),
+            }
+        }
+        assert_eq!(split_payloads, whole_payloads);
+    }
+
+    #[test]
     fn empty_payload_round_trips() {
         let info = ServerInfo::default();
         let frame = match encode_frame(&info) {
@@ -243,5 +299,186 @@ mod tests {
             Err(err) => panic!("decode failed: {err}"),
         };
         assert_eq!(payloads, vec![Vec::<u8>::new()]);
+    }
+
+    fn info_with_encoded_len(target: usize) -> ServerInfo {
+        let mut info = ServerInfo::default();
+        let mut len = 0usize;
+        while info.encoded_len() < target {
+            info.server_id.push('x');
+            len += 1;
+            if len > target {
+                panic!("encoded length did not reach {target}");
+            }
+        }
+        while info.encoded_len() > target {
+            if info.server_id.pop().is_none() {
+                panic!("encoded length passed {target}");
+            }
+        }
+        if info.encoded_len() != target {
+            // A length varint can skip one size. Fill the gap with `model`.
+            info.model.push('m');
+            while info.encoded_len() > target {
+                if info.server_id.pop().is_none() {
+                    panic!("encoded length passed {target}");
+                }
+            }
+        }
+        assert_eq!(info.encoded_len(), target);
+        info
+    }
+
+    #[test]
+    fn max_frame_len_is_one_mebibyte() {
+        assert_eq!(MAX_FRAME_LEN, 1024 * 1024);
+    }
+
+    #[test]
+    fn a_max_size_frame_is_accepted() {
+        let info = info_with_encoded_len(MAX_FRAME_LEN);
+        let frame = match encode_frame(&info) {
+            Ok(frame) => frame,
+            Err(err) => panic!("max-size encode failed: {err}"),
+        };
+        assert_eq!(frame.len(), LEN_PREFIX + MAX_FRAME_LEN);
+        let mut decoder = FrameDecoder::new();
+        let payloads = match decoder.push(&frame) {
+            Ok(payloads) => payloads,
+            Err(err) => panic!("max-size decode failed: {err}"),
+        };
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].len(), MAX_FRAME_LEN);
+        match decoder.finish() {
+            Ok(()) => {}
+            Err(err) => panic!("finish failed: {err}"),
+        }
+        let decoded = match decode_message::<ServerInfo>(&payloads[0]) {
+            Ok(decoded) => decoded,
+            Err(err) => panic!("protobuf failed: {err}"),
+        };
+        assert_eq!(decoded, info);
+    }
+
+    #[test]
+    fn encode_and_decode_reject_an_oversize_payload() {
+        let info = info_with_encoded_len(MAX_FRAME_LEN + 1);
+        let err = match encode_frame(&info) {
+            Ok(_) => panic!("oversize encode was accepted"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ProtocolError::FrameTooLarge));
+        let payload = vec![0u8; MAX_FRAME_LEN + 1];
+        let err = match decode_message::<ServerInfo>(&payload) {
+            Ok(_) => panic!("oversize decode was accepted"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ProtocolError::FrameTooLarge));
+        let max_payload = vec![0u8; MAX_FRAME_LEN];
+        match decode_message::<ServerInfo>(&max_payload) {
+            Err(ProtocolError::FrameTooLarge) => panic!("max-size payload was rejected"),
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    fn split_at_points(bytes: &[u8], mut points: Vec<usize>) -> Vec<&[u8]> {
+        points.retain(|point| *point <= bytes.len());
+        points.sort_unstable();
+        points.dedup();
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        for point in points {
+            chunks.push(&bytes[start..point]);
+            start = point;
+        }
+        chunks.push(&bytes[start..]);
+        chunks
+    }
+
+    fn decode_chunks(chunks: &[&[u8]]) -> Result<(Vec<Vec<u8>>, bool), ProtocolError> {
+        let mut decoder = FrameDecoder::new();
+        let mut payloads = Vec::new();
+        for chunk in chunks {
+            payloads.extend(decoder.push(chunk)?);
+        }
+        let finished = decoder.finish().is_ok();
+        Ok((payloads, finished))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn chunk_split_does_not_change_payloads(
+            bodies in proptest::collection::vec(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..48), 0..6),
+            points in proptest::collection::vec(0usize..400, 0..12),
+        ) {
+            let mut stream = Vec::new();
+            for body in &bodies {
+                let len = u32::try_from(body.len()).unwrap_or_else(|_| panic!("body length"));
+                stream.extend_from_slice(&len.to_le_bytes());
+                stream.extend_from_slice(body);
+            }
+            let whole = decode_chunks(&[stream.as_slice()]).unwrap_or_else(|err| panic!("whole: {err}"));
+            let split = decode_chunks(&split_at_points(&stream, points))
+                .unwrap_or_else(|err| panic!("split: {err}"));
+            proptest::prop_assert_eq!(&whole, &split);
+            proptest::prop_assert_eq!(whole.0, bodies);
+            proptest::prop_assert!(whole.1);
+        }
+
+        #[test]
+        fn encode_and_decode_round_trip(
+            server_id in "[a-z0-9]{0,16}",
+            version in "[0-9.]{0,8}",
+            last_event_seq in proptest::prelude::any::<u64>(),
+        ) {
+            let info = ServerInfo {
+                server_id,
+                version,
+                last_event_seq,
+                ..ServerInfo::default()
+            };
+            let frame = encode_frame(&info).unwrap_or_else(|err| panic!("encode: {err}"));
+            let mut decoder = FrameDecoder::new();
+            let payloads = decoder.push(&frame).unwrap_or_else(|err| panic!("push: {err}"));
+            proptest::prop_assert_eq!(payloads.len(), 1);
+            decoder.finish().unwrap_or_else(|err| panic!("finish: {err}"));
+            let decoded = super::decode_message::<ServerInfo>(&payloads[0])
+                .unwrap_or_else(|err| panic!("decode: {err}"));
+            proptest::prop_assert_eq!(decoded, info);
+        }
+
+        #[test]
+        fn oversize_length_fails_and_poisons(
+            extra in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..16),
+        ) {
+            let mut frame = (MAX_FRAME_LEN as u32 + 1).to_le_bytes().to_vec();
+            frame.extend_from_slice(&extra);
+            let mut decoder = FrameDecoder::new();
+            let err = match decoder.push(&frame) {
+                Ok(_) => panic!("oversize frame was accepted"),
+                Err(err) => err,
+            };
+            proptest::prop_assert!(matches!(err, ProtocolError::FrameTooLarge));
+            let again = decoder.push(&[]);
+            proptest::prop_assert!(matches!(again, Err(ProtocolError::InvalidFrame)));
+            proptest::prop_assert!(decoder.finish().is_err());
+        }
+
+        #[test]
+        fn finish_fails_inside_a_frame(
+            body in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..32),
+            cut in 1usize..36,
+        ) {
+            let len = u32::try_from(body.len()).unwrap_or_else(|_| panic!("body length"));
+            let mut frame = len.to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            let cut = cut.min(frame.len().saturating_sub(1)).max(1);
+            let mut decoder = FrameDecoder::new();
+            let payloads = decoder
+                .push(&frame[..cut])
+                .unwrap_or_else(|err| panic!("push: {err}"));
+            proptest::prop_assert!(payloads.is_empty());
+            proptest::prop_assert!(decoder.finish().is_err());
+        }
     }
 }

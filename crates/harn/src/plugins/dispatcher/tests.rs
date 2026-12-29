@@ -64,6 +64,7 @@ fn request(id: &str) -> DispatchRequest {
         name: Some("Morning review".to_string()),
         prompt: "Review the workspace.".to_string(),
         wake_at_ms: Some(JANUARY_1_2025_MS),
+        delay_ms: None,
         interval_ms: None,
         rrule: None,
         timezone: None,
@@ -474,7 +475,7 @@ async fn model_tools_create_list_and_cancel_a_schedule() {
         .call(serde_json::json!({
             "id": "tool-job",
             "prompt": "Run later.",
-            "wake_at_ms": super::job::now_ms() + 60_000
+            "delay_ms": 60_000
         }))
         .await
     {
@@ -783,4 +784,118 @@ async fn wait_for_completion(coordinator: &DispatcherCoordinator, id: &str) -> S
         Ok(_) => panic!("completed job has no conversation"),
         Err(_) => panic!("dispatch did not complete"),
     }
+}
+
+async fn started_dispatch(
+    label: &str,
+) -> (
+    Arc<DispatcherCoordinator>,
+    Arc<dyn superglue::tools::Tool>,
+    PathBuf,
+) {
+    let root = temp_root(label);
+    let coordinator = DispatcherCoordinator::new(root.clone());
+    if let Err(error) = coordinator.start(std::sync::Weak::new()).await {
+        panic!("start: {}", error.message());
+    }
+    let tool = Dispatcher::new(Arc::clone(&coordinator))
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "dispatch")
+        .unwrap_or_else(|| panic!("dispatch tool is missing"));
+    (coordinator, tool, root)
+}
+
+fn rfc3339(ms: u64) -> String {
+    let ms = i64::try_from(ms).unwrap_or_else(|error| panic!("ms: {error:?}"));
+    jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or_else(|error| panic!("time: {error:?}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn dispatch_tool_schedules_after_a_delay_once() {
+    let (coordinator, tool, root) = started_dispatch("delay").await;
+    let input = serde_json::json!({"id": "later", "prompt": "Run later.", "delay_ms": 60_000});
+    let first = tool
+        .call(input.clone())
+        .await
+        .unwrap_or_else(|error| panic!("delay: {error}"));
+    let created = first["created_at_ms"].as_u64().unwrap_or_default();
+    assert_eq!(first["next_run_at_ms"].as_u64(), Some(created + 60_000));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let again = tool
+        .call(input)
+        .await
+        .unwrap_or_else(|error| panic!("repeat: {error}"));
+    assert_eq!(again, first);
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dispatch_tool_accepts_a_future_rfc3339_wake_time() {
+    let (coordinator, tool, root) = started_dispatch("wake-at").await;
+    let at = super::job::now_ms() + 120_000;
+    let created = tool
+        .call(serde_json::json!({"id": "at", "prompt": "Run then.", "wake_at": rfc3339(at)}))
+        .await
+        .unwrap_or_else(|error| panic!("wake_at: {error}"));
+    assert_eq!(created["next_run_at_ms"].as_u64(), Some(at));
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dispatch_tool_rejects_a_past_wake_time_for_a_new_job() {
+    let (coordinator, tool, root) = started_dispatch("past").await;
+    let past = rfc3339(super::job::now_ms() - 60_000);
+    let refused = tool
+        .call(serde_json::json!({"id": "past", "prompt": "Run then.", "wake_at": past}))
+        .await;
+    let error = refused
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(error.contains("in the future"), "{error}");
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dispatch_tool_repeats_a_stored_job_after_its_wake_time() {
+    let (coordinator, tool, root) = started_dispatch("repeat-past").await;
+    let stored = request("stored");
+    if let Err(error) = coordinator.dispatch(stored.clone()).await {
+        panic!("store: {}", error.message());
+    }
+    let again = tool
+        .call(serde_json::json!({
+            "id": stored.id,
+            "name": stored.name,
+            "prompt": stored.prompt,
+            "wake_at": rfc3339(JANUARY_1_2025_MS)
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("repeat: {error}"));
+    assert_eq!(again["id"], "stored");
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dispatch_tool_rejects_conflicting_and_malformed_times() {
+    let (coordinator, tool, root) = started_dispatch("bad-times").await;
+    let future = rfc3339(super::job::now_ms() + 60_000);
+    for input in [
+        serde_json::json!({"id": "a", "prompt": "x", "delay_ms": 60_000, "wake_at": future}),
+        serde_json::json!({"id": "b", "prompt": "x", "delay_ms": 0}),
+        serde_json::json!({"id": "c", "prompt": "x", "delay_ms": u64::MAX}),
+        serde_json::json!({"id": "d", "prompt": "x", "wake_at": "2026-12-28T18:00:00"}),
+        serde_json::json!({"id": "e", "prompt": "x", "wake_at_ms": super::job::now_ms() + 60_000}),
+    ] {
+        assert!(tool.call(input.clone()).await.is_err(), "{input}");
+    }
+    coordinator.shutdown().await;
+    let _ = fs::remove_dir_all(root);
 }

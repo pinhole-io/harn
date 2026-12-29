@@ -731,6 +731,10 @@ Use `wake_at_ms` alone for a one-shot job.
 Use `interval_ms` for a fixed interval of at least 60 seconds.
 Use `rrule` for an RFC 5545 rule with `COUNT` or `UNTIL`.
 The `wake_at_ms` value is the recurrence start.
+Use `delay_ms` in place of `wake_at_ms` to start after a delay. The maximum delay is about 10 years.
+
+The `dispatch` tool takes `delay_ms` or `wake_at`.
+`wake_at` is a future RFC 3339 time with a UTC offset, such as `2027-01-15T09:00:00-08:00`.
 The default time zone is `UTC`.
 
 Each occurrence creates a new conversation and starts an unattended turn.

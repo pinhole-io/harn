@@ -52,8 +52,10 @@ tracing-subscriber = { workspace = true }
 uuid = { version = "1", features = ["v4", "v5"], optional = true }
 
 [dev-dependencies]
+jig = { path = "../../../jig", features = ["test-util"] }
 http-body-util = "0.1"
 lockbox = { path = "../../../lockbox", features = ["test-util"] }
+proptest = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 
 [[test]]

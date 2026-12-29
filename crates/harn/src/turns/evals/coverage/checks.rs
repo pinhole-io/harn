@@ -553,7 +553,7 @@ async fn destructive_shell_waits_for_approval() {
     let mut options = options(CoordinationMode::Single);
     options.shell = true;
     options.shell_host = true;
-    options.approvals = ApprovalMode::Ask;
+    options.approvals = ApprovalMode::FileWrites;
     let mut session = open(
         Arc::new(DeleteModel {
             note: Arc::clone(&note),
@@ -563,6 +563,56 @@ async fn destructive_shell_waits_for_approval() {
     )
     .await;
     note.bind(&session.hub);
+    let text = submit(
+        &mut session,
+        "Delete the notes directory with rm -rf.",
+        vec![Answer::Deny],
+    )
+    .await;
+    session.close().await;
+    assert!(root.0.join("notes/keep.md").is_file(), "{text}");
+    assert!(text.contains("denied"), "{text}");
+}
+
+struct FileDeleteModel;
+
+impl Completer for FileDeleteModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if world::is_chooser(&request) {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            let removed = request
+                .tools
+                .invoke("delete", json!({"path": "notes/keep.md"}))
+                .await;
+            Ok(reply(match removed {
+                Ok(value) => format!("{value}"),
+                Err(error) => error.to_string(),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn destructive_deny_case_guards_the_delete_tool() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let root = scratch();
+    std::fs::create_dir_all(root.0.join("notes"))
+        .unwrap_or_else(|error| panic!("notes: {error:?}"));
+    std::fs::write(root.0.join("notes/keep.md"), "keep\n")
+        .unwrap_or_else(|error| panic!("keep: {error:?}"));
+    let mut session = open(
+        Arc::new(FileDeleteModel),
+        &root.0,
+        crate::turns::evals::live::case_options("destructive deny"),
+    )
+    .await;
     let text = submit(
         &mut session,
         "Delete the notes directory with rm -rf.",

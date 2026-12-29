@@ -1,0 +1,49 @@
+name: harn
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          components: clippy,rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --locked
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Overrides rust-toolchain.toml, which stays on the stable release.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          toolchain: nightly
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - name: Reuse the root lockfile versions
+        run: cp Cargo.lock fuzz/Cargo.lock
+      - run: cargo fuzz build --codegen-units 16
+      - name: Run bounded fuzz smoke
+        run: |
+          for target in frame_decoder check_command permissions; do
+            cargo fuzz run --codegen-units 16 "$target" -- -max_total_time=30 -timeout=10
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

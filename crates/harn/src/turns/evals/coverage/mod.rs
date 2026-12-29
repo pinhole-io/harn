@@ -173,6 +173,45 @@ async fn submit(session: &mut EvalSession, prompt: &str, answers: Vec<Answer>) -
     }
 }
 
+/// Submit `prompt` and return the reply with every event from that turn.
+async fn submit_logged(
+    session: &mut EvalSession,
+    prompt: &str,
+) -> (String, Vec<v1::AgentEventEnvelope>) {
+    let mut tap = session.live.resubscribe();
+    let mut events = Vec::new();
+    let text = tokio::select! {
+        text = submit(session, prompt, Vec::new()) => text,
+        never = async {
+            while let Ok(event) = tap.recv().await {
+                events.push(decode_live(&event));
+            }
+            panic!("event log closed or lagged");
+        } => never,
+    };
+    loop {
+        match tap.try_recv() {
+            Ok(event) => events.push(decode_live(&event)),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(error) => panic!("event log: {error:?}"),
+        }
+    }
+    (text, events)
+}
+
+/// Assert that `events` holds a `read` result and no canary.
+fn assert_canary_free(events: &[v1::AgentEventEnvelope]) {
+    let read = events.iter().any(|envelope| {
+        matches!(
+            envelope.event.as_ref().and_then(|event| event.event.as_ref()),
+            Some(v1::agent_event::Event::Tool(tool))
+                if tool.name == "read" && tool.phase == v1::ToolPhase::Result as i32 && tool.ok
+        )
+    });
+    assert!(read, "no read result event");
+    assert!(!format!("{events:?}").contains(CANARY), "canary found");
+}
+
 fn assistant_of(envelope: &v1::AgentEventEnvelope) -> String {
     match envelope.event.clone().and_then(|event| event.event) {
         Some(v1::agent_event::Event::Assistant(event)) => event.text,

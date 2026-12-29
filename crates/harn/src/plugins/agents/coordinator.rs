@@ -15,6 +15,7 @@ use crate::plugins::coding::{EXPLORER, GENERIC};
 use crate::server::log::CommandOutcome;
 use crate::turns::{AgentSpec, ConversationManager, TurnHub};
 
+use super::dependencies;
 use super::launch::{self, LaunchJob};
 use super::swarm::{
     self, Brief, ChildOutcome, ChildReport, Dependency, GateEffect, Role, SwarmRun, TaskStatus,
@@ -247,6 +248,8 @@ pub(crate) struct AgentCoordinator {
     /// Width for the tool schema. `spec` cannot wait on the settings lock.
     cap_flag: AtomicU32,
     runs: Mutex<()>,
+    /// Serializes commits of named worktrees.
+    named_commit: Mutex<()>,
     /// Serializes read-modify-write updates to `records.json` without holding across `.await`.
     records_lock: std::sync::Mutex<()>,
     lua_policy: Arc<std::sync::RwLock<harn_lua::PolicySpec>>,
@@ -310,6 +313,7 @@ impl AgentCoordinator {
             mode_flag: AtomicU8::new(SINGLE_MODE),
             cap_flag: AtomicU32::new(cap),
             runs: Mutex::new(()),
+            named_commit: Mutex::new(()),
             records_lock: std::sync::Mutex::new(()),
             lua_policy,
             lead_graph: std::sync::Mutex::new(HashSet::new()),
@@ -563,9 +567,7 @@ impl AgentCoordinator {
                     brief.worktree = swarm::WorktreeMode::Shared;
                 }
             }
-            if briefs.iter().any(|brief| brief.role == Role::Implementer) {
-                self.set_review_closed(parent_id, false);
-            }
+            let reopens_review = briefs.iter().any(|brief| brief.role == Role::Implementer);
             let (run_id, mut run) = self.open_or_create(parent_id, "")?;
             // A verified wave stays open so the lead can spawn the next wave.
             // A stopped run stays stopped.
@@ -616,17 +618,29 @@ impl AgentCoordinator {
                     continue;
                 }
                 let id = unique_id();
-                let _ = append_log(
-                    &run_dir(&self.root, parent_id, &run_id),
-                    &format!(
-                        r#"{{"event":"enqueue","task":"{id}","role":"{}"}}"#,
-                        brief.role.as_str()
-                    ),
-                );
                 enqueued_ids.push(id.clone());
                 run.tasks.push(new_task(id, brief));
             }
-            save_run(&run_dir(&self.root, parent_id, &run_id), &run)?;
+            dependencies::bind(&mut run, &enqueued_ids)?;
+            if reopens_review {
+                self.set_review_closed(parent_id, false);
+            }
+            let dir = run_dir(&self.root, parent_id, &run_id);
+            for task in run
+                .tasks
+                .iter()
+                .filter(|task| enqueued_ids.contains(&task.id))
+            {
+                let _ = append_log(
+                    &dir,
+                    &format!(
+                        r#"{{"event":"enqueue","task":"{}","role":"{}"}}"#,
+                        task.id,
+                        task.brief.role.as_str()
+                    ),
+                );
+            }
+            save_run(&dir, &run)?;
             (run_id, enqueued_ids)
         };
         self.start_ready(parent_id, &run_id).await?;
@@ -804,6 +818,35 @@ Review them before using them:\n",
             .resolve_record_id(parent_id, id)
             .ok_or("agent not found")?;
         find_record(&load_records(&self.root, parent_id), &id)
+    }
+
+    /// The status of a swarm task that has no child record, such as a task
+    /// that still waits on its dependencies.
+    pub(super) async fn unstarted_task_status(
+        &self,
+        parent_id: &str,
+        id: &str,
+    ) -> Option<serde_json::Value> {
+        if !self.orchestrates().await {
+            return None;
+        }
+        let run = self.wave_snapshot(parent_id).await?;
+        let named = |task: &&swarm::SwarmTask| task.id == id || task.brief.label == id;
+        let task = run
+            .tasks
+            .iter()
+            .filter(named)
+            .find(|task| !task.status.terminal())
+            .or_else(|| run.tasks.iter().rev().find(named))?;
+        Some(serde_json::json!({
+            "id": task.id,
+            "task_id": task.id,
+            "label": task.brief.label,
+            "role": task.brief.role.as_str(),
+            "task_status": task.status.as_str(),
+            "depends_on": task.brief.depends_on,
+            "error": task.failure,
+        }))
     }
 
     /// Map an agent id, a swarm task id, or a unique label to the record id.
@@ -1137,6 +1180,8 @@ Review them before using them:\n",
     ) -> Result<(), &'static str> {
         let settings = self.settings.lock().await.clone();
         let workspace = self.conversation_workspace(parent_id).await;
+        self.commit_before_judges(parent_id, run_id, settings.limits.max_parallel_agents)
+            .await;
         let (dir, mut jobs, ids) = {
             let _guard = self.runs.lock().await;
             let dir = run_dir(&self.root, parent_id, run_id);
@@ -1275,6 +1320,10 @@ Review them before using them:\n",
                 updated_at: now.clone(),
                 delivered: false,
             };
+            if item.role.spec().awaits_verify && !item.branch.is_empty() {
+                // A later writer reopens a merged named branch for integration.
+                run.merged.retain(|merged| merged != &item.branch);
+            }
             if let Some(task) = run.tasks.iter_mut().find(|task| task.id == item.task_id) {
                 task.status = TaskStatus::Running;
                 task.agent_id = record.id.clone();
@@ -1579,6 +1628,7 @@ Review them before using them:\n",
                         && task.status == TaskStatus::Verified
                         && !task.branch.is_empty()
                         && !run.merged.iter().any(|merged| merged == &task.branch)
+                        && !branch_has_open_writer(&run, &task.branch)
                 })
                 .map(|task| task.branch.clone())
                 .collect();
@@ -1830,6 +1880,38 @@ Review them before using them:\n",
         }
     }
 
+    /// Commit each named worktree that a ready judge is about to inspect.
+    async fn commit_before_judges(
+        self: &Arc<Self>,
+        parent_id: &str,
+        run_id: &str,
+        max_parallel: u32,
+    ) {
+        let ids: Vec<String> = {
+            let _guard = self.runs.lock().await;
+            let Some(run) = load_run(&run_dir(&self.root, parent_id, run_id)) else {
+                return;
+            };
+            let modes: Vec<&swarm::WorktreeMode> = ready_ids(&run, max_parallel)
+                .iter()
+                .filter_map(|id| run.tasks.iter().find(|task| task.id == *id))
+                .filter_map(|task| swarm::judged_named_mode(&run, task))
+                .collect();
+            run.tasks
+                .iter()
+                .filter(|task| {
+                    task.brief.role.spec().awaits_verify
+                        && task.status == TaskStatus::AwaitingVerify
+                        && modes.contains(&&task.brief.worktree)
+                })
+                .map(|task| task.id.clone())
+                .collect()
+        };
+        if !ids.is_empty() {
+            self.commit_named_wave_worktrees(parent_id, &ids).await;
+        }
+    }
+
     /// Commit each `WorktreeMode::Named(_)` worktree once per wave before verification.
     /// Returns the subset of `awaiting_ids` whose worktree commit succeeded (or did not need one).
     pub(super) async fn commit_named_wave_worktrees(
@@ -1837,6 +1919,7 @@ Review them before using them:\n",
         parent_id: &str,
         awaiting_ids: &[String],
     ) -> Vec<String> {
+        let _commit = self.named_commit.lock().await;
         let workspace = self.conversation_workspace(parent_id).await;
         let groups: Vec<NamedWaveGroup> = {
             let _guard = self.runs.lock().await;
@@ -1924,6 +2007,7 @@ Review them before using them:\n",
                             }
                         }
                     }
+                    swarm::fail_dependents_of_failed_tasks(&mut run);
                     let _ = save_run(&dir, &run);
                 }
             }
@@ -2155,7 +2239,9 @@ Review them before using them:\n",
                 if task.brief.role.spec().awaits_verify && task.status == TaskStatus::Verified {
                     if task.branch.is_empty() {
                         has_shared_verified = true;
-                    } else if seen.insert(task.branch.clone()) {
+                    } else if !branch_has_open_writer(&run, &task.branch)
+                        && seen.insert(task.branch.clone())
+                    {
                         candidates.push((
                             task.branch.clone(),
                             run.merged.iter().any(|merged| merged == &task.branch),
@@ -2677,6 +2763,27 @@ async fn run_child(launch: ChildLaunch) -> ChildReport {
     }
 }
 
+/// True while an implementer of the named branch `branch` has unfinished work.
+fn branch_has_open_writer(run: &SwarmRun, branch: &str) -> bool {
+    let Some(slug) = branch.strip_prefix("harn/") else {
+        return false;
+    };
+    let mut writers = run.tasks.iter().filter(|task| {
+        task.brief.role.spec().awaits_verify
+            && matches!(&task.brief.worktree, swarm::WorktreeMode::Named(name) if name == slug)
+    });
+    let open = writers.clone().any(|task| match task.status {
+        TaskStatus::Running | TaskStatus::AwaitingVerify => true,
+        TaskStatus::Pending => task.branch == branch && swarm::deps_met(run, task),
+        _ => false,
+    });
+    // A later writer that failed leaves unverified work on the branch.
+    let last_failed = writers
+        .rfind(|task| task.branch == branch)
+        .is_some_and(|task| task.status != TaskStatus::Verified);
+    open || last_failed
+}
+
 fn inherited_worktree(
     run: &SwarmRun,
     role: Role,
@@ -2911,6 +3018,81 @@ mod tests {
         );
     }
 
+    fn scratch_root(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-swarm-{name}-{stamp}"));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    fn waiting_brief(label: &str, dep: &str) -> Brief {
+        let mut brief = explorer_brief(label);
+        brief.depends_on = vec![dep.to_string()];
+        brief
+    }
+
+    /// Store an open run whose only task is a running `not-ready`.
+    fn seed_blocker(root: &Path, parent: &str) {
+        let mut run = new_run("run".to_string(), "seed");
+        let mut blocker = new_task("not-ready".to_string(), explorer_brief("blocker"));
+        blocker.status = TaskStatus::Running;
+        run.tasks.push(blocker);
+        save_run(&run_dir(root, parent, "run"), &run)
+            .unwrap_or_else(|error| panic!("save: {error:?}"));
+        set_open_run(root, parent, "run").unwrap_or_else(|error| panic!("current: {error:?}"));
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_an_unknown_dependency() {
+        let root = scratch_root("unknown-dep");
+        let coordinator = AgentCoordinator::new(root.clone());
+        let spawned = coordinator
+            .enqueue("parent", vec![waiting_brief("look", "missing")])
+            .await;
+        assert_eq!(spawned, Err(dependencies::UNKNOWN_DEPENDENCY));
+        let run = coordinator.wave_snapshot("parent").await;
+        assert!(run.is_none_or(|run| run.tasks.is_empty()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_a_dependency_cycle() {
+        let root = scratch_root("cycle-dep");
+        let coordinator = AgentCoordinator::new(root.clone());
+        let spawned = coordinator
+            .enqueue(
+                "parent",
+                vec![
+                    waiting_brief("left", "right"),
+                    waiting_brief("right", "left"),
+                ],
+            )
+            .await;
+        assert_eq!(spawned, Err(dependencies::DEPENDENCY_CYCLE));
+        let spawned = coordinator
+            .enqueue("parent", vec![waiting_brief("loop", "loop")])
+            .await;
+        assert_eq!(spawned, Err(dependencies::DEPENDENCY_CYCLE));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn enqueue_stores_the_dependency_task_id() {
+        let root = scratch_root("pin-dep");
+        let coordinator = AgentCoordinator::new(root.clone());
+        seed_blocker(&root, "parent");
+        coordinator
+            .enqueue("parent", vec![waiting_brief("look", "blocker")])
+            .await
+            .unwrap_or_else(|error| panic!("spawn: {error:?}"));
+        let run = load_run(&run_dir(&root, "parent", "run")).unwrap_or_else(|| panic!("run"));
+        assert_eq!(run.tasks[1].brief.depends_on, vec!["not-ready"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn explorer_brief(label: &str) -> Brief {
         swarm::parse_brief(&serde_json::json!({
             "label": label,
@@ -2982,6 +3164,12 @@ mod tests {
         let old = load_run(&run_dir(&root, parent, "old-run")).unwrap_or_else(|| panic!("old"));
         assert_eq!(old.status, swarm::RunStatus::Stopped);
 
+        let mut parked = run.clone();
+        let mut blocker = new_task("not-ready".to_string(), explorer_brief("blocker"));
+        blocker.status = TaskStatus::Running;
+        parked.tasks.push(blocker);
+        save_run(&run_dir(&root, parent, &run_id), &parked)
+            .unwrap_or_else(|error| panic!("blocker: {error:?}"));
         let spawned = coordinator
             .enqueue(parent, vec![explorer_brief("look")])
             .await
@@ -3017,8 +3205,9 @@ mod tests {
         let mut run = new_run("run".to_string(), "commit and push");
         run.status = swarm::RunStatus::Done;
         run.report = "Verified.".to_string();
-        let mut task = new_task("git".to_string(), explorer_brief("git"));
-        task.status = swarm::TaskStatus::Verified;
+        // Keep the predecessor open so this manager-less enqueue stays pending.
+        let mut task = new_task("not-ready".to_string(), explorer_brief("git"));
+        task.status = swarm::TaskStatus::Running;
         run.tasks.push(task);
         save_run(&run_dir(&root, parent, "run"), &run)
             .unwrap_or_else(|error| panic!("save: {error:?}"));
@@ -3065,7 +3254,7 @@ mod tests {
                 parent,
                 vec![
                     explorer_brief("Verify suites"),
-                    explorer_brief("Review diff"),
+                    waiting_brief("Review diff", "verify"),
                 ],
             )
             .await
@@ -3078,6 +3267,7 @@ mod tests {
         assert_eq!(run.tasks[0].id, "verify");
         assert_eq!(run.tasks[0].status, swarm::TaskStatus::Running);
         assert_eq!(run.tasks[2].brief.label, "Review diff");
+        assert_eq!(run.tasks[2].brief.depends_on, vec!["verify"]);
         assert_eq!(run.tasks[2].status, swarm::TaskStatus::Pending);
         let _ = fs::remove_dir_all(&root);
     }

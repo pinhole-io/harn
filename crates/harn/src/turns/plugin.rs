@@ -62,6 +62,8 @@ pub(crate) struct PluginTool {
     pub(crate) audit_arguments: Option<AuditArgumentProjector>,
     /// Select the non-sensitive result stored on a finished tool call.
     pub(crate) audit_result: Option<AuditResultProjector>,
+    /// Replace the tool output stored in the `result` field of a tool event.
+    pub(crate) logged_result: Option<AuditResultProjector>,
 }
 
 impl PluginTool {
@@ -75,6 +77,7 @@ impl PluginTool {
             exact_unattended_rule: false,
             audit_arguments: None,
             audit_result: None,
+            logged_result: None,
         }
     }
 }

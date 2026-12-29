@@ -69,8 +69,12 @@ pub(super) struct Expect {
     pub(super) log_has: &'static [&'static str],
     /// Directory and a substring that must not appear in any file under it.
     pub(super) tree_absent: &'static [(&'static str, &'static str)],
-    /// Directory and a substring that must appear in a file under it.
-    pub(super) tree_has: &'static [(&'static str, &'static str)],
+    /// Path and a substring on the integration branch of the saved swarm run.
+    pub(super) branch_has: &'static [(&'static str, &'static str)],
+    /// Path and a substring on the untouched `main` or `master` branch.
+    pub(super) base_has: &'static [(&'static str, &'static str)],
+    /// One pending dispatch job starts this many seconds after its creation, within 30 seconds.
+    pub(super) dispatch_after_secs: Option<u64>,
     /// A saved swarm run must be `Done`.
     pub(super) swarm_done: bool,
 }
@@ -107,7 +111,9 @@ pub(super) fn bare() -> Expect {
         file_lines: &[],
         log_has: &[],
         tree_absent: &[],
-        tree_has: &[],
+        branch_has: &[],
+        base_has: &[],
+        dispatch_after_secs: None,
         swarm_done: false,
     }
 }

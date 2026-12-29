@@ -34,3 +34,7 @@ swe-bench/evaluation_results/
 swe-bench/outputs/
 
 .harn/
+
+proptest-regressions/
+mutants.out/
+mutants.out.old/

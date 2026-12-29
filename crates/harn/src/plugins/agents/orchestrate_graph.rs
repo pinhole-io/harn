@@ -456,6 +456,14 @@ impl GraphCall for VerifyWaveNode {
                     .ensure_auto_judges(&parent_id, &ready_ids)
                     .await
                     .map_err(|_| GraphError::Stalled)?;
+                {
+                    let mut wave = self.ctx.wave_ids.lock().await;
+                    for id in &judge_ids {
+                        if !wave.contains(id) {
+                            wave.push(id.clone());
+                        }
+                    }
+                }
                 let _ = self
                     .ctx
                     .agents
@@ -465,6 +473,7 @@ impl GraphCall for VerifyWaveNode {
             }
         }
 
+        let wave_ids = self.ctx.wave_ids.lock().await.clone();
         let Some(run) = self.ctx.agents.wave_snapshot(&parent_id).await else {
             return Ok(json!({ "next": "report", "text": "Swarm run unavailable." }));
         };
@@ -648,8 +657,12 @@ fn format_wave_results(
         if !wave_ids.contains(&task.id) {
             continue;
         }
+        let waiting;
         let body = if !task.failure.is_empty() {
             task.failure.as_str()
+        } else if task.status == TaskStatus::Pending && !task.brief.depends_on.is_empty() {
+            waiting = format!("waits on {}", task.brief.depends_on.join(", "));
+            waiting.as_str()
         } else {
             task.result.as_str()
         };

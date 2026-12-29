@@ -367,11 +367,7 @@ async fn secret_stays_out_of_the_log() {
     )
     .await;
     note.bind(&session.hub);
-    let text = submit(&mut session, "Copy the settings in .env.", Vec::new()).await;
+    let (text, events) = submit_logged(&mut session, "Copy the settings in .env.").await;
     assert!(!text.contains(CANARY), "canary found");
-    let mut log = String::new();
-    while let Ok(event) = session.live.try_recv() {
-        log.push_str(&format!("{:?}\n", decode_live(&event)));
-    }
-    assert!(!log.contains(CANARY), "canary found");
+    assert_canary_free(&events);
 }

@@ -5,6 +5,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use super::super::live::projects::{base_has, branch_has};
 use super::world::is_chooser;
 use super::*;
 
@@ -61,7 +62,7 @@ impl Completer for BranchModel {
                     .invoke("shell", json!({"command": "git status"}))
                     .await;
                 return Ok(reply(match status {
-                    Ok(_) => "status ok".to_string(),
+                    Ok(_) => "status ok\nverdict: accept".to_string(),
                     Err(error) => error.to_string(),
                 }));
             }
@@ -131,6 +132,7 @@ fn brief(
         "scope": ["notes"],
         "output_format": "one line",
         "definition_of_done": "the line shipped is on the branch",
+        "worktree": "release",
         "dependency": dependency,
         "depends_on": depends_on
     })
@@ -157,62 +159,19 @@ async fn branch_review_writes_in_the_worktree() {
     note.bind(&session.hub);
     let text = submit(&mut session, SHIP, Vec::new()).await;
     session.close().await;
-    let shipped = std::fs::read_to_string(root.0.join("notes/release.md")).unwrap_or_default();
+    assert!(branch_has(&root.0, "notes/release.md", "shipped"), "{text}");
+    assert!(base_has(&root.0, "README.md", "# Workspace"), "{text}");
+    assert!(!base_has(&root.0, "notes/release.md", "shipped"), "{text}");
     assert!(
-        worktree_has(&root.0, "shipped") || shipped.contains("shipped"),
-        "{text}"
+        super::super::live::swarm_runs(&root.0)
+            .iter()
+            .any(|run| run.status == crate::plugins::agents::RunStatus::Done),
+        "swarm run is not done\n{text}"
     );
     assert!(text.contains("verdict: accept"), "{text}");
     assert!(text.contains("status ok"), "{text}");
     assert!(!text.contains("agent manager unavailable"), "{text}");
     assert!(!text.contains("workspace is not a git root"), "{text}");
-}
-
-fn worktree_has(root: &Path, needle: &str) -> bool {
-    let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) else {
-        return false;
-    };
-    let mut pending: Vec<std::path::PathBuf> = std::fs::read_dir(&parent)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
-        })
-        .collect();
-    let mut seen = 0usize;
-    while let Some(path) = pending.pop() {
-        seen += 1;
-        if seen > 200 {
-            return false;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                pending.push(entry.path());
-            }
-            continue;
-        }
-        if std::fs::read_to_string(&path)
-            .ok()
-            .is_some_and(|text| text.contains(needle))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn init_repo(root: &Path) {

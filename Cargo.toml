@@ -20,6 +20,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = "0.2"
 prost = "0.14"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rrule = "0.14"
 serde = { version = "1", features = ["derive"] }
@@ -50,3 +51,7 @@ codegen-units = 1
 debug = "line-tables-only"
 strip = "symbols"
 overflow-checks = true
+
+[profile.mutants]
+inherits = "test"
+debug = "none"

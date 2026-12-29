@@ -65,7 +65,7 @@ impl TurnPlugin for Skills {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send + 'a>> {
         Box::pin(async move {
             slots.add(PromptSlot::StablePlugin, SKILLS_PROMPT)?;
-            slots.add(PromptSlot::DynamicPlugin, &catalog_note())
+            slots.add(PromptSlot::StablePlugin, &catalog_note())
         })
     }
 }

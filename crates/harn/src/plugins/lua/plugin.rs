@@ -342,6 +342,7 @@ fn lua_request(name: &str, prompt: &str) -> DispatchRequest {
         name: Some(format!("lua {name}")),
         prompt: prompt.to_string(),
         wake_at_ms: None,
+        delay_ms: None,
         interval_ms: None,
         rrule: None,
         timezone: None,

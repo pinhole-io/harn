@@ -2,6 +2,7 @@
 
 mod commit;
 mod coordinator;
+mod dependencies;
 mod launch;
 mod manage;
 mod orchestrate;
@@ -15,4 +16,4 @@ pub(crate) use plugin::Agents;
 #[cfg(test)]
 pub(crate) use swarm::worktree_prefix;
 #[cfg(test)]
-pub(crate) use swarm::{Role, RunStatus, SwarmRun, load_run};
+pub(crate) use swarm::{Role, RunStatus, SwarmRun, integration_branch_name, load_run};

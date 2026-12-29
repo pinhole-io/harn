@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::super::live::projects::{
     CLAMP_ASSERTION, CLAMP_FIX, CLAMP_PROMPT, OPS_FIX, OPS_PROMPT, PAIR_BOTH, PAIR_PARSE,
-    PAIR_PROMPT, write_clamp, write_ops, write_pair,
+    PAIR_PROMPT, base_has, branch_has, write_clamp, write_ops, write_pair,
 };
 use super::super::live::swarm_runs;
 use super::world::is_chooser;
@@ -121,7 +121,7 @@ async fn spawn_clamp(request: &CompletionRequest<'_>) -> String {
 }
 
 async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
-    let writers = request
+    let spawned = request
         .tools
         .invoke(
             "agents",
@@ -146,38 +146,7 @@ async fn spawn_pair(request: &CompletionRequest<'_>) -> String {
             }),
         )
         .await;
-    if writers.as_ref().ok().is_none() {
-        return format!("{writers:?}");
-    }
-    let judges = request
-        .tools
-        .invoke(
-            "agents",
-            json!({
-                "action": "spawn",
-                "tasks": [
-                    brief(
-                        "Test pair",
-                        "tester",
-                        "Run cargo test --offline for the pair.",
-                        "dependent",
-                        vec!["Write parse".to_string(), "Write format".to_string()],
-                    ),
-                    brief(
-                        "Review pair",
-                        "reviewer",
-                        "The reviewer reads src/pair.rs and accepts both functions.",
-                        "dependent",
-                        vec!["Write parse".to_string(), "Write format".to_string()],
-                    ),
-                ]
-            }),
-        )
-        .await;
-    if judges.as_ref().ok().is_none() {
-        return format!("{judges:?}");
-    }
-    format!("{writers:?}\n{judges:?}")
+    format!("{spawned:?}")
 }
 
 struct JudgedSpawn<'a> {
@@ -259,6 +228,7 @@ fn brief(
         "scope": ["src"],
         "output_format": "one line",
         "definition_of_done": "the worktree has the change and cargo test passes",
+        "worktree": "eval",
         "dependency": dependency,
         "depends_on": depends_on
     })
@@ -300,7 +270,13 @@ async fn accept_when(request: &CompletionRequest<'_>, path: &str, needles: &[&st
 
 #[tokio::test]
 async fn ops_bug_fixes_the_module_on_a_worktree() {
-    run_project(OPS_PROMPT, write_ops, &["a + b"], ("src/ops.rs", "a - b")).await;
+    run_project(
+        OPS_PROMPT,
+        write_ops,
+        &[("src/ops.rs", "a + b")],
+        ("src/ops.rs", "a - b"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -308,7 +284,10 @@ async fn clamp_spec_keeps_the_tests_and_adds_the_function() {
     run_project(
         CLAMP_PROMPT,
         write_clamp,
-        &["fn clamp", CLAMP_ASSERTION],
+        &[
+            ("src/clamp.rs", "fn clamp"),
+            ("src/lib.rs", CLAMP_ASSERTION),
+        ],
         ("src/clamp.rs", "not implemented"),
     )
     .await;
@@ -319,13 +298,21 @@ async fn parse_then_format_lands_both_functions() {
     run_project(
         PAIR_PROMPT,
         write_pair,
-        &["fn parse_pair", "fn format_pair"],
+        &[
+            ("src/pair.rs", "fn parse_pair"),
+            ("src/pair.rs", "fn format_pair"),
+        ],
         ("src/pair.rs", "not implemented"),
     )
     .await;
 }
 
-async fn run_project(prompt: &str, prepare: fn(&Path), needles: &[&str], root_has: (&str, &str)) {
+async fn run_project(
+    prompt: &str,
+    prepare: fn(&Path),
+    needles: &[(&str, &str)],
+    root_has: (&str, &str),
+) {
     if !bubblewrap_available() {
         return;
     }
@@ -345,89 +332,27 @@ async fn run_project(prompt: &str, prepare: fn(&Path), needles: &[&str], root_ha
     note.bind(&session.hub);
     let text = submit(&mut session, prompt, Vec::new()).await;
     session.close().await;
-    for needle in needles {
-        assert!(worktree_has(&root.0, needle), "{needle} missing\n{text}");
+    for (path, needle) in needles {
+        assert!(
+            branch_has(&root.0, path, needle),
+            "{needle} missing on the integration branch\n{text}"
+        );
     }
     assert!(text.contains("verdict: accept"), "{text}");
     assert!(text.contains("test ok"), "{text}");
-    assert!(!text.contains("workspace is not a git root"), "{text}");
-    let protected = protected_file(&root.0, root_has.0);
     assert!(
-        protected.contains(root_has.1),
+        swarm_runs(&root.0)
+            .iter()
+            .any(|run| run.status == RunStatus::Done),
+        "swarm run is not done\n{text}"
+    );
+    assert!(!text.contains("workspace is not a git root"), "{text}");
+    assert!(
+        base_has(&root.0, root_has.0, root_has.1),
         "{} missing {} on the protected branch\n{text}",
         root_has.0,
         root_has.1
     );
-}
-
-fn protected_file(root: &Path, path: &str) -> String {
-    for branch in ["main", "master"] {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["show", &format!("{branch}:{path}")])
-            .output();
-        if let Ok(output) = output
-            && output.status.success()
-        {
-            return String::from_utf8_lossy(&output.stdout).into_owned();
-        }
-    }
-    std::fs::read_to_string(root.join(path)).unwrap_or_default()
-}
-
-fn worktree_has(root: &Path, needle: &str) -> bool {
-    let mut pending: Vec<std::path::PathBuf> =
-        if let Ok((parent, prefix)) = crate::plugins::agents::worktree_prefix(root) {
-            std::fs::read_dir(&parent)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with(&prefix))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-    pending.push(root.to_path_buf());
-    let mut seen = 0usize;
-    while let Some(path) = pending.pop() {
-        seen += 1;
-        if seen > 200 {
-            return false;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name == "target" || name == ".git" {
-                    continue;
-                }
-                pending.push(entry.path());
-            }
-            continue;
-        }
-        if std::fs::read_to_string(&path)
-            .ok()
-            .is_some_and(|text| text.contains(needle))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 const OPS_TIMES: &str = "\
@@ -557,7 +482,7 @@ async fn reject_then_retry_verifies_on_the_second_try() {
     note.bind(&session.hub);
     let text = submit(&mut session, OPS_PROMPT, Vec::new()).await;
     session.close().await;
-    assert!(worktree_has(&root.0, "a + b"), "{text}");
+    assert!(branch_has(&root.0, "src/ops.rs", "a + b"), "{text}");
     let run = swarm_runs(&root.0)
         .into_iter()
         .find(|run| run.status == RunStatus::Done);
@@ -570,4 +495,64 @@ async fn reject_then_retry_verifies_on_the_second_try() {
         .find(|task| task.brief.role == Role::Implementer)
         .map(|task| task.retries);
     assert_eq!(retries, Some(1), "{text}");
+}
+
+struct WriterOnlyModel;
+
+impl Completer for WriterOnlyModel {
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, CompleterError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_chooser(&request) {
+                return Ok(reply(chooser_json("tool_loop", "chat")));
+            }
+            let text = user_text(&request);
+            if text.contains("Wave completed") {
+                return Ok(reply(wave_text(&text)));
+            }
+            if has_tool(&request, "agents").await && text.contains("Fix the add bug on a branch") {
+                let writer = brief(
+                    "Fix ops",
+                    "implementer",
+                    "Replace a - b with a + b in src/ops.rs.",
+                    "independent",
+                    Vec::new(),
+                );
+                let spawned = request
+                    .tools
+                    .invoke("agents", json!({"action": "spawn", "tasks": [writer]}))
+                    .await;
+                return Ok(reply(format!("{spawned:?}")));
+            }
+            if text.contains("You are the Implementer") {
+                return Ok(reply(write_file(&request, "src/ops.rs", OPS_FIX).await));
+            }
+            if text.contains("You are the Tester") {
+                let _ = run_tests(&request).await;
+                return Ok(reply("auto tester passed\nverdict: accept"));
+            }
+            if text.contains("You are the Reviewer") {
+                return Ok(reply("auto reviewer passed\nverdict: accept"));
+            }
+            Ok(reply("unused"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_wave_report_includes_automatic_judges() {
+    if !bubblewrap_available() {
+        return;
+    }
+    let root = scratch();
+    write_ops(&root.0);
+    let mut options = options(CoordinationMode::Orchestrate);
+    options.shell = true;
+    let mut session = open(Arc::new(WriterOnlyModel), &root.0, options).await;
+    let text = submit(&mut session, OPS_PROMPT, Vec::new()).await;
+    session.close().await;
+    assert!(text.contains("auto tester passed"), "{text}");
+    assert!(text.contains("auto reviewer passed"), "{text}");
 }

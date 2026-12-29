@@ -19,6 +19,12 @@ use crate::plugins::sessions::{ConversationOrigin, ConversationVisibility};
 use crate::server::log::CommandOutcome;
 use crate::turns::ConversationManager;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakePolicy {
+    AllowPast,
+    Future,
+}
+
 struct DueJob {
     id: String,
     prompt: String,
@@ -134,6 +140,22 @@ impl DispatcherCoordinator {
         &self,
         request: DispatchRequest,
     ) -> Result<JobView, DispatchError> {
+        self.dispatch_with(request, WakePolicy::AllowPast).await
+    }
+
+    /// Dispatch from the model tool, which must name a future `wake_at_ms` for a new job.
+    pub(super) async fn dispatch_from_tool(
+        &self,
+        request: DispatchRequest,
+    ) -> Result<JobView, DispatchError> {
+        self.dispatch_with(request, WakePolicy::Future).await
+    }
+
+    async fn dispatch_with(
+        &self,
+        request: DispatchRequest,
+        wake: WakePolicy,
+    ) -> Result<JobView, DispatchError> {
         if !self.started.load(Ordering::Acquire) {
             return Err(DispatchError::Unavailable);
         }
@@ -159,6 +181,9 @@ impl DispatcherCoordinator {
             } else {
                 Err(DispatchError::Conflict)
             };
+        }
+        if wake == WakePolicy::Future && job.request.wake_at_ms.is_some_and(|at| at <= now) {
+            return Err(DispatchError::PastWake);
         }
         if jobs.len() >= MAX_JOBS {
             return Err(DispatchError::Capacity);

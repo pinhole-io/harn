@@ -1,0 +1,68 @@
+name: Setup harn
+description: Fetch sibling crates and install the tools that a harn job needs.
+
+inputs:
+  toolchain:
+    description: Rust toolchain channel
+    required: false
+    default: "1.100.1"
+  components:
+    description: Extra rustup components
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch sibling crates
+      shell: bash
+      run: |
+        set -euo pipefail
+        parent="$(dirname "$GITHUB_WORKSPACE")"
+        # Checkout stores a token that can read only this repo.
+        # A sibling fetch must not send that token.
+        git config --global --unset-all "http.https://github.com/.extraheader" || true
+        fetch() {
+          echo "fetch $1 $2"
+          name="$1"
+          sha="$2"
+          dest="${parent}/${name}"
+          rm -rf "${dest}"
+          mkdir -p "${dest}"
+          git -C "${dest}" init -q -b main
+          git -C "${dest}" remote add origin "https://github.com/pinhole-io/${name}.git"
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C "${dest}" fetch --depth 1 origin "${sha}"
+          git -C "${dest}" checkout --detach FETCH_HEAD
+        }
+        # These commits match the path crates used by this tree.
+        fetch charlotte 434634bc6c3f43dd15f5bcdc124fd2f4eb36f026
+        fetch jig b70662c69f7f6ce41931091fdee8d7d6a1a58117
+        fetch keel a5a84e6d014eddffe2e4dee736b39f50f8ccdc67
+        fetch lockbox e62b2c88c063e29eca9afdcab7f778995b48799a
+        fetch notepad d34833e0a0475b416f3ce797b1dd616268a10cad
+        fetch porque a267e0f81450eee50edc323fccc7ac78a2ee6f12
+        fetch sandy e70066356a236d78740d991aa8d75dd6c03d71c7
+        fetch superglue f7cf5ce1ecce8c8858c0f0aa73d1d89f89da7f5d
+
+    - name: Install the Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        components: ${{ inputs.components }}
+
+    - uses: mozilla-actions/sccache-action@v0.0.9
+
+    - name: Install mold, protoc, and bubblewrap
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y mold protobuf-compiler bubblewrap
+        # Ubuntu 24.04 blocks unprivileged user namespaces until this is cleared.
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        fi
+        if [ -e /proc/sys/kernel/unprivileged_userns_clone ]; then
+          echo 1 | sudo tee /proc/sys/kernel/unprivileged_userns_clone
+        fi
+        bwrap --ro-bind / / --dev /dev --unshare-user --uid 0 --gid 0 true

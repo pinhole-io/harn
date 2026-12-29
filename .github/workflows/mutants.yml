@@ -1,0 +1,118 @@
+name: mutants
+
+on:
+  push:
+    branches: [main]
+    paths: &mutated
+      - crates/harn-protocol/src/frame.rs
+      - crates/harn-sandbox/src/command.rs
+      - crates/harn-lua/src/permissions.rs
+      - crates/harn/src/plugins/tools_core/path.rs
+      - crates/harn/src/plugins/sessions/store/format.rs
+      - crates/harn/src/utilities/redact.rs
+      - crates/harn-lua/src/tests.rs
+      - crates/harn-sandbox/src/docker.rs
+      - crates/harn-sandbox/src/lib.rs
+      - .cargo/mutants.toml
+      - .github/workflows/mutants.yml
+      - .github/actions/setup/action.yml
+  pull_request:
+    paths: *mutated
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  protocol-lua:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # sccache disables incremental builds. Each mutant is an incremental rebuild.
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants
+        run: |
+          status=0
+          cargo mutants -p harn-protocol -p harn-lua --in-place --timeout 30 || status=$?
+          # Exit 3 leaves only timeouts. A mutant that hangs the tests counts as caught.
+          if [ "$status" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; then
+            exit 0
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out-protocol-lua
+          path: mutants.out
+          if-no-files-found: ignore
+
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants
+        run: |
+          status=0
+          cargo mutants -p harn-sandbox --in-place --timeout 30 \
+            --sharding round-robin --shard "${{ matrix.shard }}/4" || status=$?
+          if [ "$status" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; then
+            exit 0
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out-sandbox-${{ matrix.shard }}
+          path: mutants.out
+          if-no-files-found: ignore
+
+  harn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      RUSTC_WRAPPER: ""
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run cargo-mutants
+        run: |
+          status=0
+          cargo mutants -p harn --in-place --timeout 60 \
+            --sharding round-robin --shard "${{ matrix.shard }}/4" || status=$?
+          if [ "$status" -eq 3 ] && [ ! -s mutants.out/missed.txt ]; then
+            exit 0
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-out-harn-${{ matrix.shard }}
+          path: mutants.out
+          if-no-files-found: ignore

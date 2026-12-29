@@ -342,7 +342,11 @@ impl Tool for AgentsTool {
                 let id = call_id(&arguments)?;
                 // An unknown id is an error. The finished-snapshot guard must not hide it.
                 if let Err(error) = self.coordinator.status(&self.parent_id, id).await {
-                    return Err(invalid(error));
+                    return self
+                        .coordinator
+                        .unstarted_task_status(&self.parent_id, id)
+                        .await
+                        .ok_or_else(|| invalid(error));
                 }
                 if self.coordinator.in_lead_graph(&self.parent_id) {
                     let record = self
@@ -787,7 +791,7 @@ fn brief_fields() -> Value {
             "type": "array",
             "maxItems": 8,
             "items": {"type": "string", "minLength": 1, "maxLength": 128},
-            "description": "Task ids, spawn ids, or labels this task waits on. Use an empty array when dependency is independent."
+            "description": "Task ids, spawn ids, or labels this task waits on. Each entry must name a task in this run or in this spawn. Use an empty array when dependency is independent."
         },
         "worktree": {
             "type": "string",
@@ -1423,6 +1427,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_a_task_that_has_not_started() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("harn-agents-pending-status-{stamp}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let coordinator = AgentCoordinator::new(root.clone());
+        coordinator
+            .configure(
+                crate::config::CoordinationMode::Orchestrate,
+                crate::config::SwarmLimits::default(),
+                root.clone(),
+            )
+            .await;
+        let parent = "parent";
+        let mut run = super::super::swarm::new_run("run-1".to_string(), "review");
+        let brief = super::super::swarm::parse_brief(&review_brief("queued-review", "reviewer"))
+            .unwrap_or_else(|error| panic!("brief: {error:?}"));
+        run.tasks
+            .push(super::super::swarm::new_task("task-q".to_string(), brief));
+        super::super::swarm::save_run(&super::super::swarm::run_dir(&root, parent, "run-1"), &run)
+            .unwrap_or_else(|error| panic!("save run: {error:?}"));
+        super::super::swarm::set_open_run(&root, parent, "run-1")
+            .unwrap_or_else(|error| panic!("set open run: {error:?}"));
+        let tool = AgentsTool::new(Arc::clone(&coordinator), parent.to_string());
+        for id in ["task-q", "queued-review"] {
+            let status = tool
+                .call(json!({"action": "status", "id": id}))
+                .await
+                .unwrap_or_else(|error| panic!("status {id}: {error:?}"));
+            assert_eq!(status["task_id"], "task-q", "{status}");
+            assert_eq!(status["task_status"], "pending", "{status}");
+        }
+        assert!(
+            tool.call(json!({"action": "status", "id": "nobody"}))
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn a_closed_review_refuses_another_read_only_spawn() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1481,7 +1528,16 @@ mod tests {
 
         let mut implementer = review_brief("fix-review", "implementer");
         implementer["dependency"] = json!("dependent");
-        implementer["depends_on"] = json!(["not-ready"]);
+        implementer["depends_on"] = json!(["task-held"]);
+        let mut held = run.clone();
+        let held_brief =
+            super::super::swarm::parse_brief(&review_brief("held-write", "implementer"))
+                .unwrap_or_else(|error| panic!("held brief: {error:?}"));
+        let mut held_task = super::super::swarm::new_task("task-held".to_string(), held_brief);
+        held_task.status = super::super::swarm::TaskStatus::AwaitingVerify;
+        held.tasks.push(held_task);
+        super::super::swarm::save_run(&dir, &held)
+            .unwrap_or_else(|error| panic!("held run: {error:?}"));
         let spawned = tool
             .call(json!({
                 "action": "spawn",

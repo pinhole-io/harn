@@ -11,6 +11,7 @@ const MAX_RULE_BYTES: usize = 4 * 1_024;
 const MIN_RECURRENCE_MS: u64 = 60_000;
 const MAX_RRULE_COUNT: u32 = 10_000;
 const MAX_RRULE_SPAN_MS: i64 = 10 * 366 * 24 * 60 * 60 * 1_000;
+pub(super) const MAX_DELAY_MS: u64 = MAX_RRULE_SPAN_MS.unsigned_abs();
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,9 @@ pub(crate) struct DispatchRequest {
     pub(crate) name: Option<String>,
     pub(crate) prompt: String,
     pub(crate) wake_at_ms: Option<u64>,
+    /// Start after this delay from creation. Excludes [`Self::wake_at_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delay_ms: Option<u64>,
     pub(crate) interval_ms: Option<u64>,
     pub(crate) rrule: Option<String>,
     pub(crate) timezone: Option<String>,
@@ -118,6 +122,7 @@ pub(crate) enum DispatchError {
     InvalidName,
     InvalidPrompt,
     InvalidSchedule,
+    PastWake,
     InvalidTimezone,
     InvalidRRule,
     UnboundedRRule,
@@ -138,6 +143,7 @@ impl DispatchError {
             Self::InvalidName => "invalid dispatch name",
             Self::InvalidPrompt => "invalid dispatch prompt",
             Self::InvalidSchedule => "invalid dispatch schedule",
+            Self::PastWake => "wake_at must be in the future",
             Self::InvalidTimezone => "invalid dispatch timezone",
             Self::InvalidRRule => "invalid recurrence rule",
             Self::UnboundedRRule => "recurrence rule must have COUNT or UNTIL",
@@ -170,7 +176,19 @@ impl DispatchRequest {
         if self.interval_ms.is_some() && self.rrule.is_some() {
             return Err(DispatchError::InvalidSchedule);
         }
-        let start_ms = self.wake_at_ms.unwrap_or(now_ms);
+        let start_ms = match (self.wake_at_ms, self.delay_ms) {
+            (Some(_), Some(_)) => return Err(DispatchError::InvalidSchedule),
+            (Some(at_ms), None) => at_ms,
+            (None, Some(delay_ms)) => {
+                if delay_ms == 0 || delay_ms > MAX_DELAY_MS {
+                    return Err(DispatchError::InvalidSchedule);
+                }
+                now_ms
+                    .checked_add(delay_ms)
+                    .ok_or(DispatchError::InvalidSchedule)?
+            }
+            (None, None) => now_ms,
+        };
         validate_timestamp(start_ms)?;
         let recurrence = if let Some(interval_ms) = self.interval_ms {
             if interval_ms < MIN_RECURRENCE_MS {

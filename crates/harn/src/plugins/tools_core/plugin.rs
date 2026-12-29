@@ -106,6 +106,7 @@ impl TurnPlugin for ToolsCore {
             .into_iter()
             .map(|(tool, kind)| {
                 let mut registration = PluginTool::new(tool);
+                registration.logged_result = super::audit::projector(Arc::clone(&self.root), kind);
                 if let Some(resource) = client_resource(kind, self.client.as_ref()) {
                     registration.approval_resource = Some(resource);
                     registration.skip_approvals_allowed = false;
