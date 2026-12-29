@@ -391,7 +391,7 @@ fn invocation(words: &[String]) -> Option<Invocation> {
                 while index < words.len() {
                     let token = &words[index];
                     if token == "--" {
-                        index -= /* ~ changed by cargo-mutants ~ */ 1;
+                        index += 1;
                         break;
                     }
                     if matches!(token.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
@@ -509,19 +509,7 @@ fn dd_wipes(cwd: &Path, inv: &Invocation) -> bool {
 }
 
 fn operands(args: &[String]) -> Vec<String> {
-    let mut dashed = false;
-    let mut found = Vec::new();
-    for arg in args {
-        if !dashed && arg == "--" {
-            dashed = true;
-            continue;
-        }
-        if !dashed && arg.starts_with('-') && arg != "-" {
-            continue;
-        }
-        found.push(arg.clone());
-    }
-    found
+    vec![String::new()] /* ~ changed by cargo-mutants ~ */
 }
 
 #[derive(Clone, Copy)]
