@@ -338,4 +338,41 @@ mod tests {
             let _ = std::fs::remove_dir_all(&outside);
         }
     }
+
+    #[test]
+    fn path_checks_cover_empty_nul_symlink_and_parent_walk() {
+        let (root, outside) = scratch("bounds");
+        std::fs::write(root.join("inside/note.txt"), b"ok")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
+        std::os::unix::fs::symlink("inside/note.txt", root.join("note-link"))
+            .unwrap_or_else(|error| panic!("symlink: {error:?}"));
+        assert_eq!(contain(&root, ""), Err("invalid path"));
+        assert_eq!(contain(&root, "inside/\0note.txt"), Err("invalid path"));
+        assert_eq!(resolve(&root, ""), Err("invalid path"));
+        assert_eq!(resolve(&root, "inside/\0note.txt"), Err("invalid path"));
+        let resolved = resolve(&root, "inside/../inside/note.txt")
+            .unwrap_or_else(|error| panic!("parent walk: {error:?}"));
+        assert!(resolved.ends_with("inside/note.txt"), "{resolved:?}");
+        let linked =
+            resolve(&root, "note-link").unwrap_or_else(|error| panic!("symlink: {error:?}"));
+        assert!(linked.ends_with("inside/note.txt"), "{linked:?}");
+        let contained = contain(&root, "note-link")
+            .unwrap_or_else(|error| panic!("contain symlink: {error:?}"));
+        assert!(contained.ends_with("inside/note.txt"), "{contained:?}");
+        std::os::unix::fs::symlink("inside/missing.txt", root.join("dangle"))
+            .unwrap_or_else(|error| panic!("dangle: {error:?}"));
+        let dangling =
+            resolve(&root, "dangle").unwrap_or_else(|error| panic!("dangling symlink: {error:?}"));
+        assert!(dangling.ends_with("inside/missing.txt"), "{dangling:?}");
+        let contained_dangle =
+            contain(&root, "dangle").unwrap_or_else(|error| panic!("contain dangling: {error:?}"));
+        assert!(
+            contained_dangle.ends_with("inside/missing.txt"),
+            "{contained_dangle:?}"
+        );
+        assert!(contain(&root, "escape").is_err());
+        assert!(resolve(&root, "escape").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
 }

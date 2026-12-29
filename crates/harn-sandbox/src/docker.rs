@@ -1189,10 +1189,7 @@ mod tests {
         assert_eq!(err.to_string(), "timed out");
         let mut text = String::new();
         for _ in 0..50 {
-            text = match std::fs::read_to_string(&marker) {
-                Ok(text) => text,
-                Err(_) => String::new(),
-            };
+            text = std::fs::read_to_string(&marker).unwrap_or_default();
             if text.matches("cleaned").count() >= 3 {
                 break;
             }

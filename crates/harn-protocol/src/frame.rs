@@ -375,9 +375,8 @@ mod tests {
         };
         assert!(matches!(err, ProtocolError::FrameTooLarge));
         let max_payload = vec![0u8; MAX_FRAME_LEN];
-        match decode_message::<ServerInfo>(&max_payload) {
-            Err(ProtocolError::FrameTooLarge) => panic!("max-size payload was rejected"),
-            Ok(_) | Err(_) => {}
+        if let Err(ProtocolError::FrameTooLarge) = decode_message::<ServerInfo>(&max_payload) {
+            panic!("max-size payload was rejected");
         }
     }
 

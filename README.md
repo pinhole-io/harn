@@ -894,10 +894,32 @@ A second `submit` is rejected only within that conversation.
 ## Develop
 
 ```bash
-cargo fmt
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked
 ```
+
+The CI setup action pins each sibling crate to one commit. A sibling change can need a new pin in `.github/actions/setup/action.yml`.
+
+Fuzz smoke, from `fuzz`, on nightly with `cargo-fuzz` 0.13.2:
+
+```bash
+cp ../Cargo.lock Cargo.lock
+cargo fuzz build --codegen-units 16
+cargo fuzz run --codegen-units 16 frame_decoder -- -max_total_time=30 -timeout=10
+cargo fuzz run --codegen-units 16 check_command -- -max_total_time=30 -timeout=10
+cargo fuzz run --codegen-units 16 permissions -- -max_total_time=30 -timeout=10
+```
+
+Mutation tests:
+
+```bash
+cargo mutants -p harn-protocol -p harn-lua --in-place --timeout 30
+cargo mutants -p harn-sandbox --in-place --timeout 30
+cargo mutants -p harn --in-place --timeout 60
+```
+
+A timeout counts as caught when `mutants.out/missed.txt` is empty.
 
 TUI checks, from `crates/harn-tui`:
 
