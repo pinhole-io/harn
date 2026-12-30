@@ -6,6 +6,8 @@ One server hosts many isolated conversation runtimes. Each runtime owns its tran
 event cursor, active turn, model settings, tools, and user-input requests.
 The model runs through [SuperGlue](../superglue). File tools run in [Sandy](../sandy) bubblewrap.
 
+Writing: [If the sandbox is missing, the agent tool stays off](https://blog.nyoung.dev/posts/if-the-sandbox-is-missing-the-tool-does-not-run/) · [Pick the agent's lane before the expensive model starts](https://blog.nyoung.dev/posts/pick-the-lane-before-the-turn-starts/)
+
 ## Warning
 
 The server accepts a loopback address only. A public bind fails before the socket opens.
