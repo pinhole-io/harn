@@ -1,6 +1,6 @@
 use super::coding_settle::LeaseFile;
-use super::failure::failure_fingerprint;
-use super::report::{repeated_failure_report, retry_cap_report};
+use super::failure::{LOOPED_PREFIX, failure_fingerprint, has_line};
+use super::report::{idle_retry_report, repeated_failure_report, retry_cap_report};
 use super::scope::{read_lease, write_json};
 use super::*;
 
@@ -176,10 +176,72 @@ pub(super) fn retry_implementer(task: &mut SwarmTask, failure: &str, limits: &Sw
     task.retries += 1;
     task.status = TaskStatus::Pending;
     task.failure = failure.to_string();
-    task.result.clear();
     task.shell_ok = false;
     task.shell_failed = false;
     task.last_shell_ok = false;
+}
+
+/// One idle retry is allowed because `shell` can also change files.
+const MAX_IDLE_RETRIES: u32 = 2;
+
+/// Retry an implementer that its judges rejected, unless its retries stopped editing.
+pub(super) fn retry_rejected(task: &mut SwarmTask, failure: &str, limits: &SwarmLimits) {
+    if task.idle_retries >= MAX_IDLE_RETRIES {
+        task.status = TaskStatus::Failed;
+        task.failure = idle_retry_report(failure);
+        return;
+    }
+    retry_implementer(task, failure, limits);
+}
+
+/// True when a tester accepted the work but its shell evidence did not pass.
+fn is_inconclusive_tester(task: &SwarmTask) -> bool {
+    task.brief.role.spec().done_check == DoneCheck::ShellOk
+        && task.status == TaskStatus::Failed
+        && !task.last_shell_ok
+        && has_line(&task.result, "verdict: accept")
+        && !has_line(&task.result, "verdict: reject")
+}
+
+/// True when a judge failed in a way that another implementer attempt cannot fix.
+pub(super) fn is_stuck_judge(task: &SwarmTask) -> bool {
+    is_judge(task.brief.role)
+        && task.status == TaskStatus::Failed
+        && (task.failure.starts_with(LOOPED_PREFIX)
+            || (task.retries > 0 && is_inconclusive_tester(task)))
+}
+
+/// Rerun an inconclusive tester once. The implementer keeps its work.
+pub(super) fn rerun_inconclusive_tester(run: &mut SwarmRun, index: usize) {
+    let Some(tester) = run.tasks.get(index) else {
+        return;
+    };
+    let judges_work = run.tasks.iter().any(|other| {
+        other.brief.role.spec().awaits_verify
+            && other.status == TaskStatus::AwaitingVerify
+            && tester
+                .brief
+                .depends_on
+                .iter()
+                .any(|dep| names_task(other, dep))
+    });
+    if !judges_work || tester.retries > 0 || !is_inconclusive_tester(tester) {
+        return;
+    }
+    let Some(tester) = run.tasks.get_mut(index) else {
+        return;
+    };
+    tester.retries += 1;
+    tester.status = TaskStatus::Pending;
+    tester.agent_id.clear();
+    tester.result.clear();
+    tester.failure = format!(
+        "Your acceptance had no passing final shell check. Run the checks again and end on a passing check.\n{}",
+        tester.failure
+    );
+    tester.shell_ok = false;
+    tester.shell_failed = false;
+    tester.last_shell_ok = false;
 }
 
 pub(super) fn reset_judges(run: &mut SwarmRun) {
@@ -199,7 +261,7 @@ pub(super) fn reset_judges(run: &mut SwarmRun) {
         if !is_judge(task.brief.role) {
             continue;
         }
-        if task.status == TaskStatus::Pending {
+        if task.status == TaskStatus::Pending && task.retries == 0 {
             continue;
         }
         if task.brief.depends_on.iter().any(|token| {
@@ -208,8 +270,10 @@ pub(super) fn reset_judges(run: &mut SwarmRun) {
                 .any(|(id, label, agent_id)| names_saved(id, label, agent_id, token))
         }) {
             task.status = TaskStatus::Pending;
+            task.retries = 0;
             task.agent_id.clear();
             task.result.clear();
+            task.failure.clear();
             task.shell_ok = false;
             task.shell_failed = false;
             task.last_shell_ok = false;

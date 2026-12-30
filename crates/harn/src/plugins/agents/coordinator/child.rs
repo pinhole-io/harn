@@ -1,5 +1,6 @@
 use super::enqueue::ChildLaunch;
 use super::judge::unique_id;
+use super::shell_loop::ShellLoop;
 use super::*;
 
 impl AgentCoordinator {
@@ -118,6 +119,12 @@ impl AgentCoordinator {
                     report.text.clone(),
                     ChildOutcome::Failed,
                 ),
+                ChildOutcome::Looped => (
+                    AgentState::Failed,
+                    String::new(),
+                    report.text.clone(),
+                    ChildOutcome::Looped,
+                ),
                 ChildOutcome::TimedOut => (
                     AgentState::Failed,
                     String::new(),
@@ -168,6 +175,7 @@ pub(super) async fn run_child(launch: ChildLaunch) -> ChildReport {
     let mut shell_failed = false;
     let mut last_shell_ok = false;
     let mut shell_failures = Vec::new();
+    let mut shell_loop = ShellLoop::default();
     let mut prompt_tokens = 0u32;
     let mut steps = 0u32;
     let finish = |outcome: ChildOutcome,
@@ -355,6 +363,23 @@ pub(super) async fn run_child(launch: ChildLaunch) -> ChildReport {
                 coordinator
                     .mirror_tool(&parent_id, &agent_id, &label, &tool)
                     .await;
+                if tool.phase == v1::ToolPhase::Result as i32
+                    && tool.name == "shell"
+                    && shell_loop.observe(&tool.arguments, &tool.result)
+                {
+                    runtime.cancel_active().await;
+                    return finish(
+                        ChildOutcome::Looped,
+                        swarm::format_shell_loop(&tool.arguments),
+                        tools,
+                        shell_ok,
+                        shell_failed,
+                        last_shell_ok,
+                        shell_failures,
+                        prompt_tokens,
+                        steps,
+                    );
+                }
             }
             _ => {}
         }

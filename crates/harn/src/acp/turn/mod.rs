@@ -226,11 +226,24 @@ async fn follow(
                     Ok(batch) => batch,
                     Err(err) => {
                         pending.abort_all();
+                        let server_up = super::server::health(turn.base_url).await;
+                        tracing::warn!(
+                            conversation_id = turn.session_id,
+                            error = %err,
+                            server_up,
+                            "event stream failed"
+                        );
                         return Err(err.into());
                     }
                 };
                 let Some(batch) = batch else {
                     pending.abort_all();
+                    let server_up = super::server::health(turn.base_url).await;
+                    tracing::warn!(
+                        conversation_id = turn.session_id,
+                        server_up,
+                        "event stream ended"
+                    );
                     return Err(detail("event stream ended"));
                 };
                 let applied = apply_batch(

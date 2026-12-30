@@ -6,66 +6,44 @@ use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
+use crate::server::lease::{self, ClientLease};
+
 const READY_WAIT: Duration = Duration::from_secs(10);
 
-/// A server this process started. Drop kills it.
-pub(crate) struct StartedServer {
-    child: Child,
-}
-
-impl Drop for StartedServer {
-    fn drop(&mut self) {
-        let Some(pid) = self.child.id() else {
-            return;
-        };
-        signal_term(pid);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => break,
-            }
+/// Hold the shared server and start it when it is down.
+///
+/// The server runs in its own process group. An ACP host that kills this
+/// client's group must not stop a server that other clients still use.
+pub(crate) async fn ensure_server(base_url: &str) -> Result<Option<ClientLease>, String> {
+    let (host, port) = match bind_from_url(base_url) {
+        Ok(bind) => bind,
+        Err(err) => {
+            return if health(base_url).await {
+                Ok(None)
+            } else {
+                Err(err)
+            };
         }
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
-    }
-}
-
-fn signal_term(pid: u32) {
-    let Ok(raw) = i32::try_from(pid) else {
-        return;
     };
-    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
-        return;
-    };
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-}
-
-/// Return a child when this process had to start the server.
-pub(crate) async fn ensure_server(base_url: &str) -> Result<Option<StartedServer>, String> {
+    let held = ClientLease::join(&lease::lease_path(port), READY_WAIT)
+        .await
+        .map_err(|_| "server lease is unavailable".to_string())?;
+    let _starting = lease::start_guard(&lease::start_path(port), READY_WAIT * 2)
+        .await
+        .map_err(|_| "server lease is unavailable".to_string())?;
     if health(base_url).await {
-        return Ok(None);
+        return Ok(Some(held));
     }
-    let (host, port) = bind_from_url(base_url)?;
     let log_path = server_log_path()?;
     let log = super::open_private_log(&log_path, "server log is unavailable")?;
     let exe = std::env::current_exe().map_err(|_| "harn binary is unavailable".to_string())?;
-    let child = Command::new(exe)
-        .arg("server")
-        .arg("--host")
-        .arg(host)
-        .arg("--port")
-        .arg(port.to_string())
-        .stdin(Stdio::null())
+    let mut command = server_command(exe, &host, port);
+    let mut child = command
         .stdout(
             log.try_clone()
                 .map_err(|_| "server log is unavailable".to_string())?,
         )
         .stderr(log)
-        .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
             format!(
@@ -73,28 +51,63 @@ pub(crate) async fn ensure_server(base_url: &str) -> Result<Option<StartedServer
                 crate::fault::safe_error(&err)
             )
         })?;
-    let mut started = StartedServer { child };
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     while tokio::time::Instant::now() < deadline {
         if health(base_url).await {
-            return Ok(Some(started));
+            tokio::spawn(watch_exit(child));
+            return Ok(Some(held));
         }
-        if started
-            .child
-            .try_wait()
-            .ok()
-            .and_then(|status| status)
-            .is_some()
-        {
+        if let Ok(Some(status)) = child.try_wait() {
+            tracing::warn!(%status, "harn server exited before it was ready");
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    drop(started);
+    stop_unready(&mut child).await;
     Err(ready_failure_from_log(&log_path))
 }
 
-async fn health(base_url: &str) -> bool {
+fn server_command(exe: PathBuf, host: &str, port: u16) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg("server")
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--acp-lease")
+        .stdin(Stdio::null())
+        .process_group(0);
+    command
+}
+
+async fn stop_unready(child: &mut Child) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    if let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
+
+/// Log how the server ended while this client still runs.
+async fn watch_exit(mut child: Child) {
+    match child.wait().await {
+        Ok(status) => tracing::warn!(%status, "harn server exited"),
+        Err(err) => tracing::warn!(error = %err, "harn server exit status is unavailable"),
+    }
+}
+
+pub(super) async fn health(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url) else {
         return false;
     };
@@ -197,7 +210,32 @@ fn server_log_path() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ready_failure;
+    use super::{ready_failure, server_command};
+
+    #[tokio::test]
+    async fn started_server_runs_outside_the_client_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let exe = std::env::temp_dir().join(format!("harn-acp-group-{}", std::process::id()));
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 30\n")
+            .unwrap_or_else(|err| panic!("script: {err}"));
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|err| panic!("mode: {err}"));
+        let mut child = server_command(exe.clone(), "127.0.0.1", 4097)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn: {err}"));
+        let pid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .unwrap_or_else(|| panic!("pid"));
+        let group = rustix::process::getpgid(Some(pid)).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(group, pid);
+        assert_ne!(group, rustix::process::getpgrp());
+        let _ = child.kill().await;
+        let _ = std::fs::remove_file(exe);
+    }
 
     #[test]
     fn ready_failure_keeps_the_server_error() {

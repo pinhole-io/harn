@@ -233,3 +233,25 @@ async fn run_child_preserves_steps_on_error_including_blocked_tools() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn identical_shell_results_trip_the_loop_guard() {
+    let mut guard = shell_loop::ShellLoop::default();
+    let call = r#"{"command":"rm db.sqlite3"}"#;
+    let result = r#"{"ok":true,"exit_code":0}"#;
+    for _ in 1..shell_loop::MAX_IDENTICAL_SHELL_CALLS {
+        assert!(!guard.observe(call, result));
+        assert!(!guard.observe(r#"{"command":"ls"}"#, result));
+    }
+    assert!(guard.observe(call, result));
+}
+
+#[test]
+fn changing_shell_results_do_not_trip_the_loop_guard() {
+    let mut guard = shell_loop::ShellLoop::default();
+    let call = r#"{"command":"cargo test"}"#;
+    for attempt in 0..shell_loop::MAX_IDENTICAL_SHELL_CALLS * 2 {
+        let result = format!(r#"{{"ok":true,"exit_code":0,"stdout":"{attempt}"}}"#);
+        assert!(!guard.observe(call, &result));
+    }
+}

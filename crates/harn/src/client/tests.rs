@@ -69,6 +69,41 @@ async fn next_batch_times_out_when_the_stream_stays_silent() {
     assert!(matches!(err, super::ClientError::Timeout(message) if message == "idle event stream"));
 }
 
+#[tokio::test]
+async fn next_batch_reports_a_body_cut_mid_chunk() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|err| panic!("bind: {err}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|err| panic!("addr: {err}"));
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|err| panic!("accept: {err}"));
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n10\r\nabc")
+            .await;
+    });
+    let mut live = EventStream::open(&format!("http://{addr}"), 0)
+        .await
+        .unwrap_or_else(|err| panic!("open: {err}"));
+    let err = match live.next_batch().await {
+        Ok(_) => panic!("cut body was accepted"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, super::ClientError::Connection(message) if message.contains("error decoding response body")),
+        "{err}"
+    );
+    let _ = server.await;
+}
+
 #[test]
 fn display_lines_have_no_newline() {
     let info = format_info(&ServerInfo {

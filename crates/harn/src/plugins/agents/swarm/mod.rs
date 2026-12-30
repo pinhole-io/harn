@@ -45,7 +45,7 @@ pub(crate) use fail::{
 pub(super) use fail::{fail_dependents_of_failed_tasks, names_saved};
 #[cfg(test)]
 use failure::failure_text;
-pub(super) use failure::{MAX_SHELL_FAILURES, format_shell_failure};
+pub(super) use failure::{MAX_SHELL_FAILURES, format_shell_failure, format_shell_loop};
 pub(crate) use report::apply_report;
 pub(super) use report::is_judge;
 #[cfg(test)]
@@ -283,6 +283,9 @@ pub(crate) struct SwarmTask {
     pub(crate) consecutive_same_failure: u32,
     #[serde(default)]
     pub(crate) last_failure_key: String,
+    /// Consecutive implementer retries that used no file edit tool.
+    #[serde(default)]
+    pub(crate) idle_retries: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +316,8 @@ pub(crate) enum ChildOutcome {
     Failed,
     Cancelled,
     TimedOut,
+    /// The child repeated the same shell call with the same result.
+    Looped,
 }
 
 #[derive(Clone, Debug)]

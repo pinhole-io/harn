@@ -19,15 +19,7 @@ pub(super) fn single_line_redacted(text: &str, max_bytes: usize) -> String {
 
 /// Format a failed or refused shell tool event with bounded, redacted detail.
 pub(in super::super) fn format_shell_failure(arguments: &str, error: &str, result: &str) -> String {
-    let command = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
+    let command = shell_command(arguments);
     let reason = if !error.trim().is_empty() {
         error.trim().to_string()
     } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(result) {
@@ -65,6 +57,31 @@ pub(in super::super) fn format_shell_failure(arguments: &str, error: &str, resul
         (true, false) => why,
         (false, true) => format!("{cmd}: failed"),
         (false, false) => format!("{cmd}: {why}"),
+    }
+}
+
+fn shell_command(arguments: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// Marks a task that stopped because its child looped.
+pub(super) const LOOPED_PREFIX: &str = "Stopped: the child repeated the same shell command";
+
+/// Describe a looping child with its bounded, redacted command.
+pub(in super::super) fn format_shell_loop(arguments: &str) -> String {
+    let command = single_line_redacted(&shell_command(arguments), MAX_SHELL_CMD_BYTES);
+    if command.is_empty() {
+        format!("{LOOPED_PREFIX}.")
+    } else {
+        format!("{LOOPED_PREFIX}: {command}")
     }
 }
 

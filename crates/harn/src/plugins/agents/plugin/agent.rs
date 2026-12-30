@@ -23,6 +23,11 @@ impl Tool for AgentsTool {
             .filter(|action| !action.is_empty())
             .or_else(|| implied_action(&arguments))
             .ok_or_else(|| invalid("action is required"))?;
+        if matches!(action, "wait" | "list" | "status" | "log")
+            && self.coordinator.in_lead_graph(&self.parent_id)
+        {
+            return Ok(lead_handoff());
+        }
         match action {
             "spawn" => {
                 let cap = self.coordinator.parallel_cap().await;
@@ -68,36 +73,26 @@ impl Tool for AgentsTool {
                     "agents": records.iter().map(public_record).collect::<Vec<_>>()
                 }))
             }
-            "list" => {
-                if self.coordinator.in_lead_graph(&self.parent_id) {
-                    let records = self.coordinator.list(&self.parent_id).await;
-                    return Ok(Value::Array(
+            "list" => match self.snapshot().await? {
+                None => Ok(finished_agents()),
+                Some(records) => {
+                    self.mark_told(
+                        !records.is_empty(),
+                        records.iter().all(|record| record.state.terminal()),
+                    );
+                    self.mark_inspected(
+                        records
+                            .iter()
+                            .filter(|record| record.state.terminal())
+                            .map(|record| record.id.as_str()),
+                    );
+                    Ok(Value::Array(
                         self.coordinator
                             .public_records_for(&self.parent_id, &records)
                             .await,
-                    ));
+                    ))
                 }
-                match self.snapshot().await? {
-                    None => Ok(finished_agents()),
-                    Some(records) => {
-                        self.mark_told(
-                            !records.is_empty(),
-                            records.iter().all(|record| record.state.terminal()),
-                        );
-                        self.mark_inspected(
-                            records
-                                .iter()
-                                .filter(|record| record.state.terminal())
-                                .map(|record| record.id.as_str()),
-                        );
-                        Ok(Value::Array(
-                            self.coordinator
-                                .public_records_for(&self.parent_id, &records)
-                                .await,
-                        ))
-                    }
-                }
-            }
+            },
             "status" => {
                 let id = call_id(&arguments)?;
                 // An unknown id is an error. The finished-snapshot guard must not hide it.
@@ -107,17 +102,6 @@ impl Tool for AgentsTool {
                         .unstarted_task_status(&self.parent_id, id)
                         .await
                         .ok_or_else(|| invalid(error));
-                }
-                if self.coordinator.in_lead_graph(&self.parent_id) {
-                    let record = self
-                        .coordinator
-                        .status(&self.parent_id, id)
-                        .await
-                        .map_err(invalid)?;
-                    return Ok(self
-                        .coordinator
-                        .public_record_for(&self.parent_id, &record)
-                        .await);
                 }
                 let records = self.settled_records().await?;
                 let record = self
@@ -144,13 +128,6 @@ impl Tool for AgentsTool {
             "wait" => {
                 // `wait` looks up one id. A second id is not a repeat of the first reply.
                 let ids = agent_ids(&arguments)?;
-                if self.coordinator.in_lead_graph(&self.parent_id) {
-                    return Ok(json!({
-                        "ok": true,
-                        "handoff": true,
-                        "message": "Orchestrate graph manages this wave. Stop calling tools and return now."
-                    }));
-                }
                 let mut records = Vec::with_capacity(ids.len());
                 for id in &ids {
                     records.push(
@@ -342,6 +319,16 @@ pub(super) fn agents_parameters(orchestrate: bool, cap: usize) -> Value {
         &brief,
     );
     schema
+}
+
+/// End the lead tool loop so the orchestrate graph can wait for the wave.
+fn lead_handoff() -> Value {
+    json!({
+        "ok": true,
+        "handoff": true,
+        "close_tools": true,
+        "message": "Orchestrate graph manages this wave. Stop calling tools and return now."
+    })
 }
 
 pub(super) fn finished_agents() -> Value {

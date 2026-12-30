@@ -203,7 +203,12 @@ pub(super) fn brief_fields() -> Value {
             "description": "Omit this to use the role list. Explorer and reviewer: read, ls, grep. Tester adds shell. Implementer adds write, apply_patch, delete, and shell. Names outside the role are dropped. A list that keeps no tool is rejected. Call manage_worktrees from the parent."
         },
         "output_format": {"type": "string", "minLength": 1, "maxLength": 1024},
-        "definition_of_done": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "definition_of_done": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "The state that must be true when the task is done. Judges check this state."
+        },
         "dependency": {
             "type": "string",
             "enum": ["independent", "dependent"],

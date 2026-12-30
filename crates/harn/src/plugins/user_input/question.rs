@@ -7,7 +7,12 @@ const MAX_OPTION_COUNT: usize = 64;
 const MAX_OPTION_VALUE_BYTES: usize = 256;
 /// Human label for a select choice. Models often write a short paragraph here.
 const MAX_OPTION_LABEL_BYTES: usize = 4 * 1024;
-const INVALID_INPUT: &str = "invalid input";
+const INVALID_PROMPT: &str = "prompt must be non-empty text of at most 16 KiB with no control characters except line breaks and tabs";
+const INVALID_KIND: &str = "kind must be text, boolean, or select";
+const INVALID_OPTIONS: &str = "select needs 1 to 64 options, each with value and label";
+const INVALID_OPTION_VALUE: &str =
+    "each option value must be a unique one-line string of at most 256 bytes";
+const INVALID_OPTION_LABEL: &str = "each option label must be non-empty text of at most 4 KiB with no control characters except line breaks and tabs";
 
 pub(crate) enum InputQuestion {
     Text {
@@ -125,16 +130,18 @@ pub(crate) enum ApprovalScope {
 }
 
 pub(crate) fn parse_question(arguments: &serde_json::Value) -> Result<InputQuestion, &'static str> {
-    let object = arguments.as_object().ok_or(INVALID_INPUT)?;
+    let object = arguments
+        .as_object()
+        .ok_or("ask_user arguments must be an object")?;
     let prompt = object
         .get("prompt")
         .and_then(serde_json::Value::as_str)
-        .ok_or(INVALID_INPUT)?;
-    valid_text(prompt, MAX_PROMPT_BYTES)?;
+        .filter(|prompt| valid_display_text(prompt, MAX_PROMPT_BYTES))
+        .ok_or(INVALID_PROMPT)?;
     let kind = object
         .get("kind")
         .and_then(serde_json::Value::as_str)
-        .ok_or(INVALID_INPUT)?;
+        .ok_or(INVALID_KIND)?;
     match kind {
         "text" => Ok(InputQuestion::Text {
             prompt: prompt.to_string(),
@@ -150,33 +157,33 @@ pub(crate) fn parse_question(arguments: &serde_json::Value) -> Result<InputQuest
             prompt: prompt.to_string(),
             options: parse_options(object.get("options"))?,
         }),
-        _ => Err(INVALID_INPUT),
+        _ => Err(INVALID_KIND),
     }
 }
 
 fn parse_options(value: Option<&serde_json::Value>) -> Result<Vec<InputOption>, &'static str> {
     let values = value
         .and_then(serde_json::Value::as_array)
-        .ok_or(INVALID_INPUT)?;
+        .ok_or(INVALID_OPTIONS)?;
     if values.is_empty() || values.len() > MAX_OPTION_COUNT {
-        return Err(INVALID_INPUT);
+        return Err(INVALID_OPTIONS);
     }
     let mut seen = Vec::with_capacity(values.len());
     let mut options = Vec::with_capacity(values.len());
     for item in values {
-        let object = item.as_object().ok_or(INVALID_INPUT)?;
+        let object = item.as_object().ok_or(INVALID_OPTIONS)?;
         let value = object
             .get("value")
             .and_then(serde_json::Value::as_str)
-            .ok_or(INVALID_INPUT)?;
+            .filter(|value| valid_text(value, MAX_OPTION_VALUE_BYTES))
+            .ok_or(INVALID_OPTION_VALUE)?;
         let label = object
             .get("label")
             .and_then(serde_json::Value::as_str)
-            .ok_or(INVALID_INPUT)?;
-        valid_text(value, MAX_OPTION_VALUE_BYTES)?;
-        valid_text(label, MAX_OPTION_LABEL_BYTES)?;
+            .filter(|label| valid_display_text(label, MAX_OPTION_LABEL_BYTES))
+            .ok_or(INVALID_OPTION_LABEL)?;
         if seen.iter().any(|item| item == value) {
-            return Err(INVALID_INPUT);
+            return Err(INVALID_OPTION_VALUE);
         }
         seen.push(value.to_string());
         options.push(InputOption {
@@ -187,15 +194,17 @@ fn parse_options(value: Option<&serde_json::Value>) -> Result<Vec<InputOption>, 
     Ok(options)
 }
 
-fn valid_text(value: &str, max_bytes: usize) -> Result<(), &'static str> {
-    if value.is_empty()
-        || value.len() > max_bytes
-        || value.as_bytes().contains(&0)
-        || value.chars().any(char::is_control)
-    {
-        return Err(INVALID_INPUT);
-    }
-    Ok(())
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+/// Text the user reads. Models write paragraphs here, so line breaks and tabs pass.
+fn valid_display_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && !value
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
 }
 
 pub(crate) fn valid_answer(value: &str) -> bool {

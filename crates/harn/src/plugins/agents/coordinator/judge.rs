@@ -183,12 +183,8 @@ impl AgentCoordinator {
                 } else {
                     let id = unique_id();
                     let label = auto_judge_label("Review", &label_hint, &mut used_labels);
-                    let diff_word = match &key {
-                        JudgeGroupKey::Shared => "workspace diff",
-                        JudgeGroupKey::Named(_) | JudgeGroupKey::Isolated(_) => "branch diff",
-                    };
                     let objective = format!(
-                        "Review the {diff_word} for `{summary_titles}` against the original objectives and criteria.\nOriginal objectives:\n{objectives}"
+                        "Review the work for `{summary_titles}` in this {place_word} against the original objectives and criteria.\nOriginal objectives:\n{objectives}"
                     )
                     .chars()
                     .take(2_048)
@@ -203,7 +199,7 @@ impl AgentCoordinator {
                         scope: group_scope,
                         allowed_tools: Vec::new(),
                         output_format: "Review findings ending with `verdict: accept` or `verdict: reject`".to_string(),
-                        definition_of_done: "Diff matches objective with no defects; end with `verdict: accept` or `verdict: reject`".to_string(),
+                        definition_of_done: "The work meets the implementer's criteria with no defects; end with `verdict: accept` or `verdict: reject`".to_string(),
                         dependency: Dependency::Dependent,
                         depends_on: reviewer_deps,
                         worktree: judge_worktree,

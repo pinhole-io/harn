@@ -13,13 +13,22 @@ pub(crate) async fn dispatch(command: Command, debug: bool) -> Result<(), CliErr
         Command::Acp { url } => harn::acp::run(resolve_url(url.url)?, debug)
             .await
             .map_err(CliError::Acp),
-        Command::Server { host, port, model } => {
+        Command::Server {
+            host,
+            port,
+            model,
+            acp_lease,
+        } => {
             let config = Config::load(CliOverrides {
                 host: host.as_deref(),
                 port,
                 model: model.as_deref(),
             })?;
-            serve_config(&config).await?;
+            if acp_lease {
+                harn::serve_leased_config(&config).await?;
+            } else {
+                serve_config(&config).await?;
+            }
             Ok(())
         }
         Command::Lua { command } => match command {

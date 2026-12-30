@@ -89,12 +89,26 @@ pub async fn serve(
         lua_permissions: &harn_lua::PermissionSpec::default(),
         lua_package_permissions: &harn_lua::PermissionSpec::default(),
         lua_policy: &harn_lua::PolicySpec::default(),
+        lease: None,
     })
     .await
 }
 
 /// Serve with the complete loaded configuration and a writable file layer.
 pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
+    serve_with_lease(config, None).await
+}
+
+/// Serve like [`serve_config`] and stop when the last `harn acp` client exits.
+pub async fn serve_leased_config(config: &crate::Config) -> Result<(), ServeError> {
+    let lease = super::lease::lease_path(config.listen.port());
+    serve_with_lease(config, Some(lease)).await
+}
+
+async fn serve_with_lease(
+    config: &crate::Config,
+    lease: Option<std::path::PathBuf>,
+) -> Result<(), ServeError> {
     let store = match config.file_store() {
         Ok(store) => Some(Arc::new(store)),
         Err(crate::ConfigError::PathUnavailable) => None,
@@ -124,6 +138,7 @@ pub async fn serve_config(config: &crate::Config) -> Result<(), ServeError> {
         lua_permissions: &config.lua_permissions,
         lua_package_permissions: &config.lua_package_permissions,
         lua_policy: &config.lua_policy,
+        lease,
     })
     .await
 }
@@ -148,6 +163,7 @@ struct ServeConfig<'a> {
     lua_permissions: &'a harn_lua::PermissionSpec,
     lua_package_permissions: &'a harn_lua::PermissionSpec,
     lua_policy: &'a harn_lua::PolicySpec,
+    lease: Option<std::path::PathBuf>,
 }
 
 async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
@@ -171,6 +187,7 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         lua_permissions,
         lua_package_permissions,
         lua_policy,
+        lease,
     } = config;
     if !addr.ip().is_loopback() {
         tracing::warn!("refused non-loopback bind");
@@ -237,6 +254,23 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
     tracing::info!(%bound, "listening");
     let force = shutdown.clone();
     let wait = shutdown.clone();
+    let idle = lease.map(|path| {
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let held = match super::lease::wait_for_idle(&path).await {
+                Ok(held) => {
+                    tracing::info!("last acp client exited");
+                    Some(held)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "acp lease failed");
+                    None
+                }
+            };
+            stop.cancel();
+            held
+        })
+    });
     tokio::spawn(async move {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -274,6 +308,10 @@ async fn serve_inner(config: ServeConfig<'_>) -> Result<(), ServeError> {
         Err(err) => tracing::warn!(error = %err, "server stopped"),
     }
     cleanup.shutdown_resources().await;
+    if let Some(idle) = idle {
+        idle.abort();
+        drop(idle.await);
+    }
     result
 }
 

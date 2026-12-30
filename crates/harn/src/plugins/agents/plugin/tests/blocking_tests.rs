@@ -34,17 +34,19 @@ async fn lead_graph_wait_returns_handoff_without_blocking() {
     .unwrap_or_else(|error| panic!("wait: {error:?}"));
     assert_eq!(waited["handoff"], true);
     assert_eq!(waited["ok"], true);
-    let listed = tool
-        .call(json!({"action": "list"}))
-        .await
-        .unwrap_or_else(|error| panic!("list: {error:?}"));
-    assert!(listed.is_array(), "{listed}");
-    assert_eq!(listed[0]["id"], "agent-run");
-    let status = tool
-        .call(json!({"action": "status", "id": "agent-run"}))
-        .await
-        .unwrap_or_else(|error| panic!("status: {error:?}"));
-    assert_eq!(status["id"], "agent-run");
+    assert_eq!(waited["close_tools"], true);
+    for poll in [
+        json!({"action": "list"}),
+        json!({"action": "status", "id": "agent-run"}),
+        json!({"action": "status", "id": "unknown-run"}),
+        json!({"action": "log"}),
+    ] {
+        let reply = tokio::time::timeout(std::time::Duration::from_millis(300), tool.call(poll))
+            .await
+            .unwrap_or_else(|error| panic!("poll must not block: {error:?}"))
+            .unwrap_or_else(|error| panic!("poll: {error:?}"));
+        assert_eq!(reply, waited);
+    }
     drop(guard);
 
     super::super::super::coordinator::seed_records_for_test(

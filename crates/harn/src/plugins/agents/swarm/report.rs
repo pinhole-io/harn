@@ -1,5 +1,6 @@
 use super::child_git::clip_chars_ellipsis;
 use super::coding_settle::settle_coding;
+use super::fail::rerun_inconclusive_tester;
 use super::failure::{failure_text, has_line};
 use super::*;
 
@@ -24,6 +25,20 @@ pub(crate) fn apply_report(
     run.tasks[index].last_shell_ok = report.last_shell_ok;
     let role = run.tasks[index].brief.role;
     let spec = role.spec();
+    if spec.awaits_verify
+        && let Some(task) = run.tasks.get_mut(index)
+        && task.retries > 0
+    {
+        let edited = report
+            .tools
+            .iter()
+            .any(|name| matches!(name.as_str(), "write" | "apply_patch" | "delete"));
+        task.idle_retries = if edited {
+            0
+        } else {
+            task.idle_retries.saturating_add(1)
+        };
+    }
     match report.outcome {
         ChildOutcome::Cancelled => {
             run.tasks[index].status = TaskStatus::Stopped;
@@ -32,6 +47,12 @@ pub(crate) fn apply_report(
         ChildOutcome::Failed | ChildOutcome::TimedOut => {
             run.tasks[index].status = TaskStatus::Failed;
             run.tasks[index].failure = failure_text(report);
+        }
+        ChildOutcome::Looped => {
+            if let Some(task) = run.tasks.get_mut(index) {
+                task.status = TaskStatus::Failed;
+                task.failure = report.text.clone();
+            }
         }
         ChildOutcome::Completed => {
             let passed = report_passed(run, index, spec, report);
@@ -45,6 +66,9 @@ pub(crate) fn apply_report(
             } else {
                 run.tasks[index].status = TaskStatus::Failed;
                 run.tasks[index].failure = failure_text(report);
+                if !already_stopped {
+                    rerun_inconclusive_tester(run, index);
+                }
             }
         }
     }
@@ -197,6 +221,13 @@ pub(super) fn repeated_failure_report(failure: &str) -> String {
     }
     let clipped = clip_chars_ellipsis(trimmed, MAX_STOP_REASON_CHARS);
     format!("Failed: repeated identical failure; branch is unmerged.\n\n{clipped}")
+}
+
+pub(super) fn idle_retry_report(failure: &str) -> String {
+    let clipped = clip_chars_ellipsis(failure.trim(), MAX_STOP_REASON_CHARS);
+    format!(
+        "Stopped: retries made no file edits and the judges still rejected the work.\n\n{clipped}"
+    )
 }
 
 pub(super) fn is_submit_rejection(steps: u32, tokens: u32, failure: &str) -> bool {

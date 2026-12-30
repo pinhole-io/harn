@@ -1,8 +1,13 @@
 use super::child_git::clip_chars_ellipsis;
-use super::fail::{reset_judges, retry_implementer, role_tools_error};
+use super::fail::{
+    is_stuck_judge, reset_judges, retry_implementer, retry_rejected, role_tools_error,
+};
+use super::failure::LOOPED_PREFIX;
 use super::report::{MAX_STOP_REASON_CHARS, is_submit_rejection};
 use super::scope::{MAX_SCOPE_CHARS, clip_chars, optional_text, required_text, string_list};
 use super::*;
+
+pub(super) const DEFAULT_DEFINITION_OF_DONE: &str = "The objective is done.";
 
 pub(crate) fn parse_brief_with(
     value: &serde_json::Value,
@@ -61,7 +66,7 @@ pub(crate) fn parse_brief_with(
         .unwrap_or("A short report.")
         .to_string();
     let definition_of_done = optional_text(value, "definition_of_done")
-        .unwrap_or("The objective is done.")
+        .unwrap_or(DEFAULT_DEFINITION_OF_DONE)
         .to_string();
     let scope = string_list(value, "scope")?;
     let scope = if scope.is_empty() {
@@ -215,6 +220,16 @@ pub(super) fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &
                 task.agent_id.clone(),
             )
         });
+        let judge_stuck = named.as_ref().is_some_and(|(task_id, label, agent_id)| {
+            run.tasks.iter().any(|task| {
+                is_stuck_judge(task)
+                    && task
+                        .brief
+                        .depends_on
+                        .iter()
+                        .any(|dep| names_saved(task_id, label, agent_id, dep))
+            })
+        });
         let judges: Vec<(Role, TaskStatus, String, u32, u32, usize)> = run
             .tasks
             .iter()
@@ -277,7 +292,7 @@ pub(super) fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &
             continue;
         };
         if task.status == TaskStatus::Failed {
-            if task.id == updated_task_id {
+            if task.id == updated_task_id && !task.failure.starts_with(LOOPED_PREFIX) {
                 let failure = task.failure.clone();
                 retry_implementer(task, &failure, limits);
             }
@@ -307,11 +322,11 @@ pub(super) fn settle_coding(run: &mut SwarmRun, updated_task_id: &str, limits: &
                 .map(|(_, _, failure, _, _, _)| failure.clone())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if multi_impl_failure {
+            if multi_impl_failure || judge_stuck {
                 task.status = TaskStatus::Failed;
                 task.failure = failure;
             } else {
-                retry_implementer(task, &failure, limits);
+                retry_rejected(task, &failure, limits);
             }
         }
     }

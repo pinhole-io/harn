@@ -90,6 +90,9 @@ enum Command {
         /// Model ref. Default comes from config.
         #[arg(long)]
         model: Option<String>,
+        /// Stop when the last `harn acp` client exits.
+        #[arg(long, hide = true)]
+        acp_lease: bool,
     },
     /// Print server info.
     Info {

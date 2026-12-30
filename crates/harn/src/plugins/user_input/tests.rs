@@ -67,6 +67,69 @@ fn accepts_long_select_labels() {
     ));
 }
 
+#[test]
+fn accepts_multiline_prompts_and_labels() {
+    let prompt = "I found no saved plan.\n\nDo you want me to continue?";
+    let question = parse_question(&serde_json::json!({
+        "prompt": prompt,
+        "kind": "select",
+        "options": [
+            {"value": "proceed", "label": "Yes\n\tWire the URLs"},
+            {"value": "hold", "label": "No\r\nWait for the plan"}
+        ]
+    }));
+    match question {
+        Ok(InputQuestion::Select { prompt: kept, .. }) => assert_eq!(kept, prompt),
+        Ok(_) => panic!("wrong question kind"),
+        Err(err) => panic!("multiline question: {err}"),
+    }
+}
+
+#[test]
+fn rejects_control_characters_outside_line_breaks() {
+    for arguments in [
+        serde_json::json!({"prompt": "Color\u{1b}[2J", "kind": "text"}),
+        serde_json::json!({"prompt": "Color\u{0}", "kind": "text"}),
+        serde_json::json!({
+            "prompt": "Color",
+            "kind": "select",
+            "options": [{"value": "r\ned", "label": "Red"}]
+        }),
+        serde_json::json!({
+            "prompt": "Color",
+            "kind": "select",
+            "options": [{"value": "red", "label": "Red\u{7}"}]
+        }),
+    ] {
+        assert!(parse_question(&arguments).is_err(), "{arguments}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_question_returns_to_the_model() {
+    use crate::turns::TurnPlugin;
+
+    let plugin = super::UserInput::new(Arc::new(InputBroker::new()));
+    let tools = plugin.tools();
+    let Some(tool) = tools.first() else {
+        panic!("missing ask_user tool");
+    };
+    let result = tool
+        .call(serde_json::json!({"prompt": "Color", "kind": "select"}))
+        .await;
+    match result {
+        Ok(value) => {
+            assert_eq!(value["ok"], false);
+            assert!(
+                value["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty())
+            );
+        }
+        Err(err) => panic!("malformed question ended the turn: {err}"),
+    }
+}
+
 #[tokio::test]
 async fn answer_releases_the_waiting_tool() {
     let broker = Arc::new(InputBroker::new());

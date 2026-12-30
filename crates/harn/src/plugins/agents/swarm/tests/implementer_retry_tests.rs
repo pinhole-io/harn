@@ -197,3 +197,89 @@ fn zero_step_judge_submit_rejection_does_not_retry_implementer() {
         run.tasks[0].failure
     );
 }
+
+fn implementer_report(tools: &[&str]) -> ChildReport {
+    ChildReport {
+        outcome: ChildOutcome::Completed,
+        text: "checked the wiring".to_string(),
+        tools: tools.iter().map(|name| (*name).to_string()).collect(),
+        shell_ok: true,
+        shell_failed: false,
+        last_shell_ok: true,
+        shell_failures: Vec::new(),
+        prompt_tokens: 4,
+        steps: 1,
+    }
+}
+
+fn judged_run() -> SwarmRun {
+    let mut run = new_run("run-idle".to_string(), "fix");
+    run.tasks.push(task(
+        "impl",
+        Role::Implementer,
+        Dependency::Independent,
+        &[],
+    ));
+    run.tasks
+        .push(task("test", Role::Tester, Dependency::Dependent, &["impl"]));
+    run
+}
+
+fn reject_attempt(run: &mut SwarmRun, tools: &[&str], reason: &str, limits: &SwarmLimits) {
+    apply_report(run, "impl", &implementer_report(tools), limits);
+    let mut rejected = implementer_report(&["shell"]);
+    rejected.text = format!("{reason}\nverdict: reject");
+    apply_report(run, "test", &rejected, limits);
+}
+
+#[test]
+fn two_idle_retries_stop_the_implementer() {
+    let limits = SwarmLimits::default();
+    let mut run = judged_run();
+    reject_attempt(&mut run, &["write"], "first rejection", &limits);
+    reject_attempt(&mut run, &["read", "shell"], "second rejection", &limits);
+    assert_eq!(run.tasks[0].status, TaskStatus::Pending);
+    assert_eq!(run.tasks[0].retries, 2);
+
+    reject_attempt(&mut run, &["read", "shell"], "third rejection", &limits);
+    assert_eq!(run.status, RunStatus::Active);
+    assert_eq!(run.tasks[0].status, TaskStatus::Failed);
+    assert_eq!(run.tasks[0].retries, 2);
+    assert!(
+        run.tasks[0].failure.contains("third rejection"),
+        "{}",
+        run.tasks[0].failure
+    );
+}
+
+#[test]
+fn an_edit_resets_the_idle_retry_count() {
+    let limits = SwarmLimits::default();
+    let mut run = judged_run();
+    reject_attempt(&mut run, &["write"], "first rejection", &limits);
+    reject_attempt(&mut run, &["read"], "second rejection", &limits);
+    reject_attempt(&mut run, &["apply_patch"], "third rejection", &limits);
+    reject_attempt(&mut run, &["read"], "fourth rejection", &limits);
+    assert_eq!(run.tasks[0].status, TaskStatus::Pending);
+    assert_eq!(run.tasks[0].retries, 4);
+}
+
+#[test]
+fn a_reset_judge_drops_its_old_failure() {
+    let limits = SwarmLimits::default();
+    let mut run = judged_run();
+    reject_attempt(&mut run, &["write"], "first rejection", &limits);
+    assert_eq!(run.tasks[1].status, TaskStatus::Pending);
+    assert!(run.tasks[1].failure.is_empty(), "{}", run.tasks[1].failure);
+    assert!(run.tasks[0].failure.contains("first rejection"));
+}
+
+#[test]
+fn a_retry_prompt_carries_the_earlier_result() {
+    let limits = SwarmLimits::default();
+    let mut run = judged_run();
+    reject_attempt(&mut run, &["write"], "first rejection", &limits);
+    let prompt = child_prompt(&run, &run.tasks[0], &harn_lua::PolicySpec::default());
+    assert!(prompt.contains("checked the wiring"), "{prompt}");
+    assert!(prompt.contains("one-time steps"), "{prompt}");
+}

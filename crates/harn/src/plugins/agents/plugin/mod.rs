@@ -24,7 +24,8 @@ use task_brief::{spawn_tasks, swarm_briefs};
 
 const AGENTS_DESCRIPTION_REST: &str = "\
 `prompt` is the task. `objective` may replace `prompt`. \
-Optional fields are `scope`, `context`, `worktree`, and `depends_on`. \
+Optional fields are `scope`, `context`, `definition_of_done`, `worktree`, and `depends_on`. \
+Set `definition_of_done` to the state that must be true at the end. Judges check that state. \
 Omit `scope` to use the workspace root. \
 `context` holds plan steps, file paths, or prior findings the child needs. \
 Harn attaches the original user request to the child prompt. \

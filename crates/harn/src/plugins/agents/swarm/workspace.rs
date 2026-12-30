@@ -95,6 +95,7 @@ pub(crate) fn new_task(id: String, brief: Brief) -> SwarmTask {
         last_shell_ok: false,
         consecutive_same_failure: 0,
         last_failure_key: String::new(),
+        idle_retries: 0,
     }
 }
 

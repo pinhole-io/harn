@@ -23,9 +23,9 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 /// Serve ACP on stdio. Start the loopback server when `/health` fails.
 pub async fn run(base_url: String, debug: bool) -> Result<(), String> {
     init_acp_tracing(debug)?;
-    let started = server::ensure_server(&base_url).await?;
+    let lease = server::ensure_server(&base_url).await?;
     let result = agent::serve(base_url, agent_client_protocol::Stdio::new()).await;
-    drop(started);
+    drop(lease);
     result.map_err(|err| err.to_string())
 }
 

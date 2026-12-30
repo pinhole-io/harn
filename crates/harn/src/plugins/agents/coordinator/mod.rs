@@ -29,6 +29,7 @@ mod enqueue;
 mod judge;
 mod merge;
 mod ready;
+mod shell_loop;
 mod swarm_turn;
 mod unstarted_cancel;
 mod wave;

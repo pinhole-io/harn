@@ -9,6 +9,11 @@ pub(super) async fn next_frame(
         return None;
     }
     if let Some(frame) = state.gap.take() {
+        tracing::warn!(
+            conversation_id = state.conversation_id.as_str(),
+            last_seq = state.last_seq,
+            "event stream gap"
+        );
         log_frame(&frame);
         return Some((Ok(frame), state));
     }
@@ -19,7 +24,10 @@ pub(super) async fn next_frame(
     }
     loop {
         tokio::select! {
-            () = state.shutdown.cancelled() => return None,
+            () = state.shutdown.cancelled() => {
+                log_stream_end(&state, "shutdown");
+                return None;
+            }
             received = state.rx.recv() => {
                 match received {
                     Ok(event) => {
@@ -31,6 +39,7 @@ pub(super) async fn next_frame(
                         return Some((Ok(event.frame), state));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        log_stream_end(&state, "lagged");
                         state.stop = true;
                         let frame = match error_frame_for(EVENT_LAGGED, &state.conversation_id) {
                             Ok(frame) => frame,
@@ -39,10 +48,23 @@ pub(super) async fn next_frame(
                         log_frame(&frame);
                         return Some((Ok(frame), state));
                     }
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        log_stream_end(&state, "closed");
+                        return None;
+                    }
                 }
             }
         }
+    }
+}
+
+fn log_stream_end(state: &StreamState, reason: &'static str) {
+    let conversation_id = state.conversation_id.as_str();
+    let last_seq = state.last_seq;
+    if reason == "lagged" {
+        tracing::warn!(conversation_id, last_seq, reason, "event stream ended");
+    } else {
+        tracing::info!(conversation_id, last_seq, reason, "event stream ended");
     }
 }
 

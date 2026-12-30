@@ -63,10 +63,16 @@ fn run_command_accepts_a_query() {
 fn server_command_still_parses() {
     let cli = parse(&["harn", "server", "--port", "4097"]);
     match cli.command {
-        Some(Command::Server { host, port, model }) => {
+        Some(Command::Server {
+            host,
+            port,
+            model,
+            acp_lease,
+        }) => {
             assert!(host.is_none());
             assert_eq!(port, Some(4097));
             assert!(model.is_none());
+            assert!(!acp_lease);
         }
         Some(_) => panic!("expected server"),
         None => panic!("expected server"),

@@ -101,8 +101,11 @@ options is required for select only. default is a boolean and applies only to bo
         &self,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, ToolInvokeError> {
-        let question = parse_question(&arguments)
-            .map_err(|message| ToolInvokeError::handler(message, Some("plugin".to_string())))?;
+        // A handler error ends the turn. Return a bad question so the model can fix it.
+        let question = match parse_question(&arguments) {
+            Ok(question) => question,
+            Err(message) => return Ok(serde_json::json!({"ok": false, "error": message})),
+        };
         match self.broker.request(question).await {
             Ok(InputAnswer::Text(value)) => Ok(serde_json::json!({
                 "ok": true,
