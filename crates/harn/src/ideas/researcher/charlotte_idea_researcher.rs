@@ -4,13 +4,17 @@ use super::*;
 impl IdeaResearcher for CharlotteIdeaResearcher {
     async fn research_pass(
         &self,
-        pass: ResearchPassKind,
-        topic: &str,
-        round: u32,
-        prior_notes: &str,
+        request: &ResearchPassRequest,
     ) -> Result<ResearchPassOutput, IdeaError> {
+        let _permit = self
+            .research_slots
+            .acquire()
+            .await
+            .map_err(|_| IdeaError::Researcher("research semaphore closed".to_string()))?;
+        let pass = request.pass;
+        let round = request.round;
         let pass_t0 = Instant::now();
-        let (query, graph_prompt) = pass_queries(pass, topic, round, prior_notes);
+        let (query, graph_prompt) = pass_queries(request);
         let mut sources = Vec::new();
         let mut seen_urls = HashSet::new();
         let mut sections = Vec::new();
@@ -63,7 +67,8 @@ impl IdeaResearcher for CharlotteIdeaResearcher {
             }
         }
 
-        // 2. Run Charlotte's research graph (web + paper_search + paper_read).
+        // 2. Run Charlotte's single research graph (web + paper_search + paper_read).
+        // Topic fan-out stays in the ideas engine so this pass does not nest graphs.
         let captured_sources: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_sources = Arc::clone(&captured_sources);
         let graph_t0 = Instant::now();

@@ -14,18 +14,20 @@ use charlotte::{
 };
 use porque::ideas::{
     IdeaError, IdeaResearcher, IdeaSource, PriorWorkCandidate, PriorWorkCheck, ResearchPassKind,
-    ResearchPassOutput,
+    ResearchPassOutput, ResearchPassRequest,
 };
 use superglue::chat::ChatOptions;
 use superglue::http::HttpClient;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 mod charlotte_idea_researcher;
 
 const MAX_GRAPH_ROUNDS: u32 = 6;
 const MAX_CACHED_PAPERS_PER_PASS: usize = 2;
-const MAX_PRIOR_NOTES_CHARS: usize = 600;
+const MAX_PRIOR_NOTES_CHARS: usize = 2_400;
 const MAX_NOTES_CHARS: usize = 8_000;
+const DEFAULT_MAX_PARALLEL_RESEARCH: usize = 8;
 
 /// Research adapter connecting Porque's ideas engine to Charlotte web search,
 /// paper search/reading, `find_prior_work`, and the Qdrant paper library.
@@ -37,6 +39,7 @@ pub struct CharlotteIdeaResearcher {
     chat_options: ChatOptions,
     embedder: Arc<dyn TextEmbedder>,
     library: Option<Arc<PaperLibrary>>,
+    research_slots: Arc<Semaphore>,
 }
 
 impl CharlotteIdeaResearcher {
@@ -56,6 +59,7 @@ impl CharlotteIdeaResearcher {
             chat_options,
             embedder,
             library,
+            research_slots: Arc::new(Semaphore::new(DEFAULT_MAX_PARALLEL_RESEARCH)),
         }
     }
 
@@ -171,14 +175,10 @@ impl CharlotteIdeaResearcher {
 
 fn noop_plan(_: &str) {}
 
-fn pass_queries(
-    pass: ResearchPassKind,
-    topic: &str,
-    round: u32,
-    prior_notes: &str,
-) -> (String, String) {
-    let trimmed = topic.trim();
-    let (base_query, pass_goal) = match pass {
+fn pass_queries(request: &ResearchPassRequest) -> (String, String) {
+    let trimmed = request.search_topic();
+    let parent = request.topic.trim();
+    let (base_query, pass_goal) = match request.pass {
         ResearchPassKind::Topic => (trimmed.to_string(), trimmed.to_string()),
         ResearchPassKind::AnalogousDomains => (
             format!("{trimmed} analogous domains"),
@@ -192,11 +192,29 @@ fn pass_queries(
         ),
     };
     let mut graph_prompt = format!(
-        "Research pass ({}, round {round}): {pass_goal}\n\
+        "Research pass ({}, round {}): {pass_goal}\n\
+         Parent topic: {parent}\n\
          Use papers and web sources. Report concrete mechanisms, failure modes, and exact source URLs.",
-        pass.as_str()
+        request.pass.as_str(),
+        request.round
     );
-    let trimmed_prior = prior_notes.trim();
+    if let Some(facet) = request
+        .facet_question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        graph_prompt.push_str(&format!("\nFacet question: {facet}"));
+    }
+    if let Some(spark) = request
+        .spark_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        graph_prompt.push_str(&format!("\nSpark follow-up: {spark}"));
+    }
+    let trimmed_prior = request.prior_notes.trim();
     if !trimmed_prior.is_empty() {
         let excerpt: String = trimmed_prior.chars().take(MAX_PRIOR_NOTES_CHARS).collect();
         graph_prompt.push_str("\n\nPrior round notes (avoid repeating obvious findings):\n");

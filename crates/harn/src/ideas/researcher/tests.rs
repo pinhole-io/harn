@@ -147,12 +147,12 @@ async fn research_pass_returns_grounded_sources_and_notes() {
     );
 
     let Ok(pass) = researcher
-        .research_pass(
+        .research_pass(&porque::ideas::ResearchPassRequest::global(
             ResearchPassKind::AnalogousDomains,
             "KV cache eviction",
             1,
             "",
-        )
+        ))
         .await
     else {
         panic!("research pass");
@@ -165,6 +165,40 @@ async fn research_pass_returns_grounded_sources_and_notes() {
             .iter()
             .any(|s| s.url == "https://example.org/kv-cache-eviction")
     );
+}
+
+#[test]
+fn pass_queries_keep_parent_topic_for_facet_and_spark_jobs() {
+    let facet = pass_queries(&porque::ideas::ResearchPassRequest {
+        pass: ResearchPassKind::Topic,
+        topic: "KV cache eviction".into(),
+        facet_id: Some("latency".into()),
+        facet_question: Some("how to keep p95 under 20ms".into()),
+        spark_query: None,
+        round: 1,
+        prior_notes: "constraint: offline".into(),
+    });
+    assert_eq!(facet.0, "how to keep p95 under 20ms");
+    assert!(facet.1.contains("Parent topic: KV cache eviction"));
+    assert!(
+        facet
+            .1
+            .contains("Facet question: how to keep p95 under 20ms")
+    );
+    assert!(facet.1.contains("constraint: offline"));
+
+    let spark = pass_queries(&porque::ideas::ResearchPassRequest {
+        pass: ResearchPassKind::Topic,
+        topic: "KV cache eviction".into(),
+        facet_id: None,
+        facet_question: None,
+        spark_query: Some("wavelet bloom hybrid".into()),
+        round: 2,
+        prior_notes: String::new(),
+    });
+    assert_eq!(spark.0, "wavelet bloom hybrid");
+    assert!(spark.1.contains("Parent topic: KV cache eviction"));
+    assert!(spark.1.contains("Spark follow-up: wavelet bloom hybrid"));
 }
 
 #[test]

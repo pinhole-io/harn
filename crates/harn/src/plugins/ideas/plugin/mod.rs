@@ -24,7 +24,7 @@ const SPEC: PluginSpec = PluginSpec::new(
 const IDEAS_PROMPT: &str = "\
 You have the `ideas_start`, `ideas_read`, and `ideas_outcome` tools. \
 Use `ideas_start` with a concise `topic` to launch a deep background run; it returns a `run_id` immediately. \
-Use `ideas_read` with `run_id` (or omit `run_id` to list recent runs) to inspect stage, counts, queries, and selected ideas. \
+Use `ideas_read` with `run_id` (or omit `run_id` to list recent runs) to inspect stage, counts, queries, decomposition, kept or dropped sparks, and selected ideas. \
 Always report each idea's mechanism, novelty rationale, closest match, test status or user test, and grounded sources. \
 Never treat `passed_automatic_test` as proof; only `ideas_outcome` with `confirmed` promotes an idea.";
 

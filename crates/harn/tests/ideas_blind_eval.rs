@@ -12,7 +12,7 @@ use porque::AgentScope;
 use porque::config::PorqueConfig;
 use porque::ideas::{
     IdeaError, IdeaModelClient, IdeaResearcher, IdeasEngineConfig, PriorWorkCheck,
-    ResearchPassKind, ResearchPassOutput,
+    ResearchPassKind, ResearchPassOutput, ResearchPassRequest,
 };
 use porque::llm::LlmClient;
 
@@ -57,17 +57,11 @@ impl RecordingResearcher {
 impl IdeaResearcher for RecordingResearcher {
     async fn research_pass(
         &self,
-        pass: ResearchPassKind,
-        topic: &str,
-        round: u32,
-        prior_notes: &str,
+        request: &ResearchPassRequest,
     ) -> Result<ResearchPassOutput, IdeaError> {
-        let output = self
-            .inner
-            .research_pass(pass, topic, round, prior_notes)
-            .await?;
+        let output = self.inner.research_pass(request).await?;
         if let Ok(mut guard) = self.passes.lock() {
-            guard.push((pass, output.clone()));
+            guard.push((request.pass, output.clone()));
         }
         Ok(output)
     }
