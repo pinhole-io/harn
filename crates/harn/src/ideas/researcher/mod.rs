@@ -6,15 +6,16 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use charlotte::{
-    DEFAULT_PAPERS_COLLECTION, Paper, PaperLibrary, PaperReadTarget, PaperSearchOptions,
-    PriorWorkOptions, Qdrant, ResearchEvent, ResearchGraphWatch, ResearchNode, SearchConfig,
-    SuperGlueEmbedder, TextEmbedder, UrlPolicy, canonical_paper_id, find_prior_work,
-    http_client_from_env, read_paper, research_chat_options_from, run_research_graph,
-    search_config_from_env, search_papers, url_policy_from_env,
+    DEFAULT_PAPERS_COLLECTION, IdeaInvestigationRequest, Paper, PaperLibrary, PaperReadTarget,
+    PaperSearchOptions, PriorWorkClaim, PriorWorkOptions, PriorWorkSeed, Qdrant, ResearchEvent,
+    ResearchGraphWatch, ResearchNode, SearchConfig, SuperGlueEmbedder, TextEmbedder, UrlPolicy,
+    canonical_paper_id, extract_arxiv_id, find_prior_work, find_prior_work_batch,
+    http_client_from_env, read_paper, research_chat_options_from, run_idea_investigation_with,
+    run_research_graph_with, search_config_from_env, search_papers, url_policy_from_env,
 };
 use porque::ideas::{
-    IdeaError, IdeaResearcher, IdeaSource, PriorWorkCandidate, PriorWorkCheck, ResearchPassKind,
-    ResearchPassOutput, ResearchPassRequest,
+    ClosestMatch, IdeaError, IdeaExpandRequest, IdeaResearcher, IdeaSource, PriorWorkCandidate,
+    PriorWorkCheck, ResearchPassKind, ResearchPassOutput, ResearchPassRequest,
 };
 use superglue::chat::ChatOptions;
 use superglue::http::HttpClient;
@@ -40,6 +41,7 @@ pub struct CharlotteIdeaResearcher {
     embedder: Arc<dyn TextEmbedder>,
     library: Option<Arc<PaperLibrary>>,
     research_slots: Arc<Semaphore>,
+    discovered_sources: Arc<Mutex<Vec<IdeaSource>>>,
 }
 
 impl CharlotteIdeaResearcher {
@@ -60,6 +62,64 @@ impl CharlotteIdeaResearcher {
             embedder,
             library,
             research_slots: Arc::new(Semaphore::new(DEFAULT_MAX_PARALLEL_RESEARCH)),
+            discovered_sources: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn remember_sources(&self, sources: &[IdeaSource]) {
+        if sources.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.discovered_sources.lock() {
+            for source in sources {
+                if guard.iter().any(|seen| seen.url == source.url) {
+                    continue;
+                }
+                guard.push(source.clone());
+            }
+        }
+    }
+
+    fn prior_work_seeds(&self) -> Vec<PriorWorkSeed> {
+        self.discovered_sources
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|source| PriorWorkSeed {
+                        title: source.title.clone(),
+                        url: source.url.clone(),
+                        source: source.source.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn map_prior_work_check(result: charlotte::PriorWorkResult) -> PriorWorkCheck {
+        let matches: Vec<PriorWorkCandidate> = result
+            .matches
+            .into_iter()
+            .map(|m| PriorWorkCandidate {
+                title: m.title,
+                url: m.url,
+                source: m.source,
+                year: m.year,
+                excerpt: m.excerpt.or(m.abstract_text),
+                semantic_score: m.semantic_score,
+            })
+            .collect();
+        let sources_failed: Vec<String> = result
+            .sources_failed
+            .into_iter()
+            .map(|f| format!("{}: {}", f.source, f.reason))
+            .collect();
+        PriorWorkCheck {
+            queries: result.queries,
+            matches,
+            sources_ok: result.sources_ok,
+            sources_failed,
+            incomplete: result.incomplete,
         }
     }
 
@@ -171,6 +231,81 @@ impl CharlotteIdeaResearcher {
             );
         }
     }
+
+    async fn cache_graph_papers(
+        &self,
+        pass: &str,
+        round: u32,
+        sources: &[IdeaSource],
+        sections: &mut Vec<String>,
+    ) {
+        let mut cached = 0usize;
+        for source in sources {
+            if cached >= MAX_CACHED_PAPERS_PER_PASS {
+                break;
+            }
+            if !looks_like_paper_url(&source.url) {
+                continue;
+            }
+            tracing::info!(
+                pass,
+                round,
+                title = %source.title,
+                url = %source.url,
+                "reading and caching graph paper"
+            );
+            let target = PaperReadTarget {
+                url: Some(source.url.clone()),
+                arxiv_id: extract_arxiv_id(&source.url),
+                paper: None,
+            };
+            if let Ok(read) = read_paper(
+                &self.http,
+                &self.policy,
+                &target,
+                charlotte::AGENT_DEFAULT_MAX_MARKDOWN_CHARS,
+            )
+            .await
+            {
+                if let Some(stored_paper) = &read.paper {
+                    self.cache_paper_best_effort(stored_paper, &read.markdown)
+                        .await;
+                } else {
+                    let paper = Paper {
+                        id: String::new(),
+                        title: read.title.clone(),
+                        authors: Vec::new(),
+                        year: None,
+                        venue: None,
+                        url: read.url.clone(),
+                        pdf_url: None,
+                        html_url: None,
+                        abstract_text: None,
+                        doi: None,
+                        arxiv_id: extract_arxiv_id(&read.url),
+                        source: read.source_used.as_str().to_string(),
+                    };
+                    self.cache_paper_best_effort(&paper, &read.markdown).await;
+                }
+                let excerpt: String = read.markdown.chars().take(1_200).collect();
+                if !excerpt.trim().is_empty() {
+                    sections.push(format!(
+                        "### Paper excerpt: {} ({})\n{}",
+                        read.title, read.url, excerpt
+                    ));
+                }
+                cached += 1;
+            }
+        }
+    }
+}
+
+fn looks_like_paper_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("arxiv.org/")
+        || lower.contains("doi.org/")
+        || lower.contains(".pdf")
+        || lower.contains("/pdf/")
 }
 
 fn noop_plan(_: &str) {}
@@ -221,6 +356,52 @@ fn pass_queries(request: &ResearchPassRequest) -> (String, String) {
         graph_prompt.push_str(&excerpt);
     }
     (base_query, graph_prompt)
+}
+
+fn expand_query(request: &IdeaExpandRequest) -> String {
+    format!("{} {}", request.claim.trim(), request.mechanism.trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+fn expand_answers(request: &IdeaExpandRequest) -> Vec<(String, String)> {
+    let mut answers = Vec::new();
+    if !request.prior_notes.trim().is_empty() {
+        let excerpt: String = request
+            .prior_notes
+            .chars()
+            .take(MAX_PRIOR_NOTES_CHARS)
+            .collect();
+        answers.push((
+            "What is already known about this idea?".to_string(),
+            excerpt,
+        ));
+    }
+    if !request.existing_urls.is_empty() {
+        answers.push((
+            "Which sources are already attached to this idea?".to_string(),
+            request.existing_urls.join("\n"),
+        ));
+    }
+    answers
+}
+
+fn extract_http_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw in text.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.' | ';' | '"' | '\''
+            )
+        });
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
 }
 
 fn push_unique_source(

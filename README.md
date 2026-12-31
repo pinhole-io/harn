@@ -666,7 +666,7 @@ Server shutdown closes conversation contexts before it closes the browser host.
 
 ## Ideas engine
 
-The optional `ideas` feature enables `porque` and `charlotte/library` together. It provides shared `CharlotteIdeaResearcher` and `BubblewrapIdeaTester` adapters plus the `ideas` plugin (`ideas_start`, `ideas_read`, `ideas_outcome`).
+The optional `ideas` feature enables `porque` and `charlotte/library` together. It provides shared `CharlotteIdeaResearcher` and `BubblewrapIdeaTester` adapters plus the `ideas` plugin (`ideas_start`, `ideas_read`, `ideas_expand`, `ideas_followups`, `ideas_outcome`).
 
 ```bash
 cargo run -p harn --features ideas -- server
@@ -681,11 +681,13 @@ plugins = ["tools-core", "fetch", "plan", "skills", "sessions", "porque", "ideas
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `ideas_start` | `topic` (required string, 1–500 chars) | Start a deep run asynchronously and return `run_id` |
-| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run's stage, counts, queries, and ideas, or list recent runs |
+| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run's stage, counts, queries, idea rows (`id`, claim, mechanism, status, sources, `parent_idea_id`), and expansion summaries, or list recent runs |
+| `ideas_expand` | `idea_id` (required UUID), `generate_followups` (optional boolean, default `false`) | Expand research on one stored idea and save the cited report; optionally start a follow-on ideas run |
+| `ideas_followups` | `idea_id` (required UUID) | Start a background ideas run that generates refinements and next mechanisms from any stored idea |
 | `ideas_outcome` | `idea_id` (required UUID), `outcome` (`confirmed`, `dismissed`, `tested_ok`, `tested_failed`), `note` (optional string) | Record user feedback or confirmation on one idea |
 
 - Code tests run through `harn_sandbox::start_background` with no network, a clean environment, and one temporary directory.
-- `ideas_start` (`ideas://start`) and `ideas_outcome` (`ideas://outcome/<outcome>`) require explicit approval; `skip_approvals` does not bypass them.
+- `ideas_start` (`ideas://start`), `ideas_expand` (`ideas://expand`), `ideas_followups` (`ideas://followups`), and `ideas_outcome` (`ideas://outcome/<outcome>`) require explicit approval; `skip_approvals` does not bypass them.
 - Real embeddings (`embedder_kind = "openai"` and `OPENAI_API_KEY`) are required.
 
 To run the live 3-topic blind comparison against a single-prompt baseline:

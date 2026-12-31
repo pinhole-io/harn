@@ -73,6 +73,14 @@ impl IdeaResearcher for RecordingResearcher {
     ) -> Result<PriorWorkCheck, IdeaError> {
         self.inner.check_prior_work(claim, mechanism).await
     }
+
+    async fn check_prior_work_batch(
+        &self,
+        topic: &str,
+        claims: &[(String, String)],
+    ) -> Result<Vec<PriorWorkCheck>, IdeaError> {
+        self.inner.check_prior_work_batch(topic, claims).await
+    }
 }
 
 fn format_engine_ideas(ideas: &[porque::ideas::IdeaRecord]) -> String {

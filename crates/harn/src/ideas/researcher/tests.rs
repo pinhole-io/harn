@@ -65,6 +65,36 @@ async fn spawn_searxng_stub() -> (String, tokio::task::JoinHandle<()>) {
                     }]
                 }))
             }),
+        )
+        .route(
+            "/v1/systemone",
+            axum::routing::post(|| async {
+                let mut answers = serde_json::Map::new();
+                answers.insert(
+                    "coherent".into(),
+                    serde_json::json!({ "type": "noul", "noul": 0.96 }),
+                );
+                for index in 0..20 {
+                    answers.insert(
+                        format!("keep_{index}"),
+                        serde_json::json!({ "type": "noul", "noul": 0.96 }),
+                    );
+                }
+                axum::Json(serde_json::json!({
+                    "model": "jev-latest",
+                    "answers": answers,
+                    "usage": { "input_tokens": 8, "output_tokens": 2 }
+                }))
+            }),
+        )
+        .route(
+            "/v1/responses",
+            axum::routing::post(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PLAN: search\\nSYNTHESIS: KV cache eviction reduces memory pressure.\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n",
+                )
+            }),
         );
     let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
         panic!("bind stub listener");
@@ -165,6 +195,63 @@ async fn research_pass_returns_grounded_sources_and_notes() {
             .iter()
             .any(|s| s.url == "https://example.org/kv-cache-eviction")
     );
+}
+
+#[tokio::test]
+async fn expand_idea_research_uses_topic_research_and_existing_sources() {
+    let (uri, handle) = spawn_searxng_stub().await;
+    let Ok(http) = HttpClient::new(superglue::http::ClientConfig::default()) else {
+        panic!("http client");
+    };
+    let search = SearchConfig::new(
+        SearchBackendKind::Searxng,
+        uri.clone(),
+        std::time::Duration::from_millis(10),
+    );
+    let policy = UrlPolicy {
+        allow_host_suffixes: Vec::new(),
+        block_private_ips: false,
+    };
+    let mut creds = superglue::providers::ProviderCredentials::new();
+    creds.insert_key(superglue::providers::ProviderId::TypeSafe, "ts-test");
+    creds.insert_base_url(superglue::providers::ProviderId::TypeSafe, uri.clone());
+    let mut chat = ChatOptions::new(&uri, "test-key", "gpt-test");
+    chat.provider_credentials = Some(Arc::new(creds));
+    let researcher = CharlotteIdeaResearcher::with_components(
+        http,
+        search,
+        policy,
+        chat,
+        Arc::new(FixedEmbedder),
+        None,
+    );
+
+    let request = porque::ideas::IdeaExpandRequest {
+        claim: "KV cache eviction for long prompts".into(),
+        mechanism: "Drop cold attention heads first".into(),
+        prior_notes: "Existing evidence from https://example.org/old-kv".into(),
+        existing_urls: vec!["https://example.org/old-kv".into()],
+    };
+    let query = expand_query(&request);
+    let answers = expand_answers(&request);
+    assert!(query.contains("KV cache eviction for long prompts"));
+    assert!(query.contains("Drop cold attention heads first"));
+    assert!(
+        answers
+            .iter()
+            .any(|(_, answer)| answer.contains("https://example.org/old-kv"))
+    );
+
+    let pass = match researcher.expand_idea_research(&request).await {
+        Ok(pass) => pass,
+        Err(err) => panic!("expand research: {err}"),
+    };
+    handle.abort();
+    assert!(pass.query.contains("KV cache eviction"));
+    assert!(pass.query.contains("Drop cold attention heads"));
+    assert!(!pass.notes.trim().is_empty());
+    assert!(pass.notes.contains("Novelty"));
+    assert!(pass.prior_work_verdict.is_some());
 }
 
 #[test]

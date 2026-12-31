@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use porque::AgentScope;
-use porque::ideas::{IdeaStore, IdeaUserOutcome};
+use porque::ideas::{IdeaExpansion, IdeaRecord, IdeaStore, IdeaUserOutcome};
 use serde_json::{Value, json};
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 use tokio::sync::Mutex;
@@ -22,10 +22,12 @@ const SPEC: PluginSpec = PluginSpec::new(
 );
 
 const IDEAS_PROMPT: &str = "\
-You have the `ideas_start`, `ideas_read`, and `ideas_outcome` tools. \
+You have the `ideas_start`, `ideas_read`, `ideas_expand`, `ideas_followups`, and `ideas_outcome` tools. \
 Use `ideas_start` with a concise `topic` to launch a deep background run; it returns a `run_id` immediately. \
-Use `ideas_read` with `run_id` (or omit `run_id` to list recent runs) to inspect stage, counts, queries, decomposition, kept or dropped sparks, and selected ideas. \
-Always report each idea's mechanism, novelty rationale, closest match, test status or user test, and grounded sources. \
+Use `ideas_read` with `run_id` (or omit `run_id` to list recent runs) to inspect stage, counts, queries, decomposition, kept or dropped sparks, selected ideas, idea ids, and expansion summaries. \
+If an idea looks promising but thin, call `ideas_expand` with that `idea_id` to search more deeply around its claim and mechanism. Set `generate_followups` only when you also want a follow-on ideas run. \
+Call `ideas_followups` with an `idea_id` to generate refinements and next mechanisms from any stored idea, including ideas that were never expanded. \
+Always report each idea's id, mechanism, novelty rationale, closest match, test status or user test, and grounded sources. \
 Never treat `passed_automatic_test` as proof; only `ideas_outcome` with `confirmed` promotes an idea.";
 
 #[async_trait]
@@ -38,6 +40,12 @@ pub(super) trait IdeasBackend: Send + Sync {
         outcome: IdeaUserOutcome,
         note: Option<&str>,
     ) -> Result<Value, ToolInvokeError>;
+    async fn expand(
+        &self,
+        idea_id: Uuid,
+        generate_followups: bool,
+    ) -> Result<Value, ToolInvokeError>;
+    async fn followups(&self, idea_id: Uuid) -> Result<Value, ToolInvokeError>;
     async fn shutdown(&self);
 }
 
@@ -98,11 +106,30 @@ impl IdeasBackend for LiveIdeasBackend {
                 .await
                 .map_err(|err| tool_error("ideas_read_failed", crate::fault::safe_error(&err)))?;
             match view {
-                Some(view) => Ok(json!({
-                    "ok": true,
-                    "found": true,
-                    "run": view,
-                })),
+                Some(view) => {
+                    let ideas = self
+                        .state
+                        .idea_store
+                        .list_ideas_for_run(&AgentScope::Owner, run_id)
+                        .await
+                        .map_err(|err| {
+                            tool_error("ideas_read_failed", crate::fault::safe_error(&err))
+                        })?;
+                    let expansions = collect_expansion_summaries(
+                        self.state.idea_store.as_ref(),
+                        &AgentScope::Owner,
+                        &ideas,
+                    )
+                    .await
+                    .map_err(|err| tool_error("ideas_read_failed", err))?;
+                    Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "run": view,
+                        "ideas": idea_rows(&ideas),
+                        "expansions": expansions,
+                    }))
+                }
                 None => Ok(json!({
                     "ok": true,
                     "found": false,
@@ -143,6 +170,66 @@ impl IdeasBackend for LiveIdeasBackend {
         }))
     }
 
+    async fn expand(
+        &self,
+        idea_id: Uuid,
+        generate_followups: bool,
+    ) -> Result<Value, ToolInvokeError> {
+        require_idea_in_scope(
+            self.state.idea_store.as_ref(),
+            &AgentScope::Owner,
+            idea_id,
+            "ideas_expand_failed",
+        )
+        .await?;
+        let engine = crate::ideas::build_ideas_engine(&self.state)
+            .map_err(|message| tool_error("ideas_expand_failed", message))?;
+        let idea = engine
+            .start_expand_background(AgentScope::Owner, idea_id, generate_followups)
+            .await
+            .map_err(|err| tool_error("ideas_expand_failed", crate::fault::safe_error(&err)))?;
+        Ok(json!({
+            "ok": true,
+            "idea_id": idea.id.to_string(),
+            "claim": idea.claim,
+            "generate_followups": generate_followups,
+            "message": "Idea expansion started in background. Call ideas_read with the idea's run_id to inspect the stored report."
+        }))
+    }
+
+    async fn followups(&self, idea_id: Uuid) -> Result<Value, ToolInvokeError> {
+        require_idea_in_scope(
+            self.state.idea_store.as_ref(),
+            &AgentScope::Owner,
+            idea_id,
+            "ideas_followups_failed",
+        )
+        .await?;
+        let engine = crate::ideas::build_ideas_engine(&self.state)
+            .map_err(|message| tool_error("ideas_followups_failed", message))?;
+        let spawned = engine
+            .start_followups(AgentScope::Owner, idea_id)
+            .await
+            .map_err(|err| tool_error("ideas_followups_failed", crate::fault::safe_error(&err)))?;
+        let run_id = spawned.run.id;
+        let cancel = Arc::clone(&spawned.cancel);
+        self.active.lock().await.insert(run_id, cancel);
+        let active = Arc::clone(&self.active);
+        let handle = spawned.handle;
+        tokio::spawn(async move {
+            let _ = handle.await;
+            active.lock().await.remove(&run_id);
+        });
+        Ok(json!({
+            "ok": true,
+            "run_id": run_id.to_string(),
+            "idea_id": idea_id.to_string(),
+            "parent_idea_id": idea_id.to_string(),
+            "stage": "pending",
+            "message": "Follow-on ideas run started in background. Call ideas_read with run_id to check progress and selected ideas."
+        }))
+    }
+
     async fn shutdown(&self) {
         let flags: Vec<Arc<AtomicBool>> = {
             let mut active = self.active.lock().await;
@@ -154,7 +241,7 @@ impl IdeasBackend for LiveIdeasBackend {
     }
 }
 
-/// Harn plugin exposing `ideas_start`, `ideas_read`, and `ideas_outcome`.
+/// Harn plugin exposing ideas generation, expansion, follow-ups, and outcomes.
 pub(crate) struct IdeasPlugin {
     backend: Option<Arc<dyn IdeasBackend>>,
 }
@@ -201,7 +288,29 @@ impl IdeasPlugin {
         outcome.exact_unattended_rule = true;
         outcome.audit_arguments = Some(Arc::new(audit_outcome_args));
 
-        vec![start, read, outcome]
+        let mut expand = PluginTool::new(Arc::new(IdeasExpandTool {
+            backend: self.backend.clone(),
+        }));
+        expand.approval_resource = Some(Arc::new(|_| "ideas://expand".to_string()));
+        expand.approval_detail = Some(
+            "Expand research on one stored idea using Charlotte topic research, and optionally start a follow-on ideas run.",
+        );
+        expand.skip_approvals_allowed = false;
+        expand.exact_unattended_rule = true;
+        expand.audit_arguments = Some(Arc::new(audit_expand_args));
+
+        let mut followups = PluginTool::new(Arc::new(IdeasFollowupsTool {
+            backend: self.backend.clone(),
+        }));
+        followups.approval_resource = Some(Arc::new(|_| "ideas://followups".to_string()));
+        followups.approval_detail = Some(
+            "Start a background ideas run that generates refinements and next mechanisms from one stored idea.",
+        );
+        followups.skip_approvals_allowed = false;
+        followups.exact_unattended_rule = true;
+        followups.audit_arguments = Some(Arc::new(audit_followups_args));
+
+        vec![start, read, expand, followups, outcome]
     }
 }
 
@@ -237,6 +346,22 @@ impl TurnPlugin for IdeasPlugin {
                 backend.shutdown().await;
             }
         })
+    }
+}
+
+pub(super) async fn require_idea_in_scope(
+    store: &dyn IdeaStore,
+    scope: &AgentScope,
+    idea_id: Uuid,
+    fail_code: &str,
+) -> Result<IdeaRecord, ToolInvokeError> {
+    match store.get_idea(scope, idea_id).await {
+        Ok(Some(idea)) => Ok(idea),
+        Ok(None) => Err(tool_error(
+            fail_code,
+            format!("idea {idea_id} not found in scope"),
+        )),
+        Err(err) => Err(tool_error(fail_code, crate::fault::safe_error(&err))),
     }
 }
 
@@ -286,6 +411,89 @@ fn outcome_resource(args: &Value) -> String {
         .map(IdeaUserOutcome::as_str)
         .unwrap_or("unknown");
     format!("ideas://outcome/{outcome}")
+}
+
+fn audit_expand_args(args: &Value) -> Value {
+    let idea_id = args
+        .get("idea_id")
+        .and_then(Value::as_str)
+        .map(|s| clip_text(s, 64))
+        .unwrap_or_default();
+    let generate_followups = args
+        .get("generate_followups")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({ "idea_id": idea_id, "generate_followups": generate_followups })
+}
+
+fn audit_followups_args(args: &Value) -> Value {
+    let idea_id = args
+        .get("idea_id")
+        .and_then(Value::as_str)
+        .map(|s| clip_text(s, 64))
+        .unwrap_or_default();
+    json!({ "idea_id": idea_id })
+}
+
+fn idea_rows(ideas: &[IdeaRecord]) -> Vec<Value> {
+    ideas
+        .iter()
+        .map(|idea| {
+            json!({
+                "id": idea.id,
+                "claim": idea.claim,
+                "mechanism": idea.mechanism,
+                "status": idea.status,
+                "sources": idea.sources,
+                "parent_idea_id": idea.parent_idea_id,
+                "novelty_rationale": idea.novelty_rationale,
+                "closest_match": idea.closest_match,
+                "test_status": idea.test_status,
+                "evidence": idea.evidence,
+                "is_wild": idea.is_wild,
+                "is_code": idea.is_code,
+            })
+        })
+        .collect()
+}
+
+async fn collect_expansion_summaries(
+    store: &dyn IdeaStore,
+    scope: &AgentScope,
+    ideas: &[IdeaRecord],
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for idea in ideas {
+        let expansions = store
+            .list_expansions_for_idea(scope, idea.id)
+            .await
+            .map_err(|err| crate::fault::safe_error(&err))?;
+        for expansion in expansions {
+            out.push(expansion_summary(&expansion));
+        }
+    }
+    Ok(out)
+}
+
+fn expansion_summary(expansion: &IdeaExpansion) -> Value {
+    let report: String = expansion.report.chars().take(400).collect();
+    json!({
+        "id": expansion.id,
+        "idea_id": expansion.idea_id,
+        "created_at": expansion.created_at,
+        "report": report,
+        "sources": expansion.sources,
+    })
+}
+
+fn parse_idea_id(arguments: &Value) -> Result<Uuid, ToolInvokeError> {
+    let raw_id = arguments
+        .get("idea_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| tool_error("invalid_arguments", "idea_id is required"))?;
+    Uuid::parse_str(raw_id)
+        .map_err(|_| tool_error("invalid_arguments", "idea_id must be a valid UUID"))
 }
 
 fn audit_outcome_args(args: &Value) -> Value {
@@ -452,6 +660,80 @@ impl Tool for IdeasOutcomeTool {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         backend.record_outcome(idea_id, outcome, note).await
+    }
+}
+
+struct IdeasExpandTool {
+    backend: Option<Arc<dyn IdeasBackend>>,
+}
+
+#[async_trait]
+impl Tool for IdeasExpandTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "ideas_expand",
+            json!({
+                "type": "object",
+                "properties": {
+                    "idea_id": {
+                        "type": "string",
+                        "description": "UUID of the stored idea to research more deeply."
+                    },
+                    "generate_followups": {
+                        "type": "boolean",
+                        "description": "When true, start a follow-on ideas run after the expansion is saved. Default false."
+                    }
+                },
+                "required": ["idea_id"],
+                "additionalProperties": false
+            }),
+        )
+        .with_description(
+            "Expand research on one stored idea and save the cited report. Optionally generate follow-on ideas.",
+        )
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let backend = require_backend(&self.backend, "ideas_expand")?;
+        let idea_id = parse_idea_id(&arguments)?;
+        let generate_followups = arguments
+            .get("generate_followups")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        backend.expand(idea_id, generate_followups).await
+    }
+}
+
+struct IdeasFollowupsTool {
+    backend: Option<Arc<dyn IdeasBackend>>,
+}
+
+#[async_trait]
+impl Tool for IdeasFollowupsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "ideas_followups",
+            json!({
+                "type": "object",
+                "properties": {
+                    "idea_id": {
+                        "type": "string",
+                        "description": "UUID of the stored idea to generate follow-on ideas from."
+                    }
+                },
+                "required": ["idea_id"],
+                "additionalProperties": false
+            }),
+        )
+        .with_description(
+            "Start a background ideas run that generates refinements, variants, and next mechanisms from one stored idea.",
+        )
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let backend = require_backend(&self.backend, "ideas_followups")?;
+        let idea_id = parse_idea_id(&arguments)?;
+        backend.followups(idea_id).await
     }
 }
 
